@@ -1080,12 +1080,28 @@ async fn info_connections_shared_across_tcp_tls_and_filtered_by_scope_and_auth()
         .await
         .unwrap();
     let mut scratch = [0u8; 512];
-    let n = tokio::time::timeout(Duration::from_secs(2), unauth_tcp.read(&mut scratch))
-        .await
-        .unwrap()
-        .unwrap();
-    let unauth_resp = String::from_utf8_lossy(&scratch[..n]);
-    assert!(unauth_resp.contains("ERROR"));
+    let mut unauth_buf = Vec::new();
+    let mut unauth_lines = 0usize;
+    let deadline_unauth = tokio::time::Instant::now() + Duration::from_secs(2);
+    while unauth_lines < 3 && tokio::time::Instant::now() < deadline_unauth {
+        let n = tokio::time::timeout(Duration::from_secs(2), unauth_tcp.read(&mut scratch))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n > 0);
+        unauth_buf.extend_from_slice(&scratch[..n]);
+        while let Some(pos) = unauth_buf.windows(2).position(|w| w == b"\r\n") {
+            let line = String::from_utf8_lossy(&unauth_buf[..pos]).into_owned();
+            unauth_buf.drain(..pos + 2);
+            unauth_lines += 1;
+            if unauth_lines == 3 {
+                assert!(line.starts_with("ERROR"), "expected ERROR line, got {line}");
+                break;
+            }
+        }
+    }
+    assert_eq!(unauth_lines, 3);
+    assert!(unauth_buf.is_empty());
 
     unauth_tcp.write_all(b"INFO CONNECTIONS\r\n").await.unwrap();
     let unauth_conns_json = read_v4_info_json(&mut unauth_tcp).await;
@@ -1191,11 +1207,26 @@ async fn info_connections_shared_across_tcp_tls_and_filtered_by_scope_and_auth()
         .write_all(format!("SLPROTO 4.0\r\nAUTH USERPASS bob {bob_cred}\r\n").as_bytes())
         .await
         .unwrap();
-    let bn = tokio::time::timeout(Duration::from_secs(2), bob_tcp.read(&mut ok_v3))
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(String::from_utf8_lossy(&ok_v3[..bn]).starts_with("OK"));
+    let mut bob_ack_buf = Vec::new();
+    let mut bob_oks = 0usize;
+    let deadline_bob = tokio::time::Instant::now() + Duration::from_secs(2);
+    while bob_oks < 2 && tokio::time::Instant::now() < deadline_bob {
+        let bn = tokio::time::timeout(Duration::from_secs(2), bob_tcp.read(&mut ok_v3))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(bn > 0);
+        bob_ack_buf.extend_from_slice(&ok_v3[..bn]);
+        while let Some(pos) = bob_ack_buf.windows(4).position(|w| w == b"OK\r\n") {
+            bob_oks += 1;
+            bob_ack_buf.drain(..pos + 4);
+            if bob_oks == 2 {
+                break;
+            }
+        }
+    }
+    assert_eq!(bob_oks, 2);
+    assert!(bob_ack_buf.is_empty());
 
     bob_tcp.write_all(b"INFO CONNECTIONS\r\n").await.unwrap();
     let bob_json = read_v4_info_json(&mut bob_tcp).await;
