@@ -56,7 +56,9 @@ impl SourceId {
             ("source", &self.source),
             ("subsource", &self.subsource),
         ] {
-            if val.contains(['_', ':', '\0']) || val.chars().any(char::is_whitespace) {
+            if val.contains(['_', ':', '\0', '/', '\\', '*', '?', '[', ']', '.'])
+                || val.chars().any(|c| c.is_whitespace() || c.is_control())
+            {
                 return Err(MseedError::InvalidSourceId(format!(
                     "field '{name}' contains invalid character in {val:?}"
                 )));

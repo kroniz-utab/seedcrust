@@ -1,10 +1,11 @@
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
 use crust_mseed::{Endian, RecordHeader, parse_header};
+use crust_slink_proto::glob_match;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
@@ -205,6 +206,10 @@ pub fn render_path_template(
     let sta = header.source_id.station();
     let loc = header.source_id.location();
     let chan = header.source_id.channel_code();
+    validate_template_component("network", net)?;
+    validate_template_component("station", sta)?;
+    validate_template_component("location", loc)?;
+    validate_template_component("channel", &chan)?;
     let type_char = ptype.code();
 
     let mut filename = String::with_capacity(template.len() + 32);
@@ -301,6 +306,9 @@ pub fn glob_existing_file(pattern: &str) -> Option<PathBuf> {
 
     let segments: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
     for (idx, seg) in segments.iter().enumerate() {
+        if *seg == "." || *seg == ".." {
+            return None;
+        }
         let is_last = idx + 1 == segments.len();
         let has_glob = seg.contains(['*', '?', '[']);
         let mut next = Vec::new();
@@ -326,7 +334,7 @@ pub fn glob_existing_file(pattern: &str) -> Option<PathBuf> {
                     if name_str.starts_with('.') && !seg.starts_with('.') {
                         continue;
                     }
-                    if glob_segment_match(seg, name_str) {
+                    if glob_match(name_str, seg) {
                         let path = entry.path();
                         if (is_last && path.is_file()) || (!is_last && path.is_dir()) {
                             matched_names.push((name_str.to_string(), path));
@@ -347,90 +355,17 @@ pub fn glob_existing_file(pattern: &str) -> Option<PathBuf> {
     current.pop()
 }
 
-fn glob_segment_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    glob_chars_match(&p, &t)
-}
-
-fn glob_chars_match(p: &[char], t: &[char]) -> bool {
-    let mut pi = 0usize;
-    let mut ti = 0usize;
-    let mut star_pi: Option<usize> = None;
-    let mut star_ti = 0usize;
-
-    while ti < t.len() {
-        if pi < p.len() {
-            match p[pi] {
-                '*' => {
-                    star_pi = Some(pi);
-                    star_ti = ti;
-                    pi += 1;
-                    continue;
-                }
-                '?' => {
-                    pi += 1;
-                    ti += 1;
-                    continue;
-                }
-                '[' => {
-                    if let Some((matched, next_pi)) = match_char_class(&p[pi..], t[ti])
-                        && matched
-                    {
-                        pi += next_pi;
-                        ti += 1;
-                        continue;
-                    }
-                }
-                c if c == t[ti] => {
-                    pi += 1;
-                    ti += 1;
-                    continue;
-                }
-                _ => {}
-            }
-        }
-
-        if let Some(sp) = star_pi {
-            pi = sp + 1;
-            star_ti += 1;
-            ti = star_ti;
-        } else {
-            return false;
-        }
+fn validate_template_component(name: &str, val: &str) -> Result<(), CrustArcError> {
+    if val == "."
+        || val.contains("..")
+        || val.contains(['/', '\\', '\0', '*', '?', '[', ']', '.'])
+        || val.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(CrustArcError::InvalidTemplate(format!(
+            "unsafe SourceId component '{name}': {val:?}"
+        )));
     }
-
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
-}
-
-fn match_char_class(pat: &[char], ch: char) -> Option<(bool, usize)> {
-    let close = pat.iter().skip(1).position(|&c| c == ']')? + 1;
-    let body = &pat[1..close];
-    let (negated, items) = if body.first() == Some(&'!') || body.first() == Some(&'^') {
-        (true, &body[1..])
-    } else {
-        (false, body)
-    };
-    let mut found = false;
-    let mut i = 0usize;
-    while i < items.len() {
-        if i + 2 < items.len() && items[i + 1] == '-' {
-            if items[i] <= ch && ch <= items[i + 2] {
-                found = true;
-            }
-            i += 3;
-        } else {
-            if items[i] == ch {
-                found = true;
-            }
-            i += 1;
-        }
-    }
-    let matched = if negated { !found } else { found };
-    Some((matched, close + 1))
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -699,10 +634,20 @@ impl ArchiveDataStream {
         exclude_key: &str,
         now: Instant,
     ) -> Result<File, CrustArcError> {
+        let canon_base = self.verify_path_containment(path)?;
+
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             fs::create_dir_all(parent)?;
+            let canon_parent = fs::canonicalize(parent)?;
+            if !canon_parent.starts_with(&canon_base) {
+                return Err(CrustArcError::InvalidTemplate(format!(
+                    "archive parent '{}' escapes base directory '{}'",
+                    parent.display(),
+                    canon_base.display()
+                )));
+            }
         }
 
         let mut emfile_retried = false;
@@ -751,6 +696,100 @@ impl ArchiveDataStream {
                 Err(err) => return Err(CrustArcError::Io(err)),
             }
         }
+    }
+    fn archive_base_dir(&self) -> PathBuf {
+        match self.target.layout {
+            ArchiveLayout::Sds | ArchiveLayout::Bud | ArchiveLayout::Dlog => {
+                if self.target.path == "/" {
+                    PathBuf::from("/")
+                } else {
+                    let trimmed = self.target.path.trim_end_matches('/');
+                    if trimmed.is_empty() {
+                        PathBuf::from(".")
+                    } else {
+                        PathBuf::from(trimmed)
+                    }
+                }
+            }
+            ArchiveLayout::Custom => custom_template_base_dir(&self.target.path),
+        }
+    }
+
+    fn verify_path_containment(&self, path: &Path) -> Result<PathBuf, CrustArcError> {
+        let base = self.archive_base_dir();
+        let rel = if base == Path::new(".") && !path.starts_with(".") {
+            path
+        } else {
+            path.strip_prefix(&base).map_err(|_| {
+                CrustArcError::InvalidTemplate(format!(
+                    "archive path '{}' escapes base directory '{}'",
+                    path.display(),
+                    base.display()
+                ))
+            })?
+        };
+
+        if rel.as_os_str().is_empty()
+            || rel
+                .components()
+                .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+        {
+            return Err(CrustArcError::InvalidTemplate(format!(
+                "archive path '{}' contains invalid traversal component",
+                path.display()
+            )));
+        }
+
+        fs::create_dir_all(&base)?;
+        let canon_base = fs::canonicalize(&base)?;
+
+        // Check any already-existing ancestor directories and file before creating new dirs/files
+        // so an existing symlink inside the archive cannot redirect writes outside `canon_base`.
+        let mut cur = base;
+        if let Some(rel_parent) = rel.parent() {
+            for comp in rel_parent.components() {
+                cur.push(comp);
+                if cur.symlink_metadata().is_ok() {
+                    let canon_cur = fs::canonicalize(&cur)?;
+                    if !canon_cur.starts_with(&canon_base) {
+                        return Err(CrustArcError::InvalidTemplate(format!(
+                            "archive path '{}' escapes base directory '{}' via symlink",
+                            path.display(),
+                            canon_base.display()
+                        )));
+                    }
+                }
+            }
+        }
+        if path.symlink_metadata().is_ok() {
+            let canon_target = fs::canonicalize(path)?;
+            if !canon_target.starts_with(&canon_base) {
+                return Err(CrustArcError::InvalidTemplate(format!(
+                    "archive file '{}' escapes base directory '{}' via symlink",
+                    path.display(),
+                    canon_base.display()
+                )));
+            }
+        }
+
+        Ok(canon_base)
+    }
+}
+
+fn custom_template_base_dir(template: &str) -> PathBuf {
+    let prefix = template.split(['%', '#']).next().unwrap_or("");
+    if prefix.is_empty() {
+        return PathBuf::from(".");
+    }
+    if prefix == "/" {
+        return PathBuf::from("/");
+    }
+    if prefix.ends_with('/') {
+        return PathBuf::from(prefix.trim_end_matches('/'));
+    }
+    match Path::new(prefix).parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
     }
 }
 
@@ -821,29 +860,103 @@ impl ArchiveSet {
     }
 }
 
+const TAIL_SCAN_WINDOWS: [usize; 3] = [64 * 1024, 1024 * 1024, 10 * 1024 * 1024];
+
 fn read_last_record_end_ns(
     path: &Path,
     expected_reclen: usize,
 ) -> Result<Option<i64>, CrustArcError> {
-    if expected_reclen == 0 {
-        return Ok(None);
-    }
     let mut file = match File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(CrustArcError::Io(e)),
     };
     let len = file.metadata()?.len();
-    if len < expected_reclen as u64 {
+    if len < 40 {
         return Ok(None);
     }
-    file.seek(SeekFrom::End(-(expected_reclen as i64)))?;
-    let mut buf = vec![0u8; expected_reclen];
-    file.read_exact(&mut buf)?;
-    match parse_header(&buf) {
-        Ok(hdr) => Ok(Some(hdr.end_time().as_nanos())),
-        Err(_) => Ok(None),
+
+    // Fast path when the on-disk tail matches the incoming record's length (e.g. fixed-width v2).
+    if expected_reclen >= 40 && len >= expected_reclen as u64 {
+        file.seek(SeekFrom::End(-(expected_reclen as i64)))?;
+        let mut buf = vec![0u8; expected_reclen];
+        file.read_exact(&mut buf)?;
+        if let Ok(hdr) = parse_header(&buf)
+            && hdr.record_len == expected_reclen
+        {
+            return Ok(Some(hdr.end_time().as_nanos()));
+        }
     }
+
+    // Variable-length miniSEED v3 or mixed record lengths: scan a bounded tail window
+    // for a valid record chain ending at EOF.
+    for &window_cap in &TAIL_SCAN_WINDOWS {
+        let read_len = usize::try_from(len.min(window_cap as u64)).unwrap_or(window_cap);
+        file.seek(SeekFrom::End(-(read_len as i64)))?;
+        let mut buf = vec![0u8; read_len];
+        file.read_exact(&mut buf)?;
+        if let Some(end_ns) = find_last_record_end_ns(&buf) {
+            return Ok(Some(end_ns));
+        }
+        if read_len as u64 >= len {
+            break;
+        }
+    }
+
+    Ok(None)
+}
+
+fn is_candidate_record_start(buf: &[u8]) -> bool {
+    if buf.len() >= 40 && buf[0] == b'M' && buf[1] == b'S' && buf[2] == 3 {
+        return buf[12] <= 23 && buf[13] <= 59 && buf[14] <= 60;
+    }
+    buf.len() >= 48
+        && buf[0..6]
+            .iter()
+            .all(|&b| b.is_ascii_digit() || b == b' ' || b == 0)
+        && matches!(buf[6], b'D' | b'R' | b'Q' | b'M')
+        && (buf[7] == b' ' || buf[7] == 0)
+        && buf[24] <= 23
+        && buf[25] <= 59
+        && buf[26] <= 60
+}
+
+fn find_last_record_end_ns(buf: &[u8]) -> Option<i64> {
+    let n = buf.len();
+    if n < 40 {
+        return None;
+    }
+    let mut dead = vec![false; n];
+    for start in 0..=n - 40 {
+        if dead[start] || !is_candidate_record_start(&buf[start..]) {
+            continue;
+        }
+        let mut cursor = start;
+        let mut last_end_ns = None;
+        while cursor + 40 <= n {
+            if dead[cursor] || !is_candidate_record_start(&buf[cursor..]) {
+                last_end_ns = None;
+                break;
+            }
+            let Ok(hdr) = parse_header(&buf[cursor..]) else {
+                dead[cursor] = true;
+                last_end_ns = None;
+                break;
+            };
+            if hdr.record_len == 0 || cursor + hdr.record_len > n {
+                dead[cursor] = true;
+                last_end_ns = None;
+                break;
+            }
+            last_end_ns = Some(hdr.end_time().as_nanos());
+            cursor += hdr.record_len;
+        }
+        if cursor == n {
+            return last_end_ns;
+        }
+        dead[start] = true;
+    }
+    None
 }
 
 fn is_fd_exhausted(err: &std::io::Error) -> bool {
