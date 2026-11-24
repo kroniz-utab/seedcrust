@@ -643,61 +643,59 @@ pub fn pack_v2_with(
         return Err(MseedError::InvalidRecordLength(reclen));
     }
 
-    let mut header_buf = vec![0u8; reclen];
-    let header_len = write_v2_header(
-        &mut header_buf,
-        options,
-        options.start_time,
-        if samples.is_empty() {
-            Encoding::Text
-        } else {
-            options.encoding
-        },
-        &[],
-    )?;
-
     if samples.is_empty() {
+        let mut header_buf = vec![0u8; reclen];
+        write_v2_header(
+            &mut header_buf,
+            options,
+            options.start_time,
+            Encoding::Text,
+            &[],
+        )?;
         return Ok((vec![header_buf], 0));
     }
 
     validate_sample_type(options.encoding, samples.sample_type())?;
-    let data_offset = if matches!(options.encoding, Encoding::Steim1 | Encoding::Steim2) {
-        let mut off = 64;
-        while off < header_len {
-            off += 64;
-        }
-        off
-    } else {
-        header_len
-    };
-    if data_offset >= reclen {
-        return Err(MseedError::BufferTooSmall {
-            needed: data_offset + 1,
-            available: reclen,
-        });
-    }
-    header_buf[44..46].copy_from_slice(&(data_offset as u16).to_be_bytes());
-
-    let max_data_bytes = reclen - data_offset;
-    let max_samples = max_samples_for_capacity(options.encoding, max_data_bytes)?;
     let mut records = Vec::new();
     let mut total_packed = 0usize;
-    let mut encoded_buf = vec![0u8; max_data_bytes];
+    let mut encoded_buf = vec![0u8; reclen];
 
-    while (samples.len() - total_packed) > max_samples || options.flush {
-        let rem = samples.slice_from(total_packed);
-        let (packed, data_len) =
-            pack_data_chunk(rem, max_samples, &mut encoded_buf, options.encoding, true)?;
-        if packed > u16::MAX as usize {
-            return Err(MseedError::SampleCountOverflow(packed));
-        }
-
-        let mut rec = header_buf.clone();
+    loop {
         let rec_time =
             options
                 .start_time
                 .sample_time_with(total_packed as i64, options.sample_rate, table);
-        update_v2_record_time_and_samples(&mut rec, rec_time, packed as u16)?;
+        let mut rec = vec![0u8; reclen];
+        let header_len = write_v2_header(&mut rec, options, rec_time, options.encoding, &[])?;
+        let data_offset = v2_data_offset(options.encoding, header_len);
+        if data_offset >= reclen {
+            return Err(MseedError::BufferTooSmall {
+                needed: data_offset + 1,
+                available: reclen,
+            });
+        }
+        let data_offset_u16 = u16::try_from(data_offset).map_err(|_| {
+            MseedError::InvalidHeader(format!("v2 data_offset {data_offset} exceeds u16::MAX"))
+        })?;
+        rec[44..46].copy_from_slice(&data_offset_u16.to_be_bytes());
+
+        let max_data_bytes = reclen - data_offset;
+        let max_samples = max_samples_for_capacity(options.encoding, max_data_bytes)?;
+        if (samples.len() - total_packed) <= max_samples && !options.flush {
+            break;
+        }
+
+        let rem = samples.slice_from(total_packed);
+        let (packed, data_len) = pack_data_chunk(
+            rem,
+            max_samples,
+            &mut encoded_buf[..max_data_bytes],
+            options.encoding,
+            true,
+        )?;
+        let packed_u16 =
+            u16::try_from(packed).map_err(|_| MseedError::SampleCountOverflow(packed))?;
+        rec[30..32].copy_from_slice(&packed_u16.to_be_bytes());
         rec[data_offset..data_offset + data_len].copy_from_slice(&encoded_buf[..data_len]);
         records.push(rec);
 
@@ -774,15 +772,7 @@ pub fn repack_to_v2(input: &[u8], target_reclen: usize) -> Result<Vec<u8>, Mseed
     let mut out = vec![0u8; target_reclen];
     let header_len = write_v2_header_from_parsed(&mut out, &opts, hdr, &b2000_raws)?;
 
-    let data_offset = if matches!(hdr.encoding, Encoding::Steim1 | Encoding::Steim2) {
-        let mut off = 64;
-        while off < header_len {
-            off += 64;
-        }
-        off
-    } else {
-        header_len
-    };
+    let data_offset = v2_data_offset(hdr.encoding, header_len);
 
     let payload_len = parsed.payload.len();
     if data_offset + payload_len > target_reclen {
@@ -792,8 +782,13 @@ pub fn repack_to_v2(input: &[u8], target_reclen: usize) -> Result<Vec<u8>, Mseed
         });
     }
 
-    out[44..46].copy_from_slice(&(data_offset as u16).to_be_bytes());
-    out[30..32].copy_from_slice(&(hdr.sample_count as u16).to_be_bytes());
+    let data_offset_u16 = u16::try_from(data_offset).map_err(|_| {
+        MseedError::InvalidHeader(format!("v2 data_offset {data_offset} exceeds u16::MAX"))
+    })?;
+    let sample_count_u16 = u16::try_from(hdr.sample_count)
+        .map_err(|_| MseedError::SampleCountOverflow(hdr.sample_count as usize))?;
+    out[44..46].copy_from_slice(&data_offset_u16.to_be_bytes());
+    out[30..32].copy_from_slice(&sample_count_u16.to_be_bytes());
 
     let dst_payload = &mut out[data_offset..data_offset + payload_len];
     if hdr.payload_byte_order == Endian::Big
@@ -1302,7 +1297,7 @@ fn write_v2_header_inner(
                 available: reclen,
             });
         }
-        out[prev_next_off..prev_next_off + 2].copy_from_slice(&(written as u16).to_be_bytes());
+        link_v2_blockette(out, prev_next_off, written)?;
         prev_next_off = written + 2;
         out[39] = out[39].saturating_add(1);
         out[written..written + 2].copy_from_slice(&1001u16.to_be_bytes());
@@ -1322,7 +1317,7 @@ fn write_v2_header_inner(
                 available: reclen,
             });
         }
-        out[prev_next_off..prev_next_off + 2].copy_from_slice(&(written as u16).to_be_bytes());
+        link_v2_blockette(out, prev_next_off, written)?;
         prev_next_off = written + 2;
         out[39] = out[39].saturating_add(1);
         out[written..written + 2].copy_from_slice(&100u16.to_be_bytes());
@@ -1340,7 +1335,7 @@ fn write_v2_header_inner(
                 available: reclen,
             });
         }
-        out[prev_next_off..prev_next_off + 2].copy_from_slice(&(written as u16).to_be_bytes());
+        link_v2_blockette(out, prev_next_off, written)?;
         prev_next_off = written + 2;
         out[39] = out[39].saturating_add(1);
         out[written..written + b2k.len()].copy_from_slice(b2k);
@@ -1351,26 +1346,23 @@ fn write_v2_header_inner(
     Ok(written)
 }
 
-fn update_v2_record_time_and_samples(
-    rec: &mut [u8],
-    start_time: NsTime,
-    sample_count: u16,
-) -> Result<(), MseedError> {
-    let (btime, usec_offset) = start_time.to_btime_with_usec(true)?;
-    rec[20..30].copy_from_slice(&btime);
-    rec[30..32].copy_from_slice(&sample_count.to_be_bytes());
-
-    // Update B1001 microsecond offset if B1001 exists in the chain
-    let mut blkt_off = usize::from(u16::from_be_bytes([rec[46], rec[47]]));
-    while blkt_off != 0 && blkt_off + 8 <= rec.len() {
-        let btype = u16::from_be_bytes([rec[blkt_off], rec[blkt_off + 1]]);
-        let next = usize::from(u16::from_be_bytes([rec[blkt_off + 2], rec[blkt_off + 3]]));
-        if btype == 1001 {
-            rec[blkt_off + 5] = usec_offset as u8;
-            break;
-        }
-        blkt_off = next;
+fn v2_data_offset(encoding: Encoding, header_len: usize) -> usize {
+    if matches!(encoding, Encoding::Steim1 | Encoding::Steim2) {
+        header_len.next_multiple_of(64)
+    } else {
+        header_len
     }
+}
+
+fn link_v2_blockette(
+    out: &mut [u8],
+    prev_next_off: usize,
+    offset: usize,
+) -> Result<(), MseedError> {
+    let offset_u16 = u16::try_from(offset).map_err(|_| {
+        MseedError::InvalidHeader(format!("v2 blockette offset {offset} exceeds u16::MAX"))
+    })?;
+    out[prev_next_off..prev_next_off + 2].copy_from_slice(&offset_u16.to_be_bytes());
     Ok(())
 }
 
