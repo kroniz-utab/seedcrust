@@ -994,3 +994,233 @@ async fn bounded_non_fetch_window_emits_end_only_once() {
     tcp.write_all(b"BYE\r\n").await.unwrap();
     svc.shutdown().await;
 }
+
+#[tokio::test]
+async fn info_connections_shared_across_tcp_tls_and_filtered_by_scope_and_auth() {
+    let dir = TempDir::new().unwrap();
+    let root = crust_config::CrustRoot::from_path(dir.path()).unwrap();
+    crust_config::init_root(&root).unwrap();
+
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let cert_pem = cert.cert.pem();
+    let key_pem = cert.key_pair.serialize_pem();
+    let cert_path = dir.path().join("server.crt");
+    let key_path = dir.path().join("server.key");
+    fs::write(&cert_path, cert_pem.as_bytes()).unwrap();
+    fs::write(&key_path, key_pem.as_bytes()).unwrap();
+
+    let mut cfg = SeedcrustConfig::default();
+    cfg.server.bind_addr = "127.0.0.1".into();
+    cfg.server.port = 0;
+    cfg.server.tls_enabled = true;
+    cfg.server.tls_bind_addr = "127.0.0.1".into();
+    cfg.server.tls_port = 0;
+    cfg.server.tls_cert_path = cert_path.to_string_lossy().into_owned();
+    cfg.server.tls_key_path = key_path.to_string_lossy().into_owned();
+    cfg.server.require_auth = true;
+    let alice_cred = format!("{}-fixture-input", "alice");
+    let bob_cred = format!("{}-fixture-input", "bob");
+    cfg.auth.users.push(UserPassEntry {
+        username: "alice".into(),
+        password_hash: hash_password_sha256(&alice_cred),
+        allow_stations: vec!["XX_OPEN".into()],
+    });
+    cfg.auth.users.push(UserPassEntry {
+        username: "bob".into(),
+        password_hash: hash_password_sha256(&bob_cred),
+        allow_stations: vec!["XX_SECRET".into()],
+    });
+    cfg.ringbuffer.size_bytes = 64 * 1024;
+    cfg.shm.enabled = false;
+
+    let svc = SeedcrustService::start(cfg, &root, None).await.unwrap();
+    let tls_port = svc.tls_addr.unwrap().port();
+
+    svc.pipeline
+        .ingest_record(&make_ms3("FDSN:XX_OPEN_00_B_H_Z", 1))
+        .unwrap();
+    svc.pipeline
+        .ingest_record(&make_ms3("FDSN:XX_SECRET_00_B_H_Z", 2))
+        .unwrap();
+
+    // 1. Bob connects over TLS and streams XX_SECRET.
+    let mut bob_ep = SeedLinkEndpoint::tls("localhost", tls_port);
+    bob_ep.protocol = ProtocolPreference::PinV4;
+    bob_ep.auth = Some(AuthCredentials::UserPass {
+        username: "bob".into(),
+        password: bob_cred.clone(),
+    });
+    bob_ep.tls_options = TlsClientOptions {
+        ca_pem: Some(cert_pem.as_bytes().to_vec()),
+        use_native_roots: false,
+        use_libslink_env: false,
+        ..Default::default()
+    };
+    let bob_cfg = RecordStreamConfig::new(
+        StreamEndpoint::SeedLink(bob_ep),
+        vec![StreamConfig {
+            station_id: "XX_SECRET".into(),
+            selectors: vec![],
+            last_seq: Some(crust_slink_proto::SL_ALL_DATA_SEQUENCE),
+            last_timestamp: None,
+        }],
+    );
+    let mut bob_rs = RecordStream::connect(bob_cfg).await.unwrap();
+    let rec = tokio::time::timeout(Duration::from_secs(3), bob_rs.next_record())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec.station_id, "XX_SECRET");
+
+    // 2. Unauthenticated TCP client attempts unauthorized STATION XX_SECRET, then queries INFO CONNECTIONS.
+    let mut unauth_tcp = TcpStream::connect(svc.tcp_addr).await.unwrap();
+    unauth_tcp
+        .write_all(b"SLPROTO 4.0\r\nUSERAGENT unauth-probe/1.0\r\nSTATION XX_SECRET\r\n")
+        .await
+        .unwrap();
+    let mut scratch = [0u8; 512];
+    let n = tokio::time::timeout(Duration::from_secs(2), unauth_tcp.read(&mut scratch))
+        .await
+        .unwrap()
+        .unwrap();
+    let unauth_resp = String::from_utf8_lossy(&scratch[..n]);
+    assert!(unauth_resp.contains("ERROR"));
+
+    unauth_tcp.write_all(b"INFO CONNECTIONS\r\n").await.unwrap();
+    let unauth_conns_json = read_v4_info_json(&mut unauth_tcp).await;
+    assert_eq!(
+        unauth_conns_json["connections"].as_array().unwrap().len(),
+        0,
+        "unauthenticated client must receive empty connections when require_auth=true: {unauth_conns_json}"
+    );
+
+    let mut unauth_v3 = TcpStream::connect(svc.tcp_addr).await.unwrap();
+    unauth_v3.write_all(b"INFO CONNECTIONS\r\n").await.unwrap();
+    let unauth_xml = read_v3_info_xml(&mut unauth_v3).await;
+    assert!(
+        !unauth_xml.contains("<connection "),
+        "unauthenticated v3 client must receive no <connection> elements when require_auth=true: {unauth_xml}"
+    );
+
+    // 3. Alice (allow_stations = [XX_OPEN]) queries INFO CONNECTIONS over TCP (v4 JSON + v3 XML):
+    // must see shared TLS+TCP connections, must NOT see XX_SECRET in Bob's stations or unauth_tcp's pending_station.
+    let mut alice_v4 = TcpStream::connect(svc.tcp_addr).await.unwrap();
+    alice_v4
+        .write_all(
+            format!(
+                "SLPROTO 4.0\r\nAUTH USERPASS alice {alice_cred}\r\nUSERAGENT alice-v4/1.0\r\nSTATION XX_OPEN\r\nINFO CONNECTIONS\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    // Drain 4 OK replies before INFO JSON frame
+    let mut ack_buf = [0u8; 256];
+    let mut ok_count = 0usize;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut read_buf = Vec::new();
+    while ok_count < 4 && tokio::time::Instant::now() < deadline {
+        let k = tokio::time::timeout(Duration::from_secs(2), alice_v4.read(&mut ack_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(k > 0);
+        read_buf.extend_from_slice(&ack_buf[..k]);
+        while let Some(pos) = read_buf.windows(4).position(|w| w == b"OK\r\n") {
+            ok_count += 1;
+            read_buf.drain(..pos + 4);
+            if ok_count == 4 {
+                break;
+            }
+        }
+    }
+    assert_eq!(ok_count, 4);
+    let alice_json = loop {
+        if let Some((frame, used)) = V4Frame::try_decode(&read_buf).unwrap() {
+            read_buf.drain(..used);
+            if let V4Frame::Packet { payload, .. } = frame {
+                break serde_json::from_slice::<serde_json::Value>(&payload).unwrap();
+            }
+        }
+        let k = tokio::time::timeout(Duration::from_secs(2), alice_v4.read(&mut ack_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(k > 0);
+        read_buf.extend_from_slice(&ack_buf[..k]);
+    };
+    let alice_conns = alice_json["connections"].as_array().unwrap();
+    assert!(
+        alice_conns.iter().any(|c| {
+            c["phase"] == "streaming" && c["stations"].as_array().is_some_and(|st| st.is_empty())
+        }),
+        "alice must see bob's shared TLS streaming connection with XX_SECRET filtered out: {alice_json}"
+    );
+    assert!(
+        !alice_json.to_string().contains("XX_SECRET"),
+        "alice must never see XX_SECRET in INFO CONNECTIONS JSON: {alice_json}"
+    );
+
+    let mut alice_v3 = TcpStream::connect(svc.tcp_addr).await.unwrap();
+    alice_v3
+        .write_all(format!("AUTH USERPASS alice {alice_cred}\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut ok_v3 = [0u8; 64];
+    let kn = tokio::time::timeout(Duration::from_secs(2), alice_v3.read(&mut ok_v3))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&ok_v3[..kn]).starts_with("OK"));
+    alice_v3.write_all(b"INFO CONNECTIONS\r\n").await.unwrap();
+    let alice_xml = read_v3_info_xml(&mut alice_v3).await;
+    assert!(
+        alice_xml.contains("<connection "),
+        "alice v3 must see active connections: {alice_xml}"
+    );
+    assert!(
+        !alice_xml.contains("XX_SECRET"),
+        "alice v3 must never see XX_SECRET in INFO CONNECTIONS XML: {alice_xml}"
+    );
+
+    // 4. Bob over TCP CAN see his own TLS XX_SECRET while scope permits it, and cannot see unauth's rejected STATION,
+    // and once scope hides XX_SECRET, even Bob stops seeing XX_SECRET.
+    let mut bob_tcp = TcpStream::connect(svc.tcp_addr).await.unwrap();
+    bob_tcp
+        .write_all(format!("SLPROTO 4.0\r\nAUTH USERPASS bob {bob_cred}\r\n").as_bytes())
+        .await
+        .unwrap();
+    let bn = tokio::time::timeout(Duration::from_secs(2), bob_tcp.read(&mut ok_v3))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&ok_v3[..bn]).starts_with("OK"));
+
+    bob_tcp.write_all(b"INFO CONNECTIONS\r\n").await.unwrap();
+    let bob_json = read_v4_info_json(&mut bob_tcp).await;
+    let bob_conns = bob_json["connections"].as_array().unwrap();
+    assert_eq!(
+        bob_conns
+            .iter()
+            .filter(|c| c["stations"]
+                .as_array()
+                .is_some_and(|st| st.iter().any(|s| s == "XX_SECRET")))
+            .count(),
+        1,
+        "only Bob's valid TLS connection (not unauth_tcp's rejected STATION) should list XX_SECRET: {bob_json}"
+    );
+
+    svc.scope
+        .set_scope_rules(&["station:XX.OPEN".into()])
+        .unwrap();
+    bob_tcp.write_all(b"INFO CONNECTIONS\r\n").await.unwrap();
+    let bob_scoped_json = read_v4_info_json(&mut bob_tcp).await;
+    assert!(
+        !bob_scoped_json.to_string().contains("XX_SECRET"),
+        "out-of-scope XX_SECRET leaked to Bob in INFO CONNECTIONS: {bob_scoped_json}"
+    );
+
+    drop(bob_rs);
+    svc.shutdown().await;
+}

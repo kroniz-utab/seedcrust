@@ -138,7 +138,8 @@ pub fn build_v3_info_xml(
     }
 
     if include_connections {
-        for conn in connections {
+        let visible_conns = filter_visible_connections(connections, scope, auth, identity);
+        for conn in visible_conns {
             let ua = conn.user_agent.as_deref().unwrap_or("");
             let stations = conn.stations.join(",");
             xml.push_str(&format!(
@@ -250,8 +251,9 @@ pub fn build_v4_info_json(
     }
 
     if matches!(level, InfoLevel::Connections | InfoLevel::All) {
-        let conns_json: Vec<serde_json::Value> = connections
-            .iter()
+        let visible_conns = filter_visible_connections(connections, scope, auth, identity);
+        let conns_json: Vec<serde_json::Value> = visible_conns
+            .into_iter()
             .map(|c| {
                 json!({
                     "host": c.host,
@@ -294,6 +296,27 @@ fn format_v4_stream_id(network: &str, station: &str, location: &str, channel: &s
     } else {
         format!("{location}_{channel}")
     }
+}
+
+fn filter_visible_connections(
+    connections: &[ConnectionInfo],
+    scope: &ScopeState,
+    auth: &Authenticator,
+    identity: Option<&AuthIdentity>,
+) -> Vec<ConnectionInfo> {
+    if auth.require_auth() && identity.is_none() {
+        return Vec::new();
+    }
+    connections
+        .iter()
+        .map(|conn| {
+            let mut filtered = conn.clone();
+            filtered.stations.retain(|s| {
+                s == "*" || (scope.is_station_visible(s) && auth.allows_station(identity, s))
+            });
+            filtered
+        })
+        .collect()
 }
 
 fn collect_visible_stations<'a>(

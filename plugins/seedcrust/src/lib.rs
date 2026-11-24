@@ -12,7 +12,9 @@ pub mod scope;
 pub mod server;
 pub mod shm;
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -88,6 +90,8 @@ impl SeedcrustService {
             seq_rx: pipeline.subscribe_seq(),
             scope: scope.clone(),
             config: Arc::clone(&runtime_snapshot),
+            connections: Arc::new(RwLock::new(BTreeMap::new())),
+            next_conn_id: Arc::new(AtomicU64::new(1)),
             started_iso,
         };
 

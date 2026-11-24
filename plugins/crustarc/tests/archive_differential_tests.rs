@@ -880,3 +880,76 @@ fn regression_fi_initial_overlap_works_across_variable_length_v3_records() {
     assert_eq!(final_bytes.len(), r0.len() + r1.len() + r_fresh.len());
     assert_eq!(&final_bytes[r0.len() + r1.len()..], r_fresh.as_slice());
 }
+
+struct CurrentDirGuard(std::path::PathBuf);
+
+impl Drop for CurrentDirGuard {
+    fn drop(&mut self) {
+        let _ = std::env::set_current_dir(&self.0);
+    }
+}
+
+#[test]
+fn regression_relative_dlog_and_dot_slash_dlog_reopen_on_restart() {
+    let dir = TempDir::new().unwrap();
+    let orig_cwd = std::env::current_dir().unwrap();
+    std::env::set_current_dir(dir.path()).unwrap();
+    let _cwd_guard = CurrentDirGuard(orig_cwd);
+
+    let t1 = NsTime::from_yday_hms_ns(2025, 60, 12, 0, 0, 0).unwrap();
+    let t2 = NsTime::from_yday_hms_ns(2025, 60, 12, 5, 0, 0).unwrap();
+    let r1 = build_ms2_at("IU", "KONO", "00", "BHZ", t1, &[1, 2, 3, 4]);
+    let r2 = build_ms2_at("IU", "KONO", "00", "BHZ", t2, &[5, 6, 7, 8]);
+
+    // 1. Relative DLOG path without "./" prefix ("dlog")
+    for rel_base in ["dlog", "./dlog_dot"] {
+        {
+            let mut set = ArchiveSet::new(
+                vec![ArchiveTarget {
+                    layout: ArchiveLayout::Dlog,
+                    path: rel_base.to_string(),
+                }],
+                0,
+                300,
+                OverlapFilterConfig::default(),
+            );
+            assert!(set.archive_record(&r1).unwrap());
+            set.shutdown().unwrap();
+        }
+        {
+            let mut set = ArchiveSet::new(
+                vec![ArchiveTarget {
+                    layout: ArchiveLayout::Dlog,
+                    path: rel_base.to_string(),
+                }],
+                0,
+                300,
+                OverlapFilterConfig::default(),
+            );
+            assert!(
+                set.archive_record(&r2).unwrap(),
+                "restart archive_record failed for relative DLOG target '{rel_base}'"
+            );
+            set.shutdown().unwrap();
+        }
+
+        let clean_base = rel_base.trim_start_matches("./");
+        let existing_1200 = Path::new(clean_base).join("KONO/00.BHZ.D/KONO.IU.BHZ.D.2025.060.1200");
+        let split_1205 = Path::new(clean_base).join("KONO/00.BHZ.D/KONO.IU.BHZ.D.2025.060.1205");
+        assert!(
+            existing_1200.exists(),
+            "missing initial DLOG file for '{rel_base}'"
+        );
+        assert!(
+            !split_1205.exists(),
+            "relative DLOG restart failed to match #H#M glob and created new file for '{rel_base}'"
+        );
+        assert_eq!(
+            fs::read(&existing_1200).unwrap().len(),
+            r1.len() + r2.len(),
+            "expected reopened DLOG file to contain both records for '{rel_base}'"
+        );
+    }
+
+    assert!(glob_existing_file("dlog/KONO/../../outside/*").is_none());
+}

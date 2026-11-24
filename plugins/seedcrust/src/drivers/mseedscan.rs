@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crust_config::write_file_atomic;
+use crust_mseed::header::MS3_MAX_RECLEN;
 use crust_mseed::{MseedError, detect_record_len, parse_header};
 use crust_plugin_sdk::log_structured;
 use crust_slink_proto::glob_match;
@@ -327,6 +328,7 @@ fn read_new_records(
 
     let mut chunk = vec![0u8; SCAN_CHUNK_BYTES];
     let mut buf = Vec::with_capacity(SCAN_CHUNK_BYTES);
+    let mut target_len = SCAN_CHUNK_BYTES;
     let mut eof = false;
     let mut total_consumed = 0u64;
     let mut channel_open = true;
@@ -337,7 +339,7 @@ fn read_new_records(
             break;
         }
 
-        while !eof && buf.len() < SCAN_CHUNK_BYTES {
+        while !eof && buf.len() < target_len {
             match file.read(&mut chunk) {
                 Ok(0) => {
                     eof = true;
@@ -358,6 +360,7 @@ fn read_new_records(
 
         let mut pos = 0usize;
         let mut need_more = false;
+        let mut desired_len: Option<usize> = None;
         let mut fatal = false;
 
         while pos < buf.len() {
@@ -376,7 +379,15 @@ fn read_new_records(
 
             match detect_record_len(slice) {
                 Ok((_ver, reclen)) => {
+                    if reclen > MS3_MAX_RECLEN {
+                        if node.offset == 0 && total_consumed == 0 {
+                            node.invalid = true;
+                        }
+                        fatal = true;
+                        break;
+                    }
                     if slice.len() < reclen {
+                        desired_len = Some(reclen);
                         need_more = true;
                         break;
                     }
@@ -403,6 +414,19 @@ fn read_new_records(
                     total_consumed = total_consumed.saturating_add(reclen as u64);
                 }
                 Err(MseedError::Truncated { .. }) => {
+                    if slice.len() >= MS3_MAX_RECLEN {
+                        if node.offset == 0 && total_consumed == 0 {
+                            node.invalid = true;
+                        }
+                        fatal = true;
+                        break;
+                    }
+                    desired_len = Some(
+                        slice
+                            .len()
+                            .saturating_add(SCAN_CHUNK_BYTES)
+                            .min(MS3_MAX_RECLEN),
+                    );
                     need_more = true;
                     break;
                 }
@@ -435,6 +459,10 @@ fn read_new_records(
         if fatal || (eof && (buf.is_empty() || need_more)) {
             break;
         }
+
+        target_len = desired_len
+            .unwrap_or(SCAN_CHUNK_BYTES)
+            .max(SCAN_CHUNK_BYTES);
     }
 
     node.offset = node.offset.saturating_add(total_consumed);

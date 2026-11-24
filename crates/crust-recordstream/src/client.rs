@@ -8,12 +8,13 @@ use crust_mseed::parse_header;
 use crust_slink_proto::{
     ClientHandshake, ClientSession, Command, HelloResponse, InfoLevel, PAYLOAD_FMT_JSON,
     PAYLOAD_FMT_MSEED2, PAYLOAD_FMT_MSEED3, PAYLOAD_SUB_JSON_ERROR, PAYLOAD_SUB_JSON_INFO,
-    ProtoError, ProtocolVersion, SL_ALL_DATA_SEQUENCE, SL_MAX_PAYLOAD_LEN_V4, SL_UNSET_SEQUENCE,
-    ServerReply, StreamConfig, StreamProgress, V3Frame, V4Frame, extract_v3_info_xml,
+    ProtoError, ProtocolVersion, SL_ALL_DATA_SEQUENCE, SL_HEAD_SIZE_V4, SL_MAX_PAYLOAD_LEN_V4,
+    SL_UNSET_SEQUENCE, ServerReply, StreamConfig, StreamProgress, V3Frame, V4Frame,
+    extract_v3_info_xml,
 };
 
 const MAX_CRLF_LINE_BYTES: usize = 4 * 1024;
-const MAX_RECV_BUF_BYTES: usize = SL_MAX_PAYLOAD_LEN_V4;
+const MAX_RECV_BUF_BYTES: usize = SL_HEAD_SIZE_V4 + 255 + SL_MAX_PAYLOAD_LEN_V4;
 use rustls_pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -1179,7 +1180,8 @@ mod tests {
             "expected Protocol(InvalidFrame), got {err:?}"
         );
 
-        // 2. Unbounded recv_buf growth (>16 MiB without complete frame) fails with Protocol error.
+        // 2. Maximum valid V4Frame (16 MiB payload + header + 255-byte station_id) decodes cleanly
+        // without triggering MAX_RECV_BUF_BYTES rejection.
         let (client_stream, mut server_stream) = tokio::io::duplex(64 * 1024);
         let mut conn_stream = ActiveSeedLinkConn {
             stream: Box::new(client_stream),
@@ -1187,31 +1189,35 @@ mod tests {
             recv_buf: Vec::new(),
         };
         let writer = tokio::spawn(async move {
-            let mut hdr = Vec::with_capacity(17);
+            let mut hdr = Vec::with_capacity(17 + 255);
             hdr.extend_from_slice(b"SE3D");
-            hdr.extend_from_slice(&(16u32 * 1024 * 1024).to_le_bytes());
+            hdr.extend_from_slice(&(SL_MAX_PAYLOAD_LEN_V4 as u32).to_le_bytes());
             hdr.extend_from_slice(&1u64.to_le_bytes());
-            hdr.push(64); // total_len = 16 MiB + 81 > MAX_RECV_BUF_BYTES
+            hdr.push(255);
+            hdr.extend_from_slice(&[b'A'; 255]);
             let _ = server_stream.write_all(&hdr).await;
             let chunk = vec![0xAAu8; 64 * 1024];
-            for _ in 0..300 {
+            for _ in 0..(SL_MAX_PAYLOAD_LEN_V4 / (64 * 1024)) {
                 if server_stream.write_all(&chunk).await.is_err() {
                     break;
                 }
             }
         });
-        let err_stream = read_next_seedlink_packet(&mut conn_stream, Duration::from_secs(5))
+        let pkt = read_next_seedlink_packet(&mut conn_stream, Duration::from_secs(5))
             .await
-            .err()
-            .expect("unbounded recv_buf must fail");
+            .expect("maximum-size valid V4Frame must succeed within MAX_RECV_BUF_BYTES");
         writer.abort();
-        assert!(
-            matches!(
-                err_stream,
-                RecordStreamError::Protocol(ProtoError::InvalidFrame(_))
-            ),
-            "expected Protocol(InvalidFrame), got {err_stream:?}"
-        );
+        match pkt {
+            RawPacket::V4Packet {
+                station_id,
+                payload,
+                ..
+            } => {
+                assert_eq!(station_id.len(), 255);
+                assert_eq!(payload.len(), SL_MAX_PAYLOAD_LEN_V4);
+            }
+            _ => panic!("unexpected decoded non-V4Packet"),
+        }
         assert!(conn_stream.recv_buf.len() <= MAX_RECV_BUF_BYTES);
     }
 }

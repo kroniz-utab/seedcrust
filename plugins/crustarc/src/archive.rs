@@ -301,14 +301,19 @@ pub fn glob_existing_file(pattern: &str) -> Option<PathBuf> {
     let mut current: Vec<PathBuf> = if is_abs {
         vec![PathBuf::from("/")]
     } else {
-        vec![PathBuf::from(".")]
+        vec![PathBuf::new()]
     };
 
-    let segments: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
+    let raw_segments: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
+    if raw_segments.contains(&"..") || raw_segments.last().is_some_and(|s| *s == ".") {
+        return None;
+    }
+    let segments: Vec<&str> = raw_segments.into_iter().filter(|s| *s != ".").collect();
+    if segments.is_empty() {
+        return None;
+    }
+
     for (idx, seg) in segments.iter().enumerate() {
-        if *seg == "." || *seg == ".." {
-            return None;
-        }
         let is_last = idx + 1 == segments.len();
         let has_glob = seg.contains(['*', '?', '[']);
         let mut next = Vec::new();
@@ -322,7 +327,12 @@ pub fn glob_existing_file(pattern: &str) -> Option<PathBuf> {
             }
         } else {
             for dir in current {
-                let Ok(entries) = fs::read_dir(&dir) else {
+                let read_target = if dir.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    dir.as_path()
+                };
+                let Ok(entries) = fs::read_dir(read_target) else {
                     continue;
                 };
                 let mut matched_names: Vec<(String, PathBuf)> = Vec::new();
@@ -335,7 +345,7 @@ pub fn glob_existing_file(pattern: &str) -> Option<PathBuf> {
                         continue;
                     }
                     if glob_match(name_str, seg) {
-                        let path = entry.path();
+                        let path = dir.join(&name);
                         if (is_last && path.is_file()) || (!is_last && path.is_dir()) {
                             matched_names.push((name_str.to_string(), path));
                         }
@@ -717,22 +727,18 @@ impl ArchiveDataStream {
 
     fn verify_path_containment(&self, path: &Path) -> Result<PathBuf, CrustArcError> {
         let base = self.archive_base_dir();
-        let rel = if base == Path::new(".") && !path.starts_with(".") {
-            path
-        } else {
-            path.strip_prefix(&base).map_err(|_| {
-                CrustArcError::InvalidTemplate(format!(
-                    "archive path '{}' escapes base directory '{}'",
-                    path.display(),
-                    base.display()
-                ))
-            })?
-        };
+        let norm_base = normalize_curdir(&base);
+        let norm_path = normalize_curdir(path);
+        let rel = norm_path.strip_prefix(&norm_base).map_err(|_| {
+            CrustArcError::InvalidTemplate(format!(
+                "archive path '{}' escapes base directory '{}'",
+                path.display(),
+                base.display()
+            ))
+        })?;
 
         if rel.as_os_str().is_empty()
-            || rel
-                .components()
-                .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+            || rel.components().any(|c| !matches!(c, Component::Normal(_)))
         {
             return Err(CrustArcError::InvalidTemplate(format!(
                 "archive path '{}' contains invalid traversal component",
@@ -774,6 +780,12 @@ impl ArchiveDataStream {
 
         Ok(canon_base)
     }
+}
+
+fn normalize_curdir(path: &Path) -> PathBuf {
+    path.components()
+        .filter(|c| !matches!(c, Component::CurDir))
+        .collect()
 }
 
 fn custom_template_base_dir(template: &str) -> PathBuf {

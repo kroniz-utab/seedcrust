@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::BufReader;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -30,7 +31,7 @@ use crate::scope::ScopeState;
 
 const STREAM_BATCH_LIMIT: usize = 64;
 
-type ConnectionRegistry = Arc<RwLock<BTreeMap<u64, ConnectionInfo>>>;
+pub type ConnectionRegistry = Arc<RwLock<BTreeMap<u64, ConnectionInfo>>>;
 
 struct ConnectionRegistryGuard {
     id: u64,
@@ -51,6 +52,8 @@ pub struct ServerState {
     pub seq_rx: watch::Receiver<u64>,
     pub scope: ScopeState,
     pub config: Arc<RwLock<SeedcrustRuntimeSnapshot>>,
+    pub connections: ConnectionRegistry,
+    pub next_conn_id: Arc<AtomicU64>,
     pub started_iso: String,
 }
 
@@ -158,8 +161,6 @@ pub async fn run_tcp_listener(
         .map(|g| g.max_connections)
         .unwrap_or(1024);
     let permits = Arc::new(Semaphore::new(max_conns));
-    let connections: ConnectionRegistry = Arc::new(RwLock::new(BTreeMap::new()));
-    let mut next_conn_id: u64 = 1;
 
     loop {
         tokio::select! {
@@ -175,11 +176,10 @@ pub async fn run_tcp_listener(
                             drop(stream);
                             continue;
                         };
-                        let conn_id = next_conn_id;
-                        next_conn_id = next_conn_id.wrapping_add(1);
+                        let conn_id = state.next_conn_id.fetch_add(1, Ordering::Relaxed);
+                        let reg = Arc::clone(&state.connections);
                         let st = state.clone();
                         let sd = shutdown_rx.clone();
-                        let reg = Arc::clone(&connections);
                         tokio::spawn(async move {
                             let _permit = permit;
                             let _ = stream.set_nodelay(true);
@@ -209,8 +209,6 @@ pub async fn run_tls_listener(
         .map(|g| g.max_connections)
         .unwrap_or(1024);
     let permits = Arc::new(Semaphore::new(max_conns));
-    let connections: ConnectionRegistry = Arc::new(RwLock::new(BTreeMap::new()));
-    let mut next_conn_id: u64 = 1;
 
     loop {
         tokio::select! {
@@ -226,12 +224,11 @@ pub async fn run_tls_listener(
                             drop(tcp);
                             continue;
                         };
-                        let conn_id = next_conn_id;
-                        next_conn_id = next_conn_id.wrapping_add(1);
+                        let conn_id = state.next_conn_id.fetch_add(1, Ordering::Relaxed);
+                        let reg = Arc::clone(&state.connections);
                         let acc = acceptor.clone();
                         let st = state.clone();
                         let sd = shutdown_rx.clone();
-                        let reg = Arc::clone(&connections);
                         tokio::spawn(async move {
                             let _permit = permit;
                             let _ = tcp.set_nodelay(true);
@@ -351,18 +348,31 @@ async fn handle_client_stream<S>(
                 continue;
             }
 
-            if session.phase == ServerPhase::Handshaking {
-                let parse_proto = if session.protocol_locked {
-                    Some(session.protocol)
+            let candidate_pending =
+                if session.phase == ServerPhase::Handshaking && session.authenticated {
+                    let parse_proto = if session.protocol_locked {
+                        Some(session.protocol)
+                    } else {
+                        None
+                    };
+                    if let Ok(Command::Station(arg)) = Command::parse(&line, parse_proto) {
+                        Some(arg.to_station_id())
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };
-                if let Ok(Command::Station(arg)) = Command::parse(&line, parse_proto) {
-                    pending_station = Some(arg.to_station_id());
-                }
-            }
 
             let actions = session.handle_command(&line);
+            let station_errored = actions
+                .iter()
+                .any(|a| matches!(a, ServerAction::SendReply(ServerReply::Error { .. })));
+            if let Some(sta) = candidate_pending
+                && !station_errored
+            {
+                pending_station = Some(sta);
+            }
             if session.phase != ServerPhase::Handshaking {
                 pending_station = None;
             }

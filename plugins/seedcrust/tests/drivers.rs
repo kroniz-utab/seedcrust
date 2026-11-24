@@ -561,3 +561,59 @@ fn mseedscan_driver_streams_multi_mb_file_across_chunk_boundaries() {
         drv.stop().await.unwrap();
     });
 }
+
+#[tokio::test]
+async fn mseedscan_driver_ingests_record_larger_than_scan_chunk() {
+    let dir = TempDir::new().unwrap();
+    let scan_dir = dir.path().join("big_record_spool");
+    fs::create_dir_all(&scan_dir).unwrap();
+    let rec_file = scan_dir.join("oversize.mseed");
+
+    let sid = SourceId::from_nslc("IU", "BIG", "00", "BHZ").unwrap();
+    let t = NsTime::from_ymd_hms_ns(2024, 7, 1, 0, 0, 0, 0).unwrap();
+    let mut opts = PackOptions::new(sid, t, 100.0);
+    opts.encoding = Encoding::Steim2;
+    opts.record_len = 512 * 1024;
+    let samples: Vec<i32> = (0..10_000).collect();
+    let packed = pack_v2(&opts, SampleSlice::I32(&samples)).unwrap().0;
+    assert_eq!(packed.len(), 1);
+    let ms2_big = &packed[0];
+    assert_eq!(ms2_big.len(), 512 * 1024);
+
+    let ms2_small = make_ms2("IU", "BIG", "BHN", 9);
+
+    let mut wire = Vec::with_capacity(ms2_big.len() + ms2_small.len());
+    wire.extend_from_slice(ms2_big);
+    wire.extend_from_slice(&ms2_small);
+    fs::write(&rec_file, &wire).unwrap();
+
+    let state_file = dir.path().join("oversize_scan.state");
+    let cfg = MseedScanDriverConfig {
+        name: "oversize_scan".into(),
+        enabled: true,
+        dirs: vec![scan_dir.to_string_lossy().into_owned()],
+        max_recursion: 2,
+        scan_interval_ms: 100,
+        state_file: state_file.to_string_lossy().into_owned(),
+        state_save_interval_secs: 60,
+        ..Default::default()
+    };
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let mut drv = MseedScanDriver::new(cfg);
+    drv.start(tx).await.unwrap();
+
+    let pkt1 = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .expect("timed out receiving >256 KiB miniSEED record from MseedScanDriver")
+        .expect("channel closed unexpectedly");
+    assert_eq!(pkt1.raw_mseed, *ms2_big);
+
+    let pkt2 = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .expect("timed out receiving trailing 512B miniSEED record after >256 KiB record")
+        .expect("channel closed unexpectedly");
+    assert_eq!(pkt2.raw_mseed, ms2_small);
+
+    drv.stop().await.unwrap();
+}
