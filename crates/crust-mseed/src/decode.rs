@@ -152,6 +152,28 @@ fn sign_extend(val: u32, bits: u32) -> i32 {
     ((val as i32) << (32 - bits)) >> (32 - bits)
 }
 
+fn check_steim_frames(
+    payload: &[u8],
+    sample_count: usize,
+    max_per_frame: usize,
+) -> Result<usize, MseedError> {
+    let max_frames = payload.len() / 64;
+    if max_frames == 0 {
+        return Err(MseedError::Truncated {
+            expected: 64,
+            actual: payload.len(),
+        });
+    }
+    let max_possible = max_frames.saturating_mul(max_per_frame);
+    if sample_count > max_possible {
+        return Err(MseedError::Truncated {
+            expected: sample_count,
+            actual: max_possible,
+        });
+    }
+    Ok(max_frames)
+}
+
 /// Decode Steim-1 frames into `i32` samples matching `libmseed/unpackdata.c`.
 pub fn decode_steim1(
     payload: &[u8],
@@ -161,13 +183,7 @@ pub fn decode_steim1(
     if sample_count == 0 {
         return Ok(Vec::new());
     }
-    let max_frames = payload.len() / 64;
-    if max_frames == 0 {
-        return Err(MseedError::Truncated {
-            expected: 64,
-            actual: payload.len(),
-        });
-    }
+    let max_frames = check_steim_frames(payload, sample_count, 60)?;
 
     let mut out = Vec::with_capacity(sample_count);
     let mut diffs = [0i32; 60];
@@ -245,13 +261,7 @@ pub fn decode_steim2(
     if sample_count == 0 {
         return Ok(Vec::new());
     }
-    let max_frames = payload.len() / 64;
-    if max_frames == 0 {
-        return Err(MseedError::Truncated {
-            expected: 64,
-            actual: payload.len(),
-        });
-    }
+    let max_frames = check_steim_frames(payload, sample_count, 105)?;
 
     let mut out = Vec::with_capacity(sample_count);
     let mut diffs = [0i32; 105];

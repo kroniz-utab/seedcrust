@@ -373,3 +373,107 @@ fn legacy_formats_decode_and_malformed_inputs_never_panic() {
         let _ = parse_record(&buf);
     }
 }
+
+fn craft_v3_steim_record_with_sample_count(encoding: Encoding, sample_count: u32) -> Vec<u8> {
+    let sid = b"FDSN:XX_TEST_00_B_H_Z";
+    let data_len = 64usize;
+    let total_len = 40 + sid.len() + data_len;
+    let mut rec = vec![0u8; total_len];
+    rec[0..3].copy_from_slice(b"MS\x03");
+    rec[8..10].copy_from_slice(&2025u16.to_le_bytes());
+    rec[10..12].copy_from_slice(&1u16.to_le_bytes());
+    rec[15] = encoding.as_u8();
+    rec[16..24].copy_from_slice(&1.0f64.to_le_bytes());
+    rec[24..28].copy_from_slice(&sample_count.to_le_bytes());
+    rec[32] = 1;
+    rec[33] = sid.len() as u8;
+    rec[36..40].copy_from_slice(&(data_len as u32).to_le_bytes());
+    rec[40..40 + sid.len()].copy_from_slice(sid);
+    let crc = crc32c(&rec, 0);
+    rec[28..32].copy_from_slice(&crc.to_le_bytes());
+    rec
+}
+
+#[test]
+fn steim_rejects_unbounded_sample_count_without_oom() {
+    for encoding in [Encoding::Steim1, Encoding::Steim2] {
+        let rec = craft_v3_steim_record_with_sample_count(encoding, u32::MAX);
+        let parsed = parse_record(&rec).unwrap();
+        let err = parsed.decode_samples().unwrap_err();
+        assert!(
+            matches!(err, MseedError::Truncated { .. }),
+            "expected Truncated for {encoding:?}, got {err:?}"
+        );
+        let repack_err = repack_to_v2_records(&rec, 512).unwrap_err();
+        assert!(
+            matches!(repack_err, MseedError::Truncated { .. }),
+            "expected Truncated on repack for {encoding:?}, got {repack_err:?}"
+        );
+    }
+}
+
+#[test]
+fn pack_v2_multi_record_preserves_sub100us_start_time() {
+    let sid = SourceId::parse("FDSN:XX_TEST_00_B_H_Z").unwrap();
+    let t0 = NsTime::parse_str("2025-05-01T00:00:00.000000Z").unwrap();
+    let mut opts = PackOptions::new(sid, t0, 30.0);
+    opts.record_len = 512;
+    opts.encoding = Encoding::Steim2;
+    opts.extra_json = None;
+
+    let samples = vec![1i32; 1000];
+    let (recs, packed) = pack_v2(&opts, SampleSlice::I32(&samples)).unwrap();
+    assert_eq!(packed, 1000);
+    assert!(recs.len() >= 2);
+
+    let r0 = parse_record(&recs[0]).unwrap();
+    let r1 = parse_record(&recs[1]).unwrap();
+    let expected_r1_ns = ((i128::from(r0.header.sample_count) * 1_000_000_000 + 15) / 30) as i64;
+    let expected_r1_us_rounded = ((expected_r1_ns + 500) / 1_000) * 1_000;
+    assert_eq!(r1.header.start_time, NsTime(t0.0 + expected_r1_us_rounded));
+}
+
+#[test]
+fn repack_to_v2_rejects_header_offsets_exceeding_u16() {
+    // Construct a valid 128 KiB big-endian v2 Steim-2 record whose B1000 + B2000 header
+    // ends at 65_528 (< 65_536) so input data_offset fits u16, but Steim-2 64-byte
+    // alignment on repack pushes data_offset to 65_536 (> u16::MAX).
+    let reclen = 131_072usize;
+    let mut rec = vec![0u8; reclen];
+    rec[0..6].copy_from_slice(b"000001");
+    rec[6] = b'D';
+    rec[7] = b' ';
+    rec[8..13].copy_from_slice(b"TEST ");
+    rec[13..15].copy_from_slice(b"00");
+    rec[15..18].copy_from_slice(b"BHZ");
+    rec[18..20].copy_from_slice(b"XX");
+    rec[20..22].copy_from_slice(&2025u16.to_be_bytes());
+    rec[22..24].copy_from_slice(&1u16.to_be_bytes());
+    rec[30..32].copy_from_slice(&0u16.to_be_bytes());
+    rec[32..34].copy_from_slice(&100i16.to_be_bytes());
+    rec[34..36].copy_from_slice(&1i16.to_be_bytes());
+    rec[39] = 2;
+    rec[44..46].copy_from_slice(&65_528u16.to_be_bytes());
+    rec[46..48].copy_from_slice(&48u16.to_be_bytes());
+
+    // B1000 at 48 -> next 56
+    rec[48..50].copy_from_slice(&1000u16.to_be_bytes());
+    rec[50..52].copy_from_slice(&56u16.to_be_bytes());
+    rec[52] = Encoding::Steim2.as_u8();
+    rec[53] = 1; // BE
+    rec[54] = 17; // 2^17 = 131_072
+
+    // B2000 at 56 -> next 0, length 65_472 -> ends at 65_528
+    let b2k_len = 65_472u16;
+    rec[56..58].copy_from_slice(&2000u16.to_be_bytes());
+    rec[58..60].copy_from_slice(&0u16.to_be_bytes());
+    rec[60..62].copy_from_slice(&b2k_len.to_be_bytes());
+    rec[62..64].copy_from_slice(&15u16.to_be_bytes());
+    rec[68] = 1; // BE
+
+    let err = repack_to_v2(&rec, 262_144).unwrap_err();
+    assert!(
+        matches!(err, MseedError::InvalidHeader(_)),
+        "expected InvalidHeader on >64 KiB v2 data_offset, got {err:?}"
+    );
+}
