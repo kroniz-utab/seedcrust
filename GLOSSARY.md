@@ -52,6 +52,32 @@ _Avoid_: Stream key, channel ID, NSLC string
 A leap-second-aware UTC instant measured in signed nanoseconds since the Unix epoch.
 _Avoid_: Epoch millis, hptime, raw timestamp
 
+**Sequence**:
+A monotonic 64-bit packet position in the acquisition Ringbuffer, exposed verbatim in SeedLink v4 and masked to 24-bit wrapping uppercase hex in SeedLink v3.
+_Avoid_: Offset, packet ID, cursor
+
+### Acquisition & Archiving
+
+**Ringbuffer**:
+The unified persistent circular packet store maintained by `seedcrust` to serve real-time streaming, `FETCH`, and `TIME` recovery across restarts.
+_Avoid_: Segment store, filebase, queue
+
+**Legacy Shim**:
+The opt-in `fd 63` child-process Driver inside `seedcrust` that ingests pre-formatted miniSEED and log packets from legacy SeisComP external plugins.
+_Avoid_: Legacy plugin, pipe bridge
+
+**Archive Layout**:
+The directory and filename scheme (`SDS`, `BUD`, `DLOG`, or custom format template) used by `crustarc` to persist waveform records on disk.
+_Avoid_: Folder schema, storage format
+
+**State File**:
+The atomically persisted per-stream Sequence checkpoint file (`#V2` or legacy format) enabling gap-free restart and backfill recovery.
+_Avoid_: Bookmark, offset file
+
+**Overlap Filter**:
+The out-of-order record check (`-Fi` / `-Fc`) that suppresses duplicate or older waveform records within a configurable overlap window.
+_Avoid_: Dedup cache, time gate
+
 ### Monitoring & Latency
 
 **Data Latency**:
