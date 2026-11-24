@@ -1,0 +1,32 @@
+[package]
+name = "crust-watcher"
+description = "Real-time seismic stream latency monitor (slmon2 replacement) with versioned JSON API, MmapInventory enrichment, ScopeFilter enforcement, and opt-in Prometheus metrics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "crust-watcher"
+path = "src/main.rs"
+
+[dependencies]
+axum = { workspace = true }
+crust-config = { workspace = true }
+crust-inventory = { workspace = true }
+crust-ipc = { workspace = true }
+crust-mseed = { path = "../../crates/crust-mseed" }
+crust-plugin-sdk = { workspace = true }
+crust-recordstream = { path = "../../crates/crust-recordstream" }
+crust-slink-proto = { path = "../../crates/crust-slink-proto" }
+quick-xml = "0.42"
+serde = { workspace = true }
+serde_json = { workspace = true }
+subtle = "2"
+thiserror = { workspace = true }
+tokio = { workspace = true }
+toml = { workspace = true }
+
+[dev-dependencies]
+rcgen = "0.13"
+tempfile = { workspace = true }
+tokio-rustls = { workspace = true }
