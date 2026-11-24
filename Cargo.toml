@@ -4,6 +4,7 @@ members = [
     "crates/crust-slink-proto",
     "crates/crust-recordstream",
     "plugins/crustarc",
+    "plugins/crust-watcher",
     "rust/oracles/mseed-oracle",
     "rust/oracles/slink-oracle",
 ]
