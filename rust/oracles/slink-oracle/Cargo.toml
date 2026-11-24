@@ -1,0 +1,16 @@
+[package]
+name = "slink-oracle"
+description = "Differential C-ABI verification oracle comparing crust-slink-proto and crust-recordstream against read-only libslink 4.4.0"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dev-dependencies]
+crust-mseed = { path = "../../../crates/crust-mseed" }
+crust-recordstream = { path = "../../../crates/crust-recordstream" }
+crust-slink-proto = { path = "../../../crates/crust-slink-proto" }
+tempfile = { workspace = true }
+
+[build-dependencies]
+cc = { workspace = true }
