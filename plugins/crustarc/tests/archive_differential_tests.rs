@@ -578,3 +578,305 @@ fn differential_miniseed_v3_layout_and_cli_parsing_parity() {
     assert!(cfg.stream_config.dialup);
     assert!(cfg.stream_config.batch_mode);
 }
+
+/// Build a raw miniSEED v3 record directly without going through `SourceId::parse`
+/// so tests can exercise hostile upstream packets containing traversal/glob bytes.
+fn build_raw_v3_with_sid(sid_str: &str, start: NsTime, text_payload: &[u8]) -> Vec<u8> {
+    let sid_bytes = sid_str.as_bytes();
+    assert!(sid_bytes.len() <= u8::MAX as usize);
+    let ymd = start.to_yday_hms_ns().unwrap();
+    let total_len = 40 + sid_bytes.len() + text_payload.len();
+    let mut rec = vec![0u8; total_len];
+    rec[0..3].copy_from_slice(b"MS\x03");
+    rec[3] = 0; // flags
+    rec[4..8].copy_from_slice(&ymd.5.to_le_bytes()); // nsec
+    rec[8..10].copy_from_slice(&(ymd.0 as u16).to_le_bytes()); // year
+    rec[10..12].copy_from_slice(&ymd.1.to_le_bytes()); // yday
+    rec[12] = ymd.2; // hour
+    rec[13] = ymd.3; // min
+    rec[14] = ymd.4; // sec
+    rec[15] = Encoding::Text.as_u8();
+    rec[16..24].copy_from_slice(&0.0f64.to_le_bytes()); // samprate = 0 (LOG/TEXT)
+    rec[24..28].copy_from_slice(&(text_payload.len() as u32).to_le_bytes());
+    // CRC at 28..32 left 0 while computing
+    rec[32] = 2; // pub_version
+    rec[33] = sid_bytes.len() as u8;
+    rec[34..36].copy_from_slice(&0u16.to_le_bytes()); // extra_len
+    rec[36..40].copy_from_slice(&(text_payload.len() as u32).to_le_bytes());
+    rec[40..40 + sid_bytes.len()].copy_from_slice(sid_bytes);
+    rec[40 + sid_bytes.len()..].copy_from_slice(text_payload);
+    let crc = crust_mseed::crc32c(&rec, 0);
+    rec[28..32].copy_from_slice(&crc.to_le_bytes());
+    rec
+}
+
+/// Build a raw 512-byte BE miniSEED v2 record with arbitrary NSLC header bytes.
+fn build_raw_v2_bytes(net: &[u8; 2], sta: &[u8; 5], loc: &[u8; 2], cha: &[u8; 3]) -> Vec<u8> {
+    let mut rec = build_synthetic_v2_marker("XX", "TEST", "00", "BHZ", None, 10, 0);
+    rec[8..13].copy_from_slice(sta);
+    rec[13..15].copy_from_slice(loc);
+    rec[15..18].copy_from_slice(cha);
+    rec[18..20].copy_from_slice(net);
+    rec
+}
+
+#[test]
+fn regression_rejects_source_id_path_traversal_and_glob_injection() {
+    let dir = TempDir::new().unwrap();
+    let archive_parent = dir.path().join("sandbox");
+    let sds_dir = archive_parent.join("sds");
+    let bud_dir = archive_parent.join("bud");
+    let dlog_dir = archive_parent.join("dlog");
+    let custom_dir = archive_parent.join("custom");
+    let custom_tmpl = format!("{}/%n/%s.%l.%c.%Y.%j.#H#M", custom_dir.display());
+
+    // Pre-seed a legitimate DLOG file for network ZZ to prove glob injection cannot hijack it
+    let ts = NsTime::from_yday_hms_ns(2024, 100, 10, 15, 0, 0).unwrap();
+    let legit_rec = build_ms2_at("ZZ", "APE", "00", "BHZ", ts, &[1, 2, 3]);
+    {
+        let mut seed_set = ArchiveSet::new(
+            vec![ArchiveTarget {
+                layout: ArchiveLayout::Dlog,
+                path: dlog_dir.to_string_lossy().into_owned(),
+            }],
+            0,
+            300,
+            OverlapFilterConfig::default(),
+        );
+        assert!(seed_set.archive_record(&legit_rec).unwrap());
+        seed_set.shutdown().unwrap();
+    }
+    let legit_dlog_file = dlog_dir.join("APE/00.BHZ.D/APE.ZZ.BHZ.D.2024.100.1015");
+    let legit_before = fs::read(&legit_dlog_file).unwrap();
+
+    // Sentinel path outside the archive directories (inside dir.path(), outside archive_parent)
+    let outside_target = dir.path().join("pwned");
+    assert!(!outside_target.exists());
+
+    let hostile_v3_sids = [
+        "FDSN:XX_../../pwned_00_B_H_Z",
+        "FDSN:../XX_TEST_00_B_H_Z",
+        "FDSN:XX_STA/SUB_00_B_H_Z",
+        "FDSN:XX_STA\\SUB_00_B_H_Z",
+        "FDSN:XX_._00_B_H_Z",
+        "FDSN:XX_.._00_B_H_Z",
+        "FDSN:*_APE_00_B_H_Z",
+        "FDSN:XX_STA*_00_B_H_Z",
+        "FDSN:XX_STA?_00_B_H_Z",
+        "FDSN:XX_STA[0-9]_00_B_H_Z",
+        "FDSN:XX_STA]_00_B_H_Z",
+    ];
+
+    let hostile_v2_records = [
+        build_raw_v2_bytes(b"..", b"TEST ", b"00", b"BHZ"),
+        build_raw_v2_bytes(b"XX", b"..   ", b"00", b"BHZ"),
+        build_raw_v2_bytes(b"XX", b"A/B  ", b"00", b"BHZ"),
+        build_raw_v2_bytes(b"XX", b"A\\B  ", b"00", b"BHZ"),
+        build_raw_v2_bytes(b"* ", b"APE  ", b"00", b"BHZ"),
+        build_raw_v2_bytes(b"XX", b"APE? ", b"00", b"BHZ"),
+        build_raw_v2_bytes(b"XX", b"APE[A", b"00", b"BHZ"),
+        build_raw_v2_bytes(b"XX", b"APE] ", b"00", b"BHZ"),
+    ];
+
+    let targets = vec![
+        ArchiveTarget {
+            layout: ArchiveLayout::Sds,
+            path: sds_dir.to_string_lossy().into_owned(),
+        },
+        ArchiveTarget {
+            layout: ArchiveLayout::Bud,
+            path: bud_dir.to_string_lossy().into_owned(),
+        },
+        ArchiveTarget {
+            layout: ArchiveLayout::Dlog,
+            path: dlog_dir.to_string_lossy().into_owned(),
+        },
+        ArchiveTarget {
+            layout: ArchiveLayout::Custom,
+            path: custom_tmpl,
+        },
+    ];
+
+    let mut set = ArchiveSet::new(targets, 0, 300, OverlapFilterConfig::default());
+
+    for sid in hostile_v3_sids {
+        let raw = build_raw_v3_with_sid(sid, ts, b"ATTACKER_PAYLOAD");
+        let res = set.archive_record(&raw);
+        assert!(
+            res.is_err(),
+            "expected Err for hostile v3 SourceId {sid:?}, got {res:?}"
+        );
+    }
+
+    for (idx, raw) in hostile_v2_records.iter().enumerate() {
+        let res = set.archive_record(raw);
+        assert!(
+            res.is_err(),
+            "expected Err for hostile v2 record #{idx}, got {res:?}"
+        );
+    }
+
+    set.shutdown().unwrap();
+
+    // Zero files or directories created outside the archive roots
+    assert!(!outside_target.exists());
+    let outside_entries: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(outside_entries, vec!["sandbox".to_string()]);
+
+    // Pre-seeded DLOG file was NOT hijacked/appended
+    assert_eq!(fs::read(&legit_dlog_file).unwrap(), legit_before);
+
+    // glob_existing_file rejects parent traversal segments
+    let escape_glob = format!("{}/APE/../../outside/*", dlog_dir.display());
+    assert!(glob_existing_file(&escape_glob).is_none());
+
+    // Custom -A template containing traversal after base prefix is rejected by containment check
+    let mut bad_custom = ArchiveSet::new(
+        vec![ArchiveTarget {
+            layout: ArchiveLayout::Custom,
+            path: format!("{}/%Y/../escaped_%n_%s.mseed", custom_dir.display()),
+        }],
+        0,
+        300,
+        OverlapFilterConfig::default(),
+    );
+    let err = bad_custom.archive_record(&legit_rec);
+    assert!(
+        err.is_err(),
+        "expected containment error for custom template with '..'"
+    );
+    assert!(!custom_dir.join("escaped_ZZ_APE.mseed").exists());
+
+    // Symlink inside archive root pointing outside must be rejected before create_dir_all/open
+    #[cfg(unix)]
+    {
+        let outside_dir = dir.path().join("outside_existing");
+        fs::create_dir_all(&outside_dir).unwrap();
+        fs::create_dir_all(&sds_dir).unwrap();
+        let symlink_year = sds_dir.join("2024");
+        std::os::unix::fs::symlink(&outside_dir, &symlink_year).unwrap();
+        let mut sym_set = ArchiveSet::new(
+            vec![ArchiveTarget {
+                layout: ArchiveLayout::Sds,
+                path: sds_dir.to_string_lossy().into_owned(),
+            }],
+            0,
+            300,
+            OverlapFilterConfig::default(),
+        );
+        let sym_err = sym_set.archive_record(&legit_rec);
+        assert!(
+            matches!(sym_err, Err(CrustArcError::InvalidTemplate(_))),
+            "expected symlink escape to be rejected with InvalidTemplate: {sym_err:?}"
+        );
+        assert_eq!(fs::read_dir(&outside_dir).unwrap().count(), 0);
+        fs::remove_dir(&outside_dir).unwrap();
+    }
+}
+
+#[test]
+fn regression_fi_initial_overlap_works_across_variable_length_v3_records() {
+    let dir = TempDir::new().unwrap();
+    let sds_dir = dir.path().join("sds");
+    let sid = SourceId::parse("FDSN:IU_KONO_00_B_H_Z").unwrap();
+
+    // 10 Hz -> 50 samples = 4.9s, 140 samples = 13.9s
+    let samples_50: Vec<i32> = (0..50).collect();
+    let samples_140: Vec<i32> = (0..140).map(|i| i * 3).collect();
+    let samples_30: Vec<i32> = (0..30).collect();
+
+    let t0 = NsTime::from_yday_hms_ns(2025, 60, 12, 0, 0, 0).unwrap();
+    let mut opts0 = PackOptions::new(sid.clone(), t0, 10.0);
+    opts0.encoding = Encoding::Steim2;
+    let r0 = pack_v3(&opts0, SampleSlice::I32(&samples_50))
+        .unwrap()
+        .0
+        .pop()
+        .unwrap();
+
+    // Second record has different payload size AND extra JSON headers -> different record length!
+    // Start 12:00:05.0, 140 samples @ 10 Hz => end_time = 12:00:18.9
+    let t1 = NsTime::from_yday_hms_ns(2025, 60, 12, 0, 5, 0).unwrap();
+    let mut opts1 = PackOptions::new(sid.clone(), t1, 10.0);
+    opts1.encoding = Encoding::Steim2;
+    opts1.extra_json = Some(serde_json::json!({
+        "FDSN": { "Time": { "Quality": 99 }, "Flags": { "MassPosition": "OK" } }
+    }));
+    let r1 = pack_v3(&opts1, SampleSlice::I32(&samples_140))
+        .unwrap()
+        .0
+        .pop()
+        .unwrap();
+    assert_ne!(r0.len(), r1.len());
+
+    // Write r0 then r1 in session 1
+    {
+        let mut set = ArchiveSet::new(
+            vec![ArchiveTarget {
+                layout: ArchiveLayout::Sds,
+                path: sds_dir.to_string_lossy().into_owned(),
+            }],
+            0,
+            300,
+            OverlapFilterConfig::default(),
+        );
+        assert!(set.archive_record(&r0).unwrap());
+        assert!(set.archive_record(&r1).unwrap());
+        set.shutdown().unwrap();
+    }
+
+    let archive_file = sds_dir.join("2025/IU/KONO/BHZ.D/IU.KONO.00.BHZ.D.2025.060");
+    let before_len = fs::read(&archive_file).unwrap().len();
+    assert_eq!(before_len, r0.len() + r1.len());
+
+    // Restart session 2 with -Fi:2 and send a shorter variable-length v3 record overlapping by 8.9s
+    let t_overlap = NsTime::from_yday_hms_ns(2025, 60, 12, 0, 10, 0).unwrap();
+    let mut opts_overlap = PackOptions::new(sid.clone(), t_overlap, 10.0);
+    opts_overlap.encoding = Encoding::Steim2;
+    let r_overlap = pack_v3(&opts_overlap, SampleSlice::I32(&samples_30))
+        .unwrap()
+        .0
+        .pop()
+        .unwrap();
+    assert_ne!(r_overlap.len(), r1.len());
+
+    // Also send a non-overlapping restart record at 12:00:20.0 (different length from r1)
+    let t_fresh = NsTime::from_yday_hms_ns(2025, 60, 12, 0, 20, 0).unwrap();
+    let mut opts_fresh = PackOptions::new(sid, t_fresh, 10.0);
+    opts_fresh.encoding = Encoding::Steim2;
+    let r_fresh = pack_v3(&opts_fresh, SampleSlice::I32(&samples_30))
+        .unwrap()
+        .0
+        .pop()
+        .unwrap();
+    assert_ne!(r_fresh.len(), r1.len());
+
+    {
+        let mut set = ArchiveSet::new(
+            vec![ArchiveTarget {
+                layout: ArchiveLayout::Sds,
+                path: sds_dir.to_string_lossy().into_owned(),
+            }],
+            0,
+            300,
+            OverlapFilterConfig {
+                initial_overlap_secs: Some(2),
+                continuous_overlap_secs: Some(2),
+            },
+        );
+        assert!(
+            !set.archive_record(&r_overlap).unwrap(),
+            "overlapping variable-length v3 restart record must be suppressed by -Fi"
+        );
+        assert_eq!(set.streams()[0].skipped_overlap, 1);
+        assert!(set.archive_record(&r_fresh).unwrap());
+        set.shutdown().unwrap();
+    }
+
+    let final_bytes = fs::read(&archive_file).unwrap();
+    assert_eq!(final_bytes.len(), r0.len() + r1.len() + r_fresh.len());
+    assert_eq!(&final_bytes[r0.len() + r1.len()..], r_fresh.as_slice());
+}
