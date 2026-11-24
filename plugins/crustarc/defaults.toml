@@ -1,0 +1,53 @@
+# Default layered configuration for the crustarc CrustComP Plugin.
+
+# Primary waveform transport:
+# - "auto": attach to local shm:// if present, otherwise connect to seedlink_url
+# - "shm": read strictly from local shm_path (with seedlink_url backfill on OverrunGap)
+# - "slink" / "slinks": connect directly to seedlink_url
+source = "auto"
+
+# Local shared-memory ringbuffer path (relative paths resolve under $CRUSTCOMP_ROOT)
+shm_path = "var/run/seedcrust-waveforms.shm"
+
+# SeedLink server URL (used directly or as OverrunGap backfill endpoint for shm://)
+seedlink_url = "slink://127.0.0.1:18000"
+
+# Optional SeedLink v4 authentication ("USERPASS <user> <pass>" or "JWT <token>")
+# auth = ""
+
+# TLS options for slinks:// connections
+# tls_ca_file = ""
+# tls_ca_dir = ""
+# tls_server_name = ""
+
+# Atomic State File checkpoint path (relative paths resolve under $CRUSTCOMP_ROOT)
+state_file = "var/data/crustarc/crustarc.state"
+state_format = "v2"
+state_interval = 100
+
+# Per-stream write buffer size in 512-byte blocks (-B count, default 1000 = 512000 bytes)
+buffer_blocks = 1000
+
+# Idle file-descriptor eviction timeout in seconds (-i)
+idle_timeout_secs = 300
+
+# Network reconnect & I/O timeouts in seconds (-nt / -nd / -k)
+network_timeout_secs = 600
+reconnect_delay_secs = 30
+keepalive_secs = 0
+
+# SeedLink connection flags
+dialup = false
+batch_mode = false
+
+# Default stream selectors (-s) and optional explicit stream subscriptions (-S)
+selectors = ""
+streams = []
+
+# B2000 ECDSA signature verification mode ("ignore" only in v0.1)
+signature_mode = "ignore"
+
+# Archive outputs (SDS, BUD, DLOG, or custom template)
+[[archives]]
+layout = "sds"
+path = "var/data/archive"

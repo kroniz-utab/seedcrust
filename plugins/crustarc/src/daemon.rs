@@ -1,0 +1,110 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::thread;
+
+use crust_config::{CliOverride, CrustRoot, ResolveRequest, resolve_config};
+use crust_plugin_sdk::{PluginContext, PluginHooks, PluginRuntime, ScopeFilter, log_structured};
+use tokio::sync::{Notify, mpsc};
+
+use crate::config::ArchiverRunConfig;
+use crate::error::CrustArcError;
+use crate::stream::{DaemonControlEvent, run_archiver};
+
+struct CrustArcHooks {
+    tx: mpsc::UnboundedSender<DaemonControlEvent>,
+    shutdown: Arc<Notify>,
+}
+
+impl PluginHooks for CrustArcHooks {
+    fn on_reload(&mut self, ctx: &PluginContext) -> Result<(), String> {
+        let cfg = ArchiverRunConfig::from_plugin_context(ctx).map_err(|e| e.to_string())?;
+        self.tx
+            .send(DaemonControlEvent::Reload(Box::new(cfg)))
+            .map_err(|_| "archiver loop stopped".to_string())
+    }
+
+    fn on_assign_stations(&mut self, generation: u64, stations: &[String]) -> Result<(), String> {
+        self.tx
+            .send(DaemonControlEvent::AssignStations {
+                generation,
+                stations: stations.to_vec(),
+            })
+            .map_err(|_| "archiver loop stopped".to_string())
+    }
+
+    fn on_unassign_stations(&mut self, generation: u64, stations: &[String]) -> Result<(), String> {
+        self.tx
+            .send(DaemonControlEvent::UnassignStations {
+                generation,
+                stations: stations.to_vec(),
+            })
+            .map_err(|_| "archiver loop stopped".to_string())
+    }
+
+    fn on_scope_filter(&mut self, rules: &[String]) -> Result<(), String> {
+        let _ = ScopeFilter::parse_rules(rules)?;
+        self.tx
+            .send(DaemonControlEvent::SetScope(rules.to_vec()))
+            .map_err(|_| "archiver loop stopped".to_string())
+    }
+
+    fn on_shutdown(&mut self) {
+        let _ = self.tx.send(DaemonControlEvent::Shutdown);
+        self.shutdown.notify_waiters();
+    }
+}
+
+/// Run `crustarc` in CrustComP Daemon mode:
+/// - `PluginRuntime` services `var/run/crustarc.sock` on a dedicated OS thread.
+/// - Tokio multi-thread runtime drives `RecordStream` ingestion and archive persistence.
+pub fn run_daemon(
+    root_override: Option<PathBuf>,
+    set_overrides: Vec<CliOverride>,
+) -> Result<(), CrustArcError> {
+    let root = CrustRoot::resolve(root_override.as_deref())
+        .map_err(crust_plugin_sdk::PluginSdkError::Config)?;
+    let ctx = PluginContext::load_with_root(root.clone(), "crustarc")?;
+    let initial_cfg = if set_overrides.is_empty() {
+        ArchiverRunConfig::from_plugin_context(&ctx)?
+    } else {
+        let resolved = resolve_config(
+            &root,
+            &ResolveRequest::new("crustarc").with_overrides(set_overrides),
+        )
+        .map_err(crust_plugin_sdk::PluginSdkError::Config)?;
+        ArchiverRunConfig::from_resolved_config(&root, &resolved, &ctx)?
+    };
+
+    let (tx, rx) = mpsc::unbounded_channel();
+    let shutdown = Arc::new(Notify::new());
+    let hooks = CrustArcHooks {
+        tx: tx.clone(),
+        shutdown: Arc::clone(&shutdown),
+    };
+
+    let mut runtime = PluginRuntime::with_hooks(ctx, Box::new(hooks))?;
+    runtime.bind()?;
+
+    let rt_shutdown = Arc::clone(&shutdown);
+    let control_handle = thread::Builder::new()
+        .name("crustarc-control".to_string())
+        .spawn(move || {
+            let res = runtime.run().map_err(CrustArcError::from);
+            let _ = tx.send(DaemonControlEvent::Shutdown);
+            rt_shutdown.notify_waiters();
+            res
+        })?;
+
+    log_structured("INFO", "crustarc", "starting Tokio archiver runtime");
+    let tokio_rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let archiver_res = tokio_rt.block_on(run_archiver(initial_cfg, Some(rx), shutdown));
+
+    let control_res = control_handle
+        .join()
+        .map_err(|_| CrustArcError::Config("control runtime thread panicked".into()))?;
+    control_res?;
+    archiver_res?;
+    Ok(())
+}
