@@ -619,7 +619,6 @@ impl WatcherStore {
                 }
             }
 
-            // Fixup placeholder key inserted above if needed? Wait: let's insert cleanly without placeholder!
             if replace_gaps {
                 for g in sta.gaps {
                     self.gaps.push(GapRecord {

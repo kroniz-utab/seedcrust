@@ -40,7 +40,25 @@ type OracleStreamRow<'a> = (
     Option<&'a str>,
 );
 
+fn resolve_slmon_oracle_dir() -> Option<std::path::PathBuf> {
+    let dir = match std::env::var_os("SLMON_ORACLE_DIR") {
+        Some(val) if !val.is_empty() => std::path::PathBuf::from(val),
+        _ => std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../reference/extras/slmon/apps/slmon"),
+    };
+    if dir.join("slmon2.py").is_file() {
+        Some(dir)
+    } else {
+        eprintln!(
+            "skipping slmon2 differential oracle: {} not found (set SLMON_ORACLE_DIR to run)",
+            dir.display()
+        );
+        None
+    }
+}
+
 fn run_python_slmon2_oracle(
+    slmon_dir: &std::path::Path,
     cases: &[(Option<f64>, &str)],
     now_iso: &str,
     streams: &[OracleStreamRow<'_>],
@@ -49,7 +67,7 @@ fn run_python_slmon2_oracle(
 import json, os, sys, tempfile, types
 from datetime import datetime
 
-slmon_dir = "/home/utabdev/seis-project/seedcrust/reference/extras/slmon/apps/slmon"
+slmon_dir = os.environ["SLMON_ORACLE_DIR"]
 sys.path.insert(0, slmon_dir)
 
 tmp_root = tempfile.TemporaryDirectory(prefix="slmon2_oracle_")
@@ -171,6 +189,7 @@ print(json.dumps({
     let mut child = Command::new("python3")
         .arg("-c")
         .arg(script)
+        .env("SLMON_ORACLE_DIR", slmon_dir)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -196,6 +215,10 @@ print(json.dumps({
 
 #[test]
 fn differential_slmon2_tiers_and_station_rollup_match_python_oracle() {
+    let Some(slmon_dir) = resolve_slmon_oracle_dir() else {
+        return;
+    };
+
     let cases: Vec<(Option<f64>, &str)> = vec![
         (Some(-5.0), "HH"),
         (Some(0.0), "HH"),
@@ -287,7 +310,7 @@ fn differential_slmon2_tiers_and_station_rollup_match_python_oracle() {
         ("XX", "DEAD", "00", "BHZ", "D", None, None),
     ];
 
-    let oracle = run_python_slmon2_oracle(&cases, now_iso, &streams);
+    let oracle = run_python_slmon2_oracle(&slmon_dir, &cases, now_iso, &streams);
     let thresholds = ThresholdsConfig::default();
 
     for check in &oracle.tier_checks {

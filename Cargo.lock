@@ -1196,11 +1196,13 @@ dependencies = [
 name = "seedcrust-e2e"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "crust-config",
  "crust-marketplace",
  "crust-mseed",
  "crust-recordstream",
  "crust-slink-proto",
+ "crust-watcher",
  "rcgen",
  "ring",
  "seedcrust",
