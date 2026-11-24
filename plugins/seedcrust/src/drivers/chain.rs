@@ -10,7 +10,7 @@ use crust_slink_proto::{AuthCredentials, StreamConfig};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
-use crate::config::{ChainDriverConfig, SeedcrustConfig};
+use crate::config::ChainDriverConfig;
 use crate::drivers::{Driver, DriverError, DriverFuture, IngestedPacket};
 
 /// Native `chain` Driver cascading from an upstream SeedLink v3.1/v4.0 server via
@@ -45,7 +45,7 @@ impl Driver for ChainDriver {
             let cfg = self.cfg.clone();
             let driver_name = cfg.name.clone();
 
-            let rs_cfg = build_recordstream_config(&cfg)?;
+            let mut rs_cfg = build_recordstream_config(&cfg)?;
             let state_path =
                 (!cfg.state_file.trim().is_empty()).then(|| PathBuf::from(cfg.state_file.trim()));
             let state_fmt = if cfg.state_format.eq_ignore_ascii_case("legacy") {
@@ -55,6 +55,12 @@ impl Driver for ChainDriver {
             };
 
             let task = tokio::spawn(async move {
+                if let Some(sp) = &state_path
+                    && let Ok(Some((sf, _))) = StateFile::load(sp)
+                {
+                    apply_state_to_streams(&mut rs_cfg.streams, &sf);
+                }
+
                 let mut stream = loop {
                     if *stop_rx.borrow() {
                         return;
@@ -63,14 +69,7 @@ impl Driver for ChainDriver {
                         res = RecordStream::connect(rs_cfg.clone()) => Some(res),
                         _ = stop_rx.changed() => None,
                     } {
-                        Some(Ok(mut rs)) => {
-                            if let Some(sp) = &state_path
-                                && let Ok(Some((sf, _))) = StateFile::load(sp)
-                            {
-                                rs.apply_state_file(&sf);
-                            }
-                            break rs;
-                        }
+                        Some(Ok(rs)) => break rs,
                         Some(Err(err)) => {
                             log_structured(
                                 "WARN",
@@ -137,21 +136,6 @@ impl Driver for ChainDriver {
 
             self.stop_tx = Some(stop_tx);
             self.task = Some(task);
-            Ok(())
-        })
-    }
-
-    fn reload(&mut self, config: &SeedcrustConfig) -> DriverFuture<'_, Result<(), DriverError>> {
-        let next = config
-            .drivers
-            .chain
-            .iter()
-            .find(|c| c.name == self.cfg.name)
-            .cloned();
-        Box::pin(async move {
-            if let Some(cfg) = next {
-                self.cfg = cfg;
-            }
             Ok(())
         })
     }
@@ -250,5 +234,30 @@ fn parse_station_spec(spec: &str) -> StreamConfig {
             last_seq: None,
             last_timestamp: None,
         },
+    }
+}
+
+fn apply_state_to_streams(streams: &mut Vec<StreamConfig>, state: &StateFile) {
+    for entry in &state.entries {
+        if let Some(st) = streams
+            .iter_mut()
+            .find(|s| s.station_id == entry.station_id)
+        {
+            st.last_seq = entry.sequence;
+            st.last_timestamp = entry.timestamp.clone();
+        } else if let Some(wild) = streams
+            .iter()
+            .find(|s| {
+                s.is_wildcard() && crust_slink_proto::glob_match(&entry.station_id, &s.station_id)
+            })
+            .cloned()
+        {
+            streams.push(StreamConfig {
+                station_id: entry.station_id.clone(),
+                selectors: wild.selectors,
+                last_seq: entry.sequence,
+                last_timestamp: entry.timestamp.clone(),
+            });
+        }
     }
 }

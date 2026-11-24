@@ -30,20 +30,7 @@ struct Cli {
 }
 
 enum ControlEvent {
-    Reload {
-        cfg: Box<SeedcrustConfig>,
-    },
-    AssignStations {
-        generation: u64,
-        stations: Vec<String>,
-    },
-    UnassignStations {
-        generation: u64,
-        stations: Vec<String>,
-    },
-    ScopeFilter {
-        rules: Vec<String>,
-    },
+    Reload { cfg: Box<SeedcrustConfig> },
     Shutdown,
 }
 
@@ -68,10 +55,6 @@ impl PluginHooks for SeedcrustHooks {
 
     fn on_assign_stations(&mut self, generation: u64, stations: &[String]) -> Result<(), String> {
         self.scope.assign_stations(generation, stations);
-        let _ = self.tx.send(ControlEvent::AssignStations {
-            generation,
-            stations: stations.to_vec(),
-        });
         log_structured(
             "INFO",
             &self.plugin_name,
@@ -85,10 +68,6 @@ impl PluginHooks for SeedcrustHooks {
 
     fn on_unassign_stations(&mut self, generation: u64, stations: &[String]) -> Result<(), String> {
         self.scope.unassign_stations(generation, stations);
-        let _ = self.tx.send(ControlEvent::UnassignStations {
-            generation,
-            stations: stations.to_vec(),
-        });
         log_structured(
             "INFO",
             &self.plugin_name,
@@ -102,9 +81,6 @@ impl PluginHooks for SeedcrustHooks {
 
     fn on_scope_filter(&mut self, rules: &[String]) -> Result<(), String> {
         self.scope.set_scope_rules(rules)?;
-        let _ = self.tx.send(ControlEvent::ScopeFilter {
-            rules: rules.to_vec(),
-        });
         log_structured(
             "INFO",
             &self.plugin_name,
@@ -173,6 +149,7 @@ fn run() -> Result<(), String> {
     };
 
     let mut runtime = PluginRuntime::with_hooks(ctx, Box::new(hooks)).map_err(|e| e.to_string())?;
+    runtime.bind().map_err(|e| e.to_string())?;
     let runtime_thread = std::thread::Builder::new()
         .name("seedcrust-control".to_string())
         .spawn(move || {
@@ -193,21 +170,6 @@ fn run() -> Result<(), String> {
                     if let Err(err) = service.reload(&cfg, None).await {
                         log_structured("WARN", "seedcrust", &format!("reload failed: {err}"));
                     }
-                }
-                ControlEvent::AssignStations {
-                    generation,
-                    stations,
-                } => {
-                    service.scope.assign_stations(generation, &stations);
-                }
-                ControlEvent::UnassignStations {
-                    generation,
-                    stations,
-                } => {
-                    service.scope.unassign_stations(generation, &stations);
-                }
-                ControlEvent::ScopeFilter { rules } => {
-                    let _ = service.scope.set_scope_rules(&rules);
                 }
                 ControlEvent::Shutdown => break,
             }

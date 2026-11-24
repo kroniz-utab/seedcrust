@@ -69,6 +69,9 @@ impl ScopeState {
 
     pub fn assign_stations(&self, generation: u64, stations: &[String]) {
         if let Ok(mut guard) = self.inner.write() {
+            if generation <= guard.fencing_generation {
+                return;
+            }
             guard.fencing_generation = generation;
             guard.assigned_stations = Some(stations.iter().cloned().collect());
         }
@@ -77,6 +80,9 @@ impl ScopeState {
 
     pub fn unassign_stations(&self, generation: u64, stations: &[String]) {
         if let Ok(mut guard) = self.inner.write() {
+            if generation <= guard.fencing_generation {
+                return;
+            }
             guard.fencing_generation = generation;
             let assigned = guard.assigned_stations.get_or_insert_with(BTreeSet::new);
             for s in stations {
@@ -211,5 +217,41 @@ pub fn split_net_sta(station_id: &str) -> (&str, &str) {
         (n, s)
     } else {
         ("", station_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_fencing_generation_is_rejected() {
+        let scope = ScopeState::new(None);
+        let rev_rx = scope.subscribe();
+
+        scope.assign_stations(2, &["XX.STA1".to_string()]);
+        assert_eq!(*rev_rx.borrow(), 1);
+        assert!(scope.is_station_visible("XX_STA1"));
+        assert!(!scope.is_station_visible("XX_STA2"));
+
+        // Equal and lower generations must be rejected without mutating state or bumping revision.
+        scope.assign_stations(2, &["XX.STA2".to_string()]);
+        assert_eq!(*rev_rx.borrow(), 1);
+        assert!(scope.is_station_visible("XX_STA1"));
+        assert!(!scope.is_station_visible("XX_STA2"));
+
+        scope.assign_stations(1, &["XX.STA2".to_string()]);
+        assert_eq!(*rev_rx.borrow(), 1);
+        assert!(scope.is_station_visible("XX_STA1"));
+        assert!(!scope.is_station_visible("XX_STA2"));
+
+        scope.unassign_stations(2, &["XX.STA1".to_string()]);
+        assert_eq!(*rev_rx.borrow(), 1);
+        assert!(scope.is_station_visible("XX_STA1"));
+
+        // Strictly newer generation succeeds.
+        scope.unassign_stations(3, &["XX.STA1".to_string()]);
+        assert_eq!(*rev_rx.borrow(), 2);
+        assert!(!scope.is_station_visible("XX_STA1"));
     }
 }

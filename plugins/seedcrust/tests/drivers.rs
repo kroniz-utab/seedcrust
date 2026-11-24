@@ -1,5 +1,6 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::symlink;
 use std::time::Duration;
 
@@ -9,8 +10,14 @@ use seedcrust::config::{
     ChainDriverConfig, LegacyPipeDriverConfig, MseedFifoDriverConfig, MseedScanDriverConfig,
     SeedcrustConfig,
 };
-use seedcrust::drivers::legacy_pipe::{PLUGIN_HEADER_SIZE, PluginPacketHeader, PluginPacketType};
+use seedcrust::drivers::Driver;
+use seedcrust::drivers::legacy_pipe::{
+    LegacyPipeDriver, PLUGIN_FD, PLUGIN_HEADER_SIZE, PluginPacketHeader, PluginPacketType,
+};
+use seedcrust::drivers::mseedscan::MseedScanDriver;
 use tempfile::TempDir;
+
+static FD_LOCK: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
 fn make_ms2(net: &str, sta: &str, cha: &str, tag: i32) -> Vec<u8> {
     let sid = SourceId::from_nslc(net, sta, "00", cha).unwrap();
@@ -52,6 +59,7 @@ async fn wait_for_ring_len(svc: &SeedcrustService, expected: usize) {
 
 #[tokio::test]
 async fn mseedscan_driver_ingests_recursive_v2_v3_and_persists_state() {
+    let _fd_guard = FD_LOCK.read().await;
     let dir = TempDir::new().unwrap();
     let root = crust_config::CrustRoot::from_path(dir.path()).unwrap();
     crust_config::init_root(&root).unwrap();
@@ -119,6 +127,7 @@ async fn mseedscan_driver_ingests_recursive_v2_v3_and_persists_state() {
 
 #[tokio::test]
 async fn mseedfifo_driver_reads_v2_v3_and_survives_writer_eof() {
+    let _fd_guard = FD_LOCK.read().await;
     let dir = TempDir::new().unwrap();
     let root = crust_config::CrustRoot::from_path(dir.path()).unwrap();
     crust_config::init_root(&root).unwrap();
@@ -162,6 +171,7 @@ async fn mseedfifo_driver_reads_v2_v3_and_survives_writer_eof() {
 
 #[tokio::test]
 async fn chain_driver_cascades_from_upstream_seedcrust_with_statefile() {
+    let _fd_guard = FD_LOCK.read().await;
     let up_dir = TempDir::new().unwrap();
     let up_root = crust_config::CrustRoot::from_path(up_dir.path()).unwrap();
     crust_config::init_root(&up_root).unwrap();
@@ -225,6 +235,7 @@ fn build_ms3_with_seq(sid_str: &str, tag: i32) -> Vec<u8> {
 
 #[tokio::test]
 async fn legacy_pipe_driver_ingests_fd63_mseed_log_and_rejects_raw_cleanly() {
+    let _fd_guard = FD_LOCK.read().await;
     let dir = TempDir::new().unwrap();
     let root = crust_config::CrustRoot::from_path(dir.path()).unwrap();
     crust_config::init_root(&root).unwrap();
@@ -319,4 +330,234 @@ async fn legacy_pipe_driver_ingests_fd63_mseed_log_and_rejects_raw_cleanly() {
         assert!(!rb.station_stats().contains_key("XX_RAW"));
     }
     svc.shutdown().await;
+}
+
+#[tokio::test]
+async fn chain_driver_restart_recovers_downtime_backfill_from_statefile() {
+    let _fd_guard = FD_LOCK.read().await;
+    let up_dir = TempDir::new().unwrap();
+    let up_root = crust_config::CrustRoot::from_path(up_dir.path()).unwrap();
+    crust_config::init_root(&up_root).unwrap();
+
+    let mut up_cfg = SeedcrustConfig::default();
+    up_cfg.server.bind_addr = "127.0.0.1".to_string();
+    up_cfg.server.port = 0;
+    up_cfg.ringbuffer.size_bytes = 64 * 1024;
+    up_cfg.shm.enabled = false;
+
+    let up_svc = SeedcrustService::start(up_cfg, &up_root, None)
+        .await
+        .unwrap();
+    up_svc
+        .pipeline
+        .ingest_record(&build_ms3_with_seq("FDSN:XX_UP_00_B_H_Z", 1))
+        .unwrap();
+
+    let down_dir = TempDir::new().unwrap();
+    let down_root = crust_config::CrustRoot::from_path(down_dir.path()).unwrap();
+    crust_config::init_root(&down_root).unwrap();
+    let state_file = down_dir.path().join("chain.state");
+
+    let mut down_cfg = SeedcrustConfig::default();
+    down_cfg.server.bind_addr = "127.0.0.1".to_string();
+    down_cfg.server.port = 0;
+    down_cfg.ringbuffer.size_bytes = 64 * 1024;
+    down_cfg.shm.enabled = false;
+    down_cfg.drivers.chain.push(ChainDriverConfig {
+        name: "up1".into(),
+        enabled: true,
+        endpoint: format!("slink://127.0.0.1:{}", up_svc.tcp_addr.port()),
+        stations: vec!["XX_UP:00_B_H_Z".into()],
+        state_file: state_file.to_string_lossy().into_owned(),
+        state_format: "v2".into(),
+        backoff_initial_ms: 50,
+        backoff_max_ms: 200,
+        ..Default::default()
+    });
+
+    // Run 1: receive live seq 2 and persist statefile on shutdown.
+    let down_svc = SeedcrustService::start(down_cfg.clone(), &down_root, None)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    up_svc
+        .pipeline
+        .ingest_record(&build_ms3_with_seq("FDSN:XX_UP_00_B_H_Z", 2))
+        .unwrap();
+    wait_for_ring_len(&down_svc, 1).await;
+    down_svc.shutdown().await;
+    assert!(state_file.exists());
+
+    // Downtime: upstream ingests 3 records while downstream is stopped.
+    for tag in 3..=5 {
+        up_svc
+            .pipeline
+            .ingest_record(&build_ms3_with_seq("FDSN:XX_UP_00_B_H_Z", tag))
+            .unwrap();
+    }
+
+    // Run 2: restart with fresh ring and saved statefile; must backfill downtime records before live seq 6.
+    let mut down_cfg2 = down_cfg;
+    down_cfg2.ringbuffer.path = down_dir
+        .path()
+        .join("ring2.bin")
+        .to_string_lossy()
+        .into_owned();
+    let down_svc2 = SeedcrustService::start(down_cfg2, &down_root, None)
+        .await
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    up_svc
+        .pipeline
+        .ingest_record(&build_ms3_with_seq("FDSN:XX_UP_00_B_H_Z", 6))
+        .unwrap();
+
+    wait_for_ring_len(&down_svc2, 1).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        down_svc2.ring.read().unwrap().len(),
+        4,
+        "expected 3 downtime backfill records plus 1 live record"
+    );
+
+    down_svc2.shutdown().await;
+    up_svc.shutdown().await;
+}
+
+#[tokio::test]
+async fn legacy_pipe_driver_survives_read_fd_63() {
+    let _fd_guard = FD_LOCK.write().await;
+    let dir = TempDir::new().unwrap();
+    let payload_path = dir.path().join("fd63_read63.bin");
+    let ms2 = make_ms2("XX", "FD63", "BHZ", 9);
+    let ms_hdr = PluginPacketHeader {
+        packtype: PluginPacketType::Mseed as i32,
+        station: "XX.FD63".into(),
+        channel: String::new(),
+        year: 0,
+        yday: 0,
+        hour: 0,
+        minute: 0,
+        second: 0,
+        usec: 0,
+        usec_correction: 0,
+        timing_quality: 0,
+        data_size: ms2.len() as i32,
+    };
+    let mut wire = ms_hdr.encode().to_vec();
+    wire.extend_from_slice(&ms2);
+    fs::write(&payload_path, &wire).unwrap();
+
+    // Occupy all FDs up to PLUGIN_FD - 1 (62) so pipe2() returns read_fd == 63, write_fd == 64.
+    let mut dummy_fds = Vec::new();
+    loop {
+        let f = OpenOptions::new().read(true).open("/dev/null").unwrap();
+        let fd = f.as_raw_fd();
+        if fd < PLUGIN_FD {
+            dummy_fds.push(f);
+            if fd == PLUGIN_FD - 1 {
+                break;
+            }
+        } else {
+            drop(f);
+            break;
+        }
+    }
+
+    let cfg = LegacyPipeDriverConfig {
+        name: "leg63".into(),
+        enabled: true,
+        command: "/bin/bash".into(),
+        args: vec![
+            "-c".into(),
+            format!("cat '{}' >&63 && sleep 5", payload_path.display()),
+        ],
+        append_plugin_name: false,
+        restart_delay_ms: 200,
+        shutdown_timeout_ms: 500,
+    };
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    let mut drv = LegacyPipeDriver::new(cfg);
+    drv.start(tx).await.unwrap();
+
+    let pkt = tokio::time::timeout(Duration::from_millis(800), rx.recv())
+        .await
+        .expect("timed out waiting for fd 63 packet when read_fd == 63")
+        .expect("channel closed unexpectedly");
+    assert_eq!(pkt.raw_mseed, ms2);
+
+    drv.stop().await.unwrap();
+    drop(dummy_fds);
+}
+
+#[test]
+fn mseedscan_driver_streams_multi_mb_file_across_chunk_boundaries() {
+    let dir = TempDir::new().unwrap();
+    let scan_dir = dir.path().join("big_spool");
+    fs::create_dir_all(&scan_dir).unwrap();
+    let big_file = scan_dir.join("concat.mseed");
+
+    // Build ~8 MiB concatenated miniSEED file mixing variable-length v3 and 512B v2 records
+    // so records straddle 256 KiB chunk boundaries and are substantial enough to detect blocking.
+    let ms2_template = make_ms2("IU", "ANMO", "BHZ", 1);
+    let ms3_template = make_ms3("FDSN:IU_ANMO_00_B_H_N", 2);
+    let mut file_bytes = Vec::with_capacity(9 * 1024 * 1024);
+    let mut expected_count = 0usize;
+    let mut idx = 0usize;
+    while file_bytes.len() < 8 * 1024 * 1024 {
+        if idx.is_multiple_of(7) {
+            file_bytes.extend_from_slice(&ms3_template);
+        } else {
+            file_bytes.extend_from_slice(&ms2_template);
+        }
+        expected_count += 1;
+        idx += 1;
+    }
+    fs::write(&big_file, &file_bytes).unwrap();
+
+    let state_file = dir.path().join("big_scan.state");
+    let cfg = MseedScanDriverConfig {
+        name: "bigscan".into(),
+        enabled: true,
+        dirs: vec![scan_dir.to_string_lossy().into_owned()],
+        max_recursion: 2,
+        scan_interval_ms: 500,
+        state_file: state_file.to_string_lossy().into_owned(),
+        state_save_interval_secs: 60,
+        ..Default::default()
+    };
+
+    // Single-threaded Tokio runtime: blocking read_to_end on the worker thread stalls the runtime
+    // until the entire 8 MiB file is read & parsed before any other spawned task can run.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async move {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let mut drv = MseedScanDriver::new(cfg);
+        drv.start(tx).await.unwrap();
+
+        let t0 = std::time::Instant::now();
+        let probe = tokio::spawn(async move { t0.elapsed() });
+        let probe_delay = probe.await.unwrap();
+        assert!(
+            probe_delay < Duration::from_millis(25),
+            "MseedScanDriver blocked Tokio worker thread for {probe_delay:?}"
+        );
+
+        let mut received = 0usize;
+        while received < expected_count {
+            let _pkt = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                .await
+                .expect("timed out receiving chunked mseedscan packets")
+                .expect("driver channel closed early");
+            received += 1;
+        }
+        assert_eq!(received, expected_count);
+        drv.stop().await.unwrap();
+    });
 }

@@ -12,7 +12,7 @@ use crust_plugin_sdk::log_structured;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::config::{LegacyPipeDriverConfig, SeedcrustConfig};
+use crate::config::LegacyPipeDriverConfig;
 use crate::drivers::{Driver, DriverError, DriverFuture, IngestedPacket};
 
 /// SeisComP `PLUGIN_FD` file descriptor (`reference/seedlink/libs/plugin/plugin.h`).
@@ -267,21 +267,6 @@ impl Driver for LegacyPipeDriver {
         })
     }
 
-    fn reload(&mut self, config: &SeedcrustConfig) -> DriverFuture<'_, Result<(), DriverError>> {
-        let next = config
-            .drivers
-            .legacy_pipe
-            .iter()
-            .find(|c| c.name == self.cfg.name)
-            .cloned();
-        Box::pin(async move {
-            if let Some(cfg) = next {
-                self.cfg = cfg;
-            }
-            Ok(())
-        })
-    }
-
     fn stop(&mut self) -> DriverFuture<'_, Result<(), DriverError>> {
         Box::pin(async move {
             if let Some(flag) = self.stop_flag.take() {
@@ -421,7 +406,9 @@ fn spawn_child_with_fd63(cfg: &LegacyPipeDriverConfig) -> std::io::Result<(Child
                     libc::fcntl(PLUGIN_FD, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
                 }
             }
-            libc::close(read_fd);
+            if read_fd != PLUGIN_FD {
+                libc::close(read_fd);
+            }
             Ok(())
         });
     }

@@ -87,6 +87,15 @@ pub struct StationRingStats {
     pub streams: BTreeMap<(String, String, char), StreamRingStats>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct StreamWindow {
+    seqs: VecDeque<u64>,
+    min_start: VecDeque<(u64, NsTime)>,
+    max_end: VecDeque<(u64, NsTime)>,
+}
+
+type StreamWindowKey = (String, String, String, char);
+
 /// Persistent `mmap`-backed circular miniSEED packet store (`ring.bin`).
 pub struct RingBuffer {
     path: PathBuf,
@@ -99,6 +108,7 @@ pub struct RingBuffer {
     generation: u64,
     entries: VecDeque<RingIndexEntry>,
     stations: BTreeMap<String, StationRingStats>,
+    stream_windows: BTreeMap<StreamWindowKey, StreamWindow>,
     recovered_from_scan: bool,
 }
 
@@ -169,6 +179,7 @@ impl RingBuffer {
                 generation: 1,
                 entries: VecDeque::new(),
                 stations: BTreeMap::new(),
+                stream_windows: BTreeMap::new(),
                 recovered_from_scan: false,
             };
             rb.write_header(FLAG_DIRTY)?;
@@ -197,6 +208,7 @@ impl RingBuffer {
             generation: 1,
             entries: VecDeque::new(),
             stations: BTreeMap::new(),
+            stream_windows: BTreeMap::new(),
             recovered_from_scan: false,
         };
 
@@ -265,7 +277,9 @@ impl RingBuffer {
         let required_end = self.write_pos + total_advance as u64;
         while let Some(front) = self.entries.front() {
             if required_end.saturating_sub(front.virt_pos) > self.data_capacity as u64 {
-                self.entries.pop_front();
+                if let Some(evicted) = self.entries.pop_front() {
+                    self.evict_station_entry(&evicted);
+                }
             } else {
                 break;
             }
@@ -336,17 +350,8 @@ impl RingBuffer {
             end_time,
         };
 
-        let evicted_occurred = self.entries.front().is_some_and(|f| f.seq > 1)
-            && self
-                .stations
-                .values()
-                .any(|s| s.begin_seq < self.entries.front().map_or(seq, |f| f.seq));
         self.entries.push_back(entry.clone());
-        if evicted_occurred {
-            self.rebuild_station_stats();
-        } else {
-            update_station_stats(&mut self.stations, &entry);
-        }
+        self.record_station_entry(&entry);
 
         Ok(RingPacket {
             seq,
@@ -504,6 +509,7 @@ impl RingBuffer {
     fn try_fast_walk(&mut self, oldest_pos: u64, write_pos: u64, expected_next_seq: u64) -> bool {
         self.entries.clear();
         self.stations.clear();
+        self.stream_windows.clear();
 
         let mut pos = oldest_pos;
         let mut expected_seq: Option<u64> = None;
@@ -546,7 +552,7 @@ impl RingBuffer {
             }
             expected_seq = Some(entry.seq + 1);
             pos += entry.aligned_len as u64;
-            update_station_stats(&mut self.stations, &entry);
+            self.record_station_entry(&entry);
             self.entries.push_back(entry);
         }
 
@@ -564,6 +570,7 @@ impl RingBuffer {
     fn scan_recover(&mut self) -> Result<(), RingError> {
         self.entries.clear();
         self.stations.clear();
+        self.stream_windows.clear();
 
         let mut found: Vec<RingIndexEntry> = Vec::new();
         let mut phys_off = 0usize;
@@ -647,7 +654,7 @@ impl RingBuffer {
         self.next_seq = last.seq + 1;
 
         for entry in contiguous {
-            update_station_stats(&mut self.stations, &entry);
+            self.record_station_entry(&entry);
             self.entries.push_back(entry);
         }
 
@@ -700,10 +707,93 @@ impl RingBuffer {
         })
     }
 
-    fn rebuild_station_stats(&mut self) {
-        self.stations.clear();
-        for entry in &self.entries {
-            update_station_stats(&mut self.stations, entry);
+    fn record_station_entry(&mut self, entry: &RingIndexEntry) {
+        update_station_stats(&mut self.stations, entry);
+        let loc = entry.source_id.location().to_string();
+        let cha = entry.source_id.channel_code();
+        let win = self
+            .stream_windows
+            .entry((entry.station_id.clone(), loc, cha, entry.data_type))
+            .or_default();
+        win.seqs.push_back(entry.seq);
+        while let Some(&(_, t)) = win.min_start.back() {
+            if t >= entry.start_time {
+                win.min_start.pop_back();
+            } else {
+                break;
+            }
+        }
+        win.min_start.push_back((entry.seq, entry.start_time));
+        while let Some(&(_, t)) = win.max_end.back() {
+            if t <= entry.end_time {
+                win.max_end.pop_back();
+            } else {
+                break;
+            }
+        }
+        win.max_end.push_back((entry.seq, entry.end_time));
+    }
+
+    fn evict_station_entry(&mut self, entry: &RingIndexEntry) {
+        let loc = entry.source_id.location().to_string();
+        let cha = entry.source_id.channel_code();
+        let wkey = (
+            entry.station_id.clone(),
+            loc.clone(),
+            cha.clone(),
+            entry.data_type,
+        );
+        let skey = (loc, cha, entry.data_type);
+
+        let mut stream_empty = false;
+        let mut next_stream_stats = None;
+        if let Some(win) = self.stream_windows.get_mut(&wkey) {
+            if win.seqs.front().copied() == Some(entry.seq) {
+                win.seqs.pop_front();
+            }
+            if win.min_start.front().is_some_and(|&(s, _)| s == entry.seq) {
+                win.min_start.pop_front();
+            }
+            if win.max_end.front().is_some_and(|&(s, _)| s == entry.seq) {
+                win.max_end.pop_front();
+            }
+            if let (Some(&b_seq), Some(&e_seq), Some(&(_, b_time)), Some(&(_, e_time))) = (
+                win.seqs.front(),
+                win.seqs.back(),
+                win.min_start.front(),
+                win.max_end.front(),
+            ) {
+                next_stream_stats = Some((b_seq, e_seq, b_time, e_time, win.seqs.len() as u64));
+            } else {
+                stream_empty = true;
+            }
+        }
+        if stream_empty {
+            self.stream_windows.remove(&wkey);
+        }
+
+        let mut remove_station = false;
+        if let Some(st) = self.stations.get_mut(&entry.station_id) {
+            if stream_empty {
+                st.streams.remove(&skey);
+            } else if let Some((b_seq, e_seq, b_time, e_time, count)) = next_stream_stats
+                && let Some(stream) = st.streams.get_mut(&skey)
+            {
+                stream.begin_seq = b_seq;
+                stream.end_seq = e_seq;
+                stream.begin_time = b_time;
+                stream.end_time = e_time;
+                stream.packet_count = count;
+            }
+
+            if st.streams.is_empty() {
+                remove_station = true;
+            } else if st.begin_seq == entry.seq {
+                st.begin_seq = st.streams.values().map(|s| s.begin_seq).min().unwrap_or(0);
+            }
+        }
+        if remove_station {
+            self.stations.remove(&entry.station_id);
         }
     }
 }

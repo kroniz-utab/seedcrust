@@ -13,7 +13,7 @@ use crust_plugin_sdk::log_structured;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::config::{MseedFifoDriverConfig, SeedcrustConfig};
+use crate::config::MseedFifoDriverConfig;
 use crate::drivers::{Driver, DriverError, DriverFuture, IngestedPacket};
 
 /// Native `mseedfifo` Driver reading framed miniSEED v2/v3 records from a POSIX named FIFO.
@@ -64,21 +64,6 @@ impl Driver for MseedFifoDriver {
 
             self.stop_flag = Some(stop_flag);
             self.task = Some(task);
-            Ok(())
-        })
-    }
-
-    fn reload(&mut self, config: &SeedcrustConfig) -> DriverFuture<'_, Result<(), DriverError>> {
-        let next = config
-            .drivers
-            .mseedfifo
-            .iter()
-            .find(|c| c.name == self.cfg.name)
-            .cloned();
-        Box::pin(async move {
-            if let Some(cfg) = next {
-                self.cfg = cfg;
-            }
             Ok(())
         })
     }
