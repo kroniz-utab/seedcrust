@@ -1,0 +1,11 @@
+name = "seedcrust"
+version = "0.1.0"
+description = "Unified persistent mmap Ringbuffer, shm:// waveform egress, and dual-version SeedLink v3.1/v4.0 TCP/TLS server"
+entrypoint = "seedcrust"
+crustcomp_api = "^0.1.0"
+ipc_proto = "1.0"
+os = "linux"
+arch = "x86_64"
+dependencies = []
+provides = ["seedlink-server", "waveform-shm"]
+consumes = []

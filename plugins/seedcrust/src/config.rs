@@ -1,0 +1,288 @@
+use std::path::PathBuf;
+
+use crust_config::CrustRoot;
+use serde::{Deserialize, Serialize};
+
+/// Top-level `seedcrust` configuration deserialized from CrustComP's 6-layer TOML config.
+///
+/// Unknown top-level tables from `etc/global.toml` (`[node]`, `[inventory]`, `[logging]`, etc.)
+/// are ignored so global settings never break deserialization.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SeedcrustConfig {
+    pub tags: Vec<String>,
+    pub server: ServerConfig,
+    pub auth: AuthConfig,
+    pub ringbuffer: RingbufferConfig,
+    pub shm: ShmConfig,
+    pub drivers: DriversConfig,
+}
+
+impl SeedcrustConfig {
+    /// Resolve the Ringbuffer file path (`$CRUSTCOMP_ROOT/var/data/seedcrust/ring.bin` when unset).
+    pub fn ringbuffer_path(&self, root: &CrustRoot) -> PathBuf {
+        if self.ringbuffer.path.trim().is_empty() {
+            root.var_data_dir().join("seedcrust").join("ring.bin")
+        } else {
+            PathBuf::from(&self.ringbuffer.path)
+        }
+    }
+
+    /// Resolve the `shm://` egress path (`$CRUSTCOMP_ROOT/var/run/seedcrust-waveforms.shm` when unset).
+    pub fn shm_path(&self, root: &CrustRoot) -> PathBuf {
+        if self.shm.path.trim().is_empty() {
+            root.var_run_dir().join("seedcrust-waveforms.shm")
+        } else {
+            PathBuf::from(&self.shm.path)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServerConfig {
+    pub bind_addr: String,
+    pub port: u16,
+    pub tls_enabled: bool,
+    pub tls_bind_addr: String,
+    pub tls_port: u16,
+    pub tls_cert_path: String,
+    pub tls_key_path: String,
+    pub software: String,
+    pub organization: String,
+    pub require_auth: bool,
+    pub single_station: String,
+    pub max_connections: usize,
+    pub io_timeout_secs: u64,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            bind_addr: "0.0.0.0".to_string(),
+            port: 18000,
+            tls_enabled: false,
+            tls_bind_addr: "0.0.0.0".to_string(),
+            tls_port: 18500,
+            tls_cert_path: String::new(),
+            tls_key_path: String::new(),
+            software: "SeedLink v4.0 (seedcrust/0.1.0)".to_string(),
+            organization: "SeedCrust".to_string(),
+            require_auth: false,
+            single_station: String::new(),
+            max_connections: 1024,
+            io_timeout_secs: 30,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AuthConfig {
+    pub users: Vec<UserPassEntry>,
+    pub restricted_stations: Vec<String>,
+    pub jwt_hs256_secret: String,
+    pub jwt_eddsa_public_key_pem: String,
+    pub jwt_eddsa_public_key_path: String,
+    pub jwt_rs256_public_key_pem: String,
+    pub jwt_rs256_public_key_path: String,
+    pub jwt_issuer: String,
+    pub jwt_audience: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UserPassEntry {
+    pub username: String,
+    pub password_hash: String,
+    pub allow_stations: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RingbufferConfig {
+    pub path: String,
+    pub size_bytes: usize,
+    pub flush_interval_ms: u64,
+}
+
+impl Default for RingbufferConfig {
+    fn default() -> Self {
+        Self {
+            path: String::new(),
+            size_bytes: 256 * 1024 * 1024,
+            flush_interval_ms: 1000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShmConfig {
+    pub enabled: bool,
+    pub path: String,
+    pub slot_count: u32,
+    pub slot_data_capacity: u32,
+}
+
+impl Default for ShmConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            path: String::new(),
+            slot_count: 4096,
+            slot_data_capacity: 4352,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DriversConfig {
+    pub channel_capacity: usize,
+    pub chain: Vec<ChainDriverConfig>,
+    pub mseedscan: Vec<MseedScanDriverConfig>,
+    pub mseedfifo: Vec<MseedFifoDriverConfig>,
+    pub legacy_pipe: Vec<LegacyPipeDriverConfig>,
+}
+
+impl Default for DriversConfig {
+    fn default() -> Self {
+        Self {
+            channel_capacity: 4096,
+            chain: Vec::new(),
+            mseedscan: Vec::new(),
+            mseedfifo: Vec::new(),
+            legacy_pipe: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChainDriverConfig {
+    pub name: String,
+    pub enabled: bool,
+    pub endpoint: String,
+    pub stations: Vec<String>,
+    pub state_file: String,
+    pub state_format: String,
+    pub auth_user: String,
+    pub auth_password: String,
+    pub auth_jwt: String,
+    pub ca_cert_file: String,
+    pub ca_cert_dir: String,
+    pub protocol: String,
+    pub io_timeout_secs: u64,
+    pub backoff_initial_ms: u64,
+    pub backoff_max_ms: u64,
+}
+
+impl Default for ChainDriverConfig {
+    fn default() -> Self {
+        Self {
+            name: "chain".to_string(),
+            enabled: true,
+            endpoint: String::new(),
+            stations: Vec::new(),
+            state_file: String::new(),
+            state_format: "v2".to_string(),
+            auth_user: String::new(),
+            auth_password: String::new(),
+            auth_jwt: String::new(),
+            ca_cert_file: String::new(),
+            ca_cert_dir: String::new(),
+            protocol: "auto".to_string(),
+            io_timeout_secs: 30,
+            backoff_initial_ms: 500,
+            backoff_max_ms: 30_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MseedScanDriverConfig {
+    pub name: String,
+    pub enabled: bool,
+    pub dirs: Vec<String>,
+    pub max_recursion: usize,
+    pub scan_interval_ms: u64,
+    pub idle_secs: u64,
+    pub idle_delay_scans: u32,
+    pub quiet_secs: u64,
+    pub next_new: bool,
+    pub state_file: String,
+    pub state_save_interval_secs: u64,
+    pub file_match: String,
+    pub file_reject: String,
+}
+
+impl Default for MseedScanDriverConfig {
+    fn default() -> Self {
+        Self {
+            name: "mseedscan".to_string(),
+            enabled: true,
+            dirs: Vec::new(),
+            max_recursion: 3,
+            scan_interval_ms: 5000,
+            idle_secs: 7200,
+            idle_delay_scans: 60,
+            quiet_secs: 0,
+            next_new: false,
+            state_file: String::new(),
+            state_save_interval_secs: 300,
+            file_match: String::new(),
+            file_reject: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MseedFifoDriverConfig {
+    pub name: String,
+    pub enabled: bool,
+    pub fifo_path: String,
+    pub create_fifo: bool,
+    pub reopen_on_eof: bool,
+}
+
+impl Default for MseedFifoDriverConfig {
+    fn default() -> Self {
+        Self {
+            name: "mseedfifo".to_string(),
+            enabled: true,
+            fifo_path: String::new(),
+            create_fifo: true,
+            reopen_on_eof: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LegacyPipeDriverConfig {
+    pub name: String,
+    pub enabled: bool,
+    pub command: String,
+    pub args: Vec<String>,
+    pub append_plugin_name: bool,
+    pub restart_delay_ms: u64,
+    pub shutdown_timeout_ms: u64,
+}
+
+impl Default for LegacyPipeDriverConfig {
+    fn default() -> Self {
+        Self {
+            name: "legacy_pipe".to_string(),
+            // Opt-in only per ADR-0004
+            enabled: false,
+            command: String::new(),
+            args: Vec::new(),
+            append_plugin_name: false,
+            restart_delay_ms: 5000,
+            shutdown_timeout_ms: 3000,
+        }
+    }
+}

@@ -1,0 +1,39 @@
+[package]
+name = "seedcrust"
+description = "CrustComP SeedLink v3.1/v4.0 server plugin with persistent mmap ringbuffer, shm:// egress, and native acquisition drivers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "seedcrust"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.22"
+clap = { workspace = true }
+crust-config = { workspace = true }
+crust-inventory = { workspace = true }
+crust-ipc = { workspace = true }
+crust-mseed = { path = "../../crates/crust-mseed" }
+crust-plugin-sdk = { workspace = true }
+crust-recordstream = { path = "../../crates/crust-recordstream" }
+crust-slink-proto = { path = "../../crates/crust-slink-proto" }
+libc = { workspace = true }
+memmap2 = { workspace = true }
+ring = "0.17"
+rustls = { workspace = true, default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2"
+rustls-pki-types = "1"
+serde = { workspace = true }
+serde_json = { workspace = true }
+subtle = "2"
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = { workspace = true, default-features = false, features = ["ring", "tls12"] }
+toml = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+rcgen = "0.13"
+tempfile = { workspace = true }
