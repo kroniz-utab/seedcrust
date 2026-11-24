@@ -1,7 +1,10 @@
 [workspace]
 members = [
     "crates/crust-mseed",
+    "crates/crust-slink-proto",
+    "crates/crust-recordstream",
     "rust/oracles/mseed-oracle",
+    "rust/oracles/slink-oracle",
 ]
 resolver = "2"
 
