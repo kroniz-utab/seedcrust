@@ -665,9 +665,9 @@ fn plugin_runtime_uds_hooks_bridge_scope_assign_reload_and_shutdown() {
     let resp =
         send_control_request(&sock, "test-ctl", &ControlRequest::Shutdown).expect("shutdown");
     assert!(resp.ok);
-    assert!(*shutdown_rx.borrow());
 
     t.join().expect("join runtime").expect("runtime clean exit");
+    assert!(*shutdown_rx.borrow());
 }
 
 #[test]
