@@ -1,0 +1,50 @@
+# Default configuration for seedcrust (Layer 1 of 6-layer CrustComP config)
+
+tags = []
+
+[logging]
+level = "info"
+
+[server]
+bind_addr = "0.0.0.0"
+port = 18000
+tls_enabled = false
+tls_bind_addr = "0.0.0.0"
+tls_port = 18500
+tls_cert_path = ""
+tls_key_path = ""
+software = "SeedLink v4.0 (seedcrust/0.1.0)"
+organization = "SeedCrust"
+require_auth = false
+single_station = ""
+max_connections = 1024
+io_timeout_secs = 30
+
+[auth]
+users = []
+restricted_stations = []
+jwt_hs256_secret = ""
+jwt_eddsa_public_key_pem = ""
+jwt_eddsa_public_key_path = ""
+jwt_rs256_public_key_pem = ""
+jwt_rs256_public_key_path = ""
+jwt_issuer = ""
+jwt_audience = ""
+
+[ringbuffer]
+path = ""
+size_bytes = 268435456
+flush_interval_ms = 1000
+
+[shm]
+enabled = true
+path = ""
+slot_count = 4096
+slot_data_capacity = 4352
+
+[drivers]
+channel_capacity = 4096
+chain = []
+mseedscan = []
+mseedfifo = []
+legacy_pipe = []

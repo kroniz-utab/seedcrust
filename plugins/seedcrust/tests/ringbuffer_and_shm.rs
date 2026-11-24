@@ -1,0 +1,268 @@
+use std::time::Duration;
+
+use crust_mseed::{Encoding, NsTime, PackOptions, SampleSlice, SourceId, pack_v2, pack_v3};
+use crust_recordstream::{
+    RecordStream, RecordStreamConfig, SeedLinkEndpoint, StreamEndpoint, StreamOrigin,
+};
+use crust_slink_proto::StreamConfig;
+use seedcrust::SeedcrustService;
+use seedcrust::config::SeedcrustConfig;
+use seedcrust::ringbuffer::RingBuffer;
+use tempfile::TempDir;
+
+fn build_ms2(net: &str, sta: &str, cha: &str, val: i32) -> Vec<u8> {
+    let sid = SourceId::from_nslc(net, sta, "00", cha).unwrap();
+    let t = NsTime::from_ymd_hms_ns(2024, 6, 1, 0, 0, val as u8 % 60, 0).unwrap();
+    let mut opts = PackOptions::new(sid, t, 100.0);
+    opts.encoding = Encoding::Steim2;
+    opts.record_len = 512;
+    pack_v2(&opts, SampleSlice::I32(&[val, val + 1, val + 2]))
+        .unwrap()
+        .0
+        .pop()
+        .unwrap()
+}
+
+fn build_ms3(sid_str: &str, val: i32) -> Vec<u8> {
+    let sid = SourceId::parse(sid_str).unwrap();
+    let t = NsTime::from_ymd_hms_ns(2024, 6, 1, 0, 0, val as u8 % 60, 0).unwrap();
+    let mut opts = PackOptions::new(sid, t, 100.0);
+    opts.encoding = Encoding::Steim2;
+    pack_v3(&opts, SampleSlice::I32(&[val, val + 10]))
+        .unwrap()
+        .0
+        .pop()
+        .unwrap()
+}
+
+#[test]
+fn ringbuffer_wraparound_graceful_reload_and_crash_recovery() {
+    let dir = TempDir::new().unwrap();
+    let ring_path = dir.path().join("ring.bin");
+
+    // 16 KiB total -> 12 KiB data capacity -> ~21 512B slots per revolution.
+    let size_bytes = 16 * 1024;
+
+    // 1. Write 45 mixed v2 + v3 records (multiple revolutions) and shut down gracefully.
+    let last_seq_before_restart;
+    let oldest_seq_before_restart;
+    {
+        let mut rb = RingBuffer::open_or_create(&ring_path, size_bytes).unwrap();
+        for i in 1..=45i32 {
+            let rec = if i % 3 == 0 {
+                build_ms3("FDSN:IU_ANMO_00_B_H_Z", i)
+            } else {
+                build_ms2("XX", "TEST", "BHZ", i)
+            };
+            rb.append(&rec).unwrap();
+        }
+        oldest_seq_before_restart = rb.oldest_seq().unwrap();
+        last_seq_before_restart = rb.newest_seq().unwrap();
+        assert_eq!(last_seq_before_restart, 45);
+        assert!(
+            oldest_seq_before_restart > 1,
+            "expected wraparound eviction"
+        );
+        rb.graceful_shutdown().unwrap();
+    }
+
+    // Reopen after graceful shutdown: fast walk succeeds without full scan.
+    {
+        let mut rb = RingBuffer::open_or_create(&ring_path, size_bytes).unwrap();
+        assert!(!rb.recovered_from_scan());
+        assert_eq!(rb.oldest_seq(), Some(oldest_seq_before_restart));
+        assert_eq!(rb.newest_seq(), Some(45));
+        assert_eq!(rb.next_seq(), 46);
+
+        // Append more records and drop WITHOUT calling graceful_shutdown() to simulate SIGKILL crash.
+        for i in 46..=55i32 {
+            rb.append(&build_ms2("XX", "TEST", "BHZ", i)).unwrap();
+        }
+        rb.flush().unwrap();
+    }
+
+    // 2. Reopen after ungraceful crash: scan rebuilds sequence and station indices cleanly.
+    let rb = RingBuffer::open_or_create(&ring_path, size_bytes).unwrap();
+    assert!(rb.recovered_from_scan());
+    assert_eq!(rb.newest_seq(), Some(55));
+    assert_eq!(rb.next_seq(), 56);
+    let oldest = rb.oldest_seq().unwrap();
+    let (pkts, next_c) = rb.read_from(oldest, 100);
+    assert_eq!(next_c, 56);
+    let seqs: Vec<u64> = pkts.iter().map(|p| p.seq).collect();
+    assert_eq!(seqs, (oldest..=55).collect::<Vec<u64>>());
+    assert!(rb.station_stats().contains_key("XX_TEST"));
+    assert!(rb.station_stats().contains_key("IU_ANMO"));
+}
+
+#[tokio::test]
+async fn crash_recovered_ringbuffer_serves_fetch_and_time_without_loss() {
+    let dir = TempDir::new().unwrap();
+    let root = crust_config::CrustRoot::from_path(dir.path()).unwrap();
+    crust_config::init_root(&root).unwrap();
+    let ring_path = dir.path().join("var/data/seedcrust/ring.bin");
+
+    // Simulate an ungracefully terminated ringbuffer with 5 records.
+    {
+        let mut rb = RingBuffer::open_or_create(&ring_path, 64 * 1024).unwrap();
+        for sec in 1..=5u8 {
+            let sid = SourceId::from_nslc("XX", "CRASH", "00", "BHZ").unwrap();
+            let t = NsTime::from_ymd_hms_ns(2024, 6, 1, 12, 0, sec, 0).unwrap();
+            let mut opts = PackOptions::new(sid, t, 100.0);
+            opts.encoding = Encoding::Steim2;
+            opts.record_len = 512;
+            let rec = pack_v2(&opts, SampleSlice::I32(&[i32::from(sec)]))
+                .unwrap()
+                .0
+                .pop()
+                .unwrap();
+            rb.append(&rec).unwrap();
+        }
+        // Drop without graceful_shutdown()
+    }
+
+    let mut cfg = SeedcrustConfig::default();
+    cfg.server.bind_addr = "127.0.0.1".to_string();
+    cfg.server.port = 0;
+    cfg.ringbuffer.path = ring_path.to_string_lossy().into_owned();
+    cfg.ringbuffer.size_bytes = 64 * 1024;
+    cfg.shm.enabled = false;
+
+    let svc = SeedcrustService::start(cfg, &root, None).await.unwrap();
+    {
+        let rb = svc.ring.read().unwrap();
+        assert!(rb.recovered_from_scan());
+        assert_eq!(rb.newest_seq(), Some(5));
+    }
+
+    // Dial-up FETCH over SeedLink v4 (ENDFETCH) recovers all 5 packets.
+    let mut rs_fetch = RecordStream::connect({
+        let mut c = RecordStreamConfig::new(
+            StreamEndpoint::SeedLink(SeedLinkEndpoint::plaintext(
+                "127.0.0.1",
+                svc.tcp_addr.port(),
+            )),
+            vec![StreamConfig {
+                station_id: "XX_CRASH".into(),
+                selectors: vec![],
+                last_seq: Some(crust_slink_proto::SL_ALL_DATA_SEQUENCE),
+                last_timestamp: None,
+            }],
+        );
+        c.dialup = true;
+        c
+    })
+    .await
+    .unwrap();
+
+    let mut got_fetch = Vec::new();
+    while let Some(rec) = rs_fetch.next_record().await.unwrap() {
+        got_fetch.push(rec.envelope.sequence);
+    }
+    assert_eq!(got_fetch, vec![1, 2, 3, 4, 5]);
+
+    // Time window query recovers only records 2..=4.
+    let mut rs_time = RecordStream::connect({
+        let mut c = RecordStreamConfig::new(
+            StreamEndpoint::SeedLink(SeedLinkEndpoint::plaintext(
+                "127.0.0.1",
+                svc.tcp_addr.port(),
+            )),
+            vec![StreamConfig {
+                station_id: "XX_CRASH".into(),
+                selectors: vec![],
+                last_seq: None,
+                last_timestamp: None,
+            }],
+        );
+        c.dialup = true;
+        c.start_time = Some("2024-06-01T12:00:02Z".to_string());
+        c.end_time = Some("2024-06-01T12:00:04Z".to_string());
+        c
+    })
+    .await
+    .unwrap();
+
+    let mut got_time = Vec::new();
+    while let Some(rec) = rs_time.next_record().await.unwrap() {
+        got_time.push(rec.envelope.sequence);
+    }
+    assert_eq!(got_time, vec![2, 3, 4]);
+
+    svc.shutdown().await;
+}
+
+#[tokio::test]
+async fn shm_egress_never_blocks_and_overrun_gap_backfills_from_seedlink() {
+    let dir = TempDir::new().unwrap();
+    let root = crust_config::CrustRoot::from_path(dir.path()).unwrap();
+    crust_config::init_root(&root).unwrap();
+    let shm_path = dir.path().join("var/run/seedcrust-waveforms.shm");
+
+    let mut cfg = SeedcrustConfig::default();
+    cfg.server.bind_addr = "127.0.0.1".to_string();
+    cfg.server.port = 0;
+    cfg.ringbuffer.size_bytes = 64 * 1024;
+    cfg.shm.enabled = true;
+    cfg.shm.path = shm_path.to_string_lossy().into_owned();
+    // Tiny 4-slot ring so stalled readers immediately trigger OverrunGap without blocking writer.
+    cfg.shm.slot_count = 4;
+    cfg.shm.slot_data_capacity = 4352;
+
+    let svc = SeedcrustService::start(cfg, &root, None).await.unwrap();
+
+    // Stalled SHM reader never reads; writer must not block.
+    let _stalled_reader = crust_ipc::ShmRingReader::open(&shm_path).unwrap();
+
+    // Ingest records 1..=2 and read them via RecordStream(shm:// + backfill).
+    svc.pipeline
+        .ingest_record(&build_ms3("FDSN:XX_SHM_00_B_H_Z", 1))
+        .unwrap();
+    svc.pipeline
+        .ingest_record(&build_ms3("FDSN:XX_SHM_00_B_H_Z", 2))
+        .unwrap();
+
+    let mut rs = RecordStream::connect(RecordStreamConfig::new(
+        StreamEndpoint::Shm {
+            path: shm_path.clone(),
+            backfill: Some(Box::new(SeedLinkEndpoint::plaintext(
+                "127.0.0.1",
+                svc.tcp_addr.port(),
+            ))),
+        },
+        vec![StreamConfig {
+            station_id: "XX_SHM".into(),
+            selectors: vec!["00_B_H_Z".into()],
+            last_seq: None,
+            last_timestamp: None,
+        }],
+    ))
+    .await
+    .unwrap();
+
+    assert_eq!(rs.active_origin(), StreamOrigin::Shm);
+    let r1 = rs.next_record().await.unwrap().unwrap();
+    let r2 = rs.next_record().await.unwrap().unwrap();
+    assert_eq!((r1.envelope.sequence, r2.envelope.sequence), (1, 2));
+
+    // Overrun the 4-slot SHM ring with records 3..=12.
+    for i in 3..=12i32 {
+        svc.pipeline
+            .ingest_record(&build_ms3("FDSN:XX_SHM_00_B_H_Z", i))
+            .unwrap();
+    }
+
+    let mut seqs = vec![1, 2];
+    for _ in 3..=12 {
+        let rec = tokio::time::timeout(Duration::from_secs(3), rs.next_record())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        seqs.push(rec.envelope.sequence);
+    }
+    assert_eq!(seqs, (1..=12).collect::<Vec<u64>>());
+    assert!(rs.backfill_events() >= 1);
+
+    svc.shutdown().await;
+}

@@ -1,0 +1,322 @@
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::symlink;
+use std::time::Duration;
+
+use crust_mseed::{Encoding, NsTime, PackOptions, SampleSlice, SourceId, pack_v2, pack_v3};
+use seedcrust::SeedcrustService;
+use seedcrust::config::{
+    ChainDriverConfig, LegacyPipeDriverConfig, MseedFifoDriverConfig, MseedScanDriverConfig,
+    SeedcrustConfig,
+};
+use seedcrust::drivers::legacy_pipe::{PLUGIN_HEADER_SIZE, PluginPacketHeader, PluginPacketType};
+use tempfile::TempDir;
+
+fn make_ms2(net: &str, sta: &str, cha: &str, tag: i32) -> Vec<u8> {
+    let sid = SourceId::from_nslc(net, sta, "00", cha).unwrap();
+    let t = NsTime::from_ymd_hms_ns(2024, 7, 1, 0, 0, tag as u8 % 60, 0).unwrap();
+    let mut opts = PackOptions::new(sid, t, 100.0);
+    opts.encoding = Encoding::Steim2;
+    opts.record_len = 512;
+    pack_v2(&opts, SampleSlice::I32(&[tag, tag + 1, tag + 2]))
+        .unwrap()
+        .0
+        .pop()
+        .unwrap()
+}
+
+fn make_ms3(sid_str: &str, tag: i32) -> Vec<u8> {
+    let sid = SourceId::parse(sid_str).unwrap();
+    let t = NsTime::from_ymd_hms_ns(2024, 7, 1, 0, 0, tag as u8 % 60, 0).unwrap();
+    let mut opts = PackOptions::new(sid, t, 100.0);
+    opts.encoding = Encoding::Steim2;
+    pack_v3(&opts, SampleSlice::I32(&[tag, tag + 10]))
+        .unwrap()
+        .0
+        .pop()
+        .unwrap()
+}
+
+async fn wait_for_ring_len(svc: &SeedcrustService, expected: usize) {
+    let mut rx = svc.pipeline.subscribe_seq();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if svc.ring.read().unwrap().len() >= expected {
+            return;
+        }
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!rem.is_zero(), "timed out waiting for {expected} records");
+        let _ = tokio::time::timeout(rem, rx.changed()).await;
+    }
+}
+
+#[tokio::test]
+async fn mseedscan_driver_ingests_recursive_v2_v3_and_persists_state() {
+    let dir = TempDir::new().unwrap();
+    let root = crust_config::CrustRoot::from_path(dir.path()).unwrap();
+    crust_config::init_root(&root).unwrap();
+
+    let scan_dir = dir.path().join("spool");
+    let sub_dir = scan_dir.join("IU/ANMO");
+    fs::create_dir_all(&sub_dir).unwrap();
+
+    // Valid v2 + v3 files, non-miniSEED file, and broken symlink.
+    let f_v2 = sub_dir.join("anmo.mseed");
+    let f_v3 = sub_dir.join("anmo3.mseed3");
+    let f_junk = sub_dir.join("README.txt");
+    fs::write(&f_v2, make_ms2("IU", "ANMO", "BHZ", 1)).unwrap();
+    fs::write(&f_v3, make_ms3("FDSN:IU_ANMO_00_B_H_N", 2)).unwrap();
+    fs::write(&f_junk, b"not miniseed content here\n").unwrap();
+    let _ = symlink("/nonexistent/target/file", sub_dir.join("broken.lnk"));
+
+    let state_file = dir.path().join("mseedscan.state");
+
+    let mut cfg = SeedcrustConfig::default();
+    cfg.server.bind_addr = "127.0.0.1".to_string();
+    cfg.server.port = 0;
+    cfg.ringbuffer.size_bytes = 64 * 1024;
+    cfg.shm.enabled = false;
+    cfg.drivers.mseedscan.push(MseedScanDriverConfig {
+        name: "scan1".into(),
+        enabled: true,
+        dirs: vec![scan_dir.to_string_lossy().into_owned()],
+        max_recursion: 4,
+        scan_interval_ms: 50,
+        state_file: state_file.to_string_lossy().into_owned(),
+        state_save_interval_secs: 1,
+        file_reject: "*.txt".into(),
+        ..Default::default()
+    });
+
+    let svc = SeedcrustService::start(cfg.clone(), &root, None)
+        .await
+        .unwrap();
+    wait_for_ring_len(&svc, 2).await;
+
+    // Append another record to existing file while running.
+    let mut f = OpenOptions::new().append(true).open(&f_v2).unwrap();
+    f.write_all(&make_ms2("IU", "ANMO", "BHZ", 3)).unwrap();
+    f.flush().unwrap();
+    wait_for_ring_len(&svc, 3).await;
+
+    svc.shutdown().await;
+    assert!(state_file.exists());
+
+    // Restart with same statefile and fresh ring: should NOT re-ingest the already-scanned 3 records.
+    let mut cfg2 = cfg;
+    cfg2.ringbuffer.path = dir.path().join("ring2.bin").to_string_lossy().into_owned();
+    let svc2 = SeedcrustService::start(cfg2, &root, None).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(svc2.ring.read().unwrap().len(), 0);
+
+    // Appending a 4th record ingests ONLY record #4.
+    let mut f = OpenOptions::new().append(true).open(&f_v2).unwrap();
+    f.write_all(&make_ms2("IU", "ANMO", "BHZ", 4)).unwrap();
+    f.flush().unwrap();
+    wait_for_ring_len(&svc2, 1).await;
+    svc2.shutdown().await;
+}
+
+#[tokio::test]
+async fn mseedfifo_driver_reads_v2_v3_and_survives_writer_eof() {
+    let dir = TempDir::new().unwrap();
+    let root = crust_config::CrustRoot::from_path(dir.path()).unwrap();
+    crust_config::init_root(&root).unwrap();
+
+    let fifo_path = dir.path().join("ingest.fifo");
+    let mut cfg = SeedcrustConfig::default();
+    cfg.server.bind_addr = "127.0.0.1".to_string();
+    cfg.server.port = 0;
+    cfg.ringbuffer.size_bytes = 64 * 1024;
+    cfg.shm.enabled = false;
+    cfg.drivers.mseedfifo.push(MseedFifoDriverConfig {
+        name: "fifo1".into(),
+        enabled: true,
+        fifo_path: fifo_path.to_string_lossy().into_owned(),
+        create_fifo: true,
+        reopen_on_eof: true,
+    });
+
+    let svc = SeedcrustService::start(cfg, &root, None).await.unwrap();
+    assert!(fifo_path.exists());
+
+    // Writer #1 writes v2 record and closes FIFO (EOF).
+    {
+        let mut w = OpenOptions::new().write(true).open(&fifo_path).unwrap();
+        w.write_all(&make_ms2("GE", "APE", "BHZ", 1)).unwrap();
+        w.flush().unwrap();
+    }
+    wait_for_ring_len(&svc, 1).await;
+
+    // Writer #2 opens FIFO after EOF and writes v3 record.
+    {
+        let mut w = OpenOptions::new().write(true).open(&fifo_path).unwrap();
+        w.write_all(&make_ms3("FDSN:GE_APE_00_B_H_N", 2)).unwrap();
+        w.flush().unwrap();
+    }
+    wait_for_ring_len(&svc, 2).await;
+
+    // Shutdown cleanly even with no writer open.
+    svc.shutdown().await;
+}
+
+#[tokio::test]
+async fn chain_driver_cascades_from_upstream_seedcrust_with_statefile() {
+    let up_dir = TempDir::new().unwrap();
+    let up_root = crust_config::CrustRoot::from_path(up_dir.path()).unwrap();
+    crust_config::init_root(&up_root).unwrap();
+
+    let mut up_cfg = SeedcrustConfig::default();
+    up_cfg.server.bind_addr = "127.0.0.1".to_string();
+    up_cfg.server.port = 0;
+    up_cfg.ringbuffer.size_bytes = 64 * 1024;
+    up_cfg.shm.enabled = false;
+
+    let up_svc = SeedcrustService::start(up_cfg, &up_root, None)
+        .await
+        .unwrap();
+    up_svc
+        .pipeline
+        .ingest_record(&build_ms3_with_seq("FDSN:XX_UP_00_B_H_Z", 1))
+        .unwrap();
+
+    let down_dir = TempDir::new().unwrap();
+    let down_root = crust_config::CrustRoot::from_path(down_dir.path()).unwrap();
+    crust_config::init_root(&down_root).unwrap();
+    let state_file = down_dir.path().join("chain.state");
+
+    let mut down_cfg = SeedcrustConfig::default();
+    down_cfg.server.bind_addr = "127.0.0.1".to_string();
+    down_cfg.server.port = 0;
+    down_cfg.ringbuffer.size_bytes = 64 * 1024;
+    down_cfg.shm.enabled = false;
+    down_cfg.drivers.chain.push(ChainDriverConfig {
+        name: "up1".into(),
+        enabled: true,
+        endpoint: format!("slink://127.0.0.1:{}", up_svc.tcp_addr.port()),
+        stations: vec!["XX_UP:00_B_H_Z".into()],
+        state_file: state_file.to_string_lossy().into_owned(),
+        state_format: "v2".into(),
+        backoff_initial_ms: 50,
+        backoff_max_ms: 200,
+        ..Default::default()
+    });
+
+    let down_svc = SeedcrustService::start(down_cfg, &down_root, None)
+        .await
+        .unwrap();
+
+    // Upstream ingests live packet after downstream connects.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    up_svc
+        .pipeline
+        .ingest_record(&build_ms3_with_seq("FDSN:XX_UP_00_B_H_Z", 2))
+        .unwrap();
+
+    wait_for_ring_len(&down_svc, 1).await;
+    down_svc.shutdown().await;
+    up_svc.shutdown().await;
+    assert!(state_file.exists());
+}
+
+fn build_ms3_with_seq(sid_str: &str, tag: i32) -> Vec<u8> {
+    make_ms3(sid_str, tag)
+}
+
+#[tokio::test]
+async fn legacy_pipe_driver_ingests_fd63_mseed_log_and_rejects_raw_cleanly() {
+    let dir = TempDir::new().unwrap();
+    let root = crust_config::CrustRoot::from_path(dir.path()).unwrap();
+    crust_config::init_root(&root).unwrap();
+
+    // Prepare a binary payload file representing fd 63 wire frames (RawDataTime, Log, MSEED).
+    let payload_path = dir.path().join("fd63_stream.bin");
+    let mut wire = Vec::new();
+
+    // 1. PluginRawDataTimePacket (type 8) with 2 int32 samples (8 payload bytes) -> unsupported in v0.1, must drain cleanly.
+    let raw_hdr = PluginPacketHeader {
+        packtype: PluginPacketType::RawDataTime as i32,
+        station: "XX.RAW".into(),
+        channel: "BHZ".into(),
+        year: 2024,
+        yday: 1,
+        hour: 0,
+        minute: 0,
+        second: 0,
+        usec: 0,
+        usec_correction: 0,
+        timing_quality: 100,
+        data_size: 2,
+    };
+    wire.extend_from_slice(&raw_hdr.encode());
+    wire.extend_from_slice(&42i32.to_ne_bytes());
+    wire.extend_from_slice(&43i32.to_ne_bytes());
+
+    // 2. PluginLogPacket (type 12)
+    let log_msg = b"plugin initialized\r\n";
+    let log_hdr = PluginPacketHeader {
+        packtype: PluginPacketType::Log as i32,
+        station: "XX.LEG".into(),
+        channel: String::new(),
+        year: 2024,
+        yday: 1,
+        hour: 0,
+        minute: 0,
+        second: 1,
+        usec: 0,
+        usec_correction: 0,
+        timing_quality: 0,
+        data_size: log_msg.len() as i32,
+    };
+    wire.extend_from_slice(&log_hdr.encode());
+    wire.extend_from_slice(log_msg);
+
+    // 3. PluginMSEEDPacket (type 13, 512B)
+    let ms2 = make_ms2("XX", "LEG", "BHZ", 7);
+    assert_eq!(PLUGIN_HEADER_SIZE, 60);
+    let ms_hdr = PluginPacketHeader {
+        packtype: PluginPacketType::Mseed as i32,
+        station: "XX.LEG".into(),
+        channel: String::new(),
+        year: 0,
+        yday: 0,
+        hour: 0,
+        minute: 0,
+        second: 0,
+        usec: 0,
+        usec_correction: 0,
+        timing_quality: 0,
+        data_size: ms2.len() as i32,
+    };
+    wire.extend_from_slice(&ms_hdr.encode());
+    wire.extend_from_slice(&ms2);
+    fs::write(&payload_path, &wire).unwrap();
+
+    let mut cfg = SeedcrustConfig::default();
+    cfg.server.bind_addr = "127.0.0.1".to_string();
+    cfg.server.port = 0;
+    cfg.ringbuffer.size_bytes = 64 * 1024;
+    cfg.shm.enabled = false;
+    cfg.drivers.legacy_pipe.push(LegacyPipeDriverConfig {
+        name: "leg1".into(),
+        enabled: true,
+        command: "/bin/bash".into(),
+        args: vec![
+            "-c".into(),
+            format!("cat '{}' >&63 && sleep 5", payload_path.display()),
+        ],
+        append_plugin_name: false,
+        restart_delay_ms: 200,
+        shutdown_timeout_ms: 500,
+    });
+
+    let svc = SeedcrustService::start(cfg, &root, None).await.unwrap();
+    wait_for_ring_len(&svc, 1).await;
+    {
+        let rb = svc.ring.read().unwrap();
+        assert_eq!(rb.len(), 1);
+        assert!(rb.station_stats().contains_key("XX_LEG"));
+        assert!(!rb.station_stats().contains_key("XX_RAW"));
+    }
+    svc.shutdown().await;
+}
