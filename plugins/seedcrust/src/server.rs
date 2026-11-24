@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::BufReader;
 use std::net::SocketAddr;
@@ -17,16 +17,33 @@ use rustls_pki_types::CertificateDer;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, watch};
-use tokio::time::timeout;
+use tokio::time::{Instant, sleep_until, timeout};
 use tokio_rustls::TlsAcceptor;
 
 use crate::auth::{AuthIdentity, Authenticator};
 use crate::config::SeedcrustConfig;
-use crate::info::{ServerMetadata, build_cat_response, build_v3_info_xml, build_v4_info_json};
+use crate::info::{
+    ConnectionInfo, ServerMetadata, build_cat_response, build_v3_info_xml, build_v4_info_json,
+};
 use crate::ringbuffer::{RingBuffer, RingPacket};
 use crate::scope::ScopeState;
 
 const STREAM_BATCH_LIMIT: usize = 64;
+
+type ConnectionRegistry = Arc<RwLock<BTreeMap<u64, ConnectionInfo>>>;
+
+struct ConnectionRegistryGuard {
+    id: u64,
+    registry: ConnectionRegistry,
+}
+
+impl Drop for ConnectionRegistryGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.registry.write() {
+            guard.remove(&self.id);
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct ServerState {
@@ -141,6 +158,8 @@ pub async fn run_tcp_listener(
         .map(|g| g.max_connections)
         .unwrap_or(1024);
     let permits = Arc::new(Semaphore::new(max_conns));
+    let connections: ConnectionRegistry = Arc::new(RwLock::new(BTreeMap::new()));
+    let mut next_conn_id: u64 = 1;
 
     loop {
         tokio::select! {
@@ -156,12 +175,15 @@ pub async fn run_tcp_listener(
                             drop(stream);
                             continue;
                         };
+                        let conn_id = next_conn_id;
+                        next_conn_id = next_conn_id.wrapping_add(1);
                         let st = state.clone();
                         let sd = shutdown_rx.clone();
+                        let reg = Arc::clone(&connections);
                         tokio::spawn(async move {
                             let _permit = permit;
                             let _ = stream.set_nodelay(true);
-                            handle_client_stream(stream, peer, st, sd).await;
+                            handle_client_stream(stream, peer, st, sd, reg, conn_id).await;
                         });
                     }
                     Err(err) => {
@@ -187,6 +209,8 @@ pub async fn run_tls_listener(
         .map(|g| g.max_connections)
         .unwrap_or(1024);
     let permits = Arc::new(Semaphore::new(max_conns));
+    let connections: ConnectionRegistry = Arc::new(RwLock::new(BTreeMap::new()));
+    let mut next_conn_id: u64 = 1;
 
     loop {
         tokio::select! {
@@ -202,9 +226,12 @@ pub async fn run_tls_listener(
                             drop(tcp);
                             continue;
                         };
+                        let conn_id = next_conn_id;
+                        next_conn_id = next_conn_id.wrapping_add(1);
                         let acc = acceptor.clone();
                         let st = state.clone();
                         let sd = shutdown_rx.clone();
+                        let reg = Arc::clone(&connections);
                         tokio::spawn(async move {
                             let _permit = permit;
                             let _ = tcp.set_nodelay(true);
@@ -215,7 +242,7 @@ pub async fn run_tls_listener(
                                 .unwrap_or(Duration::from_secs(30));
                             match timeout(io_timeout, acc.accept(tcp)).await {
                                 Ok(Ok(tls_stream)) => {
-                                    handle_client_stream(tls_stream, peer, st, sd).await;
+                                    handle_client_stream(tls_stream, peer, st, sd, reg, conn_id).await;
                                 }
                                 Ok(Err(err)) => {
                                     log_structured(
@@ -255,9 +282,11 @@ struct ActiveSlotRuntime {
 
 async fn handle_client_stream<S>(
     mut stream: S,
-    _peer: SocketAddr,
+    peer: SocketAddr,
     state: ServerState,
     mut shutdown_rx: watch::Receiver<bool>,
+    connections: ConnectionRegistry,
+    conn_id: u64,
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -270,6 +299,13 @@ async fn handle_client_stream<S>(
     if let Some(single) = &snapshot.single_station {
         session = session.with_single_station(single.clone());
     }
+    let ctime = current_utc_iso();
+    let mut pending_station: Option<String> = None;
+    sync_connection_info(&connections, conn_id, peer, &ctime, &session, None);
+    let _conn_guard = ConnectionRegistryGuard {
+        id: conn_id,
+        registry: Arc::clone(&connections),
+    };
     let mut identity: Option<AuthIdentity> = None;
     let mut recv_buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 2048];
@@ -279,18 +315,25 @@ async fn handle_client_stream<S>(
     let mut active_slots: Vec<ActiveSlotRuntime> = Vec::new();
     let mut fetch_only_mode = false;
     let mut fetch_snapshot_end: u64 = 0;
+    let mut transfer_finished = false;
+    let mut idle_deadline = Instant::now() + snapshot.io_timeout;
 
     loop {
         // Process any buffered complete command lines before waiting on I/O.
         while let Some((line_bytes, _, consumed)) = try_read_command_line(&recv_buf) {
             let line = String::from_utf8_lossy(line_bytes).into_owned();
             recv_buf.drain(..consumed);
+            let cur_snap = current_snapshot(&state, &snapshot);
+            idle_deadline = Instant::now() + cur_snap.io_timeout;
+
+            session.auth_required = cur_snap.auth.require_auth();
+            session.authenticated = identity.is_some() || !session.auth_required;
 
             if let Some(rejection) = check_station_precondition(
                 &line,
                 &session,
                 &state.scope,
-                &snapshot.auth,
+                &cur_snap.auth,
                 identity.as_ref(),
             ) {
                 if !session.batch_mode {
@@ -298,29 +341,57 @@ async fn handle_client_stream<S>(
                         ProtocolVersion::V3_1 => rejection.to_wire_v3(),
                         ProtocolVersion::V4_0 => rejection.to_wire_v4(),
                     };
-                    if stream.write_all(wire.as_bytes()).await.is_err() {
+                    if write_all_timed(&mut stream, wire.as_bytes(), cur_snap.io_timeout)
+                        .await
+                        .is_err()
+                    {
                         return;
                     }
                 }
                 continue;
             }
 
+            if session.phase == ServerPhase::Handshaking {
+                let parse_proto = if session.protocol_locked {
+                    Some(session.protocol)
+                } else {
+                    None
+                };
+                if let Ok(Command::Station(arg)) = Command::parse(&line, parse_proto) {
+                    pending_station = Some(arg.to_station_id());
+                }
+            }
+
             let actions = session.handle_command(&line);
+            if session.phase != ServerPhase::Handshaking {
+                pending_station = None;
+            }
+            sync_connection_info(
+                &connections,
+                conn_id,
+                peer,
+                &ctime,
+                &session,
+                pending_station.as_deref(),
+            );
             for action in actions {
                 match action {
                     ServerAction::SendHello => {
-                        let cur_snap = state
-                            .config
-                            .read()
-                            .map(|g| g.clone())
-                            .unwrap_or_else(|_| snapshot.clone());
+                        let cur_snap = current_snapshot(&state, &snapshot);
                         let meta = cur_snap.metadata(&state.started_iso);
                         let hello = HelloResponse {
                             software: meta.software,
                             organization: meta.organization,
                             capabilities: meta.capabilities,
                         };
-                        if stream.write_all(hello.to_wire().as_bytes()).await.is_err() {
+                        if write_all_timed(
+                            &mut stream,
+                            hello.to_wire().as_bytes(),
+                            cur_snap.io_timeout,
+                        )
+                        .await
+                        .is_err()
+                        {
                             return;
                         }
                     }
@@ -329,17 +400,16 @@ async fn handle_client_stream<S>(
                             ProtocolVersion::V3_1 => rep.to_wire_v3(),
                             ProtocolVersion::V4_0 => rep.to_wire_v4(),
                         };
-                        if stream.write_all(wire.as_bytes()).await.is_err() {
+                        if write_all_timed(&mut stream, wire.as_bytes(), cur_snap.io_timeout)
+                            .await
+                            .is_err()
+                        {
                             return;
                         }
                     }
                     ServerAction::VerifyAuth(creds) => {
-                        let cur_auth = state
-                            .config
-                            .read()
-                            .map(|g| g.auth.clone())
-                            .unwrap_or_else(|_| snapshot.auth.clone());
-                        let rep = match cur_auth.verify(&creds) {
+                        let cur_snap = current_snapshot(&state, &snapshot);
+                        let rep = match cur_snap.auth.verify(&creds) {
                             Ok(id) => {
                                 identity = Some(id);
                                 session.set_authenticated(true)
@@ -353,31 +423,38 @@ async fn handle_client_stream<S>(
                             ProtocolVersion::V3_1 => rep.to_wire_v3(),
                             ProtocolVersion::V4_0 => rep.to_wire_v4(),
                         };
-                        if stream.write_all(wire.as_bytes()).await.is_err() {
+                        if write_all_timed(&mut stream, wire.as_bytes(), cur_snap.io_timeout)
+                            .await
+                            .is_err()
+                        {
                             return;
                         }
                     }
                     ServerAction::SendCat => {
+                        let cur_snap = current_snapshot(&state, &snapshot);
                         let cat_bytes = match state.ring.read() {
                             Ok(guard) => build_cat_response(
                                 &guard,
                                 &state.scope,
-                                &snapshot.auth,
+                                &cur_snap.auth,
                                 identity.as_ref(),
                             ),
                             Err(_) => b"END".to_vec(),
                         };
-                        if stream.write_all(&cat_bytes).await.is_err() {
+                        if write_all_timed(&mut stream, &cat_bytes, cur_snap.io_timeout)
+                            .await
+                            .is_err()
+                        {
                             return;
                         }
                     }
                     ServerAction::SendInfo { level, filter } => {
-                        let cur_snap = state
-                            .config
-                            .read()
-                            .map(|g| g.clone())
-                            .unwrap_or_else(|_| snapshot.clone());
+                        let cur_snap = current_snapshot(&state, &snapshot);
                         let meta = cur_snap.metadata(&state.started_iso);
+                        let conns_snapshot: Vec<ConnectionInfo> = connections
+                            .read()
+                            .map(|g| g.values().cloned().collect())
+                            .unwrap_or_default();
                         let info_bytes = match state.ring.read() {
                             Ok(guard) => match session.protocol {
                                 ProtocolVersion::V3_1 => {
@@ -387,6 +464,7 @@ async fn handle_client_stream<S>(
                                         &state.scope,
                                         &cur_snap.auth,
                                         identity.as_ref(),
+                                        &conns_snapshot,
                                         level,
                                     );
                                     let frames = match chunk_v3_info_xml(xml.as_bytes()) {
@@ -408,6 +486,7 @@ async fn handle_client_stream<S>(
                                         &state.scope,
                                         &cur_snap.auth,
                                         identity.as_ref(),
+                                        &conns_snapshot,
                                         level,
                                         filter.as_deref(),
                                     );
@@ -418,7 +497,10 @@ async fn handle_client_stream<S>(
                             },
                             Err(_) => return,
                         };
-                        if stream.write_all(&info_bytes).await.is_err() {
+                        if write_all_timed(&mut stream, &info_bytes, cur_snap.io_timeout)
+                            .await
+                            .is_err()
+                        {
                             return;
                         }
                     }
@@ -430,6 +512,7 @@ async fn handle_client_stream<S>(
                         active_slots = slots;
                         fetch_only_mode = fetch_only;
                         fetch_snapshot_end = snap_end;
+                        transfer_finished = false;
                     }
                     ServerAction::Close => return,
                 }
@@ -437,18 +520,16 @@ async fn handle_client_stream<S>(
         }
 
         // If streaming or fetching, drain available matching packets from RingBuffer.
-        if matches!(
-            session.phase,
-            ServerPhase::Streaming | ServerPhase::Fetching
-        ) {
+        if !transfer_finished
+            && matches!(
+                session.phase,
+                ServerPhase::Streaming | ServerPhase::Fetching
+            )
+        {
             if session_sole_station_revoked(&session, &state.scope) {
                 return;
             }
-            let cur_auth = state
-                .config
-                .read()
-                .map(|g| g.auth.clone())
-                .unwrap_or_else(|_| snapshot.auth.clone());
+            let cur_snap = current_snapshot(&state, &snapshot);
 
             match drain_matching_packets(
                 &mut stream,
@@ -456,22 +537,31 @@ async fn handle_client_stream<S>(
                 &mut active_slots,
                 &state.ring,
                 &state.scope,
-                &cur_auth,
+                &cur_snap.auth,
                 identity.as_ref(),
                 fetch_only_mode,
                 fetch_snapshot_end,
+                cur_snap.io_timeout,
             )
             .await
             {
                 Ok(DrainResult::MorePending) => continue,
                 Ok(DrainResult::Finished) => {
-                    let _ = stream.write_all(b"END").await;
-                    let _ = stream.flush().await;
+                    if write_all_timed(&mut stream, b"END", cur_snap.io_timeout)
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let _ = timeout(cur_snap.io_timeout, stream.flush()).await;
                     if fetch_only_mode {
                         return;
                     }
-                    // Bounded TIME/DATA window completed; wait for INFO/BYE or EOF.
+                    // Bounded TIME/DATA window completed; wait for INFO/BYE or EOF without re-emitting END.
+                    transfer_finished = true;
                     session.phase = ServerPhase::Fetching;
+                    idle_deadline = Instant::now() + cur_snap.io_timeout;
+                    sync_connection_info(&connections, conn_id, peer, &ctime, &session, None);
                 }
                 Ok(DrainResult::CaughtUp) => {}
                 Err(()) => return,
@@ -494,6 +584,9 @@ async fn handle_client_stream<S>(
                     return;
                 }
             }
+            _ = sleep_until(idle_deadline), if session.phase != ServerPhase::Streaming => {
+                return;
+            }
             read_res = stream.read(&mut tmp) => {
                 match read_res {
                     Ok(0) | Err(_) => return,
@@ -506,6 +599,65 @@ async fn handle_client_stream<S>(
                 }
             }
         }
+    }
+}
+
+fn current_snapshot(
+    state: &ServerState,
+    fallback: &SeedcrustRuntimeSnapshot,
+) -> SeedcrustRuntimeSnapshot {
+    state
+        .config
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| fallback.clone())
+}
+
+async fn write_all_timed<S>(stream: &mut S, bytes: &[u8], io_timeout: Duration) -> Result<(), ()>
+where
+    S: AsyncWrite + Unpin,
+{
+    match timeout(io_timeout, stream.write_all(bytes)).await {
+        Ok(Ok(())) => Ok(()),
+        _ => Err(()),
+    }
+}
+
+fn sync_connection_info(
+    registry: &ConnectionRegistry,
+    conn_id: u64,
+    peer: SocketAddr,
+    ctime: &str,
+    session: &ServerSession,
+    pending_station: Option<&str>,
+) {
+    let mut stations: Vec<String> = session
+        .slots
+        .iter()
+        .map(|s| s.station_pattern.clone())
+        .collect();
+    if let Some(pending) = pending_station
+        && !stations.iter().any(|s| s == pending)
+    {
+        stations.push(pending.to_string());
+    }
+    let phase = match session.phase {
+        ServerPhase::Handshaking => "handshaking",
+        ServerPhase::Streaming => "streaming",
+        ServerPhase::Fetching => "fetching",
+        ServerPhase::Closed => "closed",
+    };
+    let info = ConnectionInfo {
+        host: peer.ip().to_string(),
+        port: peer.port(),
+        ctime: ctime.to_string(),
+        protocol: session.protocol.to_string(),
+        user_agent: session.user_agent.clone(),
+        phase: phase.to_string(),
+        stations,
+    };
+    if let Ok(mut guard) = registry.write() {
+        guard.insert(conn_id, info);
     }
 }
 
@@ -624,6 +776,7 @@ async fn drain_matching_packets<S>(
     identity: Option<&AuthIdentity>,
     fetch_only: bool,
     fetch_snapshot_end: u64,
+    io_timeout: Duration,
 ) -> Result<DrainResult, ()>
 where
     S: AsyncWrite + Unpin,
@@ -705,7 +858,7 @@ where
                 CrossVersionEncoder::encode(session.protocol, pkt.seq, &pkt.station_id, &pkt.raw)
             {
                 for frame in frames {
-                    stream.write_all(&frame.bytes).await.map_err(|_| ())?;
+                    write_all_timed(stream, &frame.bytes, io_timeout).await?;
                 }
             }
             // Prior-match exclusion: at most one slot delivers a given packet.

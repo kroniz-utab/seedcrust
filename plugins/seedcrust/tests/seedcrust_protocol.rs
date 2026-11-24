@@ -257,7 +257,7 @@ async fn v3_single_station_multi_batch_cat_slinfo_fetch_and_cross_version_bridge
     let v: serde_json::Value = serde_json::from_slice(&json_bytes).unwrap();
     assert_eq!(v["software"], "SeedLink v4.0 (seedcrust/0.1.0)");
     assert_eq!(v["organization"], "SeedCrust");
-    assert!(v["stations"].as_array().unwrap().len() >= 2);
+    assert!(v["station"].as_array().unwrap().len() >= 2);
 
     svc.shutdown().await;
 }
@@ -530,5 +530,467 @@ async fn tls_18500_and_auth_userpass_and_jwt_hs256_eddsa() {
     // XX_OPEN must appear only ONCE (claimed by prior slot, excluded from XX_*).
     assert_eq!(delivered, vec!["XX_OPEN", "XX_SECRET"]);
 
+    svc.shutdown().await;
+}
+
+async fn read_v4_info_json(tcp: &mut TcpStream) -> serde_json::Value {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = tokio::time::timeout(Duration::from_secs(2), tcp.read(&mut chunk))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n > 0, "unexpected EOF waiting for v4 INFO JSON frame");
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some((
+            V4Frame::Packet {
+                format: crust_slink_proto::PAYLOAD_FMT_JSON,
+                subformat: crust_slink_proto::PAYLOAD_SUB_JSON_INFO,
+                payload,
+                ..
+            },
+            _,
+        )) = V4Frame::try_decode(&buf).unwrap()
+        {
+            return serde_json::from_slice(&payload).unwrap();
+        }
+    }
+}
+
+async fn read_v3_info_xml(tcp: &mut TcpStream) -> String {
+    let mut buf = Vec::new();
+    let mut xml = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = tokio::time::timeout(Duration::from_secs(2), tcp.read(&mut chunk))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n > 0, "unexpected EOF waiting for v3 SLINFO XML frame");
+        buf.extend_from_slice(&chunk[..n]);
+        let mut done = false;
+        while let Some((V3Frame::Info { continued, payload }, used)) =
+            V3Frame::try_decode(&buf).unwrap()
+        {
+            buf.drain(..used);
+            xml.extend_from_slice(extract_v3_info_xml(&payload).unwrap());
+            if !continued {
+                done = true;
+                break;
+            }
+        }
+        if done {
+            return String::from_utf8(xml).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn v4_json_info_schema_and_connections_xml_json() {
+    let dir = TempDir::new().unwrap();
+    let root = crust_config::CrustRoot::from_path(dir.path()).unwrap();
+    crust_config::init_root(&root).unwrap();
+
+    let mut cfg = SeedcrustConfig::default();
+    cfg.server.bind_addr = "127.0.0.1".into();
+    cfg.server.port = 0;
+    cfg.ringbuffer.size_bytes = 64 * 1024;
+    cfg.shm.enabled = false;
+
+    let svc = SeedcrustService::start(cfg, &root, None).await.unwrap();
+
+    svc.pipeline
+        .ingest_record(&make_ms2("IU", "ANMO", "BHZ", 1))
+        .unwrap();
+    svc.pipeline
+        .ingest_record(&make_ms3("FDSN:IU_ANMO_00_H_H_Z", 2))
+        .unwrap();
+    svc.pipeline
+        .ingest_record(&make_ms3("FDSN:XX_LOC__B_H_Z", 3))
+        .unwrap();
+
+    let mut tcp_v4 = TcpStream::connect(svc.tcp_addr).await.unwrap();
+    tcp_v4
+        .write_all(b"SLPROTO 4.0\r\nUSERAGENT crust-watcher/0.1.0\r\nSTATION IU_ANMO\r\n")
+        .await
+        .unwrap();
+    let mut ack_buf = [0u8; 64];
+    let mut ack_read = 0usize;
+    while ack_read < 12 {
+        let n = tokio::time::timeout(
+            Duration::from_secs(2),
+            tcp_v4.read(&mut ack_buf[ack_read..]),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(n > 0);
+        ack_read += n;
+    }
+
+    tcp_v4.write_all(b"INFO STREAMS\r\n").await.unwrap();
+    let streams_json = read_v4_info_json(&mut tcp_v4).await;
+    assert!(
+        streams_json.get("stations").is_none(),
+        "must not emit plural 'stations': {streams_json}"
+    );
+    let stations = streams_json["station"]
+        .as_array()
+        .expect("FDSN v4 JSON requires singular 'station' array");
+    assert_eq!(stations.len(), 2);
+
+    let anmo = stations
+        .iter()
+        .find(|s| s["id"] == "IU_ANMO")
+        .expect("missing IU_ANMO");
+    assert!(
+        anmo.get("streams").is_none(),
+        "must not emit plural 'streams'"
+    );
+    let anmo_streams = anmo["stream"]
+        .as_array()
+        .expect("FDSN v4 JSON requires singular 'stream' array");
+    let bhz = anmo_streams
+        .iter()
+        .find(|s| s["id"] == "00_B_H_Z")
+        .expect("expected 4-part LL_B_S_SS id '00_B_H_Z'");
+    assert_eq!(bhz["format"], "2D");
+    let hhz = anmo_streams
+        .iter()
+        .find(|s| s["id"] == "00_H_H_Z")
+        .expect("expected 4-part LL_B_S_SS id '00_H_H_Z'");
+    assert_eq!(hhz["format"], "3D");
+
+    let xx_loc = stations
+        .iter()
+        .find(|s| s["id"] == "XX_LOC")
+        .expect("missing XX_LOC");
+    let xx_streams = xx_loc["stream"].as_array().unwrap();
+    assert!(
+        xx_streams
+            .iter()
+            .any(|s| s["id"] == "_B_H_Z" && s["format"] == "3D"),
+        "expected empty location 4-part id '_B_H_Z', got {xx_streams:?}"
+    );
+
+    tcp_v4.write_all(b"INFO CONNECTIONS\r\n").await.unwrap();
+    let conns_json = read_v4_info_json(&mut tcp_v4).await;
+    let conns = conns_json["connections"]
+        .as_array()
+        .expect("connections array");
+    assert!(
+        conns.iter().any(|c| {
+            c["user_agent"] == "crust-watcher/0.1.0"
+                && c["protocol"] == "4.0"
+                && c["host"].as_str().is_some_and(|h| !h.is_empty())
+                && c["port"].as_u64().is_some_and(|p| p > 0)
+                && c["stations"]
+                    .as_array()
+                    .is_some_and(|st| st.iter().any(|x| x == "IU_ANMO"))
+        }),
+        "expected active v4 connection in JSON INFO CONNECTIONS, got {conns_json}"
+    );
+
+    let mut tcp_v3 = TcpStream::connect(svc.tcp_addr).await.unwrap();
+    tcp_v3.write_all(b"INFO CONNECTIONS\r\n").await.unwrap();
+    let xml_str = read_v3_info_xml(&mut tcp_v3).await;
+    assert!(
+        xml_str.contains("<connection ")
+            && xml_str.contains("user_agent=\"crust-watcher/0.1.0\"")
+            && xml_str.contains("protocol=\"4.0\""),
+        "expected populated <connection> elements in XML INFO CONNECTIONS, got: {xml_str}"
+    );
+
+    svc.shutdown().await;
+}
+
+#[tokio::test]
+async fn slowloris_idle_handshake_and_stalled_writer_evicted_on_io_timeout() {
+    let dir = TempDir::new().unwrap();
+    let root = crust_config::CrustRoot::from_path(dir.path()).unwrap();
+    crust_config::init_root(&root).unwrap();
+
+    let mut cfg = SeedcrustConfig::default();
+    cfg.server.bind_addr = "127.0.0.1".into();
+    cfg.server.port = 0;
+    cfg.server.max_connections = 1;
+    cfg.server.io_timeout_secs = 1;
+    cfg.ringbuffer.size_bytes = 8 * 1024 * 1024;
+    cfg.shm.enabled = false;
+
+    let svc = SeedcrustService::start(cfg, &root, None).await.unwrap();
+
+    // 1. Slowloris partial/idle handshake holds the single permit, then gets evicted after ~1s.
+    let mut idle_tcp = TcpStream::connect(svc.tcp_addr).await.unwrap();
+    idle_tcp.write_all(b"HEL").await.unwrap();
+
+    // While idle_tcp holds the sole permit, a second client is dropped (EOF).
+    if let Ok(mut probe) = TcpStream::connect(svc.tcp_addr).await {
+        let _ = probe.write_all(b"HELLO\r\n").await;
+        let mut pbuf = [0u8; 64];
+        let res = tokio::time::timeout(Duration::from_millis(300), probe.read(&mut pbuf)).await;
+        assert!(
+            matches!(res, Ok(Ok(0)) | Ok(Err(_))),
+            "expected probe connection to be rejected while permit is held, got {res:?}"
+        );
+    }
+
+    // Server must evict idle_tcp after io_timeout_secs = 1.
+    let mut ibuf = [0u8; 64];
+    let evicted = tokio::time::timeout(Duration::from_secs(3), idle_tcp.read(&mut ibuf))
+        .await
+        .expect("idle handshake client was not evicted within 3s");
+    assert!(
+        matches!(evicted, Ok(0) | Err(_)),
+        "expected EOF/reset on evicted idle client, got {evicted:?}"
+    );
+    drop(idle_tcp);
+
+    // Second client now connects and completes HELLO + BYE cleanly.
+    let mut client2 = TcpStream::connect(svc.tcp_addr).await.unwrap();
+    client2.write_all(b"HELLO\r\n").await.unwrap();
+    let mut hbuf = [0u8; 512];
+    let hn = tokio::time::timeout(Duration::from_secs(2), client2.read(&mut hbuf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&hbuf[..hn]).contains("SLPROTO:4.0"));
+    client2.write_all(b"BYE\r\n").await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(1), client2.read(&mut hbuf)).await;
+    drop(client2);
+
+    // 2. Stalled writer: clamp client SO_RCVBUF and prefill 12,000 records (~6.4MB > Linux tcp_wmem max).
+    let rec = make_ms2("XX", "STALL", "BHZ", 1);
+    for _ in 0..12_000 {
+        svc.pipeline.ingest_record(&rec).unwrap();
+    }
+
+    let sock = tokio::net::TcpSocket::new_v4().unwrap();
+    sock.set_recv_buffer_size(4096).unwrap();
+    let mut stalled_tcp = sock.connect(svc.tcp_addr).await.unwrap();
+    stalled_tcp
+        .write_all(b"SLPROTO 4.0\r\nSTATION *\r\nDATA ALL\r\nEND\r\n")
+        .await
+        .unwrap();
+    // Intentionally stop reading from stalled_tcp; server write_all must time out after ~1s.
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    let mut recovered = false;
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(mut c3) = TcpStream::connect(svc.tcp_addr).await
+            && c3.write_all(b"HELLO\r\n").await.is_ok()
+        {
+            let mut buf = [0u8; 512];
+            if let Ok(Ok(n)) =
+                tokio::time::timeout(Duration::from_millis(400), c3.read(&mut buf)).await
+                && n > 0
+                && String::from_utf8_lossy(&buf[..n]).contains("SLPROTO:4.0")
+            {
+                recovered = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        recovered,
+        "stalled writer was not evicted within 4s; second client remained blocked"
+    );
+
+    svc.shutdown().await;
+}
+
+#[tokio::test]
+async fn hot_reload_auth_enforced_for_preconnected_clients() {
+    let dir = TempDir::new().unwrap();
+    let root = crust_config::CrustRoot::from_path(dir.path()).unwrap();
+    crust_config::init_root(&root).unwrap();
+
+    let mut cfg = SeedcrustConfig::default();
+    cfg.server.bind_addr = "127.0.0.1".into();
+    cfg.server.port = 0;
+    cfg.ringbuffer.size_bytes = 64 * 1024;
+    cfg.shm.enabled = false;
+
+    let svc = SeedcrustService::start(cfg.clone(), &root, None)
+        .await
+        .unwrap();
+    svc.pipeline
+        .ingest_record(&make_ms3("FDSN:XX_OPEN_00_B_H_Z", 1))
+        .unwrap();
+    svc.pipeline
+        .ingest_record(&make_ms3("FDSN:XX_SECRET_00_B_H_Z", 2))
+        .unwrap();
+
+    // Connect two clients BEFORE hot reload while require_auth = false and no restricted stations.
+    let mut client_restricted = TcpStream::connect(svc.tcp_addr).await.unwrap();
+    client_restricted.write_all(b"HELLO\r\n").await.unwrap();
+    let mut ack = [0u8; 256];
+    let n = tokio::time::timeout(Duration::from_secs(2), client_restricted.read(&mut ack))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&ack[..n]).contains("SLPROTO:3.1"));
+
+    let mut client_req_auth = TcpStream::connect(svc.tcp_addr).await.unwrap();
+    client_req_auth.write_all(b"HELLO\r\n").await.unwrap();
+    let n = tokio::time::timeout(Duration::from_secs(2), client_req_auth.read(&mut ack))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&ack[..n]).contains("SLPROTO:3.1"));
+
+    // 1. Hot-reload restricted_stations = ["XX_SECRET"] -> preconnected client must not see or select it.
+    let mut cfg_restricted = cfg.clone();
+    cfg_restricted.auth.restricted_stations = vec!["XX_SECRET".into()];
+    svc.reload(&cfg_restricted, None).await.unwrap();
+
+    client_restricted.write_all(b"CAT\r\n").await.unwrap();
+    let cat = read_until_end(&mut client_restricted).await;
+    let cat_str = String::from_utf8_lossy(&cat);
+    assert!(cat_str.contains("XX OPEN"), "missing XX OPEN in {cat_str}");
+    assert!(
+        !cat_str.contains("SECRET"),
+        "restricted XX_SECRET leaked in CAT after reload: {cat_str}"
+    );
+
+    client_restricted
+        .write_all(b"STATION SECRET XX\r\n")
+        .await
+        .unwrap();
+    let mut err_buf = [0u8; 128];
+    let en = tokio::time::timeout(Duration::from_secs(2), client_restricted.read(&mut err_buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let err_str = String::from_utf8_lossy(&err_buf[..en]);
+    assert!(
+        err_str.starts_with("ERROR"),
+        "expected ERROR for restricted STATION after reload, got: {err_str}"
+    );
+
+    // 2. Hot-reload require_auth = true -> preconnected unauthenticated client must be blocked from CAT and STATION.
+    let mut cfg_auth = cfg;
+    let reload_cred = format!("{}-fixture-input", "alice");
+    cfg_auth.server.require_auth = true;
+    cfg_auth.auth.users.push(UserPassEntry {
+        username: "alice".into(),
+        password_hash: hash_password_sha256(&reload_cred),
+        allow_stations: vec![],
+    });
+    svc.reload(&cfg_auth, None).await.unwrap();
+
+    client_req_auth.write_all(b"CAT\r\n").await.unwrap();
+    let cn = tokio::time::timeout(Duration::from_secs(2), client_req_auth.read(&mut err_buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let cat_err = String::from_utf8_lossy(&err_buf[..cn]);
+    assert!(
+        cat_err.starts_with("ERROR"),
+        "pre-connected unauthenticated client bypassed require_auth on CAT: {cat_err}"
+    );
+
+    client_req_auth
+        .write_all(b"STATION OPEN XX\r\n")
+        .await
+        .unwrap();
+    let sn = tokio::time::timeout(Duration::from_secs(2), client_req_auth.read(&mut err_buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let sta_err = String::from_utf8_lossy(&err_buf[..sn]);
+    assert!(
+        sta_err.starts_with("ERROR"),
+        "pre-connected unauthenticated client bypassed require_auth on STATION: {sta_err}"
+    );
+
+    svc.shutdown().await;
+}
+
+#[tokio::test]
+async fn bounded_non_fetch_window_emits_end_only_once() {
+    let dir = TempDir::new().unwrap();
+    let root = crust_config::CrustRoot::from_path(dir.path()).unwrap();
+    crust_config::init_root(&root).unwrap();
+
+    let mut cfg = SeedcrustConfig::default();
+    cfg.server.bind_addr = "127.0.0.1".into();
+    cfg.server.port = 0;
+    cfg.ringbuffer.size_bytes = 64 * 1024;
+    cfg.shm.enabled = false;
+
+    let svc = SeedcrustService::start(cfg, &root, None).await.unwrap();
+    svc.pipeline
+        .ingest_record(&make_ms2("XX", "WIN", "BHZ", 10))
+        .unwrap();
+    svc.pipeline
+        .ingest_record(&make_ms2("XX", "WIN", "BHZ", 20))
+        .unwrap();
+    svc.pipeline
+        .ingest_record(&make_ms2("XX", "WIN", "BHZ", 30))
+        .unwrap();
+
+    let mut tcp = TcpStream::connect(svc.tcp_addr).await.unwrap();
+    tcp.write_all(
+        b"SLPROTO 4.0\r\nSTATION XX_WIN\r\nDATA ALL 2024-05-01T12:00:05Z 2024-05-01T12:00:25Z\r\nEND\r\n",
+    )
+    .await
+    .unwrap();
+
+    let resp = read_until_end(&mut tcp).await;
+    let mut rem = resp.as_slice();
+    for _ in 0..3 {
+        rem = rem.strip_prefix(b"OK\r\n").unwrap();
+    }
+    let mut data_count = 0usize;
+    let mut end_count = 0usize;
+    while !rem.is_empty() {
+        let (frame, used) = V4Frame::try_decode(rem).unwrap().unwrap();
+        rem = &rem[used..];
+        match frame {
+            V4Frame::Packet { .. } => data_count += 1,
+            V4Frame::End => end_count += 1,
+        }
+    }
+    assert_eq!(data_count, 2);
+    assert_eq!(end_count, 1);
+
+    // Trigger both scope_rx wakeup and INFO ID; neither may emit a duplicate "END" sentinel.
+    svc.scope.set_scope_rules(&["net:XX".into()]).unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    tcp.write_all(b"INFO ID\r\n").await.unwrap();
+
+    let mut post_buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let info_json = loop {
+        let n = tokio::time::timeout(Duration::from_secs(2), tcp.read(&mut tmp))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n > 0);
+        post_buf.extend_from_slice(&tmp[..n]);
+        if let Some((frame, used)) = V4Frame::try_decode(&post_buf).unwrap() {
+            post_buf.drain(..used);
+            match frame {
+                V4Frame::End => panic!("duplicate END sentinel emitted after bounded window"),
+                V4Frame::Packet {
+                    format: crust_slink_proto::PAYLOAD_FMT_JSON,
+                    subformat: crust_slink_proto::PAYLOAD_SUB_JSON_INFO,
+                    payload,
+                    ..
+                } => break serde_json::from_slice::<serde_json::Value>(&payload).unwrap(),
+                other => panic!("unexpected frame after bounded END: {other:?}"),
+            }
+        }
+    };
+    assert_eq!(info_json["organization"], "SeedCrust");
+    assert!(
+        !post_buf.starts_with(b"END"),
+        "unexpected trailing END bytes: {post_buf:?}"
+    );
+
+    tcp.write_all(b"BYE\r\n").await.unwrap();
     svc.shutdown().await;
 }
