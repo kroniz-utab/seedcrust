@@ -1,0 +1,36 @@
+[workspace]
+members = [
+    "crates/crust-mseed",
+    "rust/oracles/mseed-oracle",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+# CrustComP SDK crates (path dependencies on development branch)
+crust-config = { path = "../crustcomp/crates/crust-config" }
+crust-inventory = { path = "../crustcomp/crates/crust-inventory" }
+crust-ipc = { path = "../crustcomp/crates/crust-ipc" }
+crust-plugin-sdk = { path = "../crustcomp/crates/crust-plugin-sdk" }
+
+# Async runtime & web/TLS stack
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "signal", "macros"] }
+rustls = "0.23"
+tokio-rustls = "0.26"
+axum = "0.8"
+
+# Serialization, CLI, errors, logging & system utilities
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+clap = { version = "4", features = ["derive"] }
+toml = "0.8"
+memmap2 = "0.9"
+libc = "0.2"
+tempfile = "3"
+cc = "1"
