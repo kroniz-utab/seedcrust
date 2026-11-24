@@ -1,0 +1,16 @@
+SeedCrust
+Copyright 2026 SeedCrust Contributors
+
+This product includes software and clean-room Rust algorithm translations
+derived from EarthScope Data Services libmseed 3.1.11 (release 2025.303),
+licensed under the Apache License, Version 2.0:
+  Copyright (c) 2024-2025 Chad Trabant, EarthScope Data Services
+
+The CRC-32C (Castagnoli) lookup-table algorithm in `crates/crust-mseed` is
+derived from the slice-by-8 implementation in `libmseed/crc32c.c` (originally
+from aws-checksums), licensed under the Apache License, Version 2.0:
+  Copyright 2010-2017 Amazon.com, Inc. or its affiliates.
+
+The 64-bit calendar breakdown algorithm in `crates/crust-mseed` is informed by
+`libmseed/gmtime64.c` (derived from y2038), licensed under the MIT License:
+  Copyright (c) 2007-2010 Michael G Schwern.

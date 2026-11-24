@@ -1,0 +1,8 @@
+[marketplace]
+name = "seedcrust"
+description = "SeedCrust multi-plugin Marketplace for seismic waveform acquisition, archiving, and latency monitoring"
+
+plugins = []
+
+[bundles]
+acquisition = ["seedcrust", "crustarc", "crust-watcher"]

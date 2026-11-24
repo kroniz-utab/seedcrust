@@ -1,0 +1,11 @@
+[package]
+name = "crust-mseed"
+description = "Pure-Rust, zero-unsafe miniSEED v2/v3 codec, canonical SourceId, and leap-second-aware NsTime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
