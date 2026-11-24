@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use crust_mseed::{NsTime, Subseconds, TimeFormat};
+use crust_mseed::{NsTime, SourceId, Subseconds, TimeFormat};
 use crust_slink_proto::{InfoLevel, glob_match, v3_wire_seq};
 use serde_json::json;
 
@@ -14,6 +14,18 @@ pub struct ServerMetadata {
     pub organization: String,
     pub started_iso: String,
     pub capabilities: Vec<String>,
+}
+
+/// Active client connection metadata reported in `INFO CONNECTIONS` / `INFO ALL`.
+#[derive(Debug, Clone)]
+pub struct ConnectionInfo {
+    pub host: String,
+    pub port: u16,
+    pub ctime: String,
+    pub protocol: String,
+    pub user_agent: Option<String>,
+    pub phase: String,
+    pub stations: Vec<String>,
 }
 
 /// Build the SeedLink v3 `CAT` plaintext listing strictly filtered by `ScopeState` and `Authenticator`.
@@ -47,6 +59,7 @@ pub fn build_v3_info_xml(
     scope: &ScopeState,
     auth: &Authenticator,
     identity: Option<&AuthIdentity>,
+    connections: &[ConnectionInfo],
     level: InfoLevel,
 ) -> String {
     let mut xml = String::with_capacity(1024);
@@ -68,8 +81,9 @@ pub fn build_v3_info_xml(
             | InfoLevel::All
     );
     let include_streams = matches!(level, InfoLevel::Streams | InfoLevel::Gaps | InfoLevel::All);
+    let include_connections = matches!(level, InfoLevel::Connections | InfoLevel::All);
 
-    if !include_caps && !include_stations {
+    if !include_caps && !include_stations && !include_connections {
         xml.push_str("/>");
         return xml;
     }
@@ -123,18 +137,37 @@ pub fn build_v3_info_xml(
         }
     }
 
+    if include_connections {
+        for conn in connections {
+            let ua = conn.user_agent.as_deref().unwrap_or("");
+            let stations = conn.stations.join(",");
+            xml.push_str(&format!(
+                "<connection host=\"{}\" port=\"{}\" ctime=\"{}\" protocol=\"{}\" user_agent=\"{}\" phase=\"{}\" stations=\"{}\"/>",
+                escape_xml(&conn.host),
+                conn.port,
+                escape_xml(&conn.ctime),
+                escape_xml(&conn.protocol),
+                escape_xml(ua),
+                escape_xml(&conn.phase),
+                escape_xml(&stations),
+            ));
+        }
+    }
+
     xml.push_str("</seedlink>");
     xml
 }
 
 /// Build an FDSN SeedLink v4 JSON `INFO` payload for `level` and optional `filter`, strictly
 /// filtered by `ScopeState` and `Authenticator`.
+#[allow(clippy::too_many_arguments)]
 pub fn build_v4_info_json(
     meta: &ServerMetadata,
     ring: &RingBuffer,
     scope: &ScopeState,
     auth: &Authenticator,
     identity: Option<&AuthIdentity>,
+    connections: &[ConnectionInfo],
     level: InfoLevel,
     filter: Option<&str>,
 ) -> Vec<u8> {
@@ -190,11 +223,15 @@ pub fn build_v4_info_json(
                         .streams
                         .values()
                         .map(|s| {
-                            let sid = format!("{}_{}", s.location, s.channel);
+                            let sid = format_v4_stream_id(
+                                &st_meta.network,
+                                &st_meta.station,
+                                &s.location,
+                                &s.channel,
+                            );
                             json!({
                                 "id": sid,
-                                "format": s.mseed_version.to_string(),
-                                "subformat": s.data_type.to_string(),
+                                "format": format!("{}{}", s.mseed_version, s.data_type),
                                 "start_time": format_iso_z(s.begin_time),
                                 "end_time": format_iso_z(s.end_time),
                                 "start_seq": s.begin_seq,
@@ -202,21 +239,61 @@ pub fn build_v4_info_json(
                             })
                         })
                         .collect();
-                    st_entry.insert("streams".to_string(), json!(streams));
+                    st_entry.insert("stream".to_string(), json!(streams));
                 }
             } else if include_streams {
-                st_entry.insert("streams".to_string(), json!([]));
+                st_entry.insert("stream".to_string(), json!([]));
             }
             st_json.push(serde_json::Value::Object(st_entry));
         }
-        obj.insert("stations".to_string(), serde_json::Value::Array(st_json));
+        obj.insert("station".to_string(), serde_json::Value::Array(st_json));
     }
 
     if matches!(level, InfoLevel::Connections | InfoLevel::All) {
-        obj.insert("connections".to_string(), json!([]));
+        let conns_json: Vec<serde_json::Value> = connections
+            .iter()
+            .map(|c| {
+                json!({
+                    "host": c.host,
+                    "port": c.port,
+                    "ctime": c.ctime,
+                    "protocol": c.protocol,
+                    "user_agent": c.user_agent,
+                    "phase": c.phase,
+                    "stations": c.stations,
+                })
+            })
+            .collect();
+        obj.insert(
+            "connections".to_string(),
+            serde_json::Value::Array(conns_json),
+        );
     }
 
     serde_json::to_vec(&serde_json::Value::Object(obj)).unwrap_or_else(|_| b"{}".to_vec())
+}
+
+fn format_v4_stream_id(network: &str, station: &str, location: &str, channel: &str) -> String {
+    if let Ok(sid) = SourceId::from_nslc(network, station, location, channel) {
+        return format!(
+            "{}_{}_{}_{}",
+            sid.location(),
+            sid.band(),
+            sid.source(),
+            sid.subsource()
+        );
+    }
+    if channel.contains('_') {
+        format!("{location}_{channel}")
+    } else if channel.chars().count() == 3 {
+        let mut ch = channel.chars();
+        let b = ch.next().unwrap_or_default();
+        let s = ch.next().unwrap_or_default();
+        let ss = ch.next().unwrap_or_default();
+        format!("{location}_{b}_{s}_{ss}")
+    } else {
+        format!("{location}_{channel}")
+    }
 }
 
 fn collect_visible_stations<'a>(
