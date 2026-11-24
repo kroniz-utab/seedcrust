@@ -1,0 +1,11 @@
+name = "crustarc"
+version = "0.1.0"
+description = "SeedLink & shared-memory miniSEED waveform archiver replacing slarchive"
+entrypoint = "crustarc"
+crustcomp_api = "^0.1.0"
+ipc_proto = "1.0"
+os = "linux"
+arch = "x86_64"
+dependencies = []
+provides = []
+consumes = ["waveform-shm", "seedlink-server"]
