@@ -346,3 +346,36 @@ fn client_wildcard_resume_ordering_and_cross_version_bridge() {
     assert_eq!(v4_pkts.len(), 1);
     assert_eq!(&v4_pkts[0].bytes[..4], b"SE3D");
 }
+
+#[test]
+fn v4_frame_rejects_oversized_payload_len_immediately() {
+    use crust_slink_proto::{ProtoError, SL_HEAD_SIZE_V4};
+
+    let make_header = |payload_len: u32| -> Vec<u8> {
+        let mut buf = Vec::with_capacity(SL_HEAD_SIZE_V4);
+        buf.extend_from_slice(b"SE3D");
+        buf.extend_from_slice(&payload_len.to_le_bytes());
+        buf.extend_from_slice(&1u64.to_le_bytes());
+        buf.push(0); // sid_len
+        buf
+    };
+
+    // Exactly 16 MiB payload_len is accepted at header check (needs more bytes).
+    let at_limit = make_header(16 * 1024 * 1024);
+    assert_eq!(V4Frame::try_decode(&at_limit).unwrap(), None);
+
+    // 16 MiB + 1 byte must be rejected immediately without waiting for payload bytes.
+    let over_limit = make_header(16 * 1024 * 1024 + 1);
+    let err = V4Frame::try_decode(&over_limit).unwrap_err();
+    assert!(
+        matches!(err, ProtoError::InvalidFrame(_)),
+        "expected InvalidFrame, got {err:?}"
+    );
+
+    // 4 GiB - 1 header must also be rejected immediately.
+    let max_u32 = make_header(u32::MAX);
+    assert!(matches!(
+        V4Frame::try_decode(&max_u32),
+        Err(ProtoError::InvalidFrame(_))
+    ));
+}

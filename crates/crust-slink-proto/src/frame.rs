@@ -13,6 +13,8 @@ pub const SL_RECORD_SIZE_V3: usize = 512;
 pub const SL_FRAME_SIZE_V3: usize = 520;
 /// SeedLink v4 header size (`"SE"` + format + subformat + u32 len + u64 seq + u8 sid_len).
 pub const SL_HEAD_SIZE_V4: usize = 17;
+/// Maximum SeedLink v4 payload length accepted on decode (16 MiB).
+pub const SL_MAX_PAYLOAD_LEN_V4: usize = 16 * 1024 * 1024;
 
 pub const PAYLOAD_FMT_MSEED2: u8 = b'2';
 pub const PAYLOAD_FMT_MSEED3: u8 = b'3';
@@ -374,6 +376,12 @@ impl V4Frame {
             buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
         ]);
         let sid_len = usize::from(buf[16]);
+
+        if payload_len > SL_MAX_PAYLOAD_LEN_V4 {
+            return Err(ProtoError::InvalidFrame(format!(
+                "v4 frame payload length {payload_len} exceeds {SL_MAX_PAYLOAD_LEN_V4} byte limit"
+            )));
+        }
 
         if seq == SL_UNSET_SEQUENCE || seq == SL_ALL_DATA_SEQUENCE {
             return Err(ProtoError::InvalidSequence(format!(

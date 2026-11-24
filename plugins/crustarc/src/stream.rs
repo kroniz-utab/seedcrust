@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crust_plugin_sdk::{ScopeFilter, ScopeRule, ScopedStation, log_structured};
-use crust_recordstream::{RecordStream, StateFile, StateFileFormat, StreamOrigin};
+use crust_recordstream::{RecordStream, StateFile, StateFileFormat};
 use crust_slink_proto::{StreamConfig, glob_match};
 use tokio::sync::{Notify, mpsc};
 use tracing::{debug, info, warn};
@@ -124,7 +124,6 @@ pub async fn run_archiver(
     let mut stream = connect_with_state(&config).await?;
     let mut summary = ArchiverSummary::default();
     let mut interval_packets: u64 = 0;
-    let mut backfill_high_water: Option<u64> = None;
 
     loop {
         tokio::select! {
@@ -217,25 +216,6 @@ pub async fn run_archiver(
                         break;
                     }
                     Some(rec) => {
-                        match rec.origin {
-                            StreamOrigin::Backfill => {
-                                let seq = rec.envelope.sequence;
-                                backfill_high_water =
-                                    Some(backfill_high_water.map_or(seq, |hw| hw.max(seq)));
-                            }
-                            StreamOrigin::Shm => {
-                                if let Some(hw) = backfill_high_water {
-                                    if rec.envelope.sequence <= hw {
-                                        continue;
-                                    }
-                                    backfill_high_water = None;
-                                }
-                            }
-                            StreamOrigin::SeedLink => {
-                                backfill_high_water = None;
-                            }
-                        }
-
                         summary.records_received = summary.records_received.saturating_add(1);
                         if config.print_packets > 0 {
                             debug!(

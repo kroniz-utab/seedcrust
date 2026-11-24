@@ -8,9 +8,12 @@ use crust_mseed::parse_header;
 use crust_slink_proto::{
     ClientHandshake, ClientSession, Command, HelloResponse, InfoLevel, PAYLOAD_FMT_JSON,
     PAYLOAD_FMT_MSEED2, PAYLOAD_FMT_MSEED3, PAYLOAD_SUB_JSON_ERROR, PAYLOAD_SUB_JSON_INFO,
-    ProtoError, ProtocolVersion, SL_ALL_DATA_SEQUENCE, SL_UNSET_SEQUENCE, ServerReply,
-    StreamConfig, StreamProgress, V3Frame, V4Frame, extract_v3_info_xml,
+    ProtoError, ProtocolVersion, SL_ALL_DATA_SEQUENCE, SL_MAX_PAYLOAD_LEN_V4, SL_UNSET_SEQUENCE,
+    ServerReply, StreamConfig, StreamProgress, V3Frame, V4Frame, extract_v3_info_xml,
 };
+
+const MAX_CRLF_LINE_BYTES: usize = 4 * 1024;
+const MAX_RECV_BUF_BYTES: usize = SL_MAX_PAYLOAD_LEN_V4;
 use rustls_pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -411,6 +414,10 @@ impl RecordStream {
                 match reader.try_read()? {
                     ReadOutcome::Frame(frame) => {
                         let env = WaveformEnvelope::from_ipc_frame(&frame)?;
+                        if self.last_seq.is_some_and(|last| env.sequence <= last) {
+                            // SHM cursor may still sit behind backfill's high-water sequence.
+                            continue;
+                        }
                         let station_id =
                             format!("{}_{}", env.source_id.network(), env.source_id.station());
                         let seq = env.sequence;
@@ -582,6 +589,11 @@ impl RecordStream {
 
     async fn next_seedlink_record(&mut self) -> Result<Option<StreamRecord>, RecordStreamError> {
         let io_timeout = self.config.io_timeout;
+        let idle_timeout = self.config.idle_timeout;
+        let keepalive_interval = self.config.keepalive_interval.filter(|d| !d.is_zero());
+        let mut idle_deadline = idle_timeout.map(|d| tokio::time::Instant::now() + d);
+        let mut awaiting_keepalive = false;
+
         loop {
             if let TransportState::SeedLink {
                 pending_records, ..
@@ -600,14 +612,38 @@ impl RecordStream {
                 return Ok(None);
             }
 
+            if let Some(dl) = idle_deadline
+                && tokio::time::Instant::now() >= dl
+            {
+                self.disconnect_seedlink_cleanly(io_timeout).await;
+                return Ok(None);
+            }
+
             self.ensure_seedlink_connected().await?;
+
+            let mut wait_timeout = if !awaiting_keepalive
+                && let Some(ka) = keepalive_interval
+                && ka <= io_timeout
+            {
+                ka
+            } else {
+                io_timeout
+            };
+            if let Some(dl) = idle_deadline {
+                let remaining = dl.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    self.disconnect_seedlink_cleanly(io_timeout).await;
+                    return Ok(None);
+                }
+                wait_timeout = wait_timeout.min(remaining);
+            }
 
             let pkt_res = {
                 let TransportState::SeedLink { conn, .. } = &mut self.transport else {
                     return Ok(None);
                 };
                 match conn.as_mut() {
-                    Some(c) => read_next_seedlink_packet(c, io_timeout).await,
+                    Some(c) => read_next_seedlink_packet(c, wait_timeout).await,
                     None => continue,
                 }
             };
@@ -621,6 +657,7 @@ impl RecordStream {
                     return Ok(None);
                 }
                 Ok(raw) => {
+                    awaiting_keepalive = false;
                     if let Some(rec) = raw_packet_to_record(raw)? {
                         let ts = parse_header(&rec.envelope.record)
                             .ok()
@@ -631,27 +668,97 @@ impl RecordStream {
                         return Ok(Some(rec));
                     }
                 }
+                Err(e)
+                    if matches!(
+                        &e,
+                        RecordStreamError::Io(io_err)
+                            if io_err.kind() == std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if let Some(dl) = idle_deadline
+                        && tokio::time::Instant::now() >= dl
+                    {
+                        self.disconnect_seedlink_cleanly(io_timeout).await;
+                        return Ok(None);
+                    }
+                    if !awaiting_keepalive
+                        && let Some(ka) = keepalive_interval
+                        && ka <= io_timeout
+                    {
+                        let send_res = {
+                            let TransportState::SeedLink { conn, .. } = &mut self.transport else {
+                                return Ok(None);
+                            };
+                            match conn.as_mut() {
+                                Some(c) => send_keepalive_probe(c, io_timeout).await,
+                                None => Ok(()),
+                            }
+                        };
+                        match send_res {
+                            Ok(()) => {
+                                awaiting_keepalive = true;
+                                continue;
+                            }
+                            Err(send_err) => {
+                                self.handle_seedlink_disconnect(send_err).await;
+                                awaiting_keepalive = false;
+                                idle_deadline =
+                                    idle_timeout.map(|d| tokio::time::Instant::now() + d);
+                                continue;
+                            }
+                        }
+                    }
+                    self.handle_seedlink_disconnect(e).await;
+                    awaiting_keepalive = false;
+                }
                 Err(e @ RecordStreamError::AuthFailed(_))
                 | Err(e @ RecordStreamError::InvalidConfig(_)) => return Err(e),
                 Err(e) => {
-                    let delay = if let TransportState::SeedLink { conn, backoff, .. } =
-                        &mut self.transport
-                    {
-                        *conn = None;
-                        backoff.next_delay()
-                    } else {
-                        Duration::from_secs(1)
-                    };
-                    warn!(
-                        error = %e,
-                        delay_ms = delay.as_millis(),
-                        "SeedLink stream interrupted; reconnecting after backoff"
-                    );
-                    tokio::time::sleep(delay).await;
+                    self.handle_seedlink_disconnect(e).await;
+                    awaiting_keepalive = false;
                 }
             }
         }
     }
+
+    async fn disconnect_seedlink_cleanly(&mut self, io_timeout: Duration) {
+        if let TransportState::SeedLink { conn, finished, .. } = &mut self.transport {
+            if let Some(mut c) = conn.take() {
+                let bye_timeout = io_timeout.min(Duration::from_millis(100));
+                if let Ok(wire) = Command::Bye.to_wire(c.protocol) {
+                    let _ = write_all_timed(&mut c.stream, wire.as_bytes(), bye_timeout).await;
+                }
+            }
+            *finished = true;
+        }
+    }
+
+    async fn handle_seedlink_disconnect(&mut self, err: RecordStreamError) {
+        let delay = if let TransportState::SeedLink { conn, backoff, .. } = &mut self.transport {
+            *conn = None;
+            backoff.next_delay()
+        } else {
+            Duration::from_secs(1)
+        };
+        warn!(
+            error = %err,
+            delay_ms = delay.as_millis(),
+            "SeedLink stream interrupted; reconnecting after backoff"
+        );
+        tokio::time::sleep(delay).await;
+    }
+}
+
+async fn send_keepalive_probe(
+    conn: &mut ActiveSeedLinkConn,
+    io_timeout: Duration,
+) -> Result<(), RecordStreamError> {
+    let wire = Command::Info {
+        level: InfoLevel::Id,
+        filter: None,
+    }
+    .to_wire(conn.protocol)?;
+    write_all_timed(&mut conn.stream, wire.as_bytes(), io_timeout).await
 }
 
 enum RawPacket {
@@ -918,11 +1025,22 @@ async fn read_crlf_line(
 ) -> Result<String, RecordStreamError> {
     loop {
         if let Some(pos) = recv_buf.windows(2).position(|w| w == b"\r\n") {
+            if pos + 2 > MAX_CRLF_LINE_BYTES {
+                return Err(RecordStreamError::Protocol(ProtoError::InvalidReply(
+                    format!("SeedLink response line exceeds {MAX_CRLF_LINE_BYTES} byte limit"),
+                )));
+            }
             let line_bytes: Vec<u8> = recv_buf.drain(..pos + 2).collect();
             return Ok(String::from_utf8_lossy(&line_bytes).into_owned());
         }
+        if recv_buf.len() >= MAX_CRLF_LINE_BYTES {
+            return Err(RecordStreamError::Protocol(ProtoError::InvalidReply(
+                format!("SeedLink response line exceeds {MAX_CRLF_LINE_BYTES} byte limit"),
+            )));
+        }
         let mut tmp = [0u8; 4096];
-        let n = timeout(io_timeout, stream.read(&mut tmp))
+        let max_read = (MAX_CRLF_LINE_BYTES - recv_buf.len()).min(tmp.len());
+        let n = timeout(io_timeout, stream.read(&mut tmp[..max_read]))
             .await
             .map_err(|_| {
                 RecordStreamError::Io(std::io::Error::new(
@@ -981,8 +1099,15 @@ async fn read_next_seedlink_packet(
             }
         }
 
+        if conn.recv_buf.len() >= MAX_RECV_BUF_BYTES {
+            return Err(RecordStreamError::Protocol(ProtoError::InvalidFrame(
+                format!("SeedLink receive buffer exceeds {MAX_RECV_BUF_BYTES} byte limit"),
+            )));
+        }
+
         let mut tmp = [0u8; 8192];
-        let n = timeout(io_timeout, conn.stream.read(&mut tmp))
+        let max_read = (MAX_RECV_BUF_BYTES - conn.recv_buf.len()).min(tmp.len());
+        let n = timeout(io_timeout, conn.stream.read(&mut tmp[..max_read]))
             .await
             .map_err(|_| {
                 RecordStreamError::Io(std::io::Error::new(
@@ -997,5 +1122,96 @@ async fn read_next_seedlink_packet(
             )));
         }
         conn.recv_buf.extend_from_slice(&tmp[..n]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn read_crlf_line_rejects_oversized_line_with_protocol_error() {
+        let (client_io, mut server_io) = tokio::io::duplex(16 * 1024);
+        let mut stream: Box<dyn AsyncByteStream> = Box::new(client_io);
+        let mut recv_buf = Vec::new();
+
+        tokio::spawn(async move {
+            let payload = vec![b'A'; 5000];
+            let _ = server_io.write_all(&payload).await;
+        });
+
+        let err = read_crlf_line(&mut stream, &mut recv_buf, Duration::from_secs(2))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, RecordStreamError::Protocol(_)),
+            "expected Protocol error for >4 KiB CRLF line, got {err:?}"
+        );
+        assert!(recv_buf.len() <= 4096);
+    }
+
+    #[tokio::test]
+    async fn read_next_seedlink_packet_bounds_recv_buf_and_oversized_v4_header() {
+        // 1. Oversized V4Frame header (payload_len > 16 MiB) fails immediately on 17 bytes.
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+        let mut conn = ActiveSeedLinkConn {
+            stream: Box::new(client_io),
+            protocol: ProtocolVersion::V4_0,
+            recv_buf: Vec::new(),
+        };
+        tokio::spawn(async move {
+            let mut hdr = Vec::with_capacity(17);
+            hdr.extend_from_slice(b"SE3D");
+            hdr.extend_from_slice(&((16u32 * 1024 * 1024) + 1).to_le_bytes());
+            hdr.extend_from_slice(&1u64.to_le_bytes());
+            hdr.push(0);
+            let _ = server_io.write_all(&hdr).await;
+        });
+        let err = read_next_seedlink_packet(&mut conn, Duration::from_secs(2))
+            .await
+            .err()
+            .expect("oversized V4 header must fail");
+        assert!(
+            matches!(
+                err,
+                RecordStreamError::Protocol(ProtoError::InvalidFrame(_))
+            ),
+            "expected Protocol(InvalidFrame), got {err:?}"
+        );
+
+        // 2. Unbounded recv_buf growth (>16 MiB without complete frame) fails with Protocol error.
+        let (client_stream, mut server_stream) = tokio::io::duplex(64 * 1024);
+        let mut conn_stream = ActiveSeedLinkConn {
+            stream: Box::new(client_stream),
+            protocol: ProtocolVersion::V4_0,
+            recv_buf: Vec::new(),
+        };
+        let writer = tokio::spawn(async move {
+            let mut hdr = Vec::with_capacity(17);
+            hdr.extend_from_slice(b"SE3D");
+            hdr.extend_from_slice(&(16u32 * 1024 * 1024).to_le_bytes());
+            hdr.extend_from_slice(&1u64.to_le_bytes());
+            hdr.push(64); // total_len = 16 MiB + 81 > MAX_RECV_BUF_BYTES
+            let _ = server_stream.write_all(&hdr).await;
+            let chunk = vec![0xAAu8; 64 * 1024];
+            for _ in 0..300 {
+                if server_stream.write_all(&chunk).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let err_stream = read_next_seedlink_packet(&mut conn_stream, Duration::from_secs(5))
+            .await
+            .err()
+            .expect("unbounded recv_buf must fail");
+        writer.abort();
+        assert!(
+            matches!(
+                err_stream,
+                RecordStreamError::Protocol(ProtoError::InvalidFrame(_))
+            ),
+            "expected Protocol(InvalidFrame), got {err_stream:?}"
+        );
+        assert!(conn_stream.recv_buf.len() <= MAX_RECV_BUF_BYTES);
     }
 }

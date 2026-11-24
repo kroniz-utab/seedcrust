@@ -17,8 +17,9 @@ pub use error::ProtoError;
 pub use frame::{
     PAYLOAD_FMT_EVENT, PAYLOAD_FMT_JSON, PAYLOAD_FMT_MSEED2, PAYLOAD_FMT_MSEED3,
     PAYLOAD_FMT_OPAQUE, PAYLOAD_FMT_TIMING, PAYLOAD_SUB_DATA, PAYLOAD_SUB_JSON_ERROR,
-    PAYLOAD_SUB_JSON_INFO, SL_FRAME_SIZE_V3, SL_HEAD_SIZE_V3, SL_HEAD_SIZE_V4, SL_RECORD_SIZE_V3,
-    V3Frame, V4Frame, build_v3_info_record, chunk_v3_info_xml, extract_v3_info_xml,
+    PAYLOAD_SUB_JSON_INFO, SL_FRAME_SIZE_V3, SL_HEAD_SIZE_V3, SL_HEAD_SIZE_V4,
+    SL_MAX_PAYLOAD_LEN_V4, SL_RECORD_SIZE_V3, V3Frame, V4Frame, build_v3_info_record,
+    chunk_v3_info_xml, extract_v3_info_xml,
 };
 pub use glob::glob_match;
 pub use state_machine::{
