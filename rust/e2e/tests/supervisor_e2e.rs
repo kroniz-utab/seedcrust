@@ -3,6 +3,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -14,7 +15,12 @@ use crust_recordstream::{
     TlsClientOptions,
 };
 use crust_slink_proto::{AuthCredentials, StreamConfig};
+use crust_watcher::config::{PollingConfig, TargetConfig, WatcherConfig};
+use crust_watcher::http::{SharedStore, build_router};
+use crust_watcher::ingest::run_target_loop;
+use crust_watcher::state::{InventoryLookup, WatcherStore};
 use ring::digest::{SHA256, digest};
+use seedcrust::SeedcrustService;
 use seedcrust::config::SeedcrustConfig;
 use seedcrust::ringbuffer::RingBuffer;
 use seedcrust::shm::{IngestPipeline, ShmEgress};
@@ -1076,6 +1082,261 @@ ca_cert = "{}"
     run_crustcomp(&crustcomp, &acq_root, &["stop"]);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn crust_watcher_default_live_stream_false_v4_info_polling_against_seedcrust() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = CrustRoot::from_path(dir.path()).expect("root");
+    crust_config::init_root(&root).expect("init_root");
+
+    let mut sc_cfg = SeedcrustConfig::default();
+    sc_cfg.server.bind_addr = "127.0.0.1".into();
+    sc_cfg.server.port = 0;
+    sc_cfg.ringbuffer.size_bytes = 256 * 1024;
+    sc_cfg.shm.enabled = false;
+
+    let svc = SeedcrustService::start(sc_cfg, &root, None)
+        .await
+        .expect("start seedcrust");
+
+    svc.pipeline
+        .ingest_record(&make_ms2("IU", "ANMO", "BHZ", 10, 1))
+        .expect("ingest IU_ANMO BHZ");
+    svc.pipeline
+        .ingest_record(&make_ms3("FDSN:XX_TEST_00_H_H_Z", 20, 2))
+        .expect("ingest XX_TEST HHZ");
+
+    let target = TargetConfig {
+        name: "seedcrust-v4".into(),
+        endpoint: format!("slink://127.0.0.1:{}", svc.tcp_addr.port()),
+        group: Some("v4-poll".into()),
+        ..Default::default()
+    };
+    assert!(
+        !target.live_stream,
+        "TargetConfig::default().live_stream must default to false"
+    );
+
+    let watcher_cfg = WatcherConfig {
+        targets: vec![target.clone()],
+        ..Default::default()
+    };
+    let store: SharedStore = Arc::new(RwLock::new(WatcherStore::new(
+        watcher_cfg,
+        InventoryLookup::default(),
+    )));
+
+    let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind watcher http");
+    let http_addr = http_listener.local_addr().expect("watcher http addr");
+
+    let (stop_tx, mut stop_rx_http) = tokio::sync::watch::channel(false);
+    let stop_rx_poll = stop_tx.subscribe();
+
+    let http_store = Arc::clone(&store);
+    let http_task = tokio::spawn(async move {
+        let app = build_router(http_store);
+        let _ = axum::serve(http_listener, app)
+            .with_graceful_shutdown(async move {
+                while !*stop_rx_http.borrow() {
+                    if stop_rx_http.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await;
+    });
+
+    let poll_store = Arc::clone(&store);
+    let unused_shm = dir.path().join("unused.shm");
+    let poll_task = tokio::spawn(async move {
+        run_target_loop(
+            target,
+            unused_shm,
+            PollingConfig {
+                interval_secs: 1,
+                ..Default::default()
+            },
+            poll_store,
+            stop_rx_poll,
+        )
+        .await;
+    });
+
+    // Wait for initial SeedLink v4 INFO STREAMS JSON poll to populate both stations & streams.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (stations_json, streams_json) = loop {
+        let (sc, sb) = tokio::task::spawn_blocking(move || http_get(http_addr, "/api/v1/stations"))
+            .await
+            .expect("http stations join");
+        let (stc, stb) =
+            tokio::task::spawn_blocking(move || http_get(http_addr, "/api/v1/streams"))
+                .await
+                .expect("http streams join");
+        if sc == 200 && stc == 200 {
+            let sj: Value = serde_json::from_str(&sb).expect("stations json");
+            let stj: Value = serde_json::from_str(&stb).expect("streams json");
+            if sj["count"].as_u64() == Some(2) && stj["count"].as_u64() == Some(2) {
+                break (sj, stj);
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for crust-watcher v4 INFO polling with live_stream=false"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+
+    let stations = stations_json["stations"]
+        .as_array()
+        .expect("stations array");
+    let iu_sta = stations
+        .iter()
+        .find(|s| s["id"].as_str() == Some("IU_ANMO"))
+        .expect("IU_ANMO in /api/v1/stations");
+    assert_eq!(iu_sta["network"].as_str(), Some("IU"));
+    assert_eq!(iu_sta["station"].as_str(), Some("ANMO"));
+    assert_eq!(iu_sta["primary_band"].as_str(), Some("BH"));
+    assert_eq!(iu_sta["stream_count"].as_u64(), Some(1));
+    assert!(iu_sta["last_data"].as_str().is_some());
+    assert!(iu_sta["last_feed"].as_str().is_some());
+    assert!(
+        iu_sta["data_latency_secs"]
+            .as_f64()
+            .is_some_and(f64::is_finite)
+    );
+    assert!(
+        iu_sta["feed_latency_secs"]
+            .as_f64()
+            .is_some_and(f64::is_finite)
+    );
+    assert!(
+        iu_sta["diff_latency_secs"]
+            .as_f64()
+            .is_some_and(f64::is_finite)
+    );
+
+    let xx_sta = stations
+        .iter()
+        .find(|s| s["id"].as_str() == Some("XX_TEST"))
+        .expect("XX_TEST in /api/v1/stations");
+    assert_eq!(xx_sta["network"].as_str(), Some("XX"));
+    assert_eq!(xx_sta["station"].as_str(), Some("TEST"));
+    assert_eq!(xx_sta["primary_band"].as_str(), Some("HH"));
+    assert_eq!(xx_sta["stream_count"].as_u64(), Some(1));
+    assert!(
+        xx_sta["data_latency_secs"]
+            .as_f64()
+            .is_some_and(f64::is_finite)
+    );
+    assert!(
+        xx_sta["feed_latency_secs"]
+            .as_f64()
+            .is_some_and(f64::is_finite)
+    );
+    assert!(
+        xx_sta["diff_latency_secs"]
+            .as_f64()
+            .is_some_and(f64::is_finite)
+    );
+
+    let streams = streams_json["streams"].as_array().expect("streams array");
+    let bhz = streams
+        .iter()
+        .find(|s| s["station"].as_str() == Some("ANMO") && s["channel"].as_str() == Some("BHZ"))
+        .expect("IU_ANMO BHZ in /api/v1/streams");
+    assert_eq!(bhz["network"].as_str(), Some("IU"));
+    assert_eq!(bhz["location"].as_str(), Some("00"));
+    assert_eq!(bhz["band"].as_str(), Some("BH"));
+    assert_eq!(bhz["data_type"].as_str(), Some("D"));
+    assert!(bhz["begin_time"].as_str().is_some());
+    assert!(bhz["last_data"].as_str().is_some());
+    assert!(bhz["last_feed"].as_str().is_some());
+    assert!(
+        bhz["data_latency_secs"]
+            .as_f64()
+            .is_some_and(f64::is_finite)
+    );
+    assert!(
+        bhz["feed_latency_secs"]
+            .as_f64()
+            .is_some_and(f64::is_finite)
+    );
+    assert!(
+        bhz["diff_latency_secs"]
+            .as_f64()
+            .is_some_and(f64::is_finite)
+    );
+
+    let hhz = streams
+        .iter()
+        .find(|s| s["station"].as_str() == Some("TEST") && s["channel"].as_str() == Some("HHZ"))
+        .expect("XX_TEST HHZ in /api/v1/streams");
+    assert_eq!(hhz["network"].as_str(), Some("XX"));
+    assert_eq!(hhz["location"].as_str(), Some("00"));
+    assert_eq!(hhz["band"].as_str(), Some("HH"));
+    assert_eq!(hhz["data_type"].as_str(), Some("D"));
+    assert!(hhz["begin_time"].as_str().is_some());
+    assert!(hhz["last_data"].as_str().is_some());
+    assert!(hhz["last_feed"].as_str().is_some());
+    assert!(
+        hhz["data_latency_secs"]
+            .as_f64()
+            .is_some_and(f64::is_finite)
+    );
+    assert!(
+        hhz["feed_latency_secs"]
+            .as_f64()
+            .is_some_and(f64::is_finite)
+    );
+    assert!(
+        hhz["diff_latency_secs"]
+            .as_f64()
+            .is_some_and(f64::is_finite)
+    );
+
+    // Ingest a newer IU_ANMO BHZ record and verify subsequent v4 INFO poll advances last_data & last_feed.
+    let initial_last_data = bhz["last_data"]
+        .as_str()
+        .expect("initial last_data")
+        .to_string();
+    svc.pipeline
+        .ingest_record(&make_ms2("IU", "ANMO", "BHZ", 35, 3))
+        .expect("ingest newer IU_ANMO BHZ");
+
+    let advance_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (stc, stb) =
+            tokio::task::spawn_blocking(move || http_get(http_addr, "/api/v1/streams?sta=ANMO"))
+                .await
+                .expect("http filtered streams join");
+        if stc == 200 {
+            let stj: Value = serde_json::from_str(&stb).expect("filtered streams json");
+            if let Some(s) = stj["streams"].as_array().and_then(|a| a.first())
+                && s["last_data"].as_str() != Some(initial_last_data.as_str())
+            {
+                assert!(
+                    s["diff_latency_secs"]
+                        .as_f64()
+                        .is_some_and(|v| v.is_finite() && v > 0.0),
+                    "expected positive diff_latency_secs after poll advance, got {:?}",
+                    s["diff_latency_secs"]
+                );
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < advance_deadline,
+            "timed out waiting for subsequent v4 INFO poll to advance last_data"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let _ = stop_tx.send(true);
+    let _ = poll_task.await;
+    let _ = http_task.await;
+}
+
 #[test]
 #[ignore = "footprint and throughput benchmark run explicitly for MAP.md measurements"]
 fn benchmark_ringbuffer_shm_and_rss() {
@@ -1100,6 +1361,42 @@ fn benchmark_ringbuffer_shm_and_rss() {
     let elapsed = t0.elapsed();
     let rps = count as f64 / elapsed.as_secs_f64();
     println!("BENCH_THROUGHPUT: {count} records in {elapsed:?} = {rps:.1} records/sec");
+
+    // 1b. Measure sustained post-wrap Ringbuffer + shm:// throughput across >=2x wraparound.
+    let wrap_rb_path = tmp.path().join("bench-ring-wrap.bin");
+    let wrap_shm_path = tmp.path().join("bench-wrap.shm");
+    let wrap_ring = std::sync::Arc::new(std::sync::RwLock::new(
+        RingBuffer::open_or_create(&wrap_rb_path, 16 * 1024 * 1024).expect("wrap ring"),
+    ));
+    let wrap_egress =
+        std::sync::Arc::new(ShmEgress::create(&wrap_shm_path, 4096, 4352).expect("wrap shm"));
+    let wrap_pipeline = IngestPipeline::new(std::sync::Arc::clone(&wrap_ring), Some(wrap_egress));
+
+    let wrap_count: u64 = 100_000;
+    let t_wrap = Instant::now();
+    for _ in 0..wrap_count {
+        wrap_pipeline.ingest_record(&sample).expect("wrap ingest");
+    }
+    let wrap_elapsed = t_wrap.elapsed();
+    let wrap_rps = wrap_count as f64 / wrap_elapsed.as_secs_f64();
+    {
+        let guard = wrap_ring.read().expect("wrap ring read");
+        let oldest = guard.oldest_seq().expect("oldest_seq");
+        let newest = guard.newest_seq().expect("newest_seq");
+        assert!(
+            oldest > 1,
+            "expected ringbuffer wrap-around eviction, got oldest_seq={oldest}"
+        );
+        assert_eq!(newest, wrap_count);
+        assert!(
+            (guard.len() as u64) < wrap_count / 2,
+            "expected >=2x wraparound (len={}, total={wrap_count})",
+            guard.len()
+        );
+    }
+    println!(
+        "BENCH_WRAP_THROUGHPUT: {wrap_count} records in {wrap_elapsed:?} = {wrap_rps:.1} records/sec"
+    );
 
     // 2. Measure idle VmRSS of stripped/release binaries under crustcompd if release binaries exist.
     let Some(crustcomp) = find_crustcomp_bin() else {

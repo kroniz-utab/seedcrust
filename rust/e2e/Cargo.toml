@@ -8,11 +8,13 @@ publish = false
 [dependencies]
 
 [dev-dependencies]
+axum = { workspace = true }
 crust-config = { workspace = true }
 crust-marketplace = { path = "../../../crustcomp/crates/crust-marketplace" }
 crust-mseed = { path = "../../crates/crust-mseed" }
 crust-recordstream = { path = "../../crates/crust-recordstream" }
 crust-slink-proto = { path = "../../crates/crust-slink-proto" }
+crust-watcher = { path = "../../plugins/crust-watcher" }
 rcgen = "0.13"
 ring = "0.17"
 seedcrust = { path = "../../plugins/seedcrust" }
