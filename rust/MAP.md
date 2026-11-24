@@ -28,15 +28,17 @@
 | **S3** | [#12](https://github.com/kroniz-utab/seedcrust/issues/12) | `plugins/seedcrust` | S2 (#11) | `libs/plugin/plugin.c` (`4/9` bridgeable `fd 63` LP64 oracle), `mseedscan_plugin/seedutil.c` (`3/3` bridgeable), black-box TCP/TLS & `libslink` client differential replay (`apps/seedlink` & `chain_plugin` are C++) | `done` | Unified persistent `mmap` Ringbuffer (`ring.bin`), SPMC `shm://` egress, TCP `18000` + opt-in TLS `18500`, `AUTH USERPASS|JWT`, `ScopeFilter`/`AssignStations`, `chain`/`mseedscan`/`mseedfifo` Drivers, opt-in `fd 63` `legacy_pipe` Driver (`plugin-oracle`) |
 | **S4** | [#13](https://github.com/kroniz-utab/seedcrust/issues/13) | `plugins/crustarc` | S2 (#11) | Black-box differential filesystem/statefile/FD-eviction replay against `reference/seedlink/apps/3rd-party/slarchive/src/{slarchive.c,dsarchive.c,archive.c}` (replace `uthash.h` with `HashMap`/`indexmap`) | `done` | `SDS`/`BUD`/`DLOG`/`-A` layouts, `-B` buffering, `RLIMIT_NOFILE` eviction, `-Fi`/`-Fc` Overlap Filters, `shm://` + SeedLink backfill via `crust-recordstream`, legacy+`#V2` atomic State File, TOML daemon + `slarchive` CLI flags |
 | **S5** | [#14](https://github.com/kroniz-utab/seedcrust/issues/14) | `plugins/crust-watcher` | S2 (#11) | Python unit recording on `slclient.py`/`myconfig.py` + fixture-driven `INFO STREAMS` differential tests against `slmon2.py` | `done` | `axum` HTTP JSON API (`/healthz`, `/api/v1/{summary,stations,stations/{net}_{sta},streams,gaps}`), opt-in `/metrics` (disabled by default), `MmapInventory` coords, `ScopeFilter`, `slmon2` 3-latency/worst-channel rollup, optional Bearer/`X-API-Key`/CORS, atomic `state.json` |
-| **S6** | [#15](https://github.com/kroniz-utab/seedcrust/issues/15) | Packaging, Supervisor E2E & Benchmarks | S3 (#12), S4 (#13), S5 (#14) | `crustcomp plugin pack` + `crustcompd` Supervisor E2E (co-located `shm://` & remote processing-only `slinks://` without `seedcrust`) + footprint measurements | `ready` | `.tar.zst` archives, `marketplace.toml` SHA-256 + Ed25519 signing flow, `acquisition` Bundle install gate, stripped binary size & idle `VmRSS` metrics |
+| **S6** | [#15](https://github.com/kroniz-utab/seedcrust/issues/15) | Packaging, Supervisor E2E & Benchmarks | S3 (#12), S4 (#13), S5 (#14) | `crustcomp plugin pack` + `crustcompd` Supervisor E2E (co-located `shm://` & remote processing-only `slinks://` without `seedcrust`) + footprint measurements | `done` | `scripts/package-marketplace.sh` (`.tar.zst` + SHA-256 + optional Ed25519 `--sign-key`), `marketplace.toml` (`acquisition` Bundle), `rust/e2e/` Supervisor & distributed E2E suite, stripped binary sizes, idle `VmRSS`, and `ringbuffer` + `shm://` throughput |
 
 ## Benchmarks & Footprint Log (Populated in Wave S6)
 
 | Binary | Stripped Size (bytes) | Idle `VmRSS` (KiB) | Notes |
 | :--- | :---: | :---: | :--- |
-| `seedcrust` | _pending S6_ | _pending S6_ | Ringbuffer backed by file `mmap` (`ring.bin`) |
-| `crustarc` | _pending S6_ | _pending S6_ | `shm://` + SeedLink backfill |
-| `crust-watcher` | _pending S6_ | _pending S6_ | `axum` JSON API, `/metrics` disabled by default |
+| `seedcrust` | `5303088` | `23592` | Ringbuffer backed by file `mmap` (`ring.bin`), `dist/seedcrust-0.1.0.tar.zst` = `2216378` bytes |
+| `crustarc` | `4258888` | `5132` | `shm://` + SeedLink backfill, `dist/crustarc-0.1.0.tar.zst` = `1736963` bytes |
+| `crust-watcher` | `4693296` | `6172` | `axum` JSON API, `/metrics` disabled by default, `dist/crust-watcher-0.1.0.tar.zst` = `2024656` bytes |
+
+- **Sustained `RingBuffer` + `shm://` ingestion throughput (`--release`, 50,000 x 512 B Steim2 miniSEED v2 records):** `237760.1 records/sec` (`210.296 ms` elapsed; `32 MiB` `ring.bin`, `4096 x 4352 B` `ShmEgress`).
 
 ## Explicitly Out of Scope (v0.1)
 

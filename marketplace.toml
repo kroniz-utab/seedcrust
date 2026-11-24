@@ -2,7 +2,41 @@
 name = "seedcrust"
 description = "SeedCrust multi-plugin Marketplace for seismic waveform acquisition, archiving, and latency monitoring"
 
-plugins = []
+[[plugins]]
+name = "seedcrust"
+version = "0.1.0"
+description = "Unified persistent mmap Ringbuffer, shm:// waveform egress, and dual-version SeedLink v3.1/v4.0 TCP/TLS server"
+archive = "dist/seedcrust-0.1.0.tar.zst"
+sha256 = "958de7e554d64aa3ccbf75314cf3a1173572239803bcda59558ed02a09321ce7"
+crustcomp_api = "^0.1.0"
+ipc_proto = "1.0"
+os = "linux"
+arch = "x86_64"
+dependencies = []
+
+[[plugins]]
+name = "crustarc"
+version = "0.1.0"
+description = "SeedLink & shared-memory miniSEED waveform archiver replacing slarchive"
+archive = "dist/crustarc-0.1.0.tar.zst"
+sha256 = "cc7225218867e60a25e8ac9ae3ce9bf9f1704b135eaeebc857fd8b2a06b15153"
+crustcomp_api = "^0.1.0"
+ipc_proto = "1.0"
+os = "linux"
+arch = "x86_64"
+dependencies = []
+
+[[plugins]]
+name = "crust-watcher"
+version = "0.1.0"
+description = "Real-time seismic stream latency monitor with JSON API and opt-in Prometheus metrics"
+archive = "dist/crust-watcher-0.1.0.tar.zst"
+sha256 = "db5e5f9705ec7605a1d82e8433e9f032d063c320cb7385a97189e1f33b011314"
+crustcomp_api = "^0.1.0"
+ipc_proto = "1.0"
+os = "linux"
+arch = "x86_64"
+dependencies = []
 
 [bundles]
 acquisition = ["seedcrust", "crustarc", "crust-watcher"]

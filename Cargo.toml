@@ -9,6 +9,7 @@ members = [
     "rust/oracles/mseed-oracle",
     "rust/oracles/slink-oracle",
     "rust/oracles/plugin-oracle",
+    "rust/e2e",
 ]
 resolver = "2"
 
