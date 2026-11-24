@@ -78,6 +78,10 @@ _Avoid_: Bookmark, offset file
 The out-of-order record check (`-Fi` / `-Fc`) that suppresses duplicate or older waveform records within a configurable overlap window.
 _Avoid_: Dedup cache, time gate
 
+**RecordStream**:
+The transport-transparent waveform consumer abstraction (`crates/crust-recordstream`) supporting local zero-copy `shm://` (with automatic SeedLink backfill on `OverrunGap`), remote `slink://` / `slinks://`, and `auto` local-first fallback across co-located and processing-only nodes.
+_Avoid_: Waveform client, data pipe, stream adapter
+
 ### Monitoring & Latency
 
 **Data Latency**:
