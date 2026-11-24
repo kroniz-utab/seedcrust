@@ -3,6 +3,8 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crust_config::write_file_atomic;
@@ -12,8 +14,11 @@ use crust_slink_proto::glob_match;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
-use crate::config::{MseedScanDriverConfig, SeedcrustConfig};
+use crate::config::MseedScanDriverConfig;
 use crate::drivers::{Driver, DriverError, DriverFuture, IngestedPacket};
+
+const SCAN_CHUNK_BYTES: usize = 256 * 1024;
+const MIN_HEADER_TAIL_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct FileKey {
@@ -35,14 +40,24 @@ struct FileNode {
 /// records with inode/offset state persistence.
 pub struct MseedScanDriver {
     cfg: MseedScanDriverConfig,
+    stop_flag: Option<Arc<AtomicBool>>,
     stop_tx: Option<watch::Sender<bool>>,
     task: Option<JoinHandle<()>>,
+}
+
+impl Drop for MseedScanDriver {
+    fn drop(&mut self) {
+        if let Some(flag) = &self.stop_flag {
+            flag.store(true, Ordering::Release);
+        }
+    }
 }
 
 impl MseedScanDriver {
     pub fn new(cfg: MseedScanDriverConfig) -> Self {
         Self {
             cfg,
+            stop_flag: None,
             stop_tx: None,
             task: None,
         }
@@ -59,69 +74,90 @@ impl Driver for MseedScanDriver {
         tx: mpsc::Sender<IngestedPacket>,
     ) -> DriverFuture<'_, Result<(), DriverError>> {
         Box::pin(async move {
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let stop_bg = Arc::clone(&stop_flag);
             let (stop_tx, mut stop_rx) = watch::channel(false);
             let cfg = self.cfg.clone();
 
             let task = tokio::spawn(async move {
-                let mut state: HashMap<FileKey, FileNode> = HashMap::new();
                 let state_path = (!cfg.state_file.trim().is_empty())
                     .then(|| PathBuf::from(cfg.state_file.trim()));
 
-                if let Some(sp) = &state_path {
-                    load_scan_state(sp, &mut state);
-                }
+                let mut state = if let Some(sp) = state_path.clone() {
+                    tokio::task::spawn_blocking(move || {
+                        let mut map = HashMap::new();
+                        load_scan_state(&sp, &mut map);
+                        map
+                    })
+                    .await
+                    .unwrap_or_default()
+                } else {
+                    HashMap::new()
+                };
 
                 let mut next_new = cfg.next_new;
                 let mut last_state_save = unix_now_secs();
                 let scan_interval = Duration::from_millis(cfg.scan_interval_ms.max(50));
 
                 loop {
-                    if *stop_rx.borrow() {
+                    if *stop_rx.borrow() || stop_bg.load(Ordering::Acquire) {
                         break;
                     }
 
                     let scan_ts = unix_now_secs();
-                    let mut seen_keys = HashSet::new();
+                    let scan_cfg = cfg.clone();
+                    let scan_tx = tx.clone();
+                    let scan_stop = Arc::clone(&stop_bg);
+                    let scan_state_path = state_path.clone();
+                    let mut scan_state = std::mem::take(&mut state);
 
-                    for root_dir in &cfg.dirs {
-                        let root_path = PathBuf::from(root_dir);
-                        let mut records = Vec::new();
-                        scan_dir_recursive(
-                            &root_path,
-                            cfg.max_recursion,
-                            0,
-                            &cfg,
-                            scan_ts,
-                            next_new,
-                            &mut state,
-                            &mut seen_keys,
-                            &mut records,
-                        );
-                        for raw_mseed in records {
-                            if *stop_rx.borrow() {
+                    let scan_res = tokio::task::spawn_blocking(move || {
+                        let mut seen_keys = HashSet::new();
+                        let mut keep_running = true;
+                        for root_dir in &scan_cfg.dirs {
+                            if !scan_dir_recursive(
+                                Path::new(root_dir),
+                                scan_cfg.max_recursion,
+                                0,
+                                &scan_cfg,
+                                scan_ts,
+                                next_new,
+                                &mut scan_state,
+                                &mut seen_keys,
+                                &scan_tx,
+                                &scan_stop,
+                            ) {
+                                keep_running = false;
                                 break;
                             }
-                            let pkt = IngestedPacket {
-                                raw_mseed,
-                                driver_name: cfg.name.clone(),
-                            };
-                            if tx.send(pkt).await.is_err() {
-                                return;
+                        }
+                        if keep_running {
+                            scan_state.retain(|k, _| seen_keys.contains(k));
+                            if let Some(sp) = &scan_state_path
+                                && scan_cfg.state_save_interval_secs > 0
+                                && scan_ts.saturating_sub(last_state_save)
+                                    >= scan_cfg.state_save_interval_secs as i64
+                            {
+                                save_scan_state(sp, &scan_state);
+                                last_state_save = scan_ts;
                             }
                         }
+                        (scan_state, last_state_save, keep_running)
+                    })
+                    .await;
+
+                    match scan_res {
+                        Ok((next_state, saved_ts, keep_running)) => {
+                            state = next_state;
+                            last_state_save = saved_ts;
+                            if !keep_running {
+                                break;
+                            }
+                        }
+                        Err(_) => return,
                     }
 
-                    state.retain(|k, _| seen_keys.contains(k));
                     next_new = false;
-
-                    if let Some(sp) = &state_path
-                        && cfg.state_save_interval_secs > 0
-                        && scan_ts.saturating_sub(last_state_save)
-                            >= cfg.state_save_interval_secs as i64
-                    {
-                        save_scan_state(sp, &state);
-                        last_state_save = scan_ts;
-                    }
 
                     tokio::select! {
                         _ = tokio::time::sleep(scan_interval) => {}
@@ -133,34 +169,23 @@ impl Driver for MseedScanDriver {
                     }
                 }
 
-                if let Some(sp) = &state_path {
-                    save_scan_state(sp, &state);
+                if let Some(sp) = state_path {
+                    let _ = tokio::task::spawn_blocking(move || save_scan_state(&sp, &state)).await;
                 }
             });
 
+            self.stop_flag = Some(stop_flag);
             self.stop_tx = Some(stop_tx);
             self.task = Some(task);
             Ok(())
         })
     }
 
-    fn reload(&mut self, config: &SeedcrustConfig) -> DriverFuture<'_, Result<(), DriverError>> {
-        let next = config
-            .drivers
-            .mseedscan
-            .iter()
-            .find(|c| c.name == self.cfg.name)
-            .cloned();
-        Box::pin(async move {
-            if let Some(cfg) = next {
-                self.cfg = cfg;
-            }
-            Ok(())
-        })
-    }
-
     fn stop(&mut self) -> DriverFuture<'_, Result<(), DriverError>> {
         Box::pin(async move {
+            if let Some(flag) = self.stop_flag.take() {
+                flag.store(true, Ordering::Release);
+            }
             if let Some(tx) = self.stop_tx.take() {
                 let _ = tx.send(true);
             }
@@ -182,22 +207,29 @@ fn scan_dir_recursive(
     next_new: bool,
     state: &mut HashMap<FileKey, FileNode>,
     seen_keys: &mut HashSet<FileKey>,
-    out_records: &mut Vec<Vec<u8>>,
-) {
+    tx: &mpsc::Sender<IngestedPacket>,
+    stop: &AtomicBool,
+) -> bool {
+    if stop.load(Ordering::Acquire) {
+        return false;
+    }
     let Ok(rd) = fs::read_dir(dir) else {
-        return;
+        return true;
     };
     let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|ent| ent.path())).collect();
     entries.sort();
 
     for path in entries {
+        if stop.load(Ordering::Acquire) {
+            return false;
+        }
         // Skip broken symlinks quietly just like mseedscan.c.
         let Ok(meta) = fs::metadata(&path) else {
             continue;
         };
         if meta.is_dir() {
-            if depth < max_depth {
-                scan_dir_recursive(
+            if depth < max_depth
+                && !scan_dir_recursive(
                     &path,
                     max_depth,
                     depth + 1,
@@ -206,8 +238,11 @@ fn scan_dir_recursive(
                     next_new,
                     state,
                     seen_keys,
-                    out_records,
-                );
+                    tx,
+                    stop,
+                )
+            {
+                return false;
             }
             continue;
         }
@@ -269,66 +304,141 @@ fn scan_dir_recursive(
         node.idle_counter = 0;
         node.mtime_secs = mtime_secs;
 
-        read_new_records(&path, node, out_records);
+        if !read_new_records(&path, node, &cfg.name, tx, stop) {
+            return false;
+        }
     }
+    true
 }
 
-fn read_new_records(path: &Path, node: &mut FileNode, out_records: &mut Vec<Vec<u8>>) {
+fn read_new_records(
+    path: &Path,
+    node: &mut FileNode,
+    driver_name: &str,
+    tx: &mpsc::Sender<IngestedPacket>,
+    stop: &AtomicBool,
+) -> bool {
     let Ok(mut file) = File::open(path) else {
-        return;
+        return true;
     };
     if file.seek(SeekFrom::Start(node.offset)).is_err() {
-        return;
+        return true;
     }
 
-    let mut buf = Vec::new();
-    if file.read_to_end(&mut buf).is_err() {
-        return;
-    }
+    let mut chunk = vec![0u8; SCAN_CHUNK_BYTES];
+    let mut buf = Vec::with_capacity(SCAN_CHUNK_BYTES);
+    let mut eof = false;
+    let mut total_consumed = 0u64;
+    let mut channel_open = true;
 
-    let mut pos = 0usize;
-    while pos < buf.len() {
-        let slice = &buf[pos..];
-        match detect_record_len(slice) {
-            Ok((_ver, reclen)) => {
-                if slice.len() < reclen {
-                    // Partial record currently being written; retry on next scan.
+    loop {
+        if stop.load(Ordering::Acquire) {
+            channel_open = false;
+            break;
+        }
+
+        while !eof && buf.len() < SCAN_CHUNK_BYTES {
+            match file.read(&mut chunk) {
+                Ok(0) => {
+                    eof = true;
                     break;
                 }
-                let rec = &slice[..reclen];
-                if parse_header(rec).is_err() {
-                    if node.offset == 0 && pos == 0 {
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    eof = true;
+                    break;
+                }
+            }
+        }
+
+        if buf.is_empty() {
+            break;
+        }
+
+        let mut pos = 0usize;
+        let mut need_more = false;
+        let mut fatal = false;
+
+        while pos < buf.len() {
+            if stop.load(Ordering::Acquire) {
+                channel_open = false;
+                fatal = true;
+                break;
+            }
+            let slice = &buf[pos..];
+            // Wait for the next chunk before inspecting short trailing slices so split v2
+            // blockette chains are never misclassified as non-miniSEED.
+            if !eof && slice.len() < MIN_HEADER_TAIL_BYTES {
+                need_more = true;
+                break;
+            }
+
+            match detect_record_len(slice) {
+                Ok((_ver, reclen)) => {
+                    if slice.len() < reclen {
+                        need_more = true;
+                        break;
+                    }
+                    let rec = &slice[..reclen];
+                    if parse_header(rec).is_err() {
+                        if node.offset == 0 && total_consumed == 0 {
+                            node.invalid = true;
+                        }
+                        fatal = true;
+                        break;
+                    }
+                    if tx
+                        .blocking_send(IngestedPacket {
+                            raw_mseed: rec.to_vec(),
+                            driver_name: driver_name.to_string(),
+                        })
+                        .is_err()
+                    {
+                        channel_open = false;
+                        fatal = true;
+                        break;
+                    }
+                    pos += reclen;
+                    total_consumed = total_consumed.saturating_add(reclen as u64);
+                }
+                Err(MseedError::Truncated { .. }) => {
+                    need_more = true;
+                    break;
+                }
+                Err(MseedError::NotMiniSeed) => {
+                    if node.offset == 0 && total_consumed == 0 {
+                        node.invalid = true;
+                        log_structured(
+                            "WARN",
+                            "seedcrust",
+                            &format!("mseedscan skipping non-miniSEED file {}", path.display()),
+                        );
+                    }
+                    fatal = true;
+                    break;
+                }
+                Err(_) => {
+                    if node.offset == 0 && total_consumed == 0 {
                         node.invalid = true;
                     }
+                    fatal = true;
                     break;
                 }
-                out_records.push(rec.to_vec());
-                pos += reclen;
             }
-            Err(MseedError::Truncated { .. }) => {
-                break;
-            }
-            Err(MseedError::NotMiniSeed) => {
-                if node.offset == 0 && pos == 0 {
-                    node.invalid = true;
-                    log_structured(
-                        "WARN",
-                        "seedcrust",
-                        &format!("mseedscan skipping non-miniSEED file {}", path.display()),
-                    );
-                }
-                break;
-            }
-            Err(_) => {
-                if node.offset == 0 && pos == 0 {
-                    node.invalid = true;
-                }
-                break;
-            }
+        }
+
+        if pos > 0 {
+            buf.drain(..pos);
+        }
+
+        if fatal || (eof && (buf.is_empty() || need_more)) {
+            break;
         }
     }
 
-    node.offset = node.offset.saturating_add(pos as u64);
+    node.offset = node.offset.saturating_add(total_consumed);
+    channel_open
 }
 
 fn matches_filters(name: &str, match_pat: &str, reject_pat: &str) -> bool {

@@ -266,3 +266,136 @@ async fn shm_egress_never_blocks_and_overrun_gap_backfills_from_seedlink() {
 
     svc.shutdown().await;
 }
+
+fn build_ms2_with_reclen_and_sec(
+    net: &str,
+    sta: &str,
+    cha: &str,
+    reclen: usize,
+    sec: u8,
+) -> Vec<u8> {
+    let sid = SourceId::from_nslc(net, sta, "00", cha).unwrap();
+    let t = NsTime::from_ymd_hms_ns(2024, 6, 1, 0, 0, sec % 60, 0).unwrap();
+    let mut opts = PackOptions::new(sid, t, 100.0);
+    opts.encoding = Encoding::Steim2;
+    opts.record_len = reclen;
+    pack_v2(&opts, SampleSlice::I32(&[i32::from(sec), 2, 3]))
+        .unwrap()
+        .0
+        .pop()
+        .unwrap()
+}
+
+#[test]
+fn ringbuffer_post_wrap_incremental_stats_and_full_eviction() {
+    use std::collections::BTreeMap;
+
+    // 1. Evicting ALL prior entries in a single append must remove evicted stations cleanly.
+    {
+        let dir = TempDir::new().unwrap();
+        let ring_path = dir.path().join("evict_all.bin");
+        // 16 KiB total -> 12 KiB (12288 B) data capacity.
+        let mut rb = RingBuffer::open_or_create(&ring_path, 16 * 1024).unwrap();
+        for i in 0..10u8 {
+            rb.append(&build_ms2_with_reclen_and_sec("XX", "OLD", "BHZ", 512, i))
+                .unwrap();
+        }
+        rb.append(&build_ms2_with_reclen_and_sec("XX", "PAD", "BHZ", 4096, 11))
+            .unwrap();
+        // Remaining space at tail is < 8232 B, so 8192 B record wraps to 0 and evicts all 11 prior entries.
+        rb.append(&build_ms2_with_reclen_and_sec("XX", "BIG", "BHZ", 8192, 12))
+            .unwrap();
+
+        assert_eq!(rb.len(), 1);
+        assert!(
+            !rb.station_stats().contains_key("XX_OLD"),
+            "fully evicted station XX_OLD remained in station_stats"
+        );
+        assert!(
+            !rb.station_stats().contains_key("XX_PAD"),
+            "fully evicted station XX_PAD remained in station_stats"
+        );
+        assert_eq!(rb.station_stats()["XX_BIG"].begin_seq, 12);
+        assert_eq!(rb.station_stats()["XX_BIG"].end_seq, 12);
+    }
+
+    // 2. Write >2.5x ringbuffer capacity across mixed stations/streams/timestamps and verify
+    //    incremental stats match ground-truth read_from() at every checkpoint.
+    let dir = TempDir::new().unwrap();
+    let ring_path = dir.path().join("wrap_stats.bin");
+    // 64 KiB total -> 60 KiB data capacity (~111 x 512B slots per revolution).
+    let mut rb = RingBuffer::open_or_create(&ring_path, 64 * 1024).unwrap();
+
+    for i in 1..=350i32 {
+        let sec = ((i * 7) % 60) as u8;
+        let rec = if i <= 20 {
+            build_ms2_with_reclen_and_sec("XX", "EARLY", "BHZ", 512, sec)
+        } else if i % 5 == 0 {
+            build_ms3("FDSN:IU_ANMO_00_B_H_Z", i)
+        } else if i % 2 == 0 {
+            build_ms2_with_reclen_and_sec("GE", "APE", "BHN", 512, sec)
+        } else {
+            build_ms2_with_reclen_and_sec("GE", "APE", "BHZ", 512, sec)
+        };
+        rb.append(&rec).unwrap();
+
+        if i % 25 == 0 || i == 350 {
+            let oldest = rb.oldest_seq().unwrap();
+            let (pkts, _) = rb.read_from(oldest, usize::MAX);
+
+            type StreamKey = (String, String, String, char);
+            type StreamAgg = (NsTime, NsTime, u64, u64, u64);
+            let mut expected_station_bounds: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+            let mut expected_stream_stats: BTreeMap<StreamKey, StreamAgg> = BTreeMap::new();
+
+            for p in &pkts {
+                expected_station_bounds
+                    .entry(p.station_id.clone())
+                    .and_modify(|(b, e)| {
+                        *b = (*b).min(p.seq);
+                        *e = (*e).max(p.seq);
+                    })
+                    .or_insert((p.seq, p.seq));
+                let skey = (
+                    p.station_id.clone(),
+                    p.source_id.location().to_string(),
+                    p.source_id.channel_code(),
+                    p.data_type,
+                );
+                expected_stream_stats
+                    .entry(skey)
+                    .and_modify(|(bt, et, bs, es, cnt)| {
+                        *bt = (*bt).min(p.start_time);
+                        *et = (*et).max(p.end_time);
+                        *bs = (*bs).min(p.seq);
+                        *es = (*es).max(p.seq);
+                        *cnt += 1;
+                    })
+                    .or_insert((p.start_time, p.end_time, p.seq, p.seq, 1));
+            }
+
+            let actual = rb.station_stats();
+            assert_eq!(
+                actual.len(),
+                expected_station_bounds.len(),
+                "station count mismatch at i={i}"
+            );
+            for (sta, (exp_b, exp_e)) in &expected_station_bounds {
+                let st = actual.get(sta).unwrap_or_else(|| panic!("missing {sta}"));
+                assert_eq!((st.begin_seq, st.end_seq), (*exp_b, *exp_e), "sta={sta}");
+                for ((loc, cha, dt), stream) in &st.streams {
+                    let &(ebt, eet, ebs, ees, ecnt) = expected_stream_stats
+                        .get(&(sta.clone(), loc.clone(), cha.clone(), *dt))
+                        .unwrap();
+                    assert_eq!(stream.begin_time, ebt);
+                    assert_eq!(stream.end_time, eet);
+                    assert_eq!(stream.begin_seq, ebs);
+                    assert_eq!(stream.end_seq, ees);
+                    assert_eq!(stream.packet_count, ecnt);
+                }
+            }
+        }
+    }
+
+    assert!(!rb.station_stats().contains_key("XX_EARLY"));
+}

@@ -33,14 +33,13 @@ pub enum DriverError {
     Runtime(String),
 }
 
-/// Internal acquisition `Driver` lifecycle contract (`start` / `reload` / `stop`).
+/// Internal acquisition `Driver` lifecycle contract (`start` / `stop`).
 pub trait Driver: Send + Sync {
     fn name(&self) -> &str;
     fn start(
         &mut self,
         tx: mpsc::Sender<IngestedPacket>,
     ) -> DriverFuture<'_, Result<(), DriverError>>;
-    fn reload(&mut self, config: &SeedcrustConfig) -> DriverFuture<'_, Result<(), DriverError>>;
     fn stop(&mut self) -> DriverFuture<'_, Result<(), DriverError>>;
 }
 
