@@ -379,3 +379,74 @@ fn v4_frame_rejects_oversized_payload_len_immediately() {
         Err(ProtoError::InvalidFrame(_))
     ));
 }
+
+#[test]
+fn server_v3_mixed_fetch_and_data_preserves_per_slot_fetch_mode() {
+    let mut srv = ServerSession::new(false);
+    srv.handle_command("STATION FSTA XX\r\n");
+    srv.handle_command("FETCH 000000\r\n");
+    srv.handle_command("STATION DSTA XX\r\n");
+    srv.handle_command("DATA 000000\r\n");
+    let actions = srv.handle_command("END\r\n");
+    assert_eq!(
+        actions,
+        vec![ServerAction::StartTransfer { fetch_only: false }]
+    );
+    assert_eq!(srv.phase, ServerPhase::Streaming);
+    assert_eq!(srv.slots.len(), 2);
+    assert!(srv.slots[0].fetch_mode);
+    assert!(!srv.slots[1].fetch_mode);
+
+    // Overriding FETCH with TIME resets fetch_mode; overriding TIME with FETCH clears end_time.
+    let mut srv2 = ServerSession::new(false);
+    srv2.handle_command("STATION S1 XX\r\n");
+    srv2.handle_command("FETCH 000000\r\n");
+    srv2.handle_command("TIME 2024,05,01,12,00,00 2024,05,01,12,01,00\r\n");
+    srv2.handle_command("STATION S2 XX\r\n");
+    srv2.handle_command("TIME 2024,05,01,12,00,00 2024,05,01,12,01,00\r\n");
+    srv2.handle_command("FETCH 000000\r\n");
+    srv2.handle_command("END\r\n");
+    assert!(!srv2.slots[0].fetch_mode);
+    assert_eq!(srv2.slots[0].start_seq, None);
+    assert!(srv2.slots[1].fetch_mode);
+    assert_eq!(srv2.slots[1].end_time, None);
+}
+
+#[test]
+fn dialup_wildcard_with_concrete_stream_preserves_wildcard_last_seq() {
+    let mut hs = ClientHandshake::new(
+        "test",
+        vec![
+            StreamConfig {
+                station_id: "*".into(),
+                selectors: vec![],
+                last_seq: Some(42),
+                last_timestamp: None,
+            },
+            StreamConfig {
+                station_id: "XX_A".into(),
+                selectors: vec![],
+                last_seq: Some(42),
+                last_timestamp: None,
+            },
+        ],
+    );
+    hs.dialup = true;
+
+    let cmds = hs.build_stream_commands(ProtocolVersion::V4_0).unwrap();
+    let rendered: Vec<String> = cmds
+        .iter()
+        .map(|c| c.to_wire(ProtocolVersion::V4_0).unwrap())
+        .collect();
+    assert_eq!(
+        rendered,
+        vec![
+            "STATION XX_A\r\n",
+            "DATA 43\r\n",
+            "STATION *\r\n",
+            "DATA 43\r\n",
+            "ENDFETCH\r\n",
+        ],
+        "dialup ENDFETCH must preserve wildcard resume sequence when concrete stations overlap"
+    );
+}

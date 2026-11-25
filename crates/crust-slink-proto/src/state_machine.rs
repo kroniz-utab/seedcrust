@@ -147,7 +147,8 @@ impl ClientHandshake {
         }
 
         for st in concrete.iter().chain(wildcards.iter()) {
-            let overlaps_concrete = st.is_wildcard()
+            let overlaps_concrete = !self.dialup
+                && st.is_wildcard()
                 && concrete
                     .iter()
                     .any(|c| glob_match(&c.station_id, &st.station_id));
@@ -630,8 +631,10 @@ impl ServerSession {
                 }
                 let single_station = !self.has_station_cmd && self.slots.is_empty();
                 let slot = self.ensure_current_slot();
+                slot.start_seq = None;
                 slot.start_time = Some(start_time);
                 slot.end_time = end_time;
+                slot.fetch_mode = false;
                 if single_station && self.protocol == ProtocolVersion::V3_1 {
                     self.flush_current_slot();
                     self.phase = ServerPhase::Streaming;
@@ -652,6 +655,7 @@ impl ServerSession {
                 let slot = self.ensure_current_slot();
                 slot.start_seq = seq;
                 slot.start_time = start_time;
+                slot.end_time = None;
                 slot.fetch_mode = true;
                 if single_station && self.protocol == ProtocolVersion::V3_1 {
                     self.flush_current_slot();

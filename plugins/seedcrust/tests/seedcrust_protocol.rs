@@ -1255,3 +1255,445 @@ async fn info_connections_shared_across_tcp_tls_and_filtered_by_scope_and_auth()
     drop(bob_rs);
     svc.shutdown().await;
 }
+
+async fn read_until_end_within(stream: &mut TcpStream, max_wait: Duration) -> Vec<u8> {
+    tokio::time::timeout(max_wait, async {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = stream.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n]);
+            if out.ends_with(b"END") {
+                break;
+            }
+        }
+        out
+    })
+    .await
+    .expect("timed out waiting for END sentinel (possible fetch cursor stall)")
+}
+
+#[tokio::test]
+async fn v4_multi_station_endfetch_sub_batch_and_exact_batch_multiple_emit_end_immediately() {
+    // Sub-case 1: < 64 packets across 6 stations with last packet matching slot 0.
+    {
+        let dir = TempDir::new().unwrap();
+        let root = crust_config::CrustRoot::from_path(dir.path()).unwrap();
+        crust_config::init_root(&root).unwrap();
+
+        let mut cfg = SeedcrustConfig::default();
+        cfg.server.bind_addr = "127.0.0.1".into();
+        cfg.server.port = 0;
+        cfg.server.io_timeout_secs = 5;
+        cfg.ringbuffer.size_bytes = 256 * 1024;
+        cfg.shm.enabled = false;
+
+        let svc = SeedcrustService::start(cfg, &root, None).await.unwrap();
+        let stations = ["S0", "S1", "S2", "S3", "S4", "S5"];
+        for (idx, sta) in stations.iter().enumerate() {
+            svc.pipeline
+                .ingest_record(&make_ms2("XX", sta, "BHZ", (idx + 1) as i32))
+                .unwrap();
+        }
+        for (idx, sta) in ["S1", "S2", "S3", "S4", "S5", "S0"].iter().enumerate() {
+            svc.pipeline
+                .ingest_record(&make_ms2("XX", sta, "BHZ", (idx + 7) as i32))
+                .unwrap();
+        }
+
+        let mut tcp = TcpStream::connect(svc.tcp_addr).await.unwrap();
+        let mut cmd = String::from("SLPROTO 4.0\r\n");
+        for sta in &stations {
+            cmd.push_str(&format!("STATION XX_{sta}\r\nDATA ALL\r\n"));
+        }
+        cmd.push_str("ENDFETCH\r\n");
+        tcp.write_all(cmd.as_bytes()).await.unwrap();
+
+        let resp = read_until_end_within(&mut tcp, Duration::from_secs(1)).await;
+        let mut rem = resp.as_slice();
+        for _ in 0..(1 + stations.len() * 2) {
+            rem = rem.strip_prefix(b"OK\r\n").unwrap();
+        }
+        let mut seqs = Vec::new();
+        let mut saw_end = false;
+        while !rem.is_empty() {
+            let (frame, used) = V4Frame::try_decode(rem).unwrap().unwrap();
+            rem = &rem[used..];
+            match frame {
+                V4Frame::Packet { seq, .. } => seqs.push(seq),
+                V4Frame::End => {
+                    saw_end = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_end, "expected V4Frame::End");
+        assert_eq!(seqs, (1..=12).collect::<Vec<u64>>());
+
+        svc.shutdown().await;
+    }
+
+    // Sub-case 2: exact multiples of 64 packets (64 and 128) across 5 stations with last packet matching slot 0.
+    {
+        let dir = TempDir::new().unwrap();
+        let root = crust_config::CrustRoot::from_path(dir.path()).unwrap();
+        crust_config::init_root(&root).unwrap();
+
+        let mut cfg = SeedcrustConfig::default();
+        cfg.server.bind_addr = "127.0.0.1".into();
+        cfg.server.port = 0;
+        cfg.server.io_timeout_secs = 5;
+        cfg.ringbuffer.size_bytes = 512 * 1024;
+        cfg.shm.enabled = false;
+
+        let svc = SeedcrustService::start(cfg, &root, None).await.unwrap();
+        let stations = ["B0", "B1", "B2", "B3", "B4"];
+
+        for total_expected in [64usize, 128usize] {
+            let already = svc.ring.read().unwrap().len();
+            for i in already..total_expected {
+                // Ensure the final packet in each multiple of 64 matches slot 0 (B0).
+                let sta = if i + 1 == total_expected {
+                    stations[0]
+                } else {
+                    stations[i % stations.len()]
+                };
+                svc.pipeline
+                    .ingest_record(&make_ms2("XX", sta, "BHZ", (i % 50) as i32))
+                    .unwrap();
+            }
+
+            let mut tcp = TcpStream::connect(svc.tcp_addr).await.unwrap();
+            let mut cmd = String::from("SLPROTO 4.0\r\n");
+            for sta in &stations {
+                cmd.push_str(&format!("STATION XX_{sta}\r\nDATA ALL\r\n"));
+            }
+            cmd.push_str("ENDFETCH\r\n");
+            tcp.write_all(cmd.as_bytes()).await.unwrap();
+
+            let resp = read_until_end_within(&mut tcp, Duration::from_secs(1)).await;
+            let mut rem = resp.as_slice();
+            for _ in 0..(1 + stations.len() * 2) {
+                rem = rem.strip_prefix(b"OK\r\n").unwrap();
+            }
+            let mut seqs = Vec::new();
+            let mut saw_end = false;
+            while !rem.is_empty() {
+                let (frame, used) = V4Frame::try_decode(rem).unwrap().unwrap();
+                rem = &rem[used..];
+                match frame {
+                    V4Frame::Packet { seq, .. } => seqs.push(seq),
+                    V4Frame::End => {
+                        saw_end = true;
+                        break;
+                    }
+                }
+            }
+            assert!(
+                saw_end,
+                "expected V4Frame::End for {total_expected} packets"
+            );
+            assert_eq!(seqs, (1..=total_expected as u64).collect::<Vec<u64>>());
+        }
+
+        svc.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn v3_multi_station_fetch_000000_emits_end_immediately() {
+    let dir = TempDir::new().unwrap();
+    let root = crust_config::CrustRoot::from_path(dir.path()).unwrap();
+    crust_config::init_root(&root).unwrap();
+
+    let mut cfg = SeedcrustConfig::default();
+    cfg.server.bind_addr = "127.0.0.1".into();
+    cfg.server.port = 0;
+    cfg.server.io_timeout_secs = 5;
+    cfg.ringbuffer.size_bytes = 64 * 1024;
+    cfg.shm.enabled = false;
+
+    let svc = SeedcrustService::start(cfg, &root, None).await.unwrap();
+    let stations = ["V0", "V1", "V2", "V3", "V4"];
+    for (idx, sta) in ["V0", "V1", "V2", "V3", "V4", "V1", "V2", "V3", "V4", "V0"]
+        .iter()
+        .enumerate()
+    {
+        svc.pipeline
+            .ingest_record(&make_ms2("XX", sta, "BHZ", (idx + 1) as i32))
+            .unwrap();
+    }
+
+    let mut tcp = TcpStream::connect(svc.tcp_addr).await.unwrap();
+    let mut cmd = String::new();
+    for sta in &stations {
+        cmd.push_str(&format!("STATION {sta} XX\r\nFETCH 000000\r\n"));
+    }
+    cmd.push_str("END\r\n");
+    tcp.write_all(cmd.as_bytes()).await.unwrap();
+
+    let resp = read_until_end_within(&mut tcp, Duration::from_secs(1)).await;
+    let mut rem = resp.as_slice();
+    for _ in 0..(stations.len() * 2) {
+        rem = rem.strip_prefix(b"OK\r\n").unwrap();
+    }
+    let mut seqs = Vec::new();
+    let mut saw_end = false;
+    while !rem.is_empty() {
+        let (frame, used) = V3Frame::try_decode(rem).unwrap().unwrap();
+        rem = &rem[used..];
+        match frame {
+            V3Frame::Data { seq, .. } => seqs.push(seq),
+            V3Frame::End => {
+                saw_end = true;
+                break;
+            }
+            other => panic!("unexpected v3 frame: {other:?}"),
+        }
+    }
+    assert!(saw_end, "expected V3Frame::End");
+    assert_eq!(seqs, (1..=10).collect::<Vec<u32>>());
+
+    svc.shutdown().await;
+}
+
+#[tokio::test]
+async fn end_time_window_delivers_interleaved_multichannel_records_without_early_termination() {
+    let dir = TempDir::new().unwrap();
+    let root = crust_config::CrustRoot::from_path(dir.path()).unwrap();
+    crust_config::init_root(&root).unwrap();
+
+    let mut cfg = SeedcrustConfig::default();
+    cfg.server.bind_addr = "127.0.0.1".into();
+    cfg.server.port = 0;
+    cfg.server.io_timeout_secs = 5;
+    cfg.ringbuffer.size_bytes = 64 * 1024;
+    cfg.shm.enabled = false;
+
+    let svc = SeedcrustService::start(cfg, &root, None).await.unwrap();
+    // Interleaved channels: BHZ@05s (in window), BHZ@15s (past t1=10s), BHE@08s (in window).
+    svc.pipeline
+        .ingest_record(&make_ms2("XX", "MC", "BHZ", 5))
+        .unwrap();
+    svc.pipeline
+        .ingest_record(&make_ms2("XX", "MC", "BHZ", 15))
+        .unwrap();
+    svc.pipeline
+        .ingest_record(&make_ms2("XX", "MC", "BHE", 8))
+        .unwrap();
+
+    let mut tcp = TcpStream::connect(svc.tcp_addr).await.unwrap();
+    tcp.write_all(
+        b"SLPROTO 4.0\r\nSTATION XX_MC\r\nDATA ALL 2024-05-01T12:00:00Z 2024-05-01T12:00:10Z\r\nENDFETCH\r\n",
+    )
+    .await
+    .unwrap();
+
+    let resp = read_until_end_within(&mut tcp, Duration::from_secs(1)).await;
+    let mut rem = resp.as_slice();
+    for _ in 0..3 {
+        rem = rem.strip_prefix(b"OK\r\n").unwrap();
+    }
+    let mut received = Vec::new();
+    let mut saw_end = false;
+    while !rem.is_empty() {
+        let (frame, used) = V4Frame::try_decode(rem).unwrap().unwrap();
+        rem = &rem[used..];
+        match frame {
+            V4Frame::Packet { seq, payload, .. } => {
+                let hdr = parse_header(&payload).unwrap();
+                received.push((seq, hdr.source_id.channel_code()));
+            }
+            V4Frame::End => {
+                saw_end = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_end, "expected V4Frame::End");
+    assert_eq!(
+        received,
+        vec![(1, "BHZ".to_string()), (3, "BHE".to_string())],
+        "out-of-window BHZ@15s must not drop subsequent in-window BHE@08s"
+    );
+
+    svc.shutdown().await;
+}
+
+#[tokio::test]
+async fn v3_bare_fetch_returns_buffered_records_and_end() {
+    let dir = TempDir::new().unwrap();
+    let root = crust_config::CrustRoot::from_path(dir.path()).unwrap();
+    crust_config::init_root(&root).unwrap();
+
+    let mut cfg = SeedcrustConfig::default();
+    cfg.server.bind_addr = "127.0.0.1".into();
+    cfg.server.port = 0;
+    cfg.server.io_timeout_secs = 5;
+    cfg.server.single_station = "XX_BARE".into();
+    cfg.ringbuffer.size_bytes = 64 * 1024;
+    cfg.shm.enabled = false;
+
+    let svc = SeedcrustService::start(cfg, &root, None).await.unwrap();
+    for i in 1..=3 {
+        svc.pipeline
+            .ingest_record(&make_ms2("XX", "BARE", "BHZ", i))
+            .unwrap();
+    }
+
+    // 1. Multi-station bare FETCH
+    {
+        let mut tcp = TcpStream::connect(svc.tcp_addr).await.unwrap();
+        tcp.write_all(b"STATION BARE XX\r\nFETCH\r\nEND\r\n")
+            .await
+            .unwrap();
+        let resp = read_until_end_within(&mut tcp, Duration::from_secs(1)).await;
+        let mut rem = resp.strip_prefix(b"OK\r\nOK\r\n").unwrap();
+        let mut seqs = Vec::new();
+        let mut saw_end = false;
+        while !rem.is_empty() {
+            let (frame, used) = V3Frame::try_decode(rem).unwrap().unwrap();
+            rem = &rem[used..];
+            match frame {
+                V3Frame::Data { seq, .. } => seqs.push(seq),
+                V3Frame::End => {
+                    saw_end = true;
+                    break;
+                }
+                other => panic!("unexpected frame: {other:?}"),
+            }
+        }
+        assert!(saw_end);
+        assert_eq!(seqs, vec![1, 2, 3]);
+    }
+
+    // 2. Single-station bare FETCH (no OK replies)
+    {
+        let mut tcp = TcpStream::connect(svc.tcp_addr).await.unwrap();
+        tcp.write_all(b"FETCH\r\n").await.unwrap();
+        let resp = read_until_end_within(&mut tcp, Duration::from_secs(1)).await;
+        let mut rem = resp.as_slice();
+        let mut seqs = Vec::new();
+        let mut saw_end = false;
+        while !rem.is_empty() {
+            let (frame, used) = V3Frame::try_decode(rem).unwrap().unwrap();
+            rem = &rem[used..];
+            match frame {
+                V3Frame::Data { seq, .. } => seqs.push(seq),
+                V3Frame::End => {
+                    saw_end = true;
+                    break;
+                }
+                other => panic!("unexpected frame: {other:?}"),
+            }
+        }
+        assert!(saw_end);
+        assert_eq!(seqs, vec![1, 2, 3]);
+    }
+
+    svc.shutdown().await;
+}
+
+#[tokio::test]
+async fn v3_mixed_fetch_and_data_respects_per_slot_fetch_mode() {
+    let dir = TempDir::new().unwrap();
+    let root = crust_config::CrustRoot::from_path(dir.path()).unwrap();
+    crust_config::init_root(&root).unwrap();
+
+    let mut cfg = SeedcrustConfig::default();
+    cfg.server.bind_addr = "127.0.0.1".into();
+    cfg.server.port = 0;
+    cfg.server.io_timeout_secs = 5;
+    cfg.ringbuffer.size_bytes = 64 * 1024;
+    cfg.shm.enabled = false;
+
+    let svc = SeedcrustService::start(cfg, &root, None).await.unwrap();
+    // Buffered records before client connects: seq 1 (FSTA) and seq 2 (DSTA).
+    svc.pipeline
+        .ingest_record(&make_ms2("XX", "FSTA", "BHZ", 1))
+        .unwrap();
+    svc.pipeline
+        .ingest_record(&make_ms2("XX", "DSTA", "BHZ", 2))
+        .unwrap();
+
+    let mut tcp = TcpStream::connect(svc.tcp_addr).await.unwrap();
+    tcp.write_all(b"STATION FSTA XX\r\nFETCH 000000\r\nSTATION DSTA XX\r\nDATA 000000\r\nEND\r\n")
+        .await
+        .unwrap();
+
+    // Drain 4 OK replies and initial 2 buffered frames.
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut ok_seen = 0usize;
+    let mut initial_frames = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while initial_frames.len() < 2 && tokio::time::Instant::now() < deadline {
+        let n = tokio::time::timeout(Duration::from_secs(1), tcp.read(&mut chunk))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n > 0);
+        buf.extend_from_slice(&chunk[..n]);
+        while ok_seen < 4 {
+            if let Some(rest) = buf.strip_prefix(b"OK\r\n") {
+                buf = rest.to_vec();
+                ok_seen += 1;
+            } else {
+                break;
+            }
+        }
+        if ok_seen == 4 {
+            while let Some((frame, used)) = V3Frame::try_decode(&buf).unwrap() {
+                buf.drain(..used);
+                initial_frames.push(frame);
+            }
+        }
+    }
+    assert_eq!(ok_seen, 4);
+    assert_eq!(initial_frames.len(), 2);
+    assert!(matches!(initial_frames[0], V3Frame::Data { seq: 1, .. }));
+    assert!(matches!(initial_frames[1], V3Frame::Data { seq: 2, .. }));
+
+    // Ingest live records after snapshot: seq 3 (FSTA, must be ignored by FETCH slot) and seq 4 (DSTA, must stream).
+    svc.pipeline
+        .ingest_record(&make_ms2("XX", "FSTA", "BHZ", 3))
+        .unwrap();
+    svc.pipeline
+        .ingest_record(&make_ms2("XX", "DSTA", "BHZ", 4))
+        .unwrap();
+
+    let live_frame = loop {
+        if let Some((frame, used)) = V3Frame::try_decode(&buf).unwrap() {
+            buf.drain(..used);
+            break frame;
+        }
+        let n = tokio::time::timeout(Duration::from_secs(1), tcp.read(&mut chunk))
+            .await
+            .expect("timed out waiting for live DATA slot packet")
+            .unwrap();
+        assert!(
+            n > 0,
+            "unexpected EOF while DATA slot should still be streaming"
+        );
+        buf.extend_from_slice(&chunk[..n]);
+    };
+
+    match live_frame {
+        V3Frame::Data { seq, payload } => {
+            let hdr = parse_header(&payload).unwrap();
+            assert_eq!(
+                seq, 4,
+                "FETCH slot FSTA leaked live seq {seq} ({}) past fetch_snapshot_end",
+                hdr.source_id
+            );
+            assert_eq!(hdr.source_id.station(), "DSTA");
+        }
+        other => panic!("expected live DATA frame for DSTA (seq 4), got {other:?}"),
+    }
+
+    tcp.write_all(b"BYE\r\n").await.unwrap();
+    svc.shutdown().await;
+}

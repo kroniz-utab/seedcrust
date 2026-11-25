@@ -399,3 +399,226 @@ fn ringbuffer_post_wrap_incremental_stats_and_full_eviction() {
 
     assert!(!rb.station_stats().contains_key("XX_EARLY"));
 }
+
+fn read_ring_header_flags_and_gen(path: &std::path::Path) -> (u32, u64) {
+    let bytes = std::fs::read(path).unwrap();
+    assert!(bytes.len() >= 60);
+    assert_eq!(&bytes[0..8], b"SCRING01");
+    let flags = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+    let generation = u64::from_le_bytes(bytes[48..56].try_into().unwrap());
+    (flags, generation)
+}
+
+#[test]
+fn idle_flush_does_not_mutate_header_generation() {
+    let dir = TempDir::new().unwrap();
+    let ring_path = dir.path().join("idle_flush.bin");
+
+    let mut rb = RingBuffer::open_or_create(&ring_path, 32 * 1024).unwrap();
+    let (_, gen_initial) = read_ring_header_flags_and_gen(&ring_path);
+
+    for _ in 0..5 {
+        rb.flush().unwrap();
+    }
+    let (_, gen_after_idle) = read_ring_header_flags_and_gen(&ring_path);
+    assert_eq!(
+        gen_after_idle, gen_initial,
+        "idle periodic flush must be a no-op and must not increment header generation"
+    );
+
+    // Append records, flush once, then flush repeatedly while idle.
+    for i in 1..=3 {
+        rb.append(&build_ms2("XX", "IDLE", "BHZ", i)).unwrap();
+    }
+    rb.flush().unwrap();
+    let (flags_active, gen_after_active) = read_ring_header_flags_and_gen(&ring_path);
+    assert_eq!(
+        flags_active, 0,
+        "active ringbuffer header must remain FLAG_DIRTY"
+    );
+
+    for _ in 0..5 {
+        rb.flush().unwrap();
+    }
+    let (_, gen_after_second_idle) = read_ring_header_flags_and_gen(&ring_path);
+    assert_eq!(
+        gen_after_second_idle, gen_after_active,
+        "idle flush after active flush must not increment header generation"
+    );
+
+    // Subsequent active appends when already FLAG_DIRTY must not rewrite header on every flush tick.
+    rb.append(&build_ms2("XX", "IDLE", "BHZ", 4)).unwrap();
+    rb.flush().unwrap();
+    let (_, gen_after_dirty_tick) = read_ring_header_flags_and_gen(&ring_path);
+    assert_eq!(
+        gen_after_dirty_tick, gen_after_active,
+        "flush while already FLAG_DIRTY must not rewrite header or bump generation"
+    );
+
+    // Reopen after graceful_shutdown() -> idle flush must also not bump generation.
+    rb.graceful_shutdown().unwrap();
+    drop(rb);
+
+    let mut reopened = RingBuffer::open_or_create(&ring_path, 32 * 1024).unwrap();
+    assert!(!reopened.recovered_from_scan());
+    let (_, gen_reopened) = read_ring_header_flags_and_gen(&ring_path);
+    for _ in 0..5 {
+        reopened.flush().unwrap();
+    }
+    let (_, gen_reopened_idle) = read_ring_header_flags_and_gen(&ring_path);
+    assert_eq!(
+        gen_reopened_idle, gen_reopened,
+        "idle flush on reopened clean ringbuffer must not bump header generation"
+    );
+}
+
+#[test]
+fn crash_recovery_after_periodic_flush_recovers_all_records() {
+    let dir = TempDir::new().unwrap();
+    let ring_path = dir.path().join("crash_periodic_flush.bin");
+    // 16 KiB total -> 12 KiB data capacity -> forces multiple wrap-arounds.
+    let size_bytes = 16 * 1024;
+
+    {
+        let mut rb = RingBuffer::open_or_create(&ring_path, size_bytes).unwrap();
+        for i in 1..=15 {
+            rb.append(&build_ms2("XX", "CRSH", "BHZ", i)).unwrap();
+        }
+        rb.graceful_shutdown().unwrap();
+    }
+
+    // Reopen cleanly, append across wrap-around boundaries with periodic flushes, then drop without graceful_shutdown().
+    {
+        let mut rb = RingBuffer::open_or_create(&ring_path, size_bytes).unwrap();
+        assert!(!rb.recovered_from_scan());
+        for i in 16..=45 {
+            rb.append(&build_ms2("XX", "CRSH", "BHZ", i)).unwrap();
+            if i % 7 == 0 {
+                rb.flush().unwrap();
+            }
+        }
+        rb.flush().unwrap();
+        // Drop without graceful_shutdown() to simulate crash after periodic flushes.
+    }
+
+    let mut recovered = RingBuffer::open_or_create(&ring_path, size_bytes).unwrap();
+    assert!(recovered.recovered_from_scan());
+    assert_eq!(recovered.newest_seq(), Some(45));
+    assert_eq!(recovered.next_seq(), 46);
+    let oldest = recovered.oldest_seq().unwrap();
+    let (pkts, next_c) = recovered.read_from(oldest, 100);
+    assert_eq!(next_c, 46);
+    let seqs: Vec<u64> = pkts.iter().map(|p| p.seq).collect();
+    assert_eq!(seqs, (oldest..=45).collect::<Vec<u64>>());
+
+    // Also verify clean->dirty transition crashes safely even before the first flush() tick.
+    recovered.graceful_shutdown().unwrap();
+    drop(recovered);
+
+    {
+        let mut rb = RingBuffer::open_or_create(&ring_path, size_bytes).unwrap();
+        assert!(!rb.recovered_from_scan());
+        for i in 46..=48 {
+            rb.append(&build_ms2("XX", "CRSH", "BHZ", i)).unwrap();
+        }
+        // Drop without calling flush() or graceful_shutdown().
+    }
+
+    let recovered2 = RingBuffer::open_or_create(&ring_path, size_bytes).unwrap();
+    assert!(recovered2.recovered_from_scan());
+    assert_eq!(recovered2.newest_seq(), Some(48));
+    assert_eq!(recovered2.next_seq(), 49);
+}
+
+#[test]
+fn graceful_shutdown_persists_flag_clean_and_flushes_cleanly() {
+    let dir = TempDir::new().unwrap();
+    let ring_path = dir.path().join("graceful_clean.bin");
+
+    {
+        let mut rb = RingBuffer::open_or_create(&ring_path, 32 * 1024).unwrap();
+        for i in 1..=5 {
+            rb.append(&build_ms2("XX", "GRAC", "BHZ", i)).unwrap();
+        }
+        rb.flush().unwrap();
+        let (flags_dirty, gen_before_shutdown) = read_ring_header_flags_and_gen(&ring_path);
+        assert_eq!(
+            flags_dirty, 0,
+            "expected FLAG_DIRTY before graceful_shutdown"
+        );
+
+        rb.graceful_shutdown().unwrap();
+        let (flags_clean, gen_after_shutdown) = read_ring_header_flags_and_gen(&ring_path);
+        assert_eq!(
+            flags_clean, 1,
+            "expected FLAG_CLEAN after graceful_shutdown"
+        );
+        assert!(
+            gen_after_shutdown > gen_before_shutdown,
+            "graceful_shutdown must write a new clean header generation"
+        );
+    }
+
+    let reopened = RingBuffer::open_or_create(&ring_path, 32 * 1024).unwrap();
+    assert!(!reopened.recovered_from_scan());
+    assert_eq!(reopened.len(), 5);
+    assert_eq!(reopened.newest_seq(), Some(5));
+}
+
+#[tokio::test]
+async fn concurrent_ingest_record_latency_does_not_stall_during_periodic_flush() {
+    let dir = TempDir::new().unwrap();
+    let root = crust_config::CrustRoot::from_path(dir.path()).unwrap();
+    crust_config::init_root(&root).unwrap();
+    let ring_path = dir.path().join("var/data/seedcrust/ring.bin");
+
+    let mut cfg = SeedcrustConfig::default();
+    cfg.server.bind_addr = "127.0.0.1".into();
+    cfg.server.port = 0;
+    cfg.ringbuffer.path = ring_path.to_string_lossy().into_owned();
+    cfg.ringbuffer.size_bytes = 2 * 1024 * 1024;
+    cfg.ringbuffer.flush_interval_ms = 100;
+    cfg.shm.enabled = false;
+
+    let svc = SeedcrustService::start(cfg, &root, None).await.unwrap();
+
+    // 1. Verify idle periodic flush ticks do not mutate header generation.
+    let (_, gen_idle_start) = read_ring_header_flags_and_gen(&ring_path);
+    tokio::time::sleep(Duration::from_millis(260)).await;
+    let (_, gen_idle_end) = read_ring_header_flags_and_gen(&ring_path);
+    assert_eq!(
+        gen_idle_end, gen_idle_start,
+        "periodic background flush task mutated header generation while idle"
+    );
+
+    // 2. Continuously ingest records across multiple periodic flush ticks and bound per-record latency.
+    let rec = build_ms2("XX", "LAT", "BHZ", 1);
+    let mut max_ingest = Duration::ZERO;
+    for i in 0..350 {
+        let t0 = std::time::Instant::now();
+        svc.pipeline.ingest_record(&rec).unwrap();
+        let elapsed = t0.elapsed();
+        if elapsed > max_ingest {
+            max_ingest = elapsed;
+        }
+        if i % 50 == 0 {
+            tokio::time::sleep(Duration::from_millis(45)).await;
+        }
+    }
+
+    assert!(
+        max_ingest < Duration::from_millis(50),
+        "ingest_record stalled during periodic flush: max_ingest={max_ingest:?}"
+    );
+    assert_eq!(svc.ring.read().unwrap().newest_seq(), Some(350));
+
+    let (_, gen_after_active_ticks) = read_ring_header_flags_and_gen(&ring_path);
+    assert_eq!(
+        gen_after_active_ticks, gen_idle_start,
+        "active periodic flush ticks must not rewrite header generation once already FLAG_DIRTY"
+    );
+
+    svc.shutdown().await;
+    let (flags_final, _) = read_ring_header_flags_and_gen(&ring_path);
+    assert_eq!(flags_final, 1, "shutdown must persist FLAG_CLEAN");
+}

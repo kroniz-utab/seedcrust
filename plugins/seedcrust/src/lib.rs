@@ -7,6 +7,7 @@ pub mod auth;
 pub mod config;
 pub mod drivers;
 pub mod info;
+pub mod logging;
 pub mod ringbuffer;
 pub mod scope;
 pub mod server;
@@ -144,7 +145,7 @@ impl SeedcrustService {
                 .map_err(|e| e.to_string())?,
         ));
 
-        // Periodic ringbuffer metadata flush task.
+        // Periodic non-blocking ringbuffer dirty-range flush task.
         let flush_ms = cfg.ringbuffer.flush_interval_ms.max(100);
         let ring_flush = Arc::clone(&ring);
         let mut flush_sd = shutdown_rx;
@@ -152,16 +153,24 @@ impl SeedcrustService {
             let interval = Duration::from_millis(flush_ms);
             loop {
                 tokio::select! {
+                    biased;
+                    _ = flush_sd.changed() => {
+                        if *flush_sd.borrow() {
+                            break;
+                        }
+                    }
                     _ = tokio::time::sleep(interval) => {
+                        let needs_flush = ring_flush
+                            .read()
+                            .map(|g| g.has_pending_flush())
+                            .unwrap_or(false);
+                        if !needs_flush {
+                            continue;
+                        }
                         if let Ok(mut guard) = ring_flush.write()
                             && let Err(err) = guard.flush()
                         {
                             log_structured("WARN", "seedcrust", &format!("ringbuffer flush error: {err}"));
-                        }
-                    }
-                    _ = flush_sd.changed() => {
-                        if *flush_sd.borrow() {
-                            break;
                         }
                     }
                 }
@@ -208,9 +217,16 @@ impl SeedcrustService {
         for handle in std::mem::take(&mut self.tasks) {
             let _ = handle.await;
         }
-        if let Ok(mut guard) = self.ring.write()
-            && let Err(err) = guard.graceful_shutdown()
-        {
+        let ring = Arc::clone(&self.ring);
+        let shutdown_res = tokio::task::spawn_blocking(move || {
+            if let Ok(mut guard) = ring.write() {
+                guard.graceful_shutdown()
+            } else {
+                Ok(())
+            }
+        })
+        .await;
+        if let Ok(Err(err)) = shutdown_res {
             log_structured(
                 "WARN",
                 "seedcrust",
