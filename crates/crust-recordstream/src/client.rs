@@ -4,17 +4,21 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crust_ipc::{ReadOutcome, ShmRingReader};
-use crust_mseed::parse_header;
+use crust_mseed::{SourceId, parse_header};
 use crust_slink_proto::{
     ClientHandshake, ClientSession, Command, HelloResponse, InfoLevel, PAYLOAD_FMT_JSON,
     PAYLOAD_FMT_MSEED2, PAYLOAD_FMT_MSEED3, PAYLOAD_SUB_JSON_ERROR, PAYLOAD_SUB_JSON_INFO,
     ProtoError, ProtocolVersion, SL_ALL_DATA_SEQUENCE, SL_HEAD_SIZE_V4, SL_MAX_PAYLOAD_LEN_V4,
-    SL_UNSET_SEQUENCE, ServerReply, StreamConfig, StreamProgress, V3Frame, V4Frame,
-    extract_v3_info_xml,
+    SL_UNSET_SEQUENCE, ServerReply, StreamConfig, StreamProgress, StreamSelector, V3Frame, V4Frame,
+    extract_v3_info_xml, glob_match, selectors_match,
 };
 
 const MAX_CRLF_LINE_BYTES: usize = 4 * 1024;
 const MAX_RECV_BUF_BYTES: usize = SL_HEAD_SIZE_V4 + 255 + SL_MAX_PAYLOAD_LEN_V4;
+const MAX_OVERRUN_PROBE_RETRIES: usize = 8;
+const V3_SEQ_MODULUS: u64 = 1 << 24;
+const V3_SEQ_MASK: u64 = V3_SEQ_MODULUS - 1;
+const V3_SEQ_HALF: u64 = V3_SEQ_MODULUS / 2;
 use rustls_pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -93,19 +97,155 @@ struct ActiveSeedLinkConn {
     recv_buf: Vec<u8>,
 }
 
+struct ShmStreamFilterEntry {
+    station_pattern: String,
+    selectors: Vec<StreamSelector>,
+    excluded_patterns: Vec<String>,
+}
+
+struct ShmStreamFilter {
+    entries: Vec<ShmStreamFilterEntry>,
+}
+
+impl ShmStreamFilter {
+    fn from_configs(streams: &[StreamConfig]) -> Result<Self, RecordStreamError> {
+        if streams.is_empty() {
+            return Ok(Self {
+                entries: Vec::new(),
+            });
+        }
+
+        // Order concrete stations before wildcards (matching ClientHandshake) and exclude prior
+        // distinct patterns so a trailing wildcard does not widen a concrete station's selectors.
+        let mut concrete = Vec::new();
+        let mut wildcards = Vec::new();
+        for st in streams {
+            if st.is_wildcard() {
+                wildcards.push(st);
+            } else {
+                concrete.push(st);
+            }
+        }
+
+        let mut entries = Vec::with_capacity(streams.len());
+        let mut prior_patterns: Vec<String> = Vec::new();
+        for st in concrete.into_iter().chain(wildcards) {
+            let mut parsed = Vec::new();
+            for raw in &st.selectors {
+                for token in raw.split_ascii_whitespace() {
+                    parsed.push(StreamSelector::parse(token)?);
+                }
+            }
+            let excluded_patterns = prior_patterns
+                .iter()
+                .filter(|prior| prior.as_str() != st.station_id.as_str())
+                .cloned()
+                .collect();
+            entries.push(ShmStreamFilterEntry {
+                station_pattern: st.station_id.clone(),
+                selectors: parsed,
+                excluded_patterns,
+            });
+            prior_patterns.push(st.station_id.clone());
+        }
+        Ok(Self { entries })
+    }
+
+    fn matches(&self, station_id: &str, sid: &SourceId, data_type: char) -> bool {
+        if self.entries.is_empty() {
+            return true;
+        }
+        self.entries.iter().any(|entry| {
+            if !glob_match(station_id, &entry.station_pattern) {
+                return false;
+            }
+            if entry
+                .excluded_patterns
+                .iter()
+                .any(|prior| glob_match(station_id, prior))
+            {
+                return false;
+            }
+            selectors_match(&entry.selectors, sid, data_type)
+        })
+    }
+}
+
+struct ShmBackfillState {
+    pending: bool,
+    episode_counted: bool,
+    conn: Option<ActiveSeedLinkConn>,
+    backoff: BackoffState,
+    next_retry_at: Option<tokio::time::Instant>,
+    started_at: Option<tokio::time::Instant>,
+    recovered: u64,
+    start_seq: Option<u64>,
+}
+
+impl ShmBackfillState {
+    fn new(policy: BackoffPolicy) -> Self {
+        Self {
+            pending: false,
+            episode_counted: false,
+            conn: None,
+            backoff: BackoffState::new(policy),
+            next_retry_at: None,
+            started_at: None,
+            recovered: 0,
+            start_seq: None,
+        }
+    }
+
+    fn start_episode(&mut self, start_seq: Option<u64>) {
+        self.pending = true;
+        self.episode_counted = false;
+        self.conn = None;
+        self.backoff.reset();
+        self.next_retry_at = None;
+        self.started_at = Some(tokio::time::Instant::now());
+        self.recovered = 0;
+        self.start_seq = start_seq;
+    }
+
+    fn finish_episode(&mut self) -> (u64, u128) {
+        let recovered = self.recovered;
+        let duration_ms = self
+            .started_at
+            .take()
+            .map(|t| t.elapsed().as_millis())
+            .unwrap_or(0);
+        self.pending = false;
+        self.episode_counted = false;
+        self.conn = None;
+        self.backoff.reset();
+        self.next_retry_at = None;
+        self.recovered = 0;
+        self.start_seq = None;
+        (recovered, duration_ms)
+    }
+}
+
+struct ShmTransportState {
+    reader: ShmRingReader,
+    backfill_endpoint: Option<SeedLinkEndpoint>,
+    backfill: ShmBackfillState,
+    filter: ShmStreamFilter,
+    lookahead: Option<WaveformEnvelope>,
+    shm_synced: bool,
+    last_seen_shm_seq: Option<u64>,
+}
+
+struct SeedLinkTransportState {
+    endpoint: SeedLinkEndpoint,
+    conn: Option<ActiveSeedLinkConn>,
+    backoff: BackoffState,
+    finished: bool,
+    pending_records: VecDeque<StreamRecord>,
+}
+
 enum TransportState {
-    Shm {
-        reader: ShmRingReader,
-        backfill: Option<SeedLinkEndpoint>,
-        pending_backfill: VecDeque<StreamRecord>,
-    },
-    SeedLink {
-        endpoint: SeedLinkEndpoint,
-        conn: Option<ActiveSeedLinkConn>,
-        backoff: BackoffState,
-        finished: bool,
-        pending_records: VecDeque<StreamRecord>,
-    },
+    Shm(Box<ShmTransportState>),
+    SeedLink(Box<SeedLinkTransportState>),
 }
 
 /// Transport-transparent async waveform consumer across `shm://`, `slink://`, `slinks://`, and `auto`.
@@ -127,20 +267,32 @@ impl RecordStream {
         hs.start_time = config.start_time.clone();
         hs.end_time = config.end_time.clone();
 
+        let initial_last_seq = config
+            .streams
+            .iter()
+            .filter_map(|st| st.last_seq)
+            .filter(|&seq| seq != SL_UNSET_SEQUENCE && seq != SL_ALL_DATA_SEQUENCE)
+            .max();
         let session = ClientSession::new(hs);
 
         match &config.endpoint {
             StreamEndpoint::Shm { path, backfill } => {
+                let filter = ShmStreamFilter::from_configs(&config.streams)?;
                 let reader = ShmRingReader::open(path)?;
+                let backoff_policy = config.backoff;
                 Ok(Self {
-                    transport: TransportState::Shm {
+                    transport: TransportState::Shm(Box::new(ShmTransportState {
                         reader,
-                        backfill: backfill.as_deref().cloned(),
-                        pending_backfill: VecDeque::new(),
-                    },
+                        backfill_endpoint: backfill.as_deref().cloned(),
+                        backfill: ShmBackfillState::new(backoff_policy),
+                        filter,
+                        lookahead: None,
+                        shm_synced: false,
+                        last_seen_shm_seq: None,
+                    })),
                     config,
                     session,
-                    last_seq: None,
+                    last_seq: initial_last_seq,
                     backfill_events: 0,
                 })
             }
@@ -148,16 +300,22 @@ impl RecordStream {
                 if shm_path.exists()
                     && let Ok(reader) = ShmRingReader::open(shm_path)
                 {
+                    let filter = ShmStreamFilter::from_configs(&config.streams)?;
+                    let backoff_policy = config.backoff;
                     info!(path = %shm_path.display(), "RecordStream auto attached to local shm://");
                     return Ok(Self {
-                        transport: TransportState::Shm {
+                        transport: TransportState::Shm(Box::new(ShmTransportState {
                             reader,
-                            backfill: Some(remote.clone()),
-                            pending_backfill: VecDeque::new(),
-                        },
+                            backfill_endpoint: Some(remote.clone()),
+                            backfill: ShmBackfillState::new(backoff_policy),
+                            filter,
+                            lookahead: None,
+                            shm_synced: false,
+                            last_seen_shm_seq: None,
+                        })),
                         config,
                         session,
-                        last_seq: None,
+                        last_seq: initial_last_seq,
                         backfill_events: 0,
                     });
                 }
@@ -169,16 +327,16 @@ impl RecordStream {
                     "RecordStream auto falling back to remote SeedLink"
                 );
                 let mut stream = Self {
-                    transport: TransportState::SeedLink {
+                    transport: TransportState::SeedLink(Box::new(SeedLinkTransportState {
                         endpoint: remote.clone(),
                         conn: None,
                         backoff: BackoffState::new(config.backoff),
                         finished: false,
                         pending_records: VecDeque::new(),
-                    },
+                    })),
                     config,
                     session,
-                    last_seq: None,
+                    last_seq: initial_last_seq,
                     backfill_events: 0,
                 };
                 stream.ensure_seedlink_connected().await?;
@@ -186,16 +344,16 @@ impl RecordStream {
             }
             StreamEndpoint::SeedLink(endpoint) => {
                 let mut stream = Self {
-                    transport: TransportState::SeedLink {
+                    transport: TransportState::SeedLink(Box::new(SeedLinkTransportState {
                         endpoint: endpoint.clone(),
                         conn: None,
                         backoff: BackoffState::new(config.backoff),
                         finished: false,
                         pending_records: VecDeque::new(),
-                    },
+                    })),
                     config,
                     session,
-                    last_seq: None,
+                    last_seq: initial_last_seq,
                     backfill_events: 0,
                 };
                 stream.ensure_seedlink_connected().await?;
@@ -207,8 +365,8 @@ impl RecordStream {
     /// Return the active primary transport origin (`Shm` or `SeedLink`).
     pub fn active_origin(&self) -> StreamOrigin {
         match &self.transport {
-            TransportState::Shm { .. } => StreamOrigin::Shm,
-            TransportState::SeedLink { .. } => StreamOrigin::SeedLink,
+            TransportState::Shm(_) => StreamOrigin::Shm,
+            TransportState::SeedLink(_) => StreamOrigin::SeedLink,
         }
     }
 
@@ -260,6 +418,7 @@ impl RecordStream {
     /// Apply previously recovered [`StateFile`] checkpoints to the stream configurations.
     pub fn apply_state_file(&mut self, state: &StateFile) {
         for entry in &state.entries {
+            let mut matched = self.session.handshake.streams.is_empty();
             if let Some(st) = self
                 .session
                 .handshake
@@ -269,6 +428,7 @@ impl RecordStream {
             {
                 st.last_seq = entry.sequence;
                 st.last_timestamp = entry.timestamp.clone();
+                matched = true;
             } else if let Some(wild) = self
                 .session
                 .handshake
@@ -286,9 +446,14 @@ impl RecordStream {
                     last_seq: entry.sequence,
                     last_timestamp: entry.timestamp.clone(),
                 });
+                matched = true;
             }
 
-            if let Some(seq) = entry.sequence {
+            if matched
+                && let Some(seq) = entry.sequence
+                && seq != SL_UNSET_SEQUENCE
+                && seq != SL_ALL_DATA_SEQUENCE
+            {
                 self.session.progress.insert(
                     entry.station_id.clone(),
                     StreamProgress {
@@ -307,37 +472,33 @@ impl RecordStream {
     /// Returns `Ok(None)` cleanly when a dial-up/fetch session reaches `"END"`.
     pub async fn next_record(&mut self) -> Result<Option<StreamRecord>, RecordStreamError> {
         match &self.transport {
-            TransportState::Shm { .. } => self.next_shm_or_backfill_record().await,
-            TransportState::SeedLink { .. } => self.next_seedlink_record().await,
+            TransportState::Shm(_) => self.next_shm_or_backfill_record().await,
+            TransportState::SeedLink(_) => self.next_seedlink_record().await,
         }
     }
 
     /// Issue an inline `INFO <level>` request on a SeedLink stream and reassemble the full XML/JSON body.
     pub async fn request_info(&mut self, level: InfoLevel) -> Result<Vec<u8>, RecordStreamError> {
         let io_timeout = self.config.io_timeout;
-        let TransportState::SeedLink { .. } = &self.transport else {
+        let TransportState::SeedLink(_) = &self.transport else {
             return Err(RecordStreamError::InvalidConfig(
                 "INFO query requires a SeedLink transport".into(),
             ));
         };
         self.ensure_seedlink_connected().await?;
 
-        let TransportState::SeedLink {
-            conn,
-            pending_records,
-            ..
-        } = &mut self.transport
-        else {
+        let TransportState::SeedLink(sl) = &mut self.transport else {
             return Err(RecordStreamError::InvalidConfig(
                 "expected SeedLink transport".into(),
             ));
         };
-        let active = conn.as_mut().ok_or_else(|| {
+        let active = sl.conn.as_mut().ok_or_else(|| {
             RecordStreamError::Io(std::io::Error::new(
                 std::io::ErrorKind::NotConnected,
                 "SeedLink connection unavailable",
             ))
         })?;
+        let pending_records = &mut sl.pending_records;
 
         let wire = Command::Info {
             level,
@@ -394,76 +555,218 @@ impl RecordStream {
         &mut self,
     ) -> Result<Option<StreamRecord>, RecordStreamError> {
         let poll_interval = self.config.shm_poll_interval;
+        let io_timeout = self.config.io_timeout;
 
         loop {
-            let gap_info = {
-                let TransportState::Shm {
-                    reader,
-                    backfill,
-                    pending_backfill,
-                } = &mut self.transport
-                else {
+            // 1. Lazily stream one backfill record at a time (O(1) RAM, cancel-safe across select!).
+            let backfill_pending = match &self.transport {
+                TransportState::Shm(shm) => shm.backfill.pending,
+                _ => {
+                    return Err(RecordStreamError::InvalidConfig(
+                        "expected SHM transport".into(),
+                    ));
+                }
+            };
+
+            if backfill_pending {
+                if let Some(rec) = self.step_shm_backfill(io_timeout).await? {
+                    return Ok(Some(rec));
+                }
+                continue;
+            }
+
+            // 2. Read from lookahead or local SHM ringbuffer.
+            let should_sleep = {
+                let TransportState::Shm(shm) = &mut self.transport else {
                     return Err(RecordStreamError::InvalidConfig(
                         "expected SHM transport".into(),
                     ));
                 };
 
-                if let Some(rec) = pending_backfill.pop_front() {
-                    return Ok(Some(rec));
-                }
-
-                match reader.try_read()? {
-                    ReadOutcome::Frame(frame) => {
-                        let env = WaveformEnvelope::from_ipc_frame(&frame)?;
-                        if self.last_seq.is_some_and(|last| env.sequence <= last) {
-                            // SHM cursor may still sit behind backfill's high-water sequence.
-                            continue;
+                let mut sleep = false;
+                let maybe_env = if let Some(env) = shm.lookahead.take() {
+                    Some(env)
+                } else {
+                    match shm.reader.try_read()? {
+                        ReadOutcome::Frame(frame) => {
+                            let env = WaveformEnvelope::from_ipc_frame(&frame)?;
+                            // Detect startup StateFile -> SHM gap on the first surviving SHM frame.
+                            if !shm.shm_synced {
+                                shm.shm_synced = true;
+                                if let Some(last) = self.last_seq
+                                    && env.sequence > last.saturating_add(1)
+                                {
+                                    let missed =
+                                        env.sequence.saturating_sub(last.saturating_add(1));
+                                    warn!(
+                                        missed,
+                                        last_seq = ?self.last_seq,
+                                        shm_seq = env.sequence,
+                                        "shm:// startup gap detected relative to checkpointed last_seq"
+                                    );
+                                    if let Some(ep) = shm.backfill_endpoint.as_ref() {
+                                        shm.lookahead = Some(env);
+                                        shm.backfill.start_episode(self.last_seq);
+                                        info!(
+                                            host = %ep.host,
+                                            port = ep.port,
+                                            tls = ep.tls,
+                                            last_seq = ?self.last_seq,
+                                            "starting shm:// SeedLink backfill"
+                                        );
+                                        None
+                                    } else {
+                                        warn!(
+                                            missed,
+                                            last_seq = ?self.last_seq,
+                                            "shm:// OverrunGap cannot be backfilled: no backfill endpoint configured"
+                                        );
+                                        Some(env)
+                                    }
+                                } else {
+                                    Some(env)
+                                }
+                            } else {
+                                Some(env)
+                            }
                         }
-                        let station_id =
-                            format!("{}_{}", env.source_id.network(), env.source_id.station());
-                        let seq = env.sequence;
-                        let ts = parse_header(&env.record)
-                            .ok()
-                            .map(|h| h.start_time.to_string());
-                        self.last_seq = Some(self.last_seq.map_or(seq, |cur| cur.max(seq)));
-                        self.session.record_packet(&station_id, seq, ts);
-                        return Ok(Some(StreamRecord {
-                            envelope: env,
-                            origin: StreamOrigin::Shm,
-                            station_id,
-                        }));
+                        ReadOutcome::Empty => {
+                            sleep = true;
+                            None
+                        }
+                        ReadOutcome::OverrunGap { missed } => {
+                            let watermark =
+                                self.last_seq.into_iter().chain(shm.last_seen_shm_seq).max();
+                            let mut initiate_backfill = false;
+                            let mut total_missed = missed;
+                            let mut probe_retries = 0usize;
+
+                            loop {
+                                match shm.reader.try_read()? {
+                                    ReadOutcome::Frame(frame) => {
+                                        let env = WaveformEnvelope::from_ipc_frame(&frame)?;
+                                        shm.shm_synced = true;
+                                        if let Some(wm) = watermark {
+                                            if env.sequence > wm.saturating_add(1) {
+                                                warn!(
+                                                    missed = total_missed,
+                                                    last_seq = ?self.last_seq,
+                                                    shm_seq = env.sequence,
+                                                    "shm:// OverrunGap detected"
+                                                );
+                                                shm.lookahead = Some(env);
+                                                initiate_backfill = true;
+                                            } else {
+                                                debug!(
+                                                    missed = total_missed,
+                                                    last_seq = ?self.last_seq,
+                                                    shm_seq = env.sequence,
+                                                    "shm:// OverrunGap already covered by last_seq; draining SHM without backfill"
+                                                );
+                                                shm.lookahead = Some(env);
+                                            }
+                                        } else {
+                                            warn!(
+                                                missed = total_missed,
+                                                last_seq = ?self.last_seq,
+                                                shm_seq = env.sequence,
+                                                "shm:// OverrunGap detected"
+                                            );
+                                            shm.lookahead = Some(env);
+                                            initiate_backfill = true;
+                                        }
+                                        break;
+                                    }
+                                    ReadOutcome::OverrunGap { missed: more } => {
+                                        total_missed = total_missed.saturating_add(more);
+                                        probe_retries += 1;
+                                        if probe_retries >= MAX_OVERRUN_PROBE_RETRIES {
+                                            shm.shm_synced = true;
+                                            warn!(
+                                                missed = total_missed,
+                                                last_seq = ?self.last_seq,
+                                                "shm:// OverrunGap detected under sustained write pressure"
+                                            );
+                                            initiate_backfill = true;
+                                            break;
+                                        }
+                                    }
+                                    ReadOutcome::Empty => {
+                                        shm.shm_synced = true;
+                                        warn!(
+                                            missed = total_missed,
+                                            last_seq = ?self.last_seq,
+                                            "shm:// OverrunGap detected"
+                                        );
+                                        initiate_backfill = true;
+                                        break;
+                                    }
+                                }
+                            }
+
+                            if initiate_backfill {
+                                if let Some(ep) = shm.backfill_endpoint.as_ref() {
+                                    shm.backfill.start_episode(self.last_seq);
+                                    info!(
+                                        host = %ep.host,
+                                        port = ep.port,
+                                        tls = ep.tls,
+                                        last_seq = ?self.last_seq,
+                                        "starting shm:// SeedLink backfill"
+                                    );
+                                } else {
+                                    warn!(
+                                        missed = total_missed,
+                                        last_seq = ?self.last_seq,
+                                        "shm:// OverrunGap cannot be backfilled: no backfill endpoint configured"
+                                    );
+                                }
+                            }
+                            None
+                        }
                     }
-                    ReadOutcome::Empty => None,
-                    ReadOutcome::OverrunGap { missed } => {
-                        warn!(
-                            missed,
-                            last_seq = ?self.last_seq,
-                            "shm:// OverrunGap detected"
-                        );
-                        Some((missed, backfill.clone()))
+                };
+
+                if let Some(env) = maybe_env {
+                    shm.last_seen_shm_seq = Some(
+                        shm.last_seen_shm_seq
+                            .map_or(env.sequence, |cur| cur.max(env.sequence)),
+                    );
+                    let station_id =
+                        format!("{}_{}", env.source_id.network(), env.source_id.station());
+                    let already_seen = self
+                        .session
+                        .progress
+                        .get(&station_id)
+                        .map(|p| p.last_seq)
+                        .or(self.last_seq)
+                        .is_some_and(|last| env.sequence <= last);
+                    if !already_seen {
+                        let (data_type, ts) = parse_header_meta(&env.record);
+                        if shm.filter.matches(&station_id, &env.source_id, data_type) {
+                            let seq = env.sequence;
+                            self.last_seq = Some(self.last_seq.map_or(seq, |cur| cur.max(seq)));
+                            self.session.record_packet(&station_id, seq, ts);
+                            return Ok(Some(StreamRecord {
+                                envelope: env,
+                                origin: StreamOrigin::Shm,
+                                station_id,
+                            }));
+                        }
                     }
                 }
+                sleep
             };
 
-            if let Some((_missed, Some(endpoint))) = gap_info {
-                self.run_overrun_backfill(&endpoint).await?;
-                continue;
+            if should_sleep {
+                tokio::time::sleep(poll_interval).await;
             }
-            if gap_info.is_some() {
-                // No backfill endpoint configured: continue reading from resynchronized cursor.
-                continue;
-            }
-
-            tokio::time::sleep(poll_interval).await;
         }
     }
 
-    async fn run_overrun_backfill(
-        &mut self,
-        endpoint: &SeedLinkEndpoint,
-    ) -> Result<(), RecordStreamError> {
+    fn build_backfill_handshake(&self, endpoint: &SeedLinkEndpoint) -> ClientHandshake {
         let resume_from = self.last_seq;
-        let mut backfill_streams = self.session.handshake.streams.clone();
+        let mut backfill_streams = self.config.streams.clone();
         if backfill_streams.is_empty() {
             backfill_streams.push(StreamConfig {
                 station_id: "*".to_string(),
@@ -473,14 +776,15 @@ impl RecordStream {
             });
         } else {
             for st in &mut backfill_streams {
+                let clean_st_seq = st.last_seq.filter(|&s| s != SL_UNSET_SEQUENCE);
                 if !st.is_wildcard() {
                     if let Some(prog) = self.session.progress.get(&st.station_id) {
                         st.last_seq = Some(prog.last_seq);
-                    } else if st.last_seq.is_none() {
-                        st.last_seq = resume_from.or(Some(SL_ALL_DATA_SEQUENCE));
+                    } else {
+                        st.last_seq = resume_from.or(clean_st_seq).or(Some(SL_ALL_DATA_SEQUENCE));
                     }
-                } else if st.last_seq.is_none() {
-                    st.last_seq = resume_from.or(Some(SL_ALL_DATA_SEQUENCE));
+                } else {
+                    st.last_seq = resume_from.or(clean_st_seq).or(Some(SL_ALL_DATA_SEQUENCE));
                 }
             }
         }
@@ -494,79 +798,226 @@ impl RecordStream {
             ProtocolPreference::PinV3 => Some(ProtocolVersion::V3_1),
         };
         hs.auth = endpoint.auth.clone();
+        hs
+    }
 
-        let mut conn = connect_and_negotiate(endpoint, &hs, self.config.io_timeout).await?;
-        let mut recovered = VecDeque::new();
-
-        loop {
-            let pkt = read_next_seedlink_packet(&mut conn, self.config.io_timeout).await;
-            match pkt {
-                Ok(RawPacket::End) => break,
-                Ok(raw) => {
-                    if let Some(rec) = raw_packet_to_record(raw)? {
-                        let dominated =
-                            resume_from.is_some_and(|last| rec.envelope.sequence <= last);
-                        if !dominated {
-                            let ts = parse_header(&rec.envelope.record)
-                                .ok()
-                                .map(|h| h.start_time.to_string());
-                            let seq = rec.envelope.sequence;
-                            self.last_seq = Some(self.last_seq.map_or(seq, |cur| cur.max(seq)));
-                            self.session.record_packet(&rec.station_id, seq, ts);
-                            recovered.push_back(StreamRecord {
-                                envelope: rec.envelope,
-                                origin: StreamOrigin::Backfill,
-                                station_id: rec.station_id,
-                            });
-                        }
-                    }
-                }
-                Err(RecordStreamError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                    break;
-                }
-                Err(e) => return Err(e),
+    async fn step_shm_backfill(
+        &mut self,
+        io_timeout: Duration,
+    ) -> Result<Option<StreamRecord>, RecordStreamError> {
+        let retry_at = match &self.transport {
+            TransportState::Shm(shm) => shm.backfill.next_retry_at,
+            _ => None,
+        };
+        if let Some(deadline) = retry_at {
+            if deadline > tokio::time::Instant::now() {
+                tokio::time::sleep_until(deadline).await;
+            }
+            if let TransportState::Shm(shm) = &mut self.transport {
+                shm.backfill.next_retry_at = None;
             }
         }
 
-        self.backfill_events = self.backfill_events.saturating_add(1);
-        if let TransportState::Shm {
-            pending_backfill, ..
-        } = &mut self.transport
-        {
-            pending_backfill.extend(recovered);
+        let needs_connect = match &self.transport {
+            TransportState::Shm(shm) => shm.backfill.conn.is_none(),
+            _ => false,
+        };
+        if needs_connect {
+            let endpoint = match &self.transport {
+                TransportState::Shm(shm) => match shm.backfill_endpoint.as_ref() {
+                    Some(ep) => ep.clone(),
+                    None => {
+                        if let TransportState::Shm(shm) = &mut self.transport {
+                            let _ = shm.backfill.finish_episode();
+                        }
+                        return Ok(None);
+                    }
+                },
+                _ => {
+                    return Err(RecordStreamError::InvalidConfig(
+                        "expected SHM transport".into(),
+                    ));
+                }
+            };
+
+            let hs = self.build_backfill_handshake(&endpoint);
+            match connect_and_negotiate(&endpoint, &hs, io_timeout).await {
+                Ok(new_conn) => {
+                    let should_count = if let TransportState::Shm(shm) = &mut self.transport {
+                        shm.backfill.conn = Some(new_conn);
+                        if !shm.backfill.episode_counted {
+                            shm.backfill.episode_counted = true;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if should_count {
+                        self.backfill_events = self.backfill_events.saturating_add(1);
+                    }
+                }
+                Err(e @ RecordStreamError::AuthFailed(_))
+                | Err(e @ RecordStreamError::InvalidConfig(_))
+                | Err(e @ RecordStreamError::TlsConfig(_)) => {
+                    return Err(e);
+                }
+                Err(e) => {
+                    if let TransportState::Shm(shm) = &mut self.transport {
+                        let delay = shm.backfill.backoff.next_delay();
+                        warn!(
+                            error = %e,
+                            attempt = shm.backfill.backoff.attempts(),
+                            delay_ms = delay.as_millis(),
+                            recovered = shm.backfill.recovered,
+                            last_seq = ?self.last_seq,
+                            "shm:// SeedLink backfill connect failed; retrying after backoff"
+                        );
+                        shm.backfill.next_retry_at = Some(tokio::time::Instant::now() + delay);
+                    }
+                    return Ok(None);
+                }
+            }
         }
-        Ok(())
+
+        let (pkt_res, conn_proto) = {
+            let TransportState::Shm(shm) = &mut self.transport else {
+                return Err(RecordStreamError::InvalidConfig(
+                    "expected SHM transport".into(),
+                ));
+            };
+            match shm.backfill.conn.as_mut() {
+                Some(conn) => {
+                    let proto = conn.protocol;
+                    (read_next_seedlink_packet(conn, io_timeout).await, proto)
+                }
+                None => return Ok(None),
+            }
+        };
+
+        match pkt_res {
+            Ok(RawPacket::End) => {
+                if let TransportState::Shm(shm) = &mut self.transport {
+                    let (recovered, duration_ms) = shm.backfill.finish_episode();
+                    info!(
+                        recovered,
+                        duration_ms,
+                        last_seq = ?self.last_seq,
+                        "completed shm:// SeedLink backfill"
+                    );
+                }
+                Ok(None)
+            }
+            Ok(raw) => {
+                let Some(mut rec) = raw_packet_to_record(raw)? else {
+                    return Ok(None);
+                };
+
+                let (start_seq, matches, ts) = {
+                    let TransportState::Shm(shm) = &mut self.transport else {
+                        return Err(RecordStreamError::InvalidConfig(
+                            "expected SHM transport".into(),
+                        ));
+                    };
+                    shm.backfill.backoff.reset();
+                    let (data_type, ts) = parse_header_meta(&rec.envelope.record);
+                    let matches =
+                        shm.filter
+                            .matches(&rec.station_id, &rec.envelope.source_id, data_type);
+                    (shm.backfill.start_seq, matches, ts)
+                };
+
+                let station_ref = self
+                    .session
+                    .progress
+                    .get(&rec.station_id)
+                    .map(|p| p.last_seq)
+                    .or(start_seq);
+                let Some(resolved_seq) =
+                    resolve_backfill_sequence(conn_proto, rec.envelope.sequence, station_ref)
+                else {
+                    return Ok(None);
+                };
+
+                if !matches {
+                    return Ok(None);
+                }
+
+                rec.envelope.sequence = resolved_seq;
+                rec.origin = StreamOrigin::Backfill;
+
+                // Defer checkpoint updates until right before yielding the record to the caller.
+                self.last_seq = Some(
+                    self.last_seq
+                        .map_or(resolved_seq, |cur| cur.max(resolved_seq)),
+                );
+                self.session
+                    .record_packet(&rec.station_id, resolved_seq, ts);
+
+                if let TransportState::Shm(shm) = &mut self.transport {
+                    shm.backfill.recovered = shm.backfill.recovered.saturating_add(1);
+                    if let Some(conn) = shm.backfill.conn.as_mut()
+                        && conn.recv_buf.len() >= 3
+                        && &conn.recv_buf[..3] == b"END"
+                    {
+                        conn.recv_buf.drain(..3);
+                        let (recovered, duration_ms) = shm.backfill.finish_episode();
+                        info!(
+                            recovered,
+                            duration_ms,
+                            last_seq = ?self.last_seq,
+                            "completed shm:// SeedLink backfill"
+                        );
+                    }
+                }
+
+                Ok(Some(rec))
+            }
+            Err(e @ RecordStreamError::AuthFailed(_))
+            | Err(e @ RecordStreamError::InvalidConfig(_))
+            | Err(e @ RecordStreamError::TlsConfig(_)) => Err(e),
+            Err(e) => {
+                if let TransportState::Shm(shm) = &mut self.transport {
+                    shm.backfill.conn = None;
+                    let delay = shm.backfill.backoff.next_delay();
+                    warn!(
+                        error = %e,
+                        attempt = shm.backfill.backoff.attempts(),
+                        delay_ms = delay.as_millis(),
+                        recovered = shm.backfill.recovered,
+                        last_seq = ?self.last_seq,
+                        "shm:// SeedLink backfill interrupted; retrying after backoff"
+                    );
+                    shm.backfill.next_retry_at = Some(tokio::time::Instant::now() + delay);
+                }
+                Ok(None)
+            }
+        }
     }
 
     async fn ensure_seedlink_connected(&mut self) -> Result<(), RecordStreamError> {
         let io_timeout = self.config.io_timeout;
-        let TransportState::SeedLink {
-            endpoint,
-            conn,
-            backoff,
-            finished,
-            ..
-        } = &mut self.transport
-        else {
+        let TransportState::SeedLink(sl) = &mut self.transport else {
             return Ok(());
         };
-        if *finished || conn.is_some() {
+        if sl.finished || sl.conn.is_some() {
             return Ok(());
         }
 
-        self.session.handshake.preferred_protocol = match endpoint.protocol {
+        self.session.handshake.preferred_protocol = match sl.endpoint.protocol {
             ProtocolPreference::Auto => None,
             ProtocolPreference::PinV4 => Some(ProtocolVersion::V4_0),
             ProtocolPreference::PinV3 => Some(ProtocolVersion::V3_1),
         };
-        self.session.handshake.auth = endpoint.auth.clone();
+        self.session.handshake.auth = sl.endpoint.auth.clone();
 
         loop {
-            match connect_and_negotiate(endpoint, &self.session.handshake, io_timeout).await {
+            match connect_and_negotiate(&sl.endpoint, &self.session.handshake, io_timeout).await {
                 Ok(new_conn) => {
                     self.session.protocol = Some(new_conn.protocol);
-                    backoff.reset();
-                    *conn = Some(new_conn);
+                    sl.backoff.reset();
+                    sl.conn = Some(new_conn);
                     return Ok(());
                 }
                 Err(e @ RecordStreamError::AuthFailed(_))
@@ -575,11 +1026,11 @@ impl RecordStream {
                     return Err(e);
                 }
                 Err(e) => {
-                    let delay = backoff.next_delay();
+                    let delay = sl.backoff.next_delay();
                     warn!(
                         error = %e,
                         delay_ms = delay.as_millis(),
-                        attempt = backoff.attempts(),
+                        attempt = sl.backoff.attempts(),
                         "SeedLink connect/negotiate failed; backing off"
                     );
                     tokio::time::sleep(delay).await;
@@ -596,10 +1047,8 @@ impl RecordStream {
         let mut awaiting_keepalive = false;
 
         loop {
-            if let TransportState::SeedLink {
-                pending_records, ..
-            } = &mut self.transport
-                && let Some(rec) = pending_records.pop_front()
+            if let TransportState::SeedLink(sl) = &mut self.transport
+                && let Some(rec) = sl.pending_records.pop_front()
             {
                 let ts = parse_header(&rec.envelope.record)
                     .ok()
@@ -609,7 +1058,9 @@ impl RecordStream {
                 self.session.record_packet(&rec.station_id, seq, ts);
                 return Ok(Some(rec));
             }
-            if let TransportState::SeedLink { finished: true, .. } = &self.transport {
+            if let TransportState::SeedLink(sl) = &self.transport
+                && sl.finished
+            {
                 return Ok(None);
             }
 
@@ -640,10 +1091,10 @@ impl RecordStream {
             }
 
             let pkt_res = {
-                let TransportState::SeedLink { conn, .. } = &mut self.transport else {
+                let TransportState::SeedLink(sl) = &mut self.transport else {
                     return Ok(None);
                 };
-                match conn.as_mut() {
+                match sl.conn.as_mut() {
                     Some(c) => read_next_seedlink_packet(c, wait_timeout).await,
                     None => continue,
                 }
@@ -651,9 +1102,9 @@ impl RecordStream {
 
             match pkt_res {
                 Ok(RawPacket::End) => {
-                    if let TransportState::SeedLink { conn, finished, .. } = &mut self.transport {
-                        *conn = None;
-                        *finished = true;
+                    if let TransportState::SeedLink(sl) = &mut self.transport {
+                        sl.conn = None;
+                        sl.finished = true;
                     }
                     return Ok(None);
                 }
@@ -687,10 +1138,10 @@ impl RecordStream {
                         && ka <= io_timeout
                     {
                         let send_res = {
-                            let TransportState::SeedLink { conn, .. } = &mut self.transport else {
+                            let TransportState::SeedLink(sl) = &mut self.transport else {
                                 return Ok(None);
                             };
-                            match conn.as_mut() {
+                            match sl.conn.as_mut() {
                                 Some(c) => send_keepalive_probe(c, io_timeout).await,
                                 None => Ok(()),
                             }
@@ -723,21 +1174,21 @@ impl RecordStream {
     }
 
     async fn disconnect_seedlink_cleanly(&mut self, io_timeout: Duration) {
-        if let TransportState::SeedLink { conn, finished, .. } = &mut self.transport {
-            if let Some(mut c) = conn.take() {
+        if let TransportState::SeedLink(sl) = &mut self.transport {
+            if let Some(mut c) = sl.conn.take() {
                 let bye_timeout = io_timeout.min(Duration::from_millis(100));
                 if let Ok(wire) = Command::Bye.to_wire(c.protocol) {
                     let _ = write_all_timed(&mut c.stream, wire.as_bytes(), bye_timeout).await;
                 }
             }
-            *finished = true;
+            sl.finished = true;
         }
     }
 
     async fn handle_seedlink_disconnect(&mut self, err: RecordStreamError) {
-        let delay = if let TransportState::SeedLink { conn, backoff, .. } = &mut self.transport {
-            *conn = None;
-            backoff.next_delay()
+        let delay = if let TransportState::SeedLink(sl) = &mut self.transport {
+            sl.conn = None;
+            sl.backoff.next_delay()
         } else {
             Duration::from_secs(1)
         };
@@ -747,6 +1198,45 @@ impl RecordStream {
             "SeedLink stream interrupted; reconnecting after backoff"
         );
         tokio::time::sleep(delay).await;
+    }
+}
+
+fn parse_header_meta(record: &[u8]) -> (char, Option<String>) {
+    match parse_header(record) {
+        Ok(hdr) => {
+            let data_type = hdr.v2.as_ref().map(|v| v.data_quality).unwrap_or('D');
+            (data_type, Some(hdr.start_time.to_string()))
+        }
+        Err(_) => ('D', None),
+    }
+}
+
+/// Resolve a backfill packet's effective 64-bit sequence relative to `last_known`.
+///
+/// Returns `None` when the packet is a duplicate or older than `last_known`.
+/// For SeedLink v3.1 (24-bit wrapping wire sequences), reconstructs the 64-bit sequence via
+/// modular 24-bit forward distance so sequences above `0x00FF_FFFF` and wraparounds across
+/// `0x0100_0000` are neither dropped nor allowed to regress `last_seq`.
+fn resolve_backfill_sequence(
+    protocol: ProtocolVersion,
+    packet_seq: u64,
+    last_known: Option<u64>,
+) -> Option<u64> {
+    let Some(last) = last_known else {
+        return Some(packet_seq);
+    };
+    match protocol {
+        ProtocolVersion::V4_0 => (packet_seq > last).then_some(packet_seq),
+        ProtocolVersion::V3_1 => {
+            let last_24 = last & V3_SEQ_MASK;
+            let wire_24 = packet_seq & V3_SEQ_MASK;
+            let forward_dist = wire_24.wrapping_sub(last_24) & V3_SEQ_MASK;
+            if forward_dist == 0 || forward_dist >= V3_SEQ_HALF {
+                None
+            } else {
+                Some(last.saturating_add(forward_dist))
+            }
+        }
     }
 }
 
@@ -1219,5 +1709,81 @@ mod tests {
             _ => panic!("unexpected decoded non-V4Packet"),
         }
         assert!(conn_stream.recv_buf.len() <= MAX_RECV_BUF_BYTES);
+    }
+
+    #[test]
+    fn resolve_backfill_sequence_handles_v4_and_v3_24bit_wraparound() {
+        // v4 64-bit monotonic comparison
+        assert_eq!(
+            resolve_backfill_sequence(ProtocolVersion::V4_0, 10, None),
+            Some(10)
+        );
+        assert_eq!(
+            resolve_backfill_sequence(ProtocolVersion::V4_0, 10, Some(10)),
+            None
+        );
+        assert_eq!(
+            resolve_backfill_sequence(ProtocolVersion::V4_0, 9, Some(10)),
+            None
+        );
+        assert_eq!(
+            resolve_backfill_sequence(ProtocolVersion::V4_0, 11, Some(10)),
+            Some(11)
+        );
+
+        // v3 24-bit modular arithmetic above 0x00FF_FFFF and across wrap boundary
+        assert_eq!(
+            resolve_backfill_sequence(ProtocolVersion::V3_1, 0x0000_0006, Some(0x0100_0005)),
+            Some(0x0100_0006)
+        );
+        assert_eq!(
+            resolve_backfill_sequence(ProtocolVersion::V3_1, 0x0000_0005, Some(0x0100_0005)),
+            None
+        );
+        assert_eq!(
+            resolve_backfill_sequence(ProtocolVersion::V3_1, 0x0000_0004, Some(0x0100_0005)),
+            None
+        );
+        assert_eq!(
+            resolve_backfill_sequence(ProtocolVersion::V3_1, 0x00FF_FFFF, Some(0x00FF_FFFE)),
+            Some(0x00FF_FFFF)
+        );
+        assert_eq!(
+            resolve_backfill_sequence(ProtocolVersion::V3_1, 0x0000_0000, Some(0x00FF_FFFF)),
+            Some(0x0100_0000)
+        );
+        assert_eq!(
+            resolve_backfill_sequence(ProtocolVersion::V3_1, 0x0000_0001, Some(0x0100_0000)),
+            Some(0x0100_0001)
+        );
+    }
+
+    #[test]
+    fn shm_stream_filter_enforces_station_selector_and_prior_exclusion() {
+        let sid_keep_bhz = SourceId::parse("FDSN:XX_KEEP_00_B_H_Z").unwrap();
+        let sid_keep_lhz = SourceId::parse("FDSN:XX_KEEP_00_L_H_Z").unwrap();
+        let sid_other_lhz = SourceId::parse("FDSN:YY_OTHER_00_L_H_Z").unwrap();
+
+        let filter = ShmStreamFilter::from_configs(&[
+            StreamConfig {
+                station_id: "*".into(),
+                selectors: vec![],
+                last_seq: None,
+                last_timestamp: None,
+            },
+            StreamConfig {
+                station_id: "XX_KEEP".into(),
+                selectors: vec!["00_B_H_Z".into()],
+                last_seq: None,
+                last_timestamp: None,
+            },
+        ])
+        .unwrap();
+
+        assert!(filter.matches("XX_KEEP", &sid_keep_bhz, 'D'));
+        // Concrete station XX_KEEP excludes it from the wildcard "*" slot.
+        assert!(!filter.matches("XX_KEEP", &sid_keep_lhz, 'D'));
+        // Other stations still match "*".
+        assert!(filter.matches("YY_OTHER", &sid_other_lhz, 'D'));
     }
 }
