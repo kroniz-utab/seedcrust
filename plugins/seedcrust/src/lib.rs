@@ -7,7 +7,6 @@ pub mod auth;
 pub mod config;
 pub mod drivers;
 pub mod info;
-pub mod logging;
 pub mod ringbuffer;
 pub mod scope;
 pub mod server;

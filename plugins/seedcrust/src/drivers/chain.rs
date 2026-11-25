@@ -58,7 +58,7 @@ impl Driver for ChainDriver {
                 if let Some(sp) = &state_path
                     && let Ok(Some((sf, _))) = StateFile::load(sp)
                 {
-                    apply_state_to_streams(&mut rs_cfg.streams, &sf);
+                    sf.apply_to_streams(&mut rs_cfg.streams);
                 }
 
                 let mut stream = loop {
@@ -234,30 +234,5 @@ fn parse_station_spec(spec: &str) -> StreamConfig {
             last_seq: None,
             last_timestamp: None,
         },
-    }
-}
-
-fn apply_state_to_streams(streams: &mut Vec<StreamConfig>, state: &StateFile) {
-    for entry in &state.entries {
-        if let Some(st) = streams
-            .iter_mut()
-            .find(|s| s.station_id == entry.station_id)
-        {
-            st.last_seq = entry.sequence;
-            st.last_timestamp = entry.timestamp.clone();
-        } else if let Some(wild) = streams
-            .iter()
-            .find(|s| {
-                s.is_wildcard() && crust_slink_proto::glob_match(&entry.station_id, &s.station_id)
-            })
-            .cloned()
-        {
-            streams.push(StreamConfig {
-                station_id: entry.station_id.clone(),
-                selectors: wild.selectors,
-                last_seq: entry.sequence,
-                last_timestamp: entry.timestamp.clone(),
-            });
-        }
     }
 }

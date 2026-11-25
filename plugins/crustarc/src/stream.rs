@@ -5,7 +5,6 @@ use std::time::Duration;
 
 use crust_plugin_sdk::{ScopeFilter, ScopeRule, ScopedStation, log_structured};
 use crust_recordstream::{RecordStream, StateFile, StateFileFormat};
-use crust_slink_proto::{StreamConfig, glob_match};
 use tokio::sync::{Notify, mpsc};
 use tokio::time::{Instant as TokioInstant, MissedTickBehavior};
 use tracing::{info, warn};
@@ -400,7 +399,7 @@ async fn connect_with_state(config: &ArchiverRunConfig) -> Result<RecordStream, 
 
     let mut stream_cfg = config.stream_config.clone();
     if let Some(state) = loaded_state.as_ref() {
-        apply_state_to_stream_configs(&mut stream_cfg.streams, state);
+        state.apply_to_streams(&mut stream_cfg.streams);
     }
 
     let mut stream = RecordStream::connect(stream_cfg).await?;
@@ -408,29 +407,6 @@ async fn connect_with_state(config: &ArchiverRunConfig) -> Result<RecordStream, 
         stream.apply_state_file(state);
     }
     Ok(stream)
-}
-
-fn apply_state_to_stream_configs(streams: &mut Vec<StreamConfig>, state: &StateFile) {
-    for entry in &state.entries {
-        if let Some(st) = streams
-            .iter_mut()
-            .find(|s| s.station_id == entry.station_id)
-        {
-            st.last_seq = entry.sequence;
-            st.last_timestamp = entry.timestamp.clone();
-        } else if let Some(wild) = streams
-            .iter()
-            .find(|s| s.is_wildcard() && glob_match(&entry.station_id, &s.station_id))
-            .cloned()
-        {
-            streams.push(StreamConfig {
-                station_id: entry.station_id.clone(),
-                selectors: wild.selectors,
-                last_seq: entry.sequence,
-                last_timestamp: entry.timestamp.clone(),
-            });
-        }
-    }
 }
 
 /// Strictly ordered durability flush:

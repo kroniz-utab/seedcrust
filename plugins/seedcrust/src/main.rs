@@ -7,9 +7,9 @@ use crust_config::{CliOverride, CrustRoot, ResolveRequest, resolve_config};
 use crust_plugin_sdk::{PluginContext, PluginHooks, PluginRuntime, log_structured};
 use tokio::sync::mpsc;
 
+use crust_logging::{extract_logging_level, init_daemon_tracing};
 use seedcrust::SeedcrustService;
 use seedcrust::config::SeedcrustConfig;
-use seedcrust::logging::{extract_logging_level, init_daemon_tracing};
 use seedcrust::scope::ScopeState;
 
 const DEFAULT_PLUGIN_NAME: &str = "seedcrust";

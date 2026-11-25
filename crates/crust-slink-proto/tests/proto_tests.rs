@@ -450,3 +450,62 @@ fn dialup_wildcard_with_concrete_stream_preserves_wildcard_last_seq() {
         "dialup ENDFETCH must preserve wildcard resume sequence when concrete stations overlap"
     );
 }
+
+#[test]
+fn v3_data_and_fetch_digit_only_hex_sequences_without_slproto() {
+    // v3 client without SLPROTO: DATA 000010 must parse as hex 0x10 (16), not decimal 10.
+    let mut srv1 = ServerSession::new(false).with_single_station("XX_TEST");
+    assert_eq!(
+        srv1.handle_command("HELLO\r\n"),
+        vec![ServerAction::SendHello]
+    );
+    assert!(!srv1.protocol_locked);
+    assert_eq!(
+        srv1.handle_command("DATA 000010\r\n"),
+        vec![ServerAction::StartTransfer { fetch_only: false }]
+    );
+    assert_eq!(srv1.slots[0].start_seq, Some(16));
+
+    // DATA 000100 -> hex 0x100 (256)
+    let mut srv2 = ServerSession::new(false).with_single_station("XX_TEST");
+    assert_eq!(
+        srv2.handle_command("DATA 000100\r\n"),
+        vec![ServerAction::StartTransfer { fetch_only: false }]
+    );
+    assert_eq!(srv2.slots[0].start_seq, Some(256));
+
+    // FETCH 000010 -> hex 0x10 (16)
+    let mut srv3 = ServerSession::new(false).with_single_station("XX_TEST");
+    assert_eq!(
+        srv3.handle_command("FETCH 000010\r\n"),
+        vec![ServerAction::StartTransfer { fetch_only: true }]
+    );
+    assert_eq!(srv3.slots[0].start_seq, Some(16));
+    assert!(srv3.slots[0].fetch_mode);
+
+    // v4 negotiation via HELLO + SLPROTO 4.0 still parses decimal DATA 10 (= 10)
+    // and rejects v3-only FETCH.
+    let mut srv4 = ServerSession::new(false);
+    assert_eq!(
+        srv4.handle_command("HELLO\r\n"),
+        vec![ServerAction::SendHello]
+    );
+    assert_eq!(
+        srv4.handle_command("SLPROTO 4.0\r\n"),
+        vec![ServerAction::SendReply(ServerReply::Ok { extended: None })]
+    );
+    assert!(srv4.protocol_locked);
+    assert_eq!(srv4.protocol, ProtocolVersion::V4_0);
+    srv4.handle_command("STATION XX_TEST\r\n");
+    srv4.handle_command("DATA 10\r\n");
+    srv4.handle_command("END\r\n");
+    assert_eq!(srv4.slots[0].start_seq, Some(10));
+
+    let mut srv4_fetch = ServerSession::new(false);
+    srv4_fetch.handle_command("SLPROTO 4.0\r\n");
+    let err_actions = srv4_fetch.handle_command("FETCH 000010\r\n");
+    assert!(matches!(
+        err_actions.as_slice(),
+        [ServerAction::SendReply(ServerReply::Error { .. })]
+    ));
+}

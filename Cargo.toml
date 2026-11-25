@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/crust-logging",
     "crates/crust-mseed",
     "crates/crust-slink-proto",
     "crates/crust-recordstream",

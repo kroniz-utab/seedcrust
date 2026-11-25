@@ -312,7 +312,7 @@ impl RingBuffer {
                 break;
             }
         }
-        self.oldest_pos = self.entries.front().map_or(required_end, |e| e.virt_pos);
+        self.oldest_pos = self.entries.front().map_or(slot_virt_pos, |e| e.virt_pos);
 
         if let Some((skip_phys, skip_len)) = need_skip {
             let abs = RING_HEADER_SIZE + skip_phys;
@@ -1103,5 +1103,95 @@ mod tests {
         );
         assert_eq!(reopened.len(), 3);
         assert_eq!(reopened.newest_seq(), Some(3));
+    }
+
+    #[test]
+    fn single_packet_survives_clean_shutdown_and_reopen() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("single_pkt.bin");
+
+        let sid = SourceId::from_nslc("XX", "ONE", "00", "BHZ").unwrap();
+        let t = NsTime::from_ymd_hms_ns(2024, 2, 1, 0, 0, 0, 0).unwrap();
+        let mut opts = PackOptions::new(sid, t, 100.0);
+        opts.encoding = Encoding::Steim2;
+        opts.record_len = 512;
+        let rec = pack_v2(&opts, SampleSlice::I32(&[7, 8, 9]))
+            .unwrap()
+            .0
+            .pop()
+            .unwrap();
+
+        {
+            let mut rb = RingBuffer::open_or_create(&path, 32 * 1024).unwrap();
+            let pkt = rb.append(&rec).unwrap();
+            assert_eq!(pkt.seq, 1);
+            assert_eq!(rb.len(), 1);
+            rb.graceful_shutdown().unwrap();
+        }
+
+        let reopened = RingBuffer::open_or_create(&path, 32 * 1024).unwrap();
+        assert!(!reopened.recovered_from_scan());
+        assert_eq!(reopened.len(), 1);
+        assert_eq!(reopened.oldest_seq(), Some(1));
+        assert_eq!(reopened.newest_seq(), Some(1));
+        let (pkts, next) = reopened.read_from(1, 10);
+        assert_eq!(pkts.len(), 1);
+        assert_eq!(pkts[0].seq, 1);
+        assert_eq!(pkts[0].raw, rec);
+        assert_eq!(next, 2);
+    }
+
+    #[test]
+    fn single_large_packet_evicting_all_prior_entries_survives_clean_restart() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("evict_all.bin");
+
+        let sid = SourceId::from_nslc("XX", "EVICT", "00", "BHZ").unwrap();
+        let t = NsTime::from_ymd_hms_ns(2024, 2, 1, 0, 0, 0, 0).unwrap();
+
+        let mut small_opts = PackOptions::new(sid.clone(), t, 100.0);
+        small_opts.encoding = Encoding::Steim2;
+        small_opts.record_len = 512;
+        let small_rec = pack_v2(&small_opts, SampleSlice::I32(&[1, 2, 3]))
+            .unwrap()
+            .0
+            .pop()
+            .unwrap();
+
+        let mut big_opts = PackOptions::new(sid, t, 100.0);
+        big_opts.encoding = Encoding::Steim2;
+        big_opts.record_len = 2048;
+        let big_rec = pack_v2(&big_opts, SampleSlice::I32(&[42, 43, 44]))
+            .unwrap()
+            .0
+            .pop()
+            .unwrap();
+
+        {
+            // 8192-byte ring (4096 header + 4096 data): 4 small records (4 * (40 + 512) = 2208 bytes),
+            // leaving 1888 bytes. A 2048-byte record requires 40 + 2048 = 2088 bytes, forcing a wrap
+            // skip and evicting all 4 prior entries so `entries` becomes empty before pushing it.
+            let mut rb = RingBuffer::open_or_create(&path, 8192).unwrap();
+            for _ in 0..4 {
+                rb.append(&small_rec).unwrap();
+            }
+            assert_eq!(rb.len(), 4);
+
+            let pkt = rb.append(&big_rec).unwrap();
+            assert_eq!(pkt.seq, 5);
+            assert_eq!(rb.len(), 1);
+            rb.graceful_shutdown().unwrap();
+        }
+
+        let reopened = RingBuffer::open_or_create(&path, 8192).unwrap();
+        assert!(!reopened.recovered_from_scan());
+        assert_eq!(reopened.len(), 1);
+        assert_eq!(reopened.oldest_seq(), Some(5));
+        assert_eq!(reopened.newest_seq(), Some(5));
+        let (pkts, next) = reopened.read_from(1, 10);
+        assert_eq!(pkts.len(), 1);
+        assert_eq!(pkts[0].seq, 5);
+        assert_eq!(pkts[0].raw, big_rec);
+        assert_eq!(next, 6);
     }
 }

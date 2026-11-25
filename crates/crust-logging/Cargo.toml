@@ -1,0 +1,16 @@
+[package]
+name = "crust-logging"
+description = "Shared tracing subscriber initialization and [logging].level extraction for CrustComP plugins"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+crust-config = { workspace = true }
+serde = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+tracing = { workspace = true }

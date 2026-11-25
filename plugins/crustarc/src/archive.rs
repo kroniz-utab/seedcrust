@@ -512,7 +512,7 @@ impl ArchiveDataStream {
                 ArchiveStreamGroup {
                     path: resolved_path,
                     file,
-                    buf: Vec::with_capacity(self.buffer_capacity),
+                    buf: Vec::with_capacity(self.buffer_capacity.min(4096)),
                     dirty: false,
                     mod_time: now,
                     last_sample,
@@ -1150,5 +1150,90 @@ fn raise_rlimit_nofile() -> bool {
         }
         rlim.rlim_cur = rlim.rlim_max;
         libc::setrlimit(libc::RLIMIT_NOFILE, &rlim) == 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crust_mseed::{Encoding, NsTime, PackOptions, SampleSlice, SourceId, pack_v2};
+    use tempfile::TempDir;
+
+    fn make_record(sta: &str, sec: u8) -> Vec<u8> {
+        let sid = SourceId::from_nslc("XX", sta, "00", "BHZ").unwrap();
+        let t = NsTime::from_ymd_hms_ns(2024, 6, 15, 0, 0, sec, 0).unwrap();
+        let mut opts = PackOptions::new(sid, t, 100.0);
+        opts.encoding = Encoding::Steim2;
+        opts.record_len = 512;
+        pack_v2(&opts, SampleSlice::I32(&[1, 2, 3, 4]))
+            .unwrap()
+            .0
+            .pop()
+            .unwrap()
+    }
+
+    #[test]
+    fn initial_channel_buffer_is_small_and_flushes_at_capacity() {
+        let dir = TempDir::new().unwrap();
+        let target = ArchiveTarget {
+            layout: ArchiveLayout::Sds,
+            path: dir.path().to_string_lossy().into_owned(),
+        };
+
+        // 1. Default 500 KiB capacity must not eagerly allocate 500 KiB for the first packet.
+        let mut large_stream = ArchiveDataStream::new(
+            target.clone(),
+            1000 * 512,
+            300,
+            OverlapFilterConfig::default(),
+        );
+        let rec0 = make_record("STA1", 0);
+        let hdr0 = parse_header(&rec0).unwrap();
+        assert!(
+            large_stream
+                .write_record_at(&rec0, &hdr0, PacketType::Data, Instant::now())
+                .unwrap()
+        );
+        assert_eq!(large_stream.open_stream_count(), 1);
+        let group = large_stream.groups.values().next().unwrap();
+        assert!(
+            group.buf.capacity() <= 4096,
+            "expected lazy initial buffer capacity <= 4096, got {}",
+            group.buf.capacity()
+        );
+        assert_eq!(group.buf.len(), 512);
+
+        // 2. Verify flush-on-capacity behavior still triggers at `buffer_capacity`.
+        let small_dir = TempDir::new().unwrap();
+        let small_target = ArchiveTarget {
+            layout: ArchiveLayout::Sds,
+            path: small_dir.path().to_string_lossy().into_owned(),
+        };
+        let mut cap_stream =
+            ArchiveDataStream::new(small_target, 1024, 300, OverlapFilterConfig::default());
+        let now = Instant::now();
+        for s in 0..2u8 {
+            let rec = make_record("CAP1", s);
+            let hdr = parse_header(&rec).unwrap();
+            cap_stream
+                .write_record_at(&rec, &hdr, PacketType::Data, now)
+                .unwrap();
+        }
+        let g = cap_stream.groups.values().next().unwrap();
+        assert_eq!(g.buf.len(), 1024);
+        assert!(!g.dirty);
+        let path = g.path.clone();
+        assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+
+        // Third 512-byte record exceeds 1024-byte capacity, flushing the 2 buffered records.
+        let rec2 = make_record("CAP1", 2);
+        let hdr2 = parse_header(&rec2).unwrap();
+        cap_stream
+            .write_record_at(&rec2, &hdr2, PacketType::Data, now)
+            .unwrap();
+        let g = cap_stream.groups.values().next().unwrap();
+        assert!(g.dirty);
+        assert_eq!(g.buf.len(), 512);
+        assert_eq!(fs::metadata(&path).unwrap().len(), 1024);
     }
 }

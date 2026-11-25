@@ -4,6 +4,7 @@ use std::sync::{Arc, RwLock};
 use std::thread;
 
 use crust_config::CrustRoot;
+use crust_logging::{extract_logging_level, init_daemon_tracing};
 use crust_plugin_sdk::{PluginContext, PluginHooks, PluginRuntime, log_structured};
 use thiserror::Error;
 use tokio::net::TcpListener;
@@ -12,7 +13,6 @@ use tokio::sync::watch;
 use crate::config::WatcherConfig;
 use crate::http::{SharedStore, build_router};
 use crate::ingest::{flush_if_dirty, run_persistence_loop, run_target_loop};
-use crate::logging::{extract_logging_level, init_daemon_tracing};
 use crate::persistence::{load_state, state_file_path};
 use crate::state::{InventoryLookup, WatcherStore};
 

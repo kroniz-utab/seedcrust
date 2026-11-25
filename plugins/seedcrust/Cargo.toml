@@ -15,6 +15,7 @@ clap = { workspace = true }
 crust-config = { workspace = true }
 crust-inventory = { workspace = true }
 crust-ipc = { workspace = true }
+crust-logging = { path = "../../crates/crust-logging" }
 crust-mseed = { path = "../../crates/crust-mseed" }
 crust-plugin-sdk = { workspace = true }
 crust-recordstream = { path = "../../crates/crust-recordstream" }
@@ -33,7 +34,6 @@ tokio = { workspace = true }
 tokio-rustls = { workspace = true, default-features = false, features = ["ring", "tls12"] }
 toml = { workspace = true }
 tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
 rcgen = "0.13"

@@ -296,6 +296,7 @@ dependencies = [
 name = "crust-config"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
  "tempfile",
@@ -330,6 +331,18 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
+]
+
+[[package]]
+name = "crust-logging"
+version = "0.1.0"
+dependencies = [
+ "crust-config",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -408,6 +421,7 @@ dependencies = [
  "crust-config",
  "crust-inventory",
  "crust-ipc",
+ "crust-logging",
  "crust-mseed",
  "crust-plugin-sdk",
  "crust-recordstream",
@@ -422,7 +436,6 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "toml",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -432,6 +445,7 @@ dependencies = [
  "crust-config",
  "crust-inventory",
  "crust-ipc",
+ "crust-logging",
  "crust-mseed",
  "crust-plugin-sdk",
  "crust-recordstream",
@@ -446,7 +460,6 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -1222,6 +1235,7 @@ dependencies = [
  "crust-config",
  "crust-inventory",
  "crust-ipc",
+ "crust-logging",
  "crust-mseed",
  "crust-plugin-sdk",
  "crust-recordstream",
@@ -1242,7 +1256,6 @@ dependencies = [
  "tokio-rustls",
  "toml",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]

@@ -1180,15 +1180,33 @@ async fn info_connections_shared_across_tcp_tls_and_filtered_by_scope_and_auth()
 
     let mut alice_v3 = TcpStream::connect(svc.tcp_addr).await.unwrap();
     alice_v3
-        .write_all(format!("AUTH USERPASS alice {alice_cred}\r\n").as_bytes())
+        .write_all(
+            format!("SLPROTO 4.0\r\nAUTH USERPASS alice {alice_cred}\r\nSLPROTO 3.1\r\n")
+                .as_bytes(),
+        )
         .await
         .unwrap();
     let mut ok_v3 = [0u8; 64];
-    let kn = tokio::time::timeout(Duration::from_secs(2), alice_v3.read(&mut ok_v3))
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(String::from_utf8_lossy(&ok_v3[..kn]).starts_with("OK"));
+    let mut alice_v3_ack_buf = Vec::new();
+    let mut alice_v3_oks = 0usize;
+    let deadline_v3 = tokio::time::Instant::now() + Duration::from_secs(2);
+    while alice_v3_oks < 3 && tokio::time::Instant::now() < deadline_v3 {
+        let kn = tokio::time::timeout(Duration::from_secs(2), alice_v3.read(&mut ok_v3))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(kn > 0);
+        alice_v3_ack_buf.extend_from_slice(&ok_v3[..kn]);
+        while let Some(pos) = alice_v3_ack_buf.windows(4).position(|w| w == b"OK\r\n") {
+            alice_v3_oks += 1;
+            alice_v3_ack_buf.drain(..pos + 4);
+            if alice_v3_oks == 3 {
+                break;
+            }
+        }
+    }
+    assert_eq!(alice_v3_oks, 3);
+    assert!(alice_v3_ack_buf.is_empty());
     alice_v3.write_all(b"INFO CONNECTIONS\r\n").await.unwrap();
     let alice_xml = read_v3_info_xml(&mut alice_v3).await;
     assert!(
@@ -1695,5 +1713,81 @@ async fn v3_mixed_fetch_and_data_respects_per_slot_fetch_mode() {
     }
 
     tcp.write_all(b"BYE\r\n").await.unwrap();
+    svc.shutdown().await;
+}
+
+#[tokio::test]
+async fn split_crlf_across_tcp_reads_does_not_emit_spurious_error() {
+    let dir = TempDir::new().unwrap();
+    let root = crust_config::CrustRoot::from_path(dir.path()).unwrap();
+    crust_config::init_root(&root).unwrap();
+
+    let mut cfg = SeedcrustConfig::default();
+    cfg.server.bind_addr = "127.0.0.1".into();
+    cfg.server.port = 0;
+    cfg.server.io_timeout_secs = 5;
+    cfg.ringbuffer.size_bytes = 64 * 1024;
+    cfg.shm.enabled = false;
+
+    let svc = SeedcrustService::start(cfg, &root, None).await.unwrap();
+    svc.pipeline
+        .ingest_record(&make_ms2("XX", "SPLIT", "BHZ", 1))
+        .unwrap();
+
+    let mut tcp = TcpStream::connect(svc.tcp_addr).await.unwrap();
+    tcp.set_nodelay(true).unwrap();
+
+    // 1. Send `HELLO\r`, wait for server reply so server processes `HELLO\r` alone.
+    tcp.write_all(b"HELLO\r").await.unwrap();
+    let mut buf = [0u8; 512];
+    let n = tokio::time::timeout(Duration::from_secs(1), tcp.read(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let hello_txt = String::from_utf8_lossy(&buf[..n]);
+    assert!(
+        hello_txt.contains("SLPROTO:3.1"),
+        "unexpected HELLO: {hello_txt}"
+    );
+
+    // 2. Send the trailing `\n` separately, then `STATION SPLIT XX\r` with split `\n`.
+    tcp.write_all(b"\n").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    tcp.write_all(b"STATION SPLIT XX\r").await.unwrap();
+    let n = tokio::time::timeout(Duration::from_secs(1), tcp.read(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        &buf[..n],
+        b"OK\r\n",
+        "leading \\n from split HELLO\\r\\n must not produce ERROR"
+    );
+
+    tcp.write_all(b"\nFETCH 000000\r").await.unwrap();
+    let n = tokio::time::timeout(Duration::from_secs(1), tcp.read(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        &buf[..n],
+        b"OK\r\n",
+        "leading \\n from split STATION\\r\\n must not produce ERROR"
+    );
+
+    tcp.write_all(b"\nEND\r").await.unwrap();
+    let resp = read_until_end_within(&mut tcp, Duration::from_secs(1)).await;
+    assert!(
+        !String::from_utf8_lossy(&resp).contains("ERROR"),
+        "unexpected ERROR in response: {:?}",
+        String::from_utf8_lossy(&resp)
+    );
+    let (frame, used) = V3Frame::try_decode(&resp).unwrap().unwrap();
+    assert!(matches!(frame, V3Frame::Data { seq: 1, .. }));
+    assert_eq!(&resp[used..], b"END");
+
+    // Trailing `\n` after `END\r` on a closed/fetching connection should not cause issues either.
+    let _ = tcp.write_all(b"\n").await;
     svc.shutdown().await;
 }

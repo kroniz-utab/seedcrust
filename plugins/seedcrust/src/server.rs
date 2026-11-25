@@ -314,11 +314,13 @@ async fn handle_client_stream<S>(
     let mut fetch_only_mode = false;
     let mut fetch_snapshot_end: u64 = 0;
     let mut transfer_finished = false;
+    let mut pending_lf = false;
     let mut idle_deadline = Instant::now() + snapshot.io_timeout;
 
     loop {
         // Process any buffered complete command lines before waiting on I/O.
-        while let Some((line_bytes, _, consumed)) = try_read_command_line(&recv_buf) {
+        while let Some((line_bytes, term, consumed)) = try_read_command_line(&recv_buf) {
+            pending_lf = term == b"\r" && consumed == recv_buf.len();
             let line = String::from_utf8_lossy(line_bytes).into_owned();
             recv_buf.drain(..consumed);
             let cur_snap = current_snapshot(&state, &snapshot);
@@ -349,21 +351,17 @@ async fn handle_client_stream<S>(
                 continue;
             }
 
-            let candidate_pending =
-                if session.phase == ServerPhase::Handshaking && session.authenticated {
-                    let parse_proto = if session.protocol_locked {
-                        Some(session.protocol)
-                    } else {
-                        None
-                    };
-                    if let Ok(Command::Station(arg)) = Command::parse(&line, parse_proto) {
-                        Some(arg.to_station_id())
-                    } else {
-                        None
-                    }
+            let candidate_pending = if session.phase == ServerPhase::Handshaking
+                && session.authenticated
+            {
+                if let Ok(Command::Station(arg)) = Command::parse(&line, Some(session.protocol)) {
+                    Some(arg.to_station_id())
                 } else {
                     None
-                };
+                }
+            } else {
+                None
+            };
 
             let actions = session.handle_command(&line);
             let station_errored = actions
@@ -602,7 +600,13 @@ async fn handle_client_stream<S>(
                 match read_res {
                     Ok(0) | Err(_) => return,
                     Ok(n) => {
-                        recv_buf.extend_from_slice(&tmp[..n]);
+                        let slice = if pending_lf {
+                            pending_lf = false;
+                            tmp[..n].strip_prefix(b"\n").unwrap_or(&tmp[..n])
+                        } else {
+                            &tmp[..n]
+                        };
+                        recv_buf.extend_from_slice(slice);
                         if recv_buf.len() > 65_536 {
                             return;
                         }
@@ -682,12 +686,7 @@ fn check_station_precondition(
     if !session.authenticated || session.phase != ServerPhase::Handshaking {
         return None;
     }
-    let parse_proto = if session.protocol_locked {
-        Some(session.protocol)
-    } else {
-        None
-    };
-    let Ok(Command::Station(arg)) = Command::parse(raw_line, parse_proto) else {
+    let Ok(Command::Station(arg)) = Command::parse(raw_line, Some(session.protocol)) else {
         return None;
     };
     let pat = arg.to_station_id();

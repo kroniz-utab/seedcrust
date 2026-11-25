@@ -6,9 +6,21 @@ use crate::state::{ApiFilter, WatcherStore};
 /// Render Prometheus / OpenMetrics text exposition for all visible stations and streams.
 pub fn render_prometheus_metrics(store: &WatcherStore, now_ns: i64) -> String {
     let mut out = String::with_capacity(4096);
-    let summary = store.summary_view_at(&ApiFilter::default(), now_ns);
     let stations = store.stations_view_at(&ApiFilter::default(), now_ns);
     let streams = store.streams_view_at(&ApiFilter::default(), now_ns);
+
+    let mut ok_count = 0usize;
+    let mut warn_count = 0usize;
+    let mut critical_count = 0usize;
+    let mut offline_count = 0usize;
+    for st in &stations.stations {
+        match st.status {
+            "ok" => ok_count += 1,
+            "warn" => warn_count += 1,
+            "critical" => critical_count += 1,
+            _ => offline_count += 1,
+        }
+    }
 
     let _ = writeln!(
         out,
@@ -17,23 +29,19 @@ pub fn render_prometheus_metrics(store: &WatcherStore, now_ns: i64) -> String {
     let _ = writeln!(out, "# TYPE crust_watcher_stations_by_status gauge");
     let _ = writeln!(
         out,
-        "crust_watcher_stations_by_status{{status=\"ok\"}} {}",
-        summary.counts.ok
+        "crust_watcher_stations_by_status{{status=\"ok\"}} {ok_count}"
     );
     let _ = writeln!(
         out,
-        "crust_watcher_stations_by_status{{status=\"warn\"}} {}",
-        summary.counts.warn
+        "crust_watcher_stations_by_status{{status=\"warn\"}} {warn_count}"
     );
     let _ = writeln!(
         out,
-        "crust_watcher_stations_by_status{{status=\"critical\"}} {}",
-        summary.counts.critical
+        "crust_watcher_stations_by_status{{status=\"critical\"}} {critical_count}"
     );
     let _ = writeln!(
         out,
-        "crust_watcher_stations_by_status{{status=\"offline\"}} {}",
-        summary.counts.offline
+        "crust_watcher_stations_by_status{{status=\"offline\"}} {offline_count}"
     );
 
     let _ = writeln!(

@@ -463,7 +463,15 @@ impl ServerSession {
         let parse_proto = if self.protocol_locked {
             Some(self.protocol)
         } else {
-            None
+            let trimmed = raw_line.trim_end_matches(['\r', '\n']).trim();
+            let verb = trimmed
+                .split_once(char::is_whitespace)
+                .map_or(trimmed, |(v, _)| v);
+            if verb.eq_ignore_ascii_case("HELLO") || verb.eq_ignore_ascii_case("SLPROTO") {
+                None
+            } else {
+                Some(self.protocol)
+            }
         };
         let cmd = match Command::parse(raw_line, parse_proto) {
             Ok(c) => c,
