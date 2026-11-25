@@ -12,6 +12,7 @@ use tokio::sync::watch;
 use crate::config::WatcherConfig;
 use crate::http::{SharedStore, build_router};
 use crate::ingest::{flush_if_dirty, run_persistence_loop, run_target_loop};
+use crate::logging::{extract_logging_level, init_daemon_tracing};
 use crate::persistence::{load_state, state_file_path};
 use crate::state::{InventoryLookup, WatcherStore};
 
@@ -166,6 +167,8 @@ pub fn run_watcher_with_root(root: CrustRoot) -> Result<(), RuntimeError> {
     let default_shm_path = root.var_run_dir().join("seedcrust-waveforms.shm");
 
     let ctx = PluginContext::load_with_root(root, PLUGIN_NAME)?;
+    let log_level = extract_logging_level(ctx.config());
+    init_daemon_tracing(log_level.as_deref());
     let mut cfg: WatcherConfig = ctx.config().deserialize()?;
     cfg.apply_env_overrides();
     let inv = InventoryLookup::from_context(&ctx);

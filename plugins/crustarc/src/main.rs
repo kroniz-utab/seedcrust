@@ -31,6 +31,7 @@ fn run() -> Result<(), crustarc::error::CrustArcError> {
             set_overrides,
         } => run_daemon(root, set_overrides),
         CliMode::Standalone(cfg) => {
+            crustarc::logging::init_cli_tracing(cfg.verbose);
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?;

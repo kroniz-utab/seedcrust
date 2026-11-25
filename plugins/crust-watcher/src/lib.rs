@@ -8,6 +8,7 @@ pub mod config;
 pub mod http;
 pub mod ingest;
 pub mod latency;
+pub mod logging;
 pub mod metrics;
 pub mod persistence;
 pub mod runtime;
