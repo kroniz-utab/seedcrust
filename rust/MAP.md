@@ -8,16 +8,23 @@
 - EarthScope `libslink 4.4.0` (`edd0a78`): `reference/libslink/` (gitignored; 12 core C units + 19 upstream tests; skip vendored `mbedtls/`)
 - `SeisComP/seedlink` (`18ae5c5`): `reference/seedlink/` (gitignored; `apps/seedlink/`, `apps/3rd-party/slarchive/`, `apps/3rd-party/slinktool/`, `libs/plugin/plugin.c`, `plugins/{chain,mseedscan,mseedfifo}_plugin/`)
 - `SeisComP/extras` (`37e6c1d`): `reference/extras/slmon/apps/slmon/` (gitignored; `myconfig.py`, `slclient.py`, `slmon2.py`)
+- `SeisComP/main` (`v7`, `44d0fb3`): `reference/seiscomp-main/apps/fdsnws/` (gitignored; Python Twisted `fdsnws.py`, `fdsnws/*.py`, `share/`, `test/`)
 
 ## Index
 
 - Domain Glossary: [GLOSSARY.md](../GLOSSARY.md)
-- Accepted ADRs (`0001`–`0006`): [DECISIONS.md](./DECISIONS.md)
+- Accepted ADRs (`0001`–`0011`): [DECISIONS.md](./DECISIONS.md)
 - Architecture & Wave Roadmap: [PLAN.md](../docs/PLAN.md)
+- Coding Standards: [CODING_STANDARDS.md](../CODING_STANDARDS.md)
 - Primary-Source Research:
   - [seedlink-family-survey.md](../docs/research/seedlink-family-survey.md)
   - [rust-anything-inventory.md](../docs/research/rust-anything-inventory.md)
-- Wayfinder Planning Map: [Issue #1](https://github.com/kroniz-utab/seedcrust/issues/1)
+  - [2026-11-26-fdsn-webservices-spec-and-architecture.md](../docs/research/2026-11-26-fdsn-webservices-spec-and-architecture.md)
+  - [2026-11-26-fdsnws-archive-ringbuffer.md](../docs/research/2026-11-26-fdsnws-archive-ringbuffer.md)
+  - [2026-11-26-fdsnws-stationxml-response.md](../docs/research/2026-11-26-fdsnws-stationxml-response.md)
+  - [2026-11-26-fdsnws-rust-anything-inventory.md](../docs/research/2026-11-26-fdsnws-rust-anything-inventory.md)
+  - [2026-11-26-seiscomp-fdsnws-source-audit.md](../docs/research/2026-11-26-seiscomp-fdsnws-source-audit.md)
+- Wayfinder Planning Maps: [Issue #1](https://github.com/kroniz-utab/seedcrust/issues/1) (v0.1), [Issue #32](https://github.com/kroniz-utab/seedcrust/issues/32) (`crust-fdsnws` v0.1.2) | Spec: [Issue #42](https://github.com/kroniz-utab/seedcrust/issues/42)
 
 ## Implementation Waves & Unit Claim Table
 
@@ -39,6 +46,19 @@
 | `crust-watcher` | `4693296` | `6172` | `axum` JSON API, `/metrics` disabled by default, `dist/crust-watcher-0.1.0.tar.zst` = `2024656` bytes |
 
 - **Sustained `RingBuffer` + `shm://` ingestion throughput (`--release`, 50,000 x 512 B Steim2 miniSEED v2 records):** `237760.1 records/sec` (`210.296 ms` elapsed; `32 MiB` `ring.bin`, `4096 x 4352 B` `ShmEgress`).
+
+## v0.1.2 `crust-fdsnws` Implementation Waves (F1–F6)
+
+**Goal:** Rewrite SeisComP `apps/fdsnws` (`SeisComP/main@44d0fb3`, branch `v7`) as `#![forbid(unsafe_code)]` CrustComP Plugin `plugins/crust-fdsnws` (supported by extracted `crates/crust-auth`), packaged in `webservices` and `full` Bundles ([Spec #42](https://github.com/kroniz-utab/seedcrust/issues/42)).
+
+| Wave | Issue | Crate / Plugin | Depends On | `$rust-anything` / Oracle Strategy | Status | Notes |
+| :---: | :---: | :--- | :---: | :--- | :---: | :--- |
+| **F1** | [#43](https://github.com/kroniz-utab/seedcrust/issues/43) | `crates/crust-auth` + `plugins/crust-fdsnws` front door | — | Tier-1 differential fixtures against `request.py`, `http.py`, `Access` (`SeisComP/main@v7`); RFC 7616 Digest & JWT/JWKS tests; WADL XML checks | `claimed (Wave F1a/F1b)` | `crates/crust-auth` (`Digest HA1 MD5/SHA-256`, `JWT/JWKS`, EIDA HMAC `/auth`, `seedcrust` adapter) + `crust-fdsnws` `PluginRuntime`, `[http]`/`[tls]`, `RequestOptions`, 5-line errors, `414`/`204`, WADL, `/openapi.json`, `/healthz`, `/metrics` |
+| **F2** | [#44](https://github.com/kroniz-utab/seedcrust/issues/44) | `AvailabilityIndexDriver` + `fdsnws-availability` v1.0 | F1 (#43) | Tier-1 differential tests against `availability.py` (`jitter=1/(2*sr)`, merge/gaps/sort/format) + ported `v7` `test-availability.py` suite | `open` | Pluggable `sqlx` SQLite WAL/Postgres/MySQL index (`archive_files`, `sections`, `spans`), incremental `notify` + 60s indexer, `/query`, `/queryauth`, `/extent`, `/extentauth`, `/ext/availability/1/*` |
+| **F3** | [#45](https://github.com/kroniz-utab/seedcrust/issues/45) | `fdsnws-dataselect` v1.1 + hot-cold stitching | F2 (#44) | Tier-1 SDS path/seek differential checks (`fastsds.py`) + ported `v7` `test-dataselect.py` + live `seedcrust`/`crustarc` hot-cold stitching tests | `open` | Byte-range miniSEED v2 (`repack_to_v2_records`), opt-in miniSEED3, `quality=B->D|R|Q|M`/`minimumlength`/`longestonly`, `RecordStream` `TIME`/hot-ring stitching, `64 KiB` chunks, `413`/`503` limits |
+| **F4** | [#46](https://github.com/kroniz-utab/seedcrust/issues/46) | `StationCache` + `fdsnws-station` v1.1 | F2 (#44) | Ported `v7` `test-station*.py` HTTP replay + StationXML 1.2 schema & ObsPy `response` parity checks | `open` | Two-tier SHA-256 deduplicated `station-cache.rkyv`, `ArcSwap` hot reload, `quick-xml` 0.42 O(1)-RAM streaming, box/radial/epoch/`updatedafter`, `includerestricted=false`, `includeavailability`/`matchtimeseries` |
+| **F5** | [#47](https://github.com/kroniz-utab/seedcrust/issues/47) | `EventDriver` + `fdsnws-event` v1.2 + Builder UI | F1 (#43) | Ported `v7` `test-event.py` golden replay + zero-CDN UI/link smoke tests | `open` | Async `EventDriver` (`crust-bus`-ready) + `SqlEventDriver` (`sqlx`), watched QuakeML dir + CLI import, strict `eventid`, QuakeML 1.2/`text`/`geojson`, embedded zero-CDN builder UI |
+| **F6** | [#48](https://github.com/kroniz-utab/seedcrust/issues/48) | Packaging (`0.1.2`), Supervisor E2E & Benchmarks | F3 (#45), F4 (#46), F5 (#47) | `crustcomp plugin pack` + `crustcompd` Supervisor E2E (`webservices` & `full`) + optional `.venv` `ObsPy`/`fdsnws_fetch` E2E + throughput bench | `open` | `scripts/package-marketplace.sh`, `marketplace.toml` (`acquisition`, `webservices`, `full`), stripped size, idle `VmRSS`, concurrent query throughput |
 
 ## Explicitly Out of Scope (v0.1)
 

@@ -68,29 +68,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
-name = "aws-lc-rs"
-version = "1.19.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "048006790404103c488e6c5616b3e7e702a71292aadda08e8f7698a9e0d2eb53"
-dependencies = [
- "aws-lc-sys",
- "zeroize",
-]
-
-[[package]]
-name = "aws-lc-sys"
-version = "0.47.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8bfbe32ac36b3c428696ce315464181bc4029d689fd58e3f2a4e58c252242f52"
-dependencies = [
- "cc",
- "cmake",
- "dunce",
- "fs_extra",
- "pkg-config",
-]
-
-[[package]]
 name = "axum"
 version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -263,15 +240,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
-name = "cmake"
-version = "0.1.58"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0f78a02292a74a88ac736019ab962ece0bc380e3f977bf72e376c5d78ff0678"
-dependencies = [
- "cc",
-]
-
-[[package]]
 name = "colorchoice"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -335,7 +303,7 @@ dependencies = [
 
 [[package]]
 name = "crust-logging"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "crust-config",
  "serde",
@@ -365,7 +333,7 @@ dependencies = [
 
 [[package]]
 name = "crust-mseed"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -387,7 +355,7 @@ dependencies = [
 
 [[package]]
 name = "crust-recordstream"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "crust-ipc",
  "crust-mseed",
@@ -405,7 +373,7 @@ dependencies = [
 
 [[package]]
 name = "crust-slink-proto"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "crust-mseed",
  "serde",
@@ -415,7 +383,7 @@ dependencies = [
 
 [[package]]
 name = "crust-watcher"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "axum",
  "crust-config",
@@ -440,7 +408,7 @@ dependencies = [
 
 [[package]]
 name = "crustarc"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "crust-config",
  "crust-inventory",
@@ -526,12 +494,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dunce"
-version = "1.0.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
-
-[[package]]
 name = "ed25519"
 version = "2.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -607,12 +569,6 @@ checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
 ]
-
-[[package]]
-name = "fs_extra"
-version = "1.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "42703706b716c37f96a77aea830392ad231f44c9e9a67872fa5548707e11b11c"
 
 [[package]]
 name = "futures-core"
@@ -883,7 +839,7 @@ dependencies = [
 
 [[package]]
 name = "mseed-oracle"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "cc",
  "crust-mseed",
@@ -977,7 +933,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "plugin-oracle"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "cc",
  "crust-mseed",
@@ -1174,8 +1130,6 @@ version = "0.23.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
 dependencies = [
- "aws-lc-rs",
- "log",
  "once_cell",
  "ring",
  "rustls-pki-types",
@@ -1208,7 +1162,6 @@ version = "0.103.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a0760a887c14823fca5a1c970b01d47c328c696c0c64829d1df50e8f853fd5"
 dependencies = [
- "aws-lc-rs",
  "ring",
  "rustls-pki-types",
  "untrusted",
@@ -1228,7 +1181,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "seedcrust"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "base64",
  "clap",
@@ -1260,7 +1213,7 @@ dependencies = [
 
 [[package]]
 name = "seedcrust-e2e"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "axum",
  "crust-config",
@@ -1418,7 +1371,7 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "slink-oracle"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "cc",
  "crust-mseed",
