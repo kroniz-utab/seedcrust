@@ -54,3 +54,19 @@ Reanalysis on 2026-11-25 reconciled the `tohoku-2011` corpus (`5.44 MiB`, 11,141
 
 ### Cross-Repository Follow-Up (`kroniz-utab/crustcomp#15`)
 - Filed `kroniz-utab/crustcomp#15` for disk-backed SHM `mmap.flush()`+`sync_all()` / `tmpfs` placement, zero-slack reader overrun cursor reset, and configurable `STOP_GRACE_TIMEOUT`.
+
+---
+
+## 5. Post-Fix Campaign Reanalysis & Remediation (`fix/IO-disk-improvement`, 2026-11-26)
+
+Reanalysis on 2026-11-26 across all 12 post-fix `crustcomp-bench@9dea782` campaigns (`seedcrust@1fbdecf`, `crustcomp@398d39c`) established why disk Write I/O remained `5.7x–11.3x` higher than SeisComP (`61.8–143.6 MiB`) and why 5 of 144 stress trials failed integrity parity:
+
+1. **`seedcrust` never wired `crustcomp@edc0549` (`CrustRoot::shm_dir()` / `ensure_shm_dir()`):** All three plugins (`seedcrust`, `crustarc`, `crust-watcher`) still defaulted to `var/run/seedcrust-waveforms.shm` on ext4, driving `17–68 MiB` of disk writebacks and the `128m` stress cliff across both `crustcomp-shm` and `crustcomp-slink`. *(Supersedes the earlier assumption that `crustcomp#15` alone switched runtime SHM to `tmpfs`.)*
+2. **`state_interval = 100` in `crustcomp-bench` (`configs.py:189`) triggered a serialized `fdatasync()` storm:** Every `100` packets forced ~88–100 sequential `fdatasync()` calls (`43.52 MiB`, `13.511s` in host probe `task-110`), saturating the DRAM-less SATA SSD (`MidasForce SSD`) and stalling single checkpoints for `> 8–10s` (causing all 5 stress `FAIL_INTEGRITY` runs to stall on exact multiples of `100`).
+3. **`crust-recordstream` never wired `crustcomp@71d6f56` (`ShmRingReader::with_overrun_headroom`):** `OverrunGap` still reset with zero headroom (`bf = 1..2` across stress SHM trials).
+
+### Implemented Remediation (`fix/IO-disk-improvement`, 2026-11-26)
+- **Primary research note:** [2026-11-26-write-io-amplification-and-sync-analysis.md](../research/2026-11-26-write-io-amplification-and-sync-analysis.md).
+- **SHM `tmpfs` wiring (`plugins/{seedcrust,crustarc,crust-watcher}`):** Wired `CrustRoot::ensure_shm_dir()`, `CrustRoot::shm_dir()`, and `resolve_shm_uri()`, with deprecation-logged fallback from legacy `var/run/seedcrust-waveforms.shm` when absent.
+- **`SyncMode::Periodic` + 3-phase `sync_file_range(WRITE)` (`plugins/crustarc`):** Added `SyncMode` (`Periodic` default, `Strict`, `Buffered`) and `prefetch_writeback_dirty()` (`libc::sync_file_range(fd, 0, 0, SYNC_FILE_RANGE_WRITE)`), cutting 120-ch / `11,141`-record disk write amplification from `43.52 MiB` / `13.511s` to `5.62 MiB` / `0.066s` while preserving strict state-after-sync ordering.
+- **Overrun headroom + Ringbuffer polish (`crates/crust-recordstream`, `plugins/seedcrust`):** Wired auto overrun headroom `(slot_count / 4).min(256)` on rings `>= 16` slots, cleared stale post-backfill `lookahead`, scoped `RingBuffer::graceful_shutdown()` flush to `RING_HEADER_SIZE..write_pos`, and removed the redundant Linux `msync(MS_ASYNC)` periodic `ring.write()` lock task.

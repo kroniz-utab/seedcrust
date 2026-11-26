@@ -22,7 +22,7 @@ use crustarc::archive::{
 use crustarc::cli::{CliMode, parse_args};
 use crustarc::config::{
     ArchiverRunConfig, CrustArcTomlConfig, DEFAULT_IDLE_FLUSH_SECS, DEFAULT_STATE_INTERVAL,
-    DEFAULT_SYNC_INTERVAL_SECS,
+    DEFAULT_SYNC_INTERVAL_SECS, SyncMode,
 };
 use crustarc::stream::{DaemonControlEvent, run_archiver};
 
@@ -361,6 +361,7 @@ async fn regression_wall_clock_sync_interval_bounds_durability_under_trickle() {
         state_file: Some(state_path.clone()),
         state_format: StateFileFormat::V2,
         state_interval: 2000,
+        sync_mode: SyncMode::default(),
         sync_interval_secs: 1,
         idle_flush_secs: 10,
         verbose: 0,
@@ -469,6 +470,7 @@ async fn regression_wall_clock_close_idle_evicts_fds_without_100_packets() {
         state_file: None,
         state_format: StateFileFormat::V2,
         state_interval: 2000,
+        sync_mode: SyncMode::default(),
         sync_interval_secs: 0,
         idle_flush_secs: 0,
         verbose: 0,
@@ -551,6 +553,7 @@ async fn regression_stream_error_exit_flushes_buffers_and_saves_state() {
         state_file: Some(state_path.clone()),
         state_format: StateFileFormat::V2,
         state_interval: 2000,
+        sync_mode: SyncMode::default(),
         sync_interval_secs: 0,
         idle_flush_secs: 0,
         verbose: 0,
@@ -647,6 +650,7 @@ async fn regression_biased_shutdown_not_starved_by_continuous_packets() {
         state_file: Some(state_path.clone()),
         state_format: StateFileFormat::V2,
         state_interval: 2000,
+        sync_mode: SyncMode::default(),
         sync_interval_secs: 10,
         idle_flush_secs: 2,
         verbose: 0,
