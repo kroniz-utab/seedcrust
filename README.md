@@ -1,0 +1,136 @@
+# SeedCrust
+
+SeedCrust is an Apache-2.0, pure-Rust multi-plugin [CrustComP](https://github.com/kroniz-utab/crustcomp) **Marketplace** for Linux `x86_64` providing real-time seismic waveform acquisition, archiving, and latency monitoring across legacy **SeedLink v3.1** / **miniSEED v2** and modern **FDSN SeedLink v4.0** / **miniSEED v3**.
+
+## Overview
+
+SeedCrust replaces the SeisComP SeedLink acquisition suite (`seedlink`, `slarchive`, `slmon2`) with three out-of-process static Plugins managed by the `crustcompd` Supervisor and backed by shared pure-Rust protocol and waveform crates:
+
+### Marketplace Plugins (`acquisition` Bundle)
+
+| Plugin | Version | Provides | Consumes | Role |
+| :--- | :---: | :--- | :--- | :--- |
+| `seedcrust` | `0.1.0` | `seedlink-server`, `waveform-shm` | — | Persistent `mmap` **Ringbuffer** (`ring.bin`), lock-free `shm://` waveform egress, dual-version SeedLink v3.1 / FDSN v4.0 TCP (`18000`) & opt-in TLS (`18500`) server with `AUTH USERPASS \| JWT`, native **Drivers** (`chain`, `mseedscan`, `mseedfifo`), and opt-in `fd 63` **Legacy Shim** (`legacy_pipe`). |
+| `crustarc` | `0.1.0` | — | `waveform-shm`, `seedlink-server` | Waveform archiver (`SDS`, `BUD`, `DLOG`, and custom **Archive Layouts**) with `-Fi`/`-Fc` **Overlap Filters**, `RLIMIT_NOFILE` idle-FD eviction, two-phase dirty-FD syncing, atomic `#V2`/legacy **State Files**, and automatic SeedLink backfill on shared-memory `OverrunGap` (plus `slarchive`-compatible standalone CLI mode). |
+| `crust-watcher` | `0.1.0` | — | `waveform-shm`, `seedlink-server` | Real-time stream latency monitor computing **Data Latency**, **Feed Latency**, and **Diff Latency** with channel-band priority (`HH > BH > SH > EH > LH > other`), worst-channel **Station Rollup**, `MmapInventory` coordinate enrichment, `axum` HTTP JSON API (`127.0.0.1:18080`), and opt-in Prometheus `/metrics`. |
+
+### Workspace Crates
+
+- `crates/crust-mseed` (`#![forbid(unsafe_code)]`) — Synchronous miniSEED v2/v3 parser and encoder, canonical `SourceId`, and leap-second-aware `NsTime`.
+- `crates/crust-slink-proto` (`#![forbid(unsafe_code)]`) — SeedLink v3.1 and FDSN v4.0 wire protocol codec and session state machines.
+- `crates/crust-recordstream` (`#![forbid(unsafe_code)]`) — Transport-transparent async **RecordStream** client (`shm://`, `slink://`, `slinks://`, `auto`) with automatic SeedLink backfill on `OverrunGap` and atomic **State File** persistence.
+- `crates/crust-logging` (`#![forbid(unsafe_code)]`) — Shared `tracing_subscriber` initialization on `stderr` (structured JSON in daemon mode, compact human-readable in CLI mode).
+
+### Deployment Topologies
+
+- **Co-Located Acquisition Node:** Runs `seedcrust`, `crustarc`, and `crust-watcher` under `crustcompd`. `crustarc` and `crust-watcher` attach to local `shm://` (`$CRUSTCOMP_ROOT/var/run/seedcrust-waveforms.shm`) by default (`source = "auto"`) and fall back to local SeedLink `FETCH`/`DATA` backfill if a ring overrun occurs.
+- **Processing-Only Node:** Every Plugin declares `dependencies = []`, so downstream nodes can install only `crustarc` and/or `crust-watcher` without `seedcrust` and pull waveforms remotely over `slink://` or `slinks://`.
+
+---
+
+## Installation (Public Installer)
+
+> **Platform requirement:** Linux `x86_64` (`crustcomp_api = "^0.1.0"`, `ipc_proto = "1.0"`).
+
+### 1. Install CrustComP
+
+Install the `crustcomp` CLI and `crustcompd` Supervisor using the public installer (which also initializes `$CRUSTCOMP_ROOT` at `~/.crustcomp` by default):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/development/install.sh | bash
+```
+
+To install from the `stable` release branch or customize `$CRUSTCOMP_ROOT`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/development/install.sh | bash -s -- --branch stable
+# Custom root example:
+# curl -fsSL https://raw.githubusercontent.com/kroniz-utab/crustcomp/development/install.sh | bash -s -- --root /opt/crustcomp
+```
+
+If `~/.local/bin` was newly added to your `PATH`, reload your shell profile or run `export PATH="$HOME/.local/bin:$PATH"`.
+
+### 2. Register the SeedCrust Marketplace
+
+```bash
+crustcomp marketplace add seedcrust https://raw.githubusercontent.com/kroniz-utab/seedcrust/development
+crustcomp plugin search
+```
+
+### 3. Install Plugins
+
+Install the full `acquisition` **Bundle** (`seedcrust`, `crustarc`, and `crust-watcher`):
+
+```bash
+crustcomp plugin install --bundle acquisition@seedcrust
+```
+
+Or install individual Plugins for your node role:
+
+```bash
+# Acquisition node
+crustcomp plugin install seedcrust@seedcrust
+
+# Processing-only node (remote archiving / monitoring without local seedcrust)
+crustcomp plugin install crustarc@seedcrust
+crustcomp plugin install crust-watcher@seedcrust
+```
+
+Verify installed Plugins and versions:
+
+```bash
+crustcomp plugin list
+```
+
+### 4. Enable and Start
+
+Enable the installed Plugins and start `crustcompd`:
+
+```bash
+crustcomp enable seedcrust crustarc crust-watcher
+crustcomp start
+crustcomp status
+```
+
+To inspect logs, live-reload configuration, or stop services:
+
+```bash
+crustcomp logs seedcrust --lines 50
+crustcomp reload
+crustcomp stop
+```
+
+### 5. Upgrade Installed Plugins
+
+Refresh the cached Marketplace catalog and upgrade any installed Plugin while preserving your overrides in `$CRUSTCOMP_ROOT/etc/plugins/<name>.toml`:
+
+```bash
+crustcomp marketplace update seedcrust
+crustcomp plugin upgrade seedcrust@seedcrust
+crustcomp plugin upgrade crustarc@seedcrust
+crustcomp plugin upgrade crust-watcher@seedcrust
+```
+
+---
+
+## Configuration & Endpoints
+
+User configuration overrides live under `$CRUSTCOMP_ROOT/etc/plugins/<name>.toml` (layered over each Plugin's `defaults.toml`, `etc/global.toml`, **Binding Profiles**, and **Station Bindings**). Inspect the resolved configuration for any Plugin with:
+
+```bash
+crustcomp config show seedcrust
+crustcomp config show crustarc
+crustcomp config show crust-watcher
+```
+
+Default ports and endpoints:
+
+- **`seedcrust`**: SeedLink TCP on `0.0.0.0:18000`, opt-in TLS on `0.0.0.0:18500`, shared-memory egress at `var/run/seedcrust-waveforms.shm`, persistent Ringbuffer at `var/data/seedcrust/ring.bin`.
+- **`crustarc`**: Archives to `var/data/archive` (`layout = "sds"`), persists **State File** at `var/data/crustarc/crustarc.state` (`state_interval = 2000`, `sync_interval_secs = 10`, `idle_flush_secs = 2`).
+- **`crust-watcher`**: HTTP API on `127.0.0.1:18080` exposing `/healthz`, `/api/v1/summary`, `/api/v1/stations`, `/api/v1/stations/{net}_{sta}`, `/api/v1/streams`, `/api/v1/gaps`, and opt-in `/metrics` (`[metrics] prometheus_enabled = true`).
+
+---
+
+## License & Attribution
+
+Licensed under the **Apache License, Version 2.0**. See [NOTICE](./NOTICE) for attribution of clean-room Rust algorithm translations derived from EarthScope `libmseed 3.1.11`, `aws-checksums` CRC-32C, and `y2038` `gmtime64`.
