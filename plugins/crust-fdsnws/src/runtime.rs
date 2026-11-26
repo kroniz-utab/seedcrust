@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::fmt;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -19,6 +20,9 @@ use tokio::sync::watch;
 
 use crate::auth::spawn_jwks_refresh_task;
 use crate::config::{ConfigValidationError, FdsnwsConfig};
+use crate::index::{
+    AvailabilityIndexDriver, IndexError, SqlAvailabilityIndexDriver, spawn_availability_indexer,
+};
 use crate::server::{build_tls_acceptor, install_rustls_ring_provider, serve_http, serve_tls};
 
 const DEFAULT_PLUGIN_NAME: &str = "crust-fdsnws";
@@ -40,6 +44,9 @@ pub enum RuntimeError {
 
     #[error("TLS setup error: {0}")]
     Tls(String),
+
+    #[error("availability index error: {0}")]
+    Index(#[from] IndexError),
 
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
@@ -113,12 +120,27 @@ impl VisibilityState {
     }
 }
 
-/// Atomic lock-free snapshot of active config, visibility, and authenticator.
-#[derive(Debug, Clone)]
+/// Atomic lock-free snapshot of active config, visibility, authenticator, and index driver.
+#[derive(Clone)]
 pub struct FdsnwsRuntimeSnapshot {
     pub config: FdsnwsConfig,
     pub visibility: VisibilityState,
     pub authenticator: Authenticator,
+    pub availability_index: Option<Arc<dyn AvailabilityIndexDriver>>,
+}
+
+impl fmt::Debug for FdsnwsRuntimeSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FdsnwsRuntimeSnapshot")
+            .field("config", &self.config)
+            .field("visibility", &self.visibility)
+            .field("authenticator", &self.authenticator)
+            .field(
+                "availability_index",
+                &self.availability_index.as_ref().map(|d| d.backend_name()),
+            )
+            .finish()
+    }
 }
 
 /// Shared state across HTTP/TLS servers and the dedicated `crust-plugin-sdk` control thread.
@@ -133,6 +155,22 @@ pub type SharedState = Arc<FdsnwsState>;
 impl FdsnwsState {
     /// Construct a new shared state initialized with `config` and validated [`Authenticator`].
     pub fn new(config: FdsnwsConfig) -> Result<SharedState, RuntimeError> {
+        Self::build(config, None)
+    }
+
+    /// Construct a new shared state initialized with `config`, validated [`Authenticator`],
+    /// and an attached [`AvailabilityIndexDriver`].
+    pub fn with_availability_index(
+        config: FdsnwsConfig,
+        availability_index: Arc<dyn AvailabilityIndexDriver>,
+    ) -> Result<SharedState, RuntimeError> {
+        Self::build(config, Some(availability_index))
+    }
+
+    fn build(
+        config: FdsnwsConfig,
+        availability_index: Option<Arc<dyn AvailabilityIndexDriver>>,
+    ) -> Result<SharedState, RuntimeError> {
         let authenticator = Authenticator::from_config(false, &config.auth)
             .map_err(|e| RuntimeError::Auth(e.to_string()))?;
         Ok(Arc::new(Self {
@@ -140,19 +178,33 @@ impl FdsnwsState {
                 config,
                 visibility: VisibilityState::default(),
                 authenticator,
+                availability_index,
             }),
             requests_total: AtomicU64::new(0),
             errors_total: AtomicU64::new(0),
         }))
     }
 
-    /// Lock-free load of the active configuration, visibility, and authenticator snapshot.
+    /// Lock-free load of the active configuration, visibility, authenticator, and index snapshot.
     pub fn snapshot(&self) -> Arc<FdsnwsRuntimeSnapshot> {
         self.snapshot.load_full()
     }
 
+    /// Atomically replace or clear the active [`AvailabilityIndexDriver`].
+    pub fn set_availability_index(
+        &self,
+        availability_index: Option<Arc<dyn AvailabilityIndexDriver>>,
+    ) {
+        self.snapshot.rcu(|current| FdsnwsRuntimeSnapshot {
+            config: current.config.clone(),
+            visibility: current.visibility.clone(),
+            authenticator: current.authenticator.clone(),
+            availability_index: availability_index.clone(),
+        });
+    }
+
     /// Atomically replace the active [`FdsnwsConfig`] and rebuilt [`Authenticator`] while
-    /// preserving current visibility rules.
+    /// preserving current visibility rules and attached index driver.
     pub fn update_config(&self, config: FdsnwsConfig) -> Result<(), String> {
         let authenticator = Authenticator::from_config(false, &config.auth)
             .map_err(|e| format!("invalid [auth] configuration: {e}"))?;
@@ -160,6 +212,7 @@ impl FdsnwsState {
             config: config.clone(),
             visibility: current.visibility.clone(),
             authenticator: authenticator.clone(),
+            availability_index: current.availability_index.clone(),
         });
         Ok(())
     }
@@ -173,6 +226,7 @@ impl FdsnwsState {
                 config: current.config.clone(),
                 visibility: next_vis,
                 authenticator: current.authenticator.clone(),
+                availability_index: current.availability_index.clone(),
             }
         });
     }
@@ -353,6 +407,24 @@ pub fn run_fdsnws_with_root(
         handles.push(spawn_jwks_refresh_task(
             plugin_name.to_string(),
             Arc::clone(&state),
+            reload_rx.clone(),
+            shutdown_rx.clone(),
+        ));
+    }
+
+    if cfg.services.availability || cfg.services.dataselect || cfg.services.station {
+        let driver_impl = rt.block_on(SqlAvailabilityIndexDriver::connect(
+            &cfg.index,
+            Some(root.path()),
+        ))?;
+        let driver: Arc<dyn AvailabilityIndexDriver> = Arc::new(driver_impl);
+        state.set_availability_index(Some(Arc::clone(&driver)));
+        let _guard = rt.enter();
+        handles.push(spawn_availability_indexer(
+            plugin_name.to_string(),
+            Some(root.path().to_path_buf()),
+            Arc::clone(&state),
+            driver,
             reload_rx,
             shutdown_rx.clone(),
         ));

@@ -6,8 +6,10 @@
 #![forbid(unsafe_code)]
 
 pub mod auth;
+pub mod availability;
 pub mod config;
 pub mod error;
+pub mod index;
 pub mod openapi;
 pub mod request;
 pub mod runtime;
