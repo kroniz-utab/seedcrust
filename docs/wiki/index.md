@@ -6,7 +6,7 @@ Index of Chief-of-Staff engineering records, decisions, subsystem audits, and pr
 
 ## Decisions & Process
 
-- [decisions-log.md](decisions-log.md) — Dated governance, branching, triage, and architecture decisions recorded on 2026-11-25 (PR `#22`/`#23`, `#24`–`#29`, `fix/test-bench-findings`).
+- [decisions-log.md](decisions-log.md) — Dated governance, branching, triage, and architecture decisions recorded on 2026-11-25..2026-11-26 (PR `#22`/`#23`, `#24`–`#29`, `fix/test-bench-findings`, and `crust-fdsnws` Wave F1–F6 `#32`–`#48`).
 
 ## Subsystems & Issues
 

@@ -5,20 +5,26 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
-[dependencies]
+[lints]
+workspace = true
 
-[dev-dependencies]
-axum = { workspace = true }
+[dependencies]
 crust-config = { workspace = true }
 crust-marketplace = { path = "../../../crustcomp/crates/crust-marketplace" }
 crust-mseed = { path = "../../crates/crust-mseed" }
+ring = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+toml = { workspace = true }
+
+[dev-dependencies]
+axum = { workspace = true }
+crust-auth = { path = "../../crates/crust-auth" }
 crust-recordstream = { path = "../../crates/crust-recordstream" }
 crust-slink-proto = { path = "../../crates/crust-slink-proto" }
 crust-watcher = { path = "../../plugins/crust-watcher" }
-rcgen = "0.13"
-ring = "0.17"
+quick-xml = { workspace = true }
+rcgen = { workspace = true }
+reqwest = { workspace = true }
 seedcrust = { path = "../../plugins/seedcrust" }
-serde_json = { workspace = true }
-tempfile = { workspace = true }
 tokio = { workspace = true }
-toml = { workspace = true }

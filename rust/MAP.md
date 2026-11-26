@@ -1,6 +1,6 @@
 # SeedCrust Marketplace Implementation Map
 
-**Goal:** Build the **SeedCrust Marketplace** (`kroniz-utab/seedcrust`), an Apache-2.0, 100% pure-Rust, Linux `x86_64` multi-plugin CrustComP Marketplace providing real-time seismic waveform acquisition (`seedcrust`), archiving (`crustarc`), and JSON latency monitoring (`crust-watcher`), backed by three reusable pure-Rust library crates (`crust-mseed`, `crust-slink-proto`, `crust-recordstream`).
+**Goal:** Build the **SeedCrust Marketplace** (`kroniz-utab/seedcrust`), an Apache-2.0, 100% pure-Rust, Linux `x86_64` multi-plugin CrustComP Marketplace providing real-time seismic waveform acquisition (`seedcrust`), archiving (`crustarc`), JSON latency monitoring (`crust-watcher`), and FDSN Web Services (`crust-fdsnws`), backed by four reusable pure-Rust library crates (`crust-mseed`, `crust-slink-proto`, `crust-recordstream`, `crust-auth`).
 
 ## Reference Oracles (Strictly Read-Only)
 
@@ -58,7 +58,24 @@
 | **F3** | [#45](https://github.com/kroniz-utab/seedcrust/issues/45) | `fdsnws-dataselect` v1.1 + hot-cold stitching | F2 (#44) | Tier-1 SDS path/seek differential checks (`fastsds.py`) + ported `v7` `test-dataselect.py` + live `seedcrust`/`crustarc` hot-cold stitching tests | `done` | Byte-range miniSEED v2 (`repack_to_v2_records`), opt-in miniSEED3, `quality=B->D|R|Q|M`/`minimumlength`/`longestonly`, `RecordStream` `TIME`/hot-ring stitching, `64 KiB` chunks, `413`/`503` limits |
 | **F4** | [#46](https://github.com/kroniz-utab/seedcrust/issues/46) | `StationCache` + `fdsnws-station` v1.1 | F2 (#44) | Ported `v7` `test-station*.py` HTTP replay + StationXML 1.2 schema & ObsPy `response` parity checks | `done` | Two-tier SHA-256 deduplicated `station-cache.rkyv`, `ArcSwap` hot reload, `quick-xml` 0.42 O(1)-RAM streaming, box/radial/epoch/`updatedafter`, `includerestricted=false`, `includeavailability`/`matchtimeseries` |
 | **F5** | [#47](https://github.com/kroniz-utab/seedcrust/issues/47) | `EventDriver` + `fdsnws-event` v1.2 + Builder UI | F1 (#43) | Ported `v7` `test-event.py` golden replay + zero-CDN UI/link smoke tests | `done` | Async `EventDriver` (`crust-bus`-ready) + `SqlEventDriver` (`sqlx`), watched QuakeML dir + CLI import, strict `eventid`, QuakeML 1.2/`text`/`geojson`, embedded zero-CDN builder UI |
-| **F6** | [#48](https://github.com/kroniz-utab/seedcrust/issues/48) | Packaging (`0.1.2`), Supervisor E2E & Benchmarks | F3 (#45), F4 (#46), F5 (#47) | `crustcomp plugin pack` + `crustcompd` Supervisor E2E (`webservices` & `full`) + optional `.venv` `ObsPy`/`fdsnws_fetch` E2E + throughput bench | `claimed` | `scripts/package-marketplace.sh`, `marketplace.toml` (`acquisition`, `webservices`, `full`), stripped size, idle `VmRSS`, concurrent query throughput |
+| **F6** | [#48](https://github.com/kroniz-utab/seedcrust/issues/48) | Packaging (`0.1.2`), Supervisor E2E & Benchmarks | F3 (#45), F4 (#46), F5 (#47) | `crustcomp plugin pack` + `crustcompd` Supervisor E2E (`webservices` & `full`) + optional `.venv` `ObsPy`/`fdsnws_fetch` E2E + throughput bench | `done` | `scripts/package-marketplace.sh`, `marketplace.toml` (`acquisition`, `webservices`, `full`), `rust/e2e/tests/fdsnws_supervisor_e2e.rs`, `scripts/run-fdsnws-e2e.sh`, stripped size, idle `VmRSS`, concurrent query throughput |
+
+## Benchmarks & Footprint Log (`v0.1.2` / Wave F6)
+
+Measured on `--release` binaries under `crustcompd` (`full` Bundle) via `cargo test --release -p seedcrust-e2e -- --ignored --nocapture`:
+
+| Binary | Stripped Size (bytes) | Idle `VmRSS` (KiB) | Notes |
+| :--- | :---: | :---: | :--- |
+| `seedcrust` | `7591728` | `7696` | `dist/seedcrust-0.1.2.tar.zst` = `3120979` bytes |
+| `crustarc` | `5369152` | `5528` | `dist/crustarc-0.1.2.tar.zst` = `2143899` bytes |
+| `crust-watcher` | `6560536` | `6808` | `dist/crust-watcher-0.1.2.tar.zst` = `2694114` bytes |
+| `crust-fdsnws` | `18049456` | `15880` | `dist/crust-fdsnws-0.1.2.tar.zst` = `7249191` bytes (SQLite WAL + `StationCache` + `axum` HTTP/TLS) |
+
+- **Sustained `crust-fdsnws` HTTP query throughput (`--release`, 400 requests across 8 workers):**
+  - `fdsnws-station` (`format=text&level=channel`): `225.4 req/sec` (`1.774617421s` elapsed)
+  - `fdsnws-availability` (`query?net=IU&sta=ANMO`): `3748.2 req/sec` (`106.71824ms` elapsed)
+  - `fdsnws-dataselect` (`query?net=IU&sta=ANMO&cha=BHZ`, 10 x 512 B SDS records): `181.8 req/sec` (`2.20062155s` elapsed)
+- **Sustained `RingBuffer` + `shm://` ingestion throughput (`v0.1.2` `--release`):** `209741.7 records/sec` (50,000 records in `238.388429ms`); wrap-around (>=2x): `227262.1 records/sec` (100,000 records in `440.020544ms`).
 
 ## Explicitly Out of Scope (v0.1)
 

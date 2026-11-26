@@ -2248,13 +2248,16 @@ name = "seedcrust-e2e"
 version = "0.1.2"
 dependencies = [
  "axum",
+ "crust-auth",
  "crust-config",
  "crust-marketplace",
  "crust-mseed",
  "crust-recordstream",
  "crust-slink-proto",
  "crust-watcher",
+ "quick-xml",
  "rcgen",
+ "reqwest",
  "ring",
  "seedcrust",
  "serde_json",
