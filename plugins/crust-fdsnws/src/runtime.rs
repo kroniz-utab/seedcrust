@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
+use std::fmt;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::thread;
@@ -19,6 +20,10 @@ use tokio::sync::watch;
 
 use crate::auth::spawn_jwks_refresh_task;
 use crate::config::{ConfigValidationError, FdsnwsConfig};
+use crate::event::{
+    EventDriver, EventError, ImportStats, SqlEventDriver, import_quakeml_path,
+    resolve_database_url, spawn_quakeml_ingest_task,
+};
 use crate::server::{build_tls_acceptor, install_rustls_ring_provider, serve_http, serve_tls};
 
 const DEFAULT_PLUGIN_NAME: &str = "crust-fdsnws";
@@ -37,6 +42,9 @@ pub enum RuntimeError {
 
     #[error("authentication setup error: {0}")]
     Auth(String),
+
+    #[error("event catalog error: {0}")]
+    Event(#[from] EventError),
 
     #[error("TLS setup error: {0}")]
     Tls(String),
@@ -113,12 +121,24 @@ impl VisibilityState {
     }
 }
 
-/// Atomic lock-free snapshot of active config, visibility, and authenticator.
-#[derive(Debug, Clone)]
+/// Atomic lock-free snapshot of active config, visibility, authenticator, and event driver.
+#[derive(Clone)]
 pub struct FdsnwsRuntimeSnapshot {
     pub config: FdsnwsConfig,
     pub visibility: VisibilityState,
     pub authenticator: Authenticator,
+    pub event_driver: Option<Arc<dyn EventDriver>>,
+}
+
+impl fmt::Debug for FdsnwsRuntimeSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FdsnwsRuntimeSnapshot")
+            .field("config", &self.config)
+            .field("visibility", &self.visibility)
+            .field("authenticator", &self.authenticator)
+            .field("event_driver", &self.event_driver)
+            .finish()
+    }
 }
 
 /// Shared state across HTTP/TLS servers and the dedicated `crust-plugin-sdk` control thread.
@@ -133,6 +153,14 @@ pub type SharedState = Arc<FdsnwsState>;
 impl FdsnwsState {
     /// Construct a new shared state initialized with `config` and validated [`Authenticator`].
     pub fn new(config: FdsnwsConfig) -> Result<SharedState, RuntimeError> {
+        Self::with_event_driver(config, None)
+    }
+
+    /// Construct a new shared state with an optional [`EventDriver`] attached.
+    pub fn with_event_driver(
+        config: FdsnwsConfig,
+        event_driver: Option<Arc<dyn EventDriver>>,
+    ) -> Result<SharedState, RuntimeError> {
         let authenticator = Authenticator::from_config(false, &config.auth)
             .map_err(|e| RuntimeError::Auth(e.to_string()))?;
         Ok(Arc::new(Self {
@@ -140,10 +168,21 @@ impl FdsnwsState {
                 config,
                 visibility: VisibilityState::default(),
                 authenticator,
+                event_driver,
             }),
             requests_total: AtomicU64::new(0),
             errors_total: AtomicU64::new(0),
         }))
+    }
+
+    /// Atomically attach or replace the active [`EventDriver`] in the snapshot.
+    pub fn set_event_driver(&self, event_driver: Option<Arc<dyn EventDriver>>) {
+        self.snapshot.rcu(|current| FdsnwsRuntimeSnapshot {
+            config: current.config.clone(),
+            visibility: current.visibility.clone(),
+            authenticator: current.authenticator.clone(),
+            event_driver: event_driver.clone(),
+        });
     }
 
     /// Lock-free load of the active configuration, visibility, and authenticator snapshot.
@@ -152,7 +191,7 @@ impl FdsnwsState {
     }
 
     /// Atomically replace the active [`FdsnwsConfig`] and rebuilt [`Authenticator`] while
-    /// preserving current visibility rules.
+    /// preserving current visibility rules and event driver.
     pub fn update_config(&self, config: FdsnwsConfig) -> Result<(), String> {
         let authenticator = Authenticator::from_config(false, &config.auth)
             .map_err(|e| format!("invalid [auth] configuration: {e}"))?;
@@ -160,6 +199,7 @@ impl FdsnwsState {
             config: config.clone(),
             visibility: current.visibility.clone(),
             authenticator: authenticator.clone(),
+            event_driver: current.event_driver.clone(),
         });
         Ok(())
     }
@@ -173,6 +213,7 @@ impl FdsnwsState {
                 config: current.config.clone(),
                 visibility: next_vis,
                 authenticator: current.authenticator.clone(),
+                event_driver: current.event_driver.clone(),
             }
         });
     }
@@ -294,6 +335,44 @@ pub fn resolve_plugin_name() -> String {
     }
 }
 
+/// Resolve `$CRUSTCOMP_ROOT`-relative paths against `root.path()`.
+fn resolve_root_path(root: &CrustRoot, raw: &str) -> PathBuf {
+    let p = Path::new(raw.trim());
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        root.path().join(p)
+    }
+}
+
+/// Run the offline `crust-fdsnws event import <path>` CLI command against `[events].database_url`.
+pub fn run_event_import(
+    root_override: Option<&Path>,
+    overrides: &[String],
+    import_path: &Path,
+) -> Result<ImportStats, RuntimeError> {
+    install_rustls_ring_provider();
+    let plugin_name = resolve_plugin_name();
+    let root = CrustRoot::resolve(root_override)?;
+    let parsed: Vec<CliOverride> = overrides
+        .iter()
+        .map(|s| CliOverride::parse(s))
+        .collect::<Result<Vec<_>, _>>()?;
+    let req = ResolveRequest::new(&plugin_name).with_overrides(parsed);
+    let resolved = resolve_config(&root, &req)?;
+    let cfg: FdsnwsConfig = resolved.deserialize()?;
+    let db_url = resolve_database_url(root.path(), &cfg.events.database_url);
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let stats = rt.block_on(async {
+        let driver = SqlEventDriver::connect(&db_url).await?;
+        import_quakeml_path(&driver, import_path, &cfg.events).await
+    })?;
+    Ok(stats)
+}
+
 /// Run the full `crust-fdsnws` daemon using optional `--root` and `--set KEY=VALUE` overrides.
 pub fn run_fdsnws(root_override: Option<&Path>, overrides: &[String]) -> Result<(), RuntimeError> {
     install_rustls_ring_provider();
@@ -354,6 +433,22 @@ pub fn run_fdsnws_with_root(
             plugin_name.to_string(),
             Arc::clone(&state),
             reload_rx,
+            shutdown_rx.clone(),
+        ));
+    }
+
+    if cfg.services.event {
+        let db_url = resolve_database_url(root.path(), &cfg.events.database_url);
+        let driver = rt.block_on(SqlEventDriver::connect(&db_url))?;
+        let driver_arc: Arc<dyn EventDriver> = Arc::new(driver);
+        state.set_event_driver(Some(Arc::clone(&driver_arc)));
+        let quakeml_dir = resolve_root_path(&root, &cfg.events.quakeml_dir);
+        let _guard = rt.enter();
+        handles.push(spawn_quakeml_ingest_task(
+            plugin_name.to_string(),
+            driver_arc,
+            quakeml_dir,
+            cfg.events.clone(),
             shutdown_rx.clone(),
         ));
     }

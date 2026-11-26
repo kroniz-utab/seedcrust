@@ -8,8 +8,10 @@
 pub mod auth;
 pub mod config;
 pub mod error;
+pub mod event;
 pub mod openapi;
 pub mod request;
 pub mod runtime;
 pub mod server;
+pub mod ui;
 pub mod wadl;

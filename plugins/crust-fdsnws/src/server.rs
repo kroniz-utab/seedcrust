@@ -136,6 +136,62 @@ pub fn build_router(state: SharedState, listener: ListenerContext) -> Router {
         .route("/healthz", get(handle_healthz))
         .route("/metrics", get(handle_metrics))
         .route("/openapi.json", get(handle_openapi))
+        // Embedded zero-CDN web UI & query builders
+        .route("/", get(crate::ui::handle_root_index))
+        .route(
+            "/fdsnws/dataselect/1/",
+            get(crate::ui::handle_dataselect_index),
+        )
+        .route(
+            "/fdsnws/dataselect/1/builder",
+            get(crate::ui::handle_dataselect_builder),
+        )
+        .route(
+            "/fdsnws/dataselect/1/builder/",
+            get(crate::ui::handle_dataselect_builder),
+        )
+        .route("/fdsnws/station/1/", get(crate::ui::handle_station_index))
+        .route(
+            "/fdsnws/station/1/builder",
+            get(crate::ui::handle_station_builder),
+        )
+        .route(
+            "/fdsnws/station/1/builder/",
+            get(crate::ui::handle_station_builder),
+        )
+        .route("/fdsnws/event/1/", get(crate::ui::handle_event_index))
+        .route(
+            "/fdsnws/event/1/builder",
+            get(crate::ui::handle_event_builder),
+        )
+        .route(
+            "/fdsnws/event/1/builder/",
+            get(crate::ui::handle_event_builder),
+        )
+        .route(
+            "/fdsnws/availability/1/",
+            get(crate::ui::handle_availability_index),
+        )
+        .route(
+            "/fdsnws/availability/1/builder",
+            get(crate::ui::handle_availability_builder),
+        )
+        .route(
+            "/fdsnws/availability/1/builder/",
+            get(crate::ui::handle_availability_builder),
+        )
+        .route(
+            "/fdsnws/ext/availability/1/",
+            get(crate::ui::handle_ext_availability_index),
+        )
+        .route(
+            "/fdsnws/ext/availability/1/builder",
+            get(crate::ui::handle_ext_availability_builder),
+        )
+        .route(
+            "/fdsnws/ext/availability/1/builder/",
+            get(crate::ui::handle_ext_availability_builder),
+        )
         // fdsnws-dataselect v1.1
         .route(
             "/fdsnws/dataselect/1/version",
@@ -169,12 +225,15 @@ pub fn build_router(state: SharedState, listener: ListenerContext) -> Router {
         .route("/fdsnws/event/1/application.wadl", get(handle_event_wadl))
         .route(
             "/fdsnws/event/1/query",
-            get(handle_event_query_get).post(handle_event_method_not_allowed),
+            get(crate::event::handler::handle_event_query).post(handle_event_method_not_allowed),
         )
-        .route("/fdsnws/event/1/catalogs", get(handle_event_catalogs))
+        .route(
+            "/fdsnws/event/1/catalogs",
+            get(crate::event::handler::handle_event_catalogs),
+        )
         .route(
             "/fdsnws/event/1/contributors",
-            get(handle_event_contributors),
+            get(crate::event::handler::handle_event_contributors),
         )
         // fdsnws-availability v1.0
         .route(
@@ -324,7 +383,7 @@ fn service_version_for_path(path: &str) -> &'static str {
     }
 }
 
-fn resolve_request_context(
+pub(crate) fn resolve_request_context(
     cfg: &FdsnwsConfig,
     headers: &HeaderMap,
     extensions: &axum::http::Extensions,
@@ -456,7 +515,7 @@ fn wadl_response(service: WadlService, cfg: &FdsnwsConfig, public_base: &str) ->
         .into_response()
 }
 
-fn disabled_service_response(ctx: &ErrorContext, name: &str) -> Response {
+pub(crate) fn disabled_service_response(ctx: &ErrorContext, name: &str) -> Response {
     fdsn_error_response(
         StatusCode::NOT_FOUND,
         &format!("service '{name}' is disabled in configuration"),
@@ -634,14 +693,6 @@ fn dataselect_formats(cfg: &FdsnwsConfig) -> Vec<&'static str> {
         vec!["miniseed", "mseed", "miniseed3", "mseed3"]
     } else {
         vec!["miniseed", "mseed"]
-    }
-}
-
-fn event_formats(cfg: &FdsnwsConfig) -> Vec<&'static str> {
-    if cfg.services.event_geojson {
-        vec!["xml", "text", "geojson"]
-    } else {
-        vec!["xml", "text"]
     }
 }
 
@@ -919,24 +970,6 @@ async fn handle_station_query_post(
     .await
 }
 
-async fn handle_event_query_get(State(state): State<SharedState>, req: Request<Body>) -> Response {
-    let snap = state.snapshot();
-    let formats = event_formats(&snap.config);
-    placeholder_get(
-        state,
-        req,
-        PlaceholderSpec {
-            service: ServiceKind::Event,
-            version: EVENT_VERSION,
-            enabled: snap.config.services.event,
-            require_auth: false,
-            allowed_formats: &formats,
-            wave_note: "fdsnws-event EventDriver backend is scheduled for Wave F5",
-        },
-    )
-    .await
-}
-
 async fn handle_event_method_not_allowed(
     State(state): State<SharedState>,
     req: Request<Body>,
@@ -952,47 +985,6 @@ async fn handle_event_method_not_allowed(
     fdsn_error_response(
         StatusCode::METHOD_NOT_ALLOWED,
         "POST method is not allowed on fdsnws-event; use GET",
-        &ctx,
-    )
-}
-
-async fn handle_event_catalogs(State(state): State<SharedState>, req: Request<Body>) -> Response {
-    let snap = state.snapshot();
-    let (_, ctx) = resolve_request_context(
-        &snap.config,
-        req.headers(),
-        req.extensions(),
-        req.uri(),
-        EVENT_VERSION,
-    );
-    if !snap.config.services.event {
-        return disabled_service_response(&ctx, "event");
-    }
-    fdsn_error_response(
-        StatusCode::NOT_IMPLEMENTED,
-        "fdsnws-event catalogs endpoint is scheduled for Wave F4",
-        &ctx,
-    )
-}
-
-async fn handle_event_contributors(
-    State(state): State<SharedState>,
-    req: Request<Body>,
-) -> Response {
-    let snap = state.snapshot();
-    let (_, ctx) = resolve_request_context(
-        &snap.config,
-        req.headers(),
-        req.extensions(),
-        req.uri(),
-        EVENT_VERSION,
-    );
-    if !snap.config.services.event {
-        return disabled_service_response(&ctx, "event");
-    }
-    fdsn_error_response(
-        StatusCode::NOT_IMPLEMENTED,
-        "fdsnws-event contributors endpoint is scheduled for Wave F4",
         &ctx,
     )
 }
