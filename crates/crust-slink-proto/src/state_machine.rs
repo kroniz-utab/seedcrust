@@ -147,7 +147,8 @@ impl ClientHandshake {
         }
 
         for st in concrete.iter().chain(wildcards.iter()) {
-            let overlaps_concrete = st.is_wildcard()
+            let overlaps_concrete = !self.dialup
+                && st.is_wildcard()
                 && concrete
                     .iter()
                     .any(|c| glob_match(&c.station_id, &st.station_id));
@@ -462,7 +463,15 @@ impl ServerSession {
         let parse_proto = if self.protocol_locked {
             Some(self.protocol)
         } else {
-            None
+            let trimmed = raw_line.trim_end_matches(['\r', '\n']).trim();
+            let verb = trimmed
+                .split_once(char::is_whitespace)
+                .map_or(trimmed, |(v, _)| v);
+            if verb.eq_ignore_ascii_case("HELLO") || verb.eq_ignore_ascii_case("SLPROTO") {
+                None
+            } else {
+                Some(self.protocol)
+            }
         };
         let cmd = match Command::parse(raw_line, parse_proto) {
             Ok(c) => c,
@@ -630,8 +639,10 @@ impl ServerSession {
                 }
                 let single_station = !self.has_station_cmd && self.slots.is_empty();
                 let slot = self.ensure_current_slot();
+                slot.start_seq = None;
                 slot.start_time = Some(start_time);
                 slot.end_time = end_time;
+                slot.fetch_mode = false;
                 if single_station && self.protocol == ProtocolVersion::V3_1 {
                     self.flush_current_slot();
                     self.phase = ServerPhase::Streaming;
@@ -652,6 +663,7 @@ impl ServerSession {
                 let slot = self.ensure_current_slot();
                 slot.start_seq = seq;
                 slot.start_time = start_time;
+                slot.end_time = None;
                 slot.fetch_mode = true;
                 if single_station && self.protocol == ProtocolVersion::V3_1 {
                     self.flush_current_slot();

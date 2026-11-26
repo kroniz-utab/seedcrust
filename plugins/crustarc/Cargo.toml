@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 crust-config = { workspace = true }
 crust-ipc = { workspace = true }
+crust-logging = { path = "../../crates/crust-logging" }
 crust-mseed = { path = "../../crates/crust-mseed" }
 crust-plugin-sdk = { workspace = true }
 crust-recordstream = { path = "../../crates/crust-recordstream" }

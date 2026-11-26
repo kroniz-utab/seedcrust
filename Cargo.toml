@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/crust-logging",
     "crates/crust-mseed",
     "crates/crust-slink-proto",
     "crates/crust-recordstream",
@@ -36,6 +37,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
 clap = { version = "4", features = ["derive"] }
 toml = "0.8"
 memmap2 = "0.9"

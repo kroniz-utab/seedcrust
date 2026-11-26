@@ -1,16 +1,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crust_plugin_sdk::{ScopeFilter, ScopeRule, ScopedStation, log_structured};
 use crust_recordstream::{RecordStream, StateFile, StateFileFormat};
-use crust_slink_proto::{StreamConfig, glob_match};
 use tokio::sync::{Notify, mpsc};
-use tracing::{debug, info, warn};
+use tokio::time::{Instant as TokioInstant, MissedTickBehavior};
+use tracing::{info, warn};
 
 use crate::archive::ArchiveSet;
 use crate::config::ArchiverRunConfig;
 use crate::error::CrustArcError;
+
+/// Wall-clock tick cadence for idle-FD eviction, idle tail flush, and bounded crash-sync intervals.
+const MAINTENANCE_TICK_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Control events forwarded from CrustComP [`PluginRuntime`](crust_plugin_sdk::PluginRuntime) hooks.
 #[derive(Debug)]
@@ -98,7 +102,7 @@ pub async fn run_standalone(config: ArchiverRunConfig) -> Result<ArchiverSummary
     let shutdown_sig = Arc::clone(&shutdown);
     tokio::spawn(async move {
         let _ = wait_for_termination_signal().await;
-        shutdown_sig.notify_waiters();
+        shutdown_sig.notify_one();
     });
     run_archiver(config, None, shutdown).await
 }
@@ -124,9 +128,23 @@ pub async fn run_archiver(
     let mut stream = connect_with_state(&config).await?;
     let mut summary = ArchiverSummary::default();
     let mut interval_packets: u64 = 0;
+    let start_now = TokioInstant::now();
+    let mut last_packet_at = start_now;
+    let mut last_checkpoint_at = start_now;
+    let mut has_uncheckpointed_data = false;
+    let mut loop_err: Option<CrustArcError> = None;
+    let mut save_state_on_exit = true;
+
+    let mut maintenance_tick = tokio::time::interval_at(
+        start_now + MAINTENANCE_TICK_INTERVAL,
+        MAINTENANCE_TICK_INTERVAL,
+    );
+    maintenance_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
     loop {
         tokio::select! {
+            biased;
+
             _ = shutdown.notified() => {
                 info!("crustarc shutdown requested");
                 break;
@@ -179,12 +197,19 @@ pub async fn run_archiver(
                         }
                     }
                     DaemonControlEvent::Reload(new_cfg) => {
-                        flush_and_save_state(
+                        if let Err(err) = flush_and_save_state(
                             &mut archives,
                             &stream,
                             config.state_file.as_deref(),
                             config.state_format,
-                        )?;
+                        ) {
+                            loop_err = Some(err);
+                            break;
+                        }
+                        interval_packets = 0;
+                        has_uncheckpointed_data = false;
+                        last_checkpoint_at = TokioInstant::now();
+
                         let endpoint_changed = config.stream_config.endpoint != new_cfg.stream_config.endpoint
                             || config.stream_config.streams != new_cfg.stream_config.streams;
                         visibility.update_tags(&new_cfg);
@@ -193,7 +218,10 @@ pub async fn run_archiver(
                             || config.idle_timeout_secs != new_cfg.idle_timeout_secs
                             || config.overlap != new_cfg.overlap
                         {
-                            archives.shutdown()?;
+                            if let Err(err) = archives.shutdown() {
+                                loop_err = Some(err);
+                                break;
+                            }
                             archives = ArchiveSet::new(
                                 new_cfg.archives.clone(),
                                 new_cfg.buffer_blocks,
@@ -203,22 +231,72 @@ pub async fn run_archiver(
                         }
                         config = *new_cfg;
                         if endpoint_changed {
-                            stream = connect_with_state(&config).await?;
+                            match connect_with_state(&config).await {
+                                Ok(new_stream) => stream = new_stream,
+                                Err(err) => {
+                                    loop_err = Some(err);
+                                    break;
+                                }
+                            }
                         }
                         log_structured("INFO", "crustarc", "reloaded configuration");
                     }
                 }
             }
+            _ = maintenance_tick.tick() => {
+                if let Err(err) = archives.close_idle_at(std::time::Instant::now()) {
+                    loop_err = Some(err);
+                    break;
+                }
+                let now = TokioInstant::now();
+                let has_pending = has_uncheckpointed_data || archives.has_pending_data();
+                let idle_due = config.idle_flush_secs > 0
+                    && has_pending
+                    && now.saturating_duration_since(last_packet_at)
+                        >= Duration::from_secs(config.idle_flush_secs);
+                let sync_due = config.sync_interval_secs > 0
+                    && has_pending
+                    && now.saturating_duration_since(last_checkpoint_at)
+                        >= Duration::from_secs(config.sync_interval_secs);
+                if idle_due || sync_due {
+                    if let Err(err) = flush_and_save_state(
+                        &mut archives,
+                        &stream,
+                        config.state_file.as_deref(),
+                        config.state_format,
+                    ) {
+                        loop_err = Some(err);
+                        break;
+                    }
+                    interval_packets = 0;
+                    has_uncheckpointed_data = false;
+                    last_checkpoint_at = now;
+                }
+            }
             next_res = stream.next_record() => {
-                match next_res? {
-                    None => {
+                match next_res {
+                    Err(err) => {
+                        warn!(error = %err, "record stream error; flushing archives before exit");
+                        loop_err = Some(err.into());
+                        break;
+                    }
+                    Ok(None) => {
                         info!("stream reached END");
                         break;
                     }
-                    Some(rec) => {
+                    Ok(Some(rec)) => {
+                        let now = TokioInstant::now();
+                        if !has_uncheckpointed_data && !archives.has_pending_data() {
+                            last_checkpoint_at = now;
+                        }
+                        last_packet_at = now;
+                        if config.state_file.is_some() {
+                            has_uncheckpointed_data = true;
+                        }
+
                         summary.records_received = summary.records_received.saturating_add(1);
                         if config.print_packets > 0 {
-                            debug!(
+                            info!(
                                 station = %rec.station_id,
                                 seq = rec.envelope.sequence,
                                 source_id = %rec.envelope.source_id,
@@ -227,23 +305,39 @@ pub async fn run_archiver(
                             );
                         }
 
-                        if visibility.allows(&rec.station_id)
-                            && !archives.is_empty()
-                            && archives.archive_record(&rec.envelope.record)?
-                        {
-                            summary.records_archived = summary.records_archived.saturating_add(1);
+                        if visibility.allows(&rec.station_id) && !archives.is_empty() {
+                            match archives.archive_record(&rec.envelope.record) {
+                                Ok(true) => {
+                                    summary.records_archived = summary.records_archived.saturating_add(1);
+                                }
+                                Ok(false) => {}
+                                Err(err) => {
+                                    warn!(
+                                        error = %err,
+                                        "archive write failed; flushing previously buffered records before exit"
+                                    );
+                                    save_state_on_exit = false;
+                                    loop_err = Some(err);
+                                    break;
+                                }
+                            }
                         }
 
                         if config.state_file.is_some() && config.state_interval > 0 {
                             interval_packets += 1;
                             if interval_packets >= config.state_interval {
-                                flush_and_save_state(
+                                if let Err(err) = flush_and_save_state(
                                     &mut archives,
                                     &stream,
                                     config.state_file.as_deref(),
                                     config.state_format,
-                                )?;
+                                ) {
+                                    loop_err = Some(err);
+                                    break;
+                                }
                                 interval_packets = 0;
+                                has_uncheckpointed_data = false;
+                                last_checkpoint_at = TokioInstant::now();
                             }
                         }
                     }
@@ -252,11 +346,33 @@ pub async fn run_archiver(
         }
     }
 
-    // Strict durability ordering on shutdown: flush + sync all open archive buffers -> close -> atomic State File save.
-    archives.shutdown()?;
-    if let Some(state_path) = config.state_file.as_deref() {
-        stream.save_state(state_path, config.state_format)?;
+    // Strict durability ordering on shutdown (including error exit):
+    // flush + sync all open archive buffers -> close -> atomic State File save.
+    let shutdown_res = archives.shutdown();
+    let state_res: Result<(), CrustArcError> = if shutdown_res.is_ok() && save_state_on_exit {
+        if let Some(state_path) = config.state_file.as_deref() {
+            stream
+                .save_state(state_path, config.state_format)
+                .map_err(CrustArcError::from)
+        } else {
+            Ok(())
+        }
+    } else {
+        Ok(())
+    };
+
+    if let Some(err) = loop_err {
+        if let Err(ref shutdown_err) = shutdown_res {
+            warn!(error = %shutdown_err, "archive shutdown failed during error exit");
+        }
+        if let Err(ref state_err) = state_res {
+            warn!(error = %state_err, "state file save failed during error exit");
+        }
+        return Err(err);
     }
+
+    shutdown_res?;
+    state_res?;
     summary.backfill_events = stream.backfill_events();
 
     Ok(summary)
@@ -283,7 +399,7 @@ async fn connect_with_state(config: &ArchiverRunConfig) -> Result<RecordStream, 
 
     let mut stream_cfg = config.stream_config.clone();
     if let Some(state) = loaded_state.as_ref() {
-        apply_state_to_stream_configs(&mut stream_cfg.streams, state);
+        state.apply_to_streams(&mut stream_cfg.streams);
     }
 
     let mut stream = RecordStream::connect(stream_cfg).await?;
@@ -291,29 +407,6 @@ async fn connect_with_state(config: &ArchiverRunConfig) -> Result<RecordStream, 
         stream.apply_state_file(state);
     }
     Ok(stream)
-}
-
-fn apply_state_to_stream_configs(streams: &mut Vec<StreamConfig>, state: &StateFile) {
-    for entry in &state.entries {
-        if let Some(st) = streams
-            .iter_mut()
-            .find(|s| s.station_id == entry.station_id)
-        {
-            st.last_seq = entry.sequence;
-            st.last_timestamp = entry.timestamp.clone();
-        } else if let Some(wild) = streams
-            .iter()
-            .find(|s| s.is_wildcard() && glob_match(&entry.station_id, &s.station_id))
-            .cloned()
-        {
-            streams.push(StreamConfig {
-                station_id: entry.station_id.clone(),
-                selectors: wild.selectors,
-                last_seq: entry.sequence,
-                last_timestamp: entry.timestamp.clone(),
-            });
-        }
-    }
 }
 
 /// Strictly ordered durability flush:

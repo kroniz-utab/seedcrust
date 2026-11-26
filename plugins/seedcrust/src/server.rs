@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::BufReader;
 use std::net::SocketAddr;
@@ -274,6 +274,7 @@ struct ActiveSlotRuntime {
     cursor_seq: u64,
     start_time: Option<NsTime>,
     end_time: Option<NsTime>,
+    saw_past_end: bool,
     finished: bool,
 }
 
@@ -313,11 +314,13 @@ async fn handle_client_stream<S>(
     let mut fetch_only_mode = false;
     let mut fetch_snapshot_end: u64 = 0;
     let mut transfer_finished = false;
+    let mut pending_lf = false;
     let mut idle_deadline = Instant::now() + snapshot.io_timeout;
 
     loop {
         // Process any buffered complete command lines before waiting on I/O.
-        while let Some((line_bytes, _, consumed)) = try_read_command_line(&recv_buf) {
+        while let Some((line_bytes, term, consumed)) = try_read_command_line(&recv_buf) {
+            pending_lf = term == b"\r" && consumed == recv_buf.len();
             let line = String::from_utf8_lossy(line_bytes).into_owned();
             recv_buf.drain(..consumed);
             let cur_snap = current_snapshot(&state, &snapshot);
@@ -348,21 +351,17 @@ async fn handle_client_stream<S>(
                 continue;
             }
 
-            let candidate_pending =
-                if session.phase == ServerPhase::Handshaking && session.authenticated {
-                    let parse_proto = if session.protocol_locked {
-                        Some(session.protocol)
-                    } else {
-                        None
-                    };
-                    if let Ok(Command::Station(arg)) = Command::parse(&line, parse_proto) {
-                        Some(arg.to_station_id())
-                    } else {
-                        None
-                    }
+            let candidate_pending = if session.phase == ServerPhase::Handshaking
+                && session.authenticated
+            {
+                if let Ok(Command::Station(arg)) = Command::parse(&line, Some(session.protocol)) {
+                    Some(arg.to_station_id())
                 } else {
                     None
-                };
+                }
+            } else {
+                None
+            };
 
             let actions = session.handle_command(&line);
             let station_errored = actions
@@ -601,7 +600,13 @@ async fn handle_client_stream<S>(
                 match read_res {
                     Ok(0) | Err(_) => return,
                     Ok(n) => {
-                        recv_buf.extend_from_slice(&tmp[..n]);
+                        let slice = if pending_lf {
+                            pending_lf = false;
+                            tmp[..n].strip_prefix(b"\n").unwrap_or(&tmp[..n])
+                        } else {
+                            &tmp[..n]
+                        };
+                        recv_buf.extend_from_slice(slice);
                         if recv_buf.len() > 65_536 {
                             return;
                         }
@@ -681,12 +686,7 @@ fn check_station_precondition(
     if !session.authenticated || session.phase != ServerPhase::Handshaking {
         return None;
     }
-    let parse_proto = if session.protocol_locked {
-        Some(session.protocol)
-    } else {
-        None
-    };
-    let Ok(Command::Station(arg)) = Command::parse(raw_line, parse_proto) else {
+    let Ok(Command::Station(arg)) = Command::parse(raw_line, Some(session.protocol)) else {
         return None;
     };
     let pat = arg.to_station_id();
@@ -751,7 +751,7 @@ fn init_active_slots(
                 ProtocolVersion::V3_1 => guard.resolve_v3_start_seq(n as u32),
             },
             None => {
-                if start_time.is_some() {
+                if start_time.is_some() || slot.fetch_mode {
                     oldest_seq
                 } else {
                     next_seq
@@ -763,6 +763,7 @@ fn init_active_slots(
             cursor_seq,
             start_time,
             end_time,
+            saw_past_end: false,
             finished: false,
         });
     }
@@ -799,6 +800,12 @@ where
         });
     }
 
+    for s in slots.iter_mut() {
+        if !s.finished && (fetch_only || s.slot.fetch_mode) && s.cursor_seq >= fetch_snapshot_end {
+            s.finished = true;
+        }
+    }
+
     // Track minimum cursor across unfinished slots so we read each packet once.
     let min_cursor = slots
         .iter()
@@ -817,14 +824,26 @@ where
     };
 
     if packets.is_empty() {
-        if fetch_only && min_cursor >= fetch_snapshot_end {
+        if fetch_only {
+            for s in slots.iter_mut() {
+                s.finished = true;
+            }
             return Ok(DrainResult::Finished);
         }
-        return Ok(DrainResult::CaughtUp);
+        for s in slots.iter_mut() {
+            if !s.finished {
+                s.cursor_seq = s.cursor_seq.max(next_cursor);
+                if s.slot.fetch_mode && s.cursor_seq >= fetch_snapshot_end {
+                    s.finished = true;
+                }
+            }
+        }
+        return Ok(if slots.iter().all(|s| s.finished) {
+            DrainResult::Finished
+        } else {
+            DrainResult::CaughtUp
+        });
     }
-
-    let mut sent_any_or_more = false;
-    let mut seen_seq_for_slot: HashMap<usize, u64> = HashMap::new();
 
     for pkt in &packets {
         if fetch_only && pkt.seq >= fetch_snapshot_end {
@@ -837,11 +856,18 @@ where
         let station_visible = scope.is_station_visible(&pkt.station_id)
             && auth.allows_station(identity, &pkt.station_id);
 
-        for (idx, s) in slots.iter_mut().enumerate() {
-            if s.finished || pkt.seq < s.cursor_seq {
+        for s in slots.iter_mut() {
+            if s.finished {
                 continue;
             }
-            seen_seq_for_slot.insert(idx, pkt.seq + 1);
+            let slot_is_fetch = fetch_only || s.slot.fetch_mode;
+            if slot_is_fetch && pkt.seq >= fetch_snapshot_end {
+                s.finished = true;
+                continue;
+            }
+            if pkt.seq < s.cursor_seq {
+                continue;
+            }
 
             if !station_visible {
                 continue;
@@ -860,7 +886,9 @@ where
             if let Some(t1) = s.end_time
                 && pkt.start_time > t1
             {
-                s.finished = true;
+                if !slot_is_fetch {
+                    s.saw_past_end = true;
+                }
                 continue;
             }
 
@@ -876,11 +904,13 @@ where
         }
     }
 
-    for (idx, s) in slots.iter_mut().enumerate() {
+    for s in slots.iter_mut() {
         if !s.finished {
-            let advanced = seen_seq_for_slot.get(&idx).copied().unwrap_or(next_cursor);
-            s.cursor_seq = s.cursor_seq.max(advanced);
-            if fetch_only && s.cursor_seq >= fetch_snapshot_end {
+            s.cursor_seq = s.cursor_seq.max(next_cursor);
+            let slot_is_fetch = fetch_only || s.slot.fetch_mode;
+            if (slot_is_fetch && s.cursor_seq >= fetch_snapshot_end)
+                || (!slot_is_fetch && s.saw_past_end && s.cursor_seq >= current_head)
+            {
                 s.finished = true;
             }
         }
@@ -890,16 +920,20 @@ where
         return Ok(DrainResult::Finished);
     }
 
-    let effective_limit = if fetch_only {
-        fetch_snapshot_end
-    } else {
-        current_head
-    };
-    if next_cursor < effective_limit && packets.len() == STREAM_BATCH_LIMIT {
-        sent_any_or_more = true;
+    if fetch_only {
+        if slots
+            .iter()
+            .any(|s| !s.finished && s.cursor_seq < fetch_snapshot_end)
+        {
+            return Ok(DrainResult::MorePending);
+        }
+        for s in slots.iter_mut() {
+            s.finished = true;
+        }
+        return Ok(DrainResult::Finished);
     }
 
-    if sent_any_or_more {
+    if next_cursor < current_head {
         Ok(DrainResult::MorePending)
     } else {
         Ok(DrainResult::CaughtUp)

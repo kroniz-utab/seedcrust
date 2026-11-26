@@ -8,6 +8,7 @@ use tokio::sync::{Notify, mpsc};
 
 use crate::config::ArchiverRunConfig;
 use crate::error::CrustArcError;
+use crate::logging::{extract_logging_level, init_daemon_tracing};
 use crate::stream::{DaemonControlEvent, run_archiver};
 
 struct CrustArcHooks {
@@ -64,16 +65,23 @@ pub fn run_daemon(
     let root = CrustRoot::resolve(root_override.as_deref())
         .map_err(crust_plugin_sdk::PluginSdkError::Config)?;
     let ctx = PluginContext::load_with_root(root.clone(), "crustarc")?;
-    let initial_cfg = if set_overrides.is_empty() {
-        ArchiverRunConfig::from_plugin_context(&ctx)?
+    let (initial_cfg, log_level) = if set_overrides.is_empty() {
+        (
+            ArchiverRunConfig::from_plugin_context(&ctx)?,
+            extract_logging_level(ctx.config()),
+        )
     } else {
         let resolved = resolve_config(
             &root,
             &ResolveRequest::new("crustarc").with_overrides(set_overrides),
         )
         .map_err(crust_plugin_sdk::PluginSdkError::Config)?;
-        ArchiverRunConfig::from_resolved_config(&root, &resolved, &ctx)?
+        (
+            ArchiverRunConfig::from_resolved_config(&root, &resolved, &ctx)?,
+            extract_logging_level(&resolved),
+        )
     };
+    init_daemon_tracing(log_level.as_deref());
 
     let (tx, rx) = mpsc::unbounded_channel();
     let shutdown = Arc::new(Notify::new());

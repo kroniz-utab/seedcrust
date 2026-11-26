@@ -14,6 +14,7 @@ axum = { workspace = true }
 crust-config = { workspace = true }
 crust-inventory = { workspace = true }
 crust-ipc = { workspace = true }
+crust-logging = { path = "../../crates/crust-logging" }
 crust-mseed = { path = "../../crates/crust-mseed" }
 crust-plugin-sdk = { workspace = true }
 crust-recordstream = { path = "../../crates/crust-recordstream" }

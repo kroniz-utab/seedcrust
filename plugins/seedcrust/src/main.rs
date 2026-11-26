@@ -7,6 +7,7 @@ use crust_config::{CliOverride, CrustRoot, ResolveRequest, resolve_config};
 use crust_plugin_sdk::{PluginContext, PluginHooks, PluginRuntime, log_structured};
 use tokio::sync::mpsc;
 
+use crust_logging::{extract_logging_level, init_daemon_tracing};
 use seedcrust::SeedcrustService;
 use seedcrust::config::SeedcrustConfig;
 use seedcrust::scope::ScopeState;
@@ -110,8 +111,11 @@ fn run() -> Result<(), String> {
     let ctx =
         PluginContext::load_with_root(root.clone(), &plugin_name).map_err(|e| e.to_string())?;
 
-    let mut cfg: SeedcrustConfig = ctx.config().deserialize().map_err(|e| e.to_string())?;
-    if !cli.overrides.is_empty() {
+    let (cfg, log_level) = if cli.overrides.is_empty() {
+        let cfg: SeedcrustConfig = ctx.config().deserialize().map_err(|e| e.to_string())?;
+        let level = extract_logging_level(ctx.config());
+        (cfg, level)
+    } else {
         let parsed: Vec<CliOverride> = cli
             .overrides
             .iter()
@@ -119,8 +123,11 @@ fn run() -> Result<(), String> {
             .collect::<Result<Vec<_>, _>>()?;
         let req = ResolveRequest::new(&plugin_name).with_overrides(parsed);
         let resolved = resolve_config(&root, &req).map_err(|e| e.to_string())?;
-        cfg = resolved.deserialize().map_err(|e| e.to_string())?;
-    }
+        let cfg: SeedcrustConfig = resolved.deserialize().map_err(|e| e.to_string())?;
+        let level = extract_logging_level(&resolved);
+        (cfg, level)
+    };
+    init_daemon_tracing(log_level.as_deref());
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

@@ -1,5 +1,8 @@
 # Default layered configuration for the crustarc CrustComP Plugin.
 
+[logging]
+level = "info"
+
 # Primary waveform transport:
 # - "auto": attach to local shm:// if present, otherwise connect to seedlink_url
 # - "shm": read strictly from local shm_path (with seedlink_url backfill on OverrunGap)
@@ -23,7 +26,11 @@ seedlink_url = "slink://127.0.0.1:18000"
 # Atomic State File checkpoint path (relative paths resolve under $CRUSTCOMP_ROOT)
 state_file = "var/data/crustarc/crustarc.state"
 state_format = "v2"
-state_interval = 100
+state_interval = 2000
+
+# Wall-clock durability & quiet-period tail flush timers in seconds (0 disables)
+sync_interval_secs = 10
+idle_flush_secs = 2
 
 # Per-stream write buffer size in 512-byte blocks (-B count, default 1000 = 512000 bytes)
 buffer_blocks = 1000

@@ -388,6 +388,7 @@ struct ArchiveStreamGroup {
     path: PathBuf,
     file: File,
     buf: Vec<u8>,
+    dirty: bool,
     mod_time: Instant,
     last_sample: Option<LastSample>,
     warned_init: bool,
@@ -405,6 +406,8 @@ pub struct ArchiveDataStream {
     open_counter: usize,
     rlimit_raised: bool,
     simulated_fd_limit: Option<usize>,
+    last_sync_count: usize,
+    total_sync_calls: u64,
     pub eviction_events: u64,
     pub rlimit_raises: u64,
     pub skipped_overlap: u64,
@@ -426,6 +429,8 @@ impl ArchiveDataStream {
             open_counter: 0,
             rlimit_raised: false,
             simulated_fd_limit: None,
+            last_sync_count: 0,
+            total_sync_calls: 0,
             eviction_events: 0,
             rlimit_raises: 0,
             skipped_overlap: 0,
@@ -440,6 +445,26 @@ impl ArchiveDataStream {
 
     pub fn open_stream_count(&self) -> usize {
         self.groups.len()
+    }
+
+    /// Number of currently open archive FDs with unsynced kernel writes.
+    pub fn dirty_fd_count(&self) -> usize {
+        self.groups.values().filter(|g| g.dirty).count()
+    }
+
+    /// Returns `true` if any open stream group has buffered RAM bytes or unsynced FD writes.
+    pub fn has_pending_data(&self) -> bool {
+        self.groups.values().any(|g| g.dirty || !g.buf.is_empty())
+    }
+
+    /// Number of `sync_data()` calls executed during the most recent `flush_all` / `sync_dirty`.
+    pub fn last_sync_count(&self) -> usize {
+        self.last_sync_count
+    }
+
+    /// Cumulative number of `sync_data()` calls executed by this archive stream.
+    pub fn total_sync_calls(&self) -> u64 {
+        self.total_sync_calls
     }
 
     pub fn target(&self) -> &ArchiveTarget {
@@ -487,7 +512,8 @@ impl ArchiveDataStream {
                 ArchiveStreamGroup {
                     path: resolved_path,
                     file,
-                    buf: Vec::with_capacity(self.buffer_capacity),
+                    buf: Vec::with_capacity(self.buffer_capacity.min(4096)),
+                    dirty: false,
                     mod_time: now,
                     last_sample,
                     warned_init: false,
@@ -551,11 +577,13 @@ impl ArchiveDataStream {
         if group.buf.len() + raw.len() > self.buffer_capacity && !group.buf.is_empty() {
             group.file.write_all(&group.buf)?;
             group.buf.clear();
+            group.dirty = true;
             group.mod_time = now;
         }
 
         if group.buf.len() + raw.len() <= self.buffer_capacity {
             group.buf.extend_from_slice(raw);
+            group.mod_time = now;
             debug!(
                 path = %group.path.display(),
                 buffered = group.buf.len(),
@@ -563,6 +591,7 @@ impl ArchiveDataStream {
             );
         } else {
             group.file.write_all(raw)?;
+            group.dirty = true;
             group.mod_time = now;
         }
 
@@ -576,17 +605,67 @@ impl ArchiveDataStream {
         Ok(true)
     }
 
-    /// Flush all buffered records across open files (optionally calling `sync_data` for durability).
-    pub fn flush_all(&mut self, sync: bool, now: Instant) -> Result<(), CrustArcError> {
+    /// Phase 1 of two-phase flush: write every non-empty RAM buffer to its open `File`
+    /// and mark each written group `dirty = true` without issuing `sync_data()`.
+    pub fn flush_buffers(&mut self, now: Instant) -> Result<usize, CrustArcError> {
+        let mut flushed = 0usize;
         for group in self.groups.values_mut() {
             if !group.buf.is_empty() {
                 group.file.write_all(&group.buf)?;
                 group.buf.clear();
+                group.dirty = true;
                 group.mod_time = now;
+                flushed += 1;
             }
-            if sync {
+        }
+        Ok(flushed)
+    }
+
+    /// Phase 2 of two-phase flush: call `sync_data()` only on dirty FDs, clearing `dirty = false`.
+    pub fn sync_dirty(&mut self) -> Result<usize, CrustArcError> {
+        self.sync_dirty_with_hook(|_| {})
+    }
+
+    #[doc(hidden)]
+    pub fn sync_dirty_with_hook<F>(&mut self, mut on_sync: F) -> Result<usize, CrustArcError>
+    where
+        F: FnMut(&Path),
+    {
+        self.last_sync_count = 0;
+        for group in self.groups.values_mut() {
+            if group.dirty {
+                on_sync(&group.path);
                 group.file.sync_data()?;
+                group.dirty = false;
+                self.last_sync_count += 1;
+                self.total_sync_calls = self.total_sync_calls.saturating_add(1);
             }
+        }
+        Ok(self.last_sync_count)
+    }
+
+    /// Flush all buffered records across open files using two-phase write-before-sync ordering:
+    /// Phase 1 writes every non-empty buffer to OS page cache; Phase 2 (when `sync == true`)
+    /// calls `sync_data()` only on dirty FDs.
+    pub fn flush_all(&mut self, sync: bool, now: Instant) -> Result<(), CrustArcError> {
+        self.flush_all_with_sync_hook(sync, now, |_| {})
+    }
+
+    #[doc(hidden)]
+    pub fn flush_all_with_sync_hook<F>(
+        &mut self,
+        sync: bool,
+        now: Instant,
+        on_sync: F,
+    ) -> Result<(), CrustArcError>
+    where
+        F: FnMut(&Path),
+    {
+        self.flush_buffers(now)?;
+        if sync {
+            self.sync_dirty_with_hook(on_sync)?;
+        } else {
+            self.last_sync_count = 0;
         }
         Ok(())
     }
@@ -614,14 +693,30 @@ impl ArchiveDataStream {
             })
             .collect();
 
+        // Phase 1: flush all buffered bytes on idle groups to OS page cache before syncing.
+        for key in &keys_to_close {
+            if let Some(group) = self.groups.get_mut(key)
+                && !group.buf.is_empty()
+            {
+                group.file.write_all(&group.buf)?;
+                group.buf.clear();
+                group.dirty = true;
+            }
+        }
+        // Phase 2: sync_data only dirty idle groups before dropping their FDs.
+        for key in &keys_to_close {
+            if let Some(group) = self.groups.get_mut(key)
+                && group.dirty
+            {
+                group.file.sync_data()?;
+                group.dirty = false;
+                self.total_sync_calls = self.total_sync_calls.saturating_add(1);
+            }
+        }
+
         let mut closed = 0usize;
         for key in keys_to_close {
-            if let Some(mut group) = self.groups.remove(&key) {
-                if !group.buf.is_empty() {
-                    group.file.write_all(&group.buf)?;
-                    group.buf.clear();
-                }
-                drop(group.file);
+            if self.groups.remove(&key).is_some() {
                 closed += 1;
             }
         }
@@ -837,6 +932,45 @@ impl ArchiveSet {
         &self.streams
     }
 
+    /// Total number of open archive FDs with unsynced kernel writes across all targets.
+    pub fn dirty_fd_count(&self) -> usize {
+        self.streams
+            .iter()
+            .map(ArchiveDataStream::dirty_fd_count)
+            .sum()
+    }
+
+    /// Returns `true` if any target has buffered RAM bytes or unsynced FD writes.
+    pub fn has_pending_data(&self) -> bool {
+        self.streams.iter().any(ArchiveDataStream::has_pending_data)
+    }
+
+    /// Total number of `sync_data()` calls executed during the most recent `flush_all`.
+    pub fn last_sync_count(&self) -> usize {
+        self.streams
+            .iter()
+            .map(ArchiveDataStream::last_sync_count)
+            .sum()
+    }
+
+    /// Cumulative number of `sync_data()` calls executed across all archive targets.
+    pub fn total_sync_calls(&self) -> u64 {
+        self.streams
+            .iter()
+            .map(ArchiveDataStream::total_sync_calls)
+            .sum()
+    }
+
+    /// Close all open stream files across every archive target idle longer than `idle_timeout_secs` at `now`.
+    pub fn close_idle_at(&mut self, now: Instant) -> Result<usize, CrustArcError> {
+        let mut total_closed = 0usize;
+        for stream in &mut self.streams {
+            let timeout = stream.idle_timeout_secs;
+            total_closed += stream.close_idle_at(timeout, None, now)?;
+        }
+        Ok(total_closed)
+    }
+
     /// Write one raw miniSEED record to every configured archive target.
     pub fn archive_record(&mut self, raw: &[u8]) -> Result<bool, CrustArcError> {
         let header = parse_header(raw)?;
@@ -853,20 +987,43 @@ impl ArchiveSet {
         Ok(archived_any)
     }
 
-    /// Flush all buffered data across every archive stream to disk.
+    /// Flush all buffered data across every archive stream to disk using two-phase write-before-sync ordering.
     pub fn flush_all(&mut self, sync: bool) -> Result<(), CrustArcError> {
+        self.flush_all_with_sync_hook(sync, |_| {})
+    }
+
+    #[doc(hidden)]
+    pub fn flush_all_with_sync_hook<F>(
+        &mut self,
+        sync: bool,
+        mut on_sync: F,
+    ) -> Result<(), CrustArcError>
+    where
+        F: FnMut(&Path),
+    {
         let now = Instant::now();
+        // Phase 1: write all non-empty RAM buffers across all archive targets into OS page cache.
         for stream in &mut self.streams {
-            stream.flush_all(sync, now)?;
+            stream.flush_buffers(now)?;
+        }
+        // Phase 2: sync_data only dirty FDs across all archive targets.
+        if sync {
+            for stream in &mut self.streams {
+                stream.sync_dirty_with_hook(&mut on_sync)?;
+            }
+        } else {
+            for stream in &mut self.streams {
+                stream.last_sync_count = 0;
+            }
         }
         Ok(())
     }
 
-    /// Flush, sync, and close all open files across every archive stream.
+    /// Flush, sync, and close all open files across every archive stream using two-phase ordering.
     pub fn shutdown(&mut self) -> Result<(), CrustArcError> {
-        let now = Instant::now();
+        self.flush_all(true)?;
         for stream in &mut self.streams {
-            stream.shutdown(now)?;
+            stream.groups.clear();
         }
         Ok(())
     }
@@ -993,5 +1150,90 @@ fn raise_rlimit_nofile() -> bool {
         }
         rlim.rlim_cur = rlim.rlim_max;
         libc::setrlimit(libc::RLIMIT_NOFILE, &rlim) == 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crust_mseed::{Encoding, NsTime, PackOptions, SampleSlice, SourceId, pack_v2};
+    use tempfile::TempDir;
+
+    fn make_record(sta: &str, sec: u8) -> Vec<u8> {
+        let sid = SourceId::from_nslc("XX", sta, "00", "BHZ").unwrap();
+        let t = NsTime::from_ymd_hms_ns(2024, 6, 15, 0, 0, sec, 0).unwrap();
+        let mut opts = PackOptions::new(sid, t, 100.0);
+        opts.encoding = Encoding::Steim2;
+        opts.record_len = 512;
+        pack_v2(&opts, SampleSlice::I32(&[1, 2, 3, 4]))
+            .unwrap()
+            .0
+            .pop()
+            .unwrap()
+    }
+
+    #[test]
+    fn initial_channel_buffer_is_small_and_flushes_at_capacity() {
+        let dir = TempDir::new().unwrap();
+        let target = ArchiveTarget {
+            layout: ArchiveLayout::Sds,
+            path: dir.path().to_string_lossy().into_owned(),
+        };
+
+        // 1. Default 500 KiB capacity must not eagerly allocate 500 KiB for the first packet.
+        let mut large_stream = ArchiveDataStream::new(
+            target.clone(),
+            1000 * 512,
+            300,
+            OverlapFilterConfig::default(),
+        );
+        let rec0 = make_record("STA1", 0);
+        let hdr0 = parse_header(&rec0).unwrap();
+        assert!(
+            large_stream
+                .write_record_at(&rec0, &hdr0, PacketType::Data, Instant::now())
+                .unwrap()
+        );
+        assert_eq!(large_stream.open_stream_count(), 1);
+        let group = large_stream.groups.values().next().unwrap();
+        assert!(
+            group.buf.capacity() <= 4096,
+            "expected lazy initial buffer capacity <= 4096, got {}",
+            group.buf.capacity()
+        );
+        assert_eq!(group.buf.len(), 512);
+
+        // 2. Verify flush-on-capacity behavior still triggers at `buffer_capacity`.
+        let small_dir = TempDir::new().unwrap();
+        let small_target = ArchiveTarget {
+            layout: ArchiveLayout::Sds,
+            path: small_dir.path().to_string_lossy().into_owned(),
+        };
+        let mut cap_stream =
+            ArchiveDataStream::new(small_target, 1024, 300, OverlapFilterConfig::default());
+        let now = Instant::now();
+        for s in 0..2u8 {
+            let rec = make_record("CAP1", s);
+            let hdr = parse_header(&rec).unwrap();
+            cap_stream
+                .write_record_at(&rec, &hdr, PacketType::Data, now)
+                .unwrap();
+        }
+        let g = cap_stream.groups.values().next().unwrap();
+        assert_eq!(g.buf.len(), 1024);
+        assert!(!g.dirty);
+        let path = g.path.clone();
+        assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+
+        // Third 512-byte record exceeds 1024-byte capacity, flushing the 2 buffered records.
+        let rec2 = make_record("CAP1", 2);
+        let hdr2 = parse_header(&rec2).unwrap();
+        cap_stream
+            .write_record_at(&rec2, &hdr2, PacketType::Data, now)
+            .unwrap();
+        let g = cap_stream.groups.values().next().unwrap();
+        assert!(g.dirty);
+        assert_eq!(g.buf.len(), 512);
+        assert_eq!(fs::metadata(&path).unwrap().len(), 1024);
     }
 }

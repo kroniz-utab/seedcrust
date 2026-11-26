@@ -4,6 +4,7 @@ use std::sync::{Arc, RwLock};
 use std::thread;
 
 use crust_config::CrustRoot;
+use crust_logging::{extract_logging_level, init_daemon_tracing};
 use crust_plugin_sdk::{PluginContext, PluginHooks, PluginRuntime, log_structured};
 use thiserror::Error;
 use tokio::net::TcpListener;
@@ -166,6 +167,8 @@ pub fn run_watcher_with_root(root: CrustRoot) -> Result<(), RuntimeError> {
     let default_shm_path = root.var_run_dir().join("seedcrust-waveforms.shm");
 
     let ctx = PluginContext::load_with_root(root, PLUGIN_NAME)?;
+    let log_level = extract_logging_level(ctx.config());
+    init_daemon_tracing(log_level.as_deref());
     let mut cfg: WatcherConfig = ctx.config().deserialize()?;
     cfg.apply_env_overrides();
     let inv = InventoryLookup::from_context(&ctx);

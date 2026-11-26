@@ -203,11 +203,17 @@ pub struct VisibilityState {
 
 impl VisibilityState {
     pub fn set_assigned(&mut self, generation: u64, stations: &[String]) {
+        if generation <= self.fencing_generation {
+            return;
+        }
         self.fencing_generation = generation;
         self.assigned_stations = Some(stations.iter().cloned().collect());
     }
 
     pub fn unassign(&mut self, generation: u64, stations: &[String]) {
+        if generation <= self.fencing_generation {
+            return;
+        }
         self.fencing_generation = generation;
         let set = self.assigned_stations.get_or_insert_with(BTreeSet::new);
         for s in stations {
@@ -851,6 +857,25 @@ impl WatcherStore {
         self.visibility.allows(network, station, &tags)
     }
 
+    fn rollup_station_streams(
+        &self,
+        sta_streams: &[&StreamRecordState],
+        now_ns: i64,
+    ) -> (StationRollup, Option<i64>, Option<i64>) {
+        let inputs: Vec<StreamRollupInput> = sta_streams
+            .iter()
+            .map(|s| StreamRollupInput {
+                band: ChannelBand::from_channel(&s.key.channel),
+                latencies: compute_latencies(now_ns, s.last_data_ns, s.last_feed_ns),
+            })
+            .collect();
+
+        let rollup = rollup_station(&inputs, &self.config.thresholds);
+        let newest_data = sta_streams.iter().filter_map(|s| s.last_data_ns).max();
+        let newest_feed = sta_streams.iter().filter_map(|s| s.last_feed_ns).max();
+        (rollup, newest_data, newest_feed)
+    }
+
     fn station_rollup_at(
         &self,
         sta_key: &StationKey,
@@ -867,17 +892,7 @@ impl WatcherStore {
             .filter(|s| s.key.network == sta_key.network && s.key.station == sta_key.station)
             .collect();
 
-        let inputs: Vec<StreamRollupInput> = sta_streams
-            .iter()
-            .map(|s| StreamRollupInput {
-                band: ChannelBand::from_channel(&s.key.channel),
-                latencies: compute_latencies(now_ns, s.last_data_ns, s.last_feed_ns),
-            })
-            .collect();
-
-        let rollup = rollup_station(&inputs, &self.config.thresholds);
-        let newest_data = sta_streams.iter().filter_map(|s| s.last_data_ns).max();
-        let newest_feed = sta_streams.iter().filter_map(|s| s.last_feed_ns).max();
+        let (rollup, newest_data, newest_feed) = self.rollup_station_streams(&sta_streams, now_ns);
         (rollup, sta_streams, newest_data, newest_feed)
     }
 
@@ -943,8 +958,22 @@ impl WatcherStore {
     }
 
     pub fn stations_view_at(&self, filter: &ApiFilter, now_ns: i64) -> StationsListResponse {
+        let mut streams_by_station: HashMap<(&str, &str), Vec<&StreamRecordState>> = HashMap::new();
+        for s in self.streams.values() {
+            streams_by_station
+                .entry((s.key.network.as_str(), s.key.station.as_str()))
+                .or_default()
+                .push(s);
+        }
+        let mut gaps_by_station: HashMap<(&str, &str), usize> = HashMap::new();
+        for g in &self.gaps {
+            *gaps_by_station
+                .entry((g.network.as_str(), g.station.as_str()))
+                .or_insert(0) += 1;
+        }
+
         let mut stations = Vec::new();
-        for (sta_key, rec) in &self.stations {
+        for rec in self.stations.values() {
             let tags = self.station_tags(&rec.network, &rec.station);
             if !self.visibility.allows(&rec.network, &rec.station, &tags) {
                 continue;
@@ -953,8 +982,12 @@ impl WatcherStore {
                 continue;
             }
 
-            let (rollup, sta_streams, newest_data, newest_feed) =
-                self.station_rollup_at(sta_key, now_ns);
+            let sta_streams = streams_by_station
+                .get(&(rec.network.as_str(), rec.station.as_str()))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let (rollup, newest_data, newest_feed) =
+                self.rollup_station_streams(sta_streams, now_ns);
 
             if let Some(status_q) = &filter.status
                 && !matches_status_filter(status_q, rollup.status, rollup.slmon_status)
@@ -962,11 +995,10 @@ impl WatcherStore {
                 continue;
             }
 
-            let gap_count = self
-                .gaps
-                .iter()
-                .filter(|g| g.network == rec.network && g.station == rec.station)
-                .count();
+            let gap_count = gaps_by_station
+                .get(&(rec.network.as_str(), rec.station.as_str()))
+                .copied()
+                .unwrap_or(0);
 
             stations.push(StationSummaryDto {
                 id: format!("{}_{}", rec.network, rec.station),
@@ -1269,4 +1301,60 @@ pub fn station_matches_target_filters(network: &str, station: &str, filters: &[S
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn visibility_state_ignores_stale_and_duplicate_fencing_generations() {
+        let mut vis = VisibilityState::default();
+
+        // Generation 0 is ignored because fencing_generation starts at 0.
+        vis.set_assigned(0, &["XX.STA0".to_string()]);
+        assert_eq!(vis.fencing_generation, 0);
+        assert!(vis.assigned_stations.is_none());
+
+        vis.unassign(0, &["XX.STA0".to_string()]);
+        assert_eq!(vis.fencing_generation, 0);
+        assert!(vis.assigned_stations.is_none());
+
+        // Strictly newer generation 2 applies assignment.
+        vis.set_assigned(2, &["XX.STA1".to_string(), "XX.STA2".to_string()]);
+        assert_eq!(vis.fencing_generation, 2);
+        assert!(vis.allows("XX", "STA1", &[]));
+        assert!(vis.allows("XX", "STA2", &[]));
+
+        // Duplicate (2) and stale (1) generations are ignored on both set_assigned and unassign.
+        vis.set_assigned(2, &["XX.STA3".to_string()]);
+        assert_eq!(vis.fencing_generation, 2);
+        assert!(vis.allows("XX", "STA1", &[]));
+        assert!(!vis.allows("XX", "STA3", &[]));
+
+        vis.set_assigned(1, &["XX.STA3".to_string()]);
+        assert_eq!(vis.fencing_generation, 2);
+        assert!(vis.allows("XX", "STA1", &[]));
+        assert!(!vis.allows("XX", "STA3", &[]));
+
+        vis.unassign(2, &["XX.STA1".to_string()]);
+        assert_eq!(vis.fencing_generation, 2);
+        assert!(vis.allows("XX", "STA1", &[]));
+
+        vis.unassign(1, &["XX.STA1".to_string()]);
+        assert_eq!(vis.fencing_generation, 2);
+        assert!(vis.allows("XX", "STA1", &[]));
+
+        // Strictly newer generation 3 unassigns XX.STA1 while keeping XX.STA2.
+        vis.unassign(3, &["XX.STA1".to_string()]);
+        assert_eq!(vis.fencing_generation, 3);
+        assert!(!vis.allows("XX", "STA1", &[]));
+        assert!(vis.allows("XX", "STA2", &[]));
+
+        // Strictly newer generation 4 replaces assigned stations.
+        vis.set_assigned(4, &["XX.STA3".to_string()]);
+        assert_eq!(vis.fencing_generation, 4);
+        assert!(!vis.allows("XX", "STA2", &[]));
+        assert!(vis.allows("XX", "STA3", &[]));
+    }
 }

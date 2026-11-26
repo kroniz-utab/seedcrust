@@ -23,7 +23,11 @@ pub const DEFAULT_RECONNECT_DELAY_SECS: u64 = 30;
 /// Default network I/O timeout in seconds (`-nt 600`).
 pub const DEFAULT_NETWORK_TIMEOUT_SECS: u64 = 600;
 /// Default periodic State File interval in packets in daemon mode.
-pub const DEFAULT_STATE_INTERVAL: u64 = 100;
+pub const DEFAULT_STATE_INTERVAL: u64 = 2000;
+/// Default wall-clock sync/checkpoint ceiling in seconds while streaming (`0` disables).
+pub const DEFAULT_SYNC_INTERVAL_SECS: u64 = 10;
+/// Default wall-clock quiet period in seconds before flushing tail buffers and saving state (`0` disables).
+pub const DEFAULT_IDLE_FLUSH_SECS: u64 = 2;
 
 /// Signature verification mode (`-Cs`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -67,6 +71,8 @@ pub struct CrustArcTomlConfig {
     pub state_file: Option<String>,
     pub state_format: String,
     pub state_interval: u64,
+    pub sync_interval_secs: u64,
+    pub idle_flush_secs: u64,
     pub buffer_blocks: usize,
     pub idle_timeout_secs: i64,
     pub network_timeout_secs: u64,
@@ -95,6 +101,8 @@ impl Default for CrustArcTomlConfig {
             state_file: Some("var/data/crustarc/crustarc.state".to_string()),
             state_format: "v2".to_string(),
             state_interval: DEFAULT_STATE_INTERVAL,
+            sync_interval_secs: DEFAULT_SYNC_INTERVAL_SECS,
+            idle_flush_secs: DEFAULT_IDLE_FLUSH_SECS,
             buffer_blocks: DEFAULT_BUFFER_BLOCKS,
             idle_timeout_secs: DEFAULT_IDLE_TIMEOUT_SECS,
             network_timeout_secs: DEFAULT_NETWORK_TIMEOUT_SECS,
@@ -126,6 +134,8 @@ pub struct ArchiverRunConfig {
     pub state_file: Option<PathBuf>,
     pub state_format: StateFileFormat,
     pub state_interval: u64,
+    pub sync_interval_secs: u64,
+    pub idle_flush_secs: u64,
     pub verbose: u8,
     pub print_packets: u8,
     pub station_tags: BTreeMap<String, Vec<String>>,
@@ -246,6 +256,8 @@ impl ArchiverRunConfig {
             state_file,
             state_format,
             state_interval: cfg.state_interval,
+            sync_interval_secs: cfg.sync_interval_secs,
+            idle_flush_secs: cfg.idle_flush_secs,
             verbose: 0,
             print_packets: 0,
             station_tags,

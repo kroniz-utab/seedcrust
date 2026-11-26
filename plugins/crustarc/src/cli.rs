@@ -12,9 +12,10 @@ use crate::archive::{
     DEFAULT_OVERLAP_SECS, OverlapFilterConfig,
 };
 use crate::config::{
-    ArchiverRunConfig, DEFAULT_NETWORK_TIMEOUT_SECS, DEFAULT_RECONNECT_DELAY_SECS, SignatureMode,
-    build_tls_options, parse_auth_string, parse_slarchive_host_port, parse_state_format,
-    parse_stream_list_file, parse_stream_list_str, split_selectors,
+    ArchiverRunConfig, DEFAULT_IDLE_FLUSH_SECS, DEFAULT_NETWORK_TIMEOUT_SECS,
+    DEFAULT_RECONNECT_DELAY_SECS, DEFAULT_SYNC_INTERVAL_SECS, SignatureMode, build_tls_options,
+    parse_auth_string, parse_slarchive_host_port, parse_state_format, parse_stream_list_file,
+    parse_stream_list_str, split_selectors,
 };
 use crate::error::CrustArcError;
 
@@ -374,6 +375,8 @@ fn parse_standalone_args(args: &[String]) -> Result<CliMode, CrustArcError> {
         state_file,
         state_format,
         state_interval,
+        sync_interval_secs: DEFAULT_SYNC_INTERVAL_SECS,
+        idle_flush_secs: DEFAULT_IDLE_FLUSH_SECS,
         verbose,
         print_packets,
         station_tags: Default::default(),

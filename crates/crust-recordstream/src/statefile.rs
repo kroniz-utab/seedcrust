@@ -2,7 +2,7 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
-use crust_slink_proto::{to_comma_datetime, to_iso_datetime};
+use crust_slink_proto::{StreamConfig, glob_match, to_comma_datetime, to_iso_datetime};
 
 use crate::error::RecordStreamError;
 
@@ -266,5 +266,83 @@ impl StateFile {
             let _ = fs::remove_file(&tmp_path);
         }
         write_result
+    }
+
+    /// Apply saved sequence/timestamp checkpoints onto configured [`StreamConfig`] entries,
+    /// materializing concrete entries for wildcard subscriptions when matched.
+    pub fn apply_to_streams(&self, streams: &mut Vec<StreamConfig>) {
+        for entry in &self.entries {
+            if let Some(st) = streams
+                .iter_mut()
+                .find(|s| s.station_id == entry.station_id)
+            {
+                st.last_seq = entry.sequence;
+                st.last_timestamp = entry.timestamp.clone();
+            } else if let Some(wild) = streams
+                .iter()
+                .find(|s| s.is_wildcard() && glob_match(&entry.station_id, &s.station_id))
+                .cloned()
+            {
+                streams.push(StreamConfig {
+                    station_id: entry.station_id.clone(),
+                    selectors: wild.selectors,
+                    last_seq: entry.sequence,
+                    last_timestamp: entry.timestamp.clone(),
+                });
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_to_streams_updates_concrete_and_materializes_wildcard_entries() {
+        let state = StateFile::new(vec![
+            StateEntry {
+                station_id: "XX_CONC".into(),
+                sequence: Some(42),
+                timestamp: Some("2024-06-01T00:00:00Z".into()),
+            },
+            StateEntry {
+                station_id: "YY_WILD".into(),
+                sequence: Some(99),
+                timestamp: None,
+            },
+            StateEntry {
+                station_id: "ZZ_OTHER".into(),
+                sequence: Some(7),
+                timestamp: None,
+            },
+        ]);
+
+        let mut streams = vec![
+            StreamConfig {
+                station_id: "XX_CONC".into(),
+                selectors: vec!["BHZ".into()],
+                last_seq: None,
+                last_timestamp: None,
+            },
+            StreamConfig {
+                station_id: "YY_*".into(),
+                selectors: vec!["HH?".into()],
+                last_seq: None,
+                last_timestamp: None,
+            },
+        ];
+
+        state.apply_to_streams(&mut streams);
+
+        assert_eq!(streams.len(), 3);
+        assert_eq!(streams[0].last_seq, Some(42));
+        assert_eq!(
+            streams[0].last_timestamp.as_deref(),
+            Some("2024-06-01T00:00:00Z")
+        );
+        assert_eq!(streams[2].station_id, "YY_WILD");
+        assert_eq!(streams[2].selectors, vec!["HH?".to_string()]);
+        assert_eq!(streams[2].last_seq, Some(99));
     }
 }
