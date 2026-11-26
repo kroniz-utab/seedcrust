@@ -339,7 +339,7 @@ async fn uri_length_414_enforced_at_2000_byte_boundary() {
     let app = build_router(state, ListenerContext::default());
 
     let prefix = "/fdsnws/station/1/query?sta=";
-    // Exact 2000 bytes -> accepted by URI length middleware (reaches handler -> 501)
+    // Exact 2000 bytes -> accepted by URI length middleware (reaches station handler -> 204)
     let exact_2000 = format!("{prefix}{}", "A".repeat(2000 - prefix.len()));
     assert_eq!(exact_2000.len(), 2000);
     let resp = app
@@ -352,7 +352,7 @@ async fn uri_length_414_enforced_at_2000_byte_boundary() {
         )
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
 
     // 2001 bytes -> rejected with 414 FDSN 5-section plain text error
     let over_2000 = format!("{prefix}{}", "A".repeat(2001 - prefix.len()));

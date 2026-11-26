@@ -15,5 +15,6 @@ pub mod openapi;
 pub mod request;
 pub mod runtime;
 pub mod server;
+pub mod station;
 pub mod ui;
 pub mod wadl;

@@ -221,7 +221,8 @@ pub fn build_router(state: SharedState, listener: ListenerContext) -> Router {
         )
         .route(
             "/fdsnws/station/1/query",
-            get(handle_station_query_get).post(handle_station_query_post),
+            get(crate::station::handler::handle_station_query_get)
+                .post(crate::station::handler::handle_station_query_post),
         )
         // fdsnws-event v1.2 (GET only; POST rejected with FDSN 405)
         .route("/fdsnws/event/1/version", get(handle_event_version))
@@ -931,46 +932,6 @@ async fn handle_dataselect_auth(State(state): State<SharedState>, req: Request<B
         }
     };
     exchange_eida_auth_token(&snap, &parts.headers, &body, &ctx)
-}
-
-async fn handle_station_query_get(
-    State(state): State<SharedState>,
-    req: Request<Body>,
-) -> Response {
-    let snap = state.snapshot();
-    placeholder_get(
-        state,
-        req,
-        PlaceholderSpec {
-            service: ServiceKind::Station,
-            version: STATION_VERSION,
-            enabled: snap.config.services.station,
-            require_auth: false,
-            allowed_formats: &["xml", "text"],
-            wave_note: "fdsnws-station StationCache backend is scheduled for Wave F4",
-        },
-    )
-    .await
-}
-
-async fn handle_station_query_post(
-    State(state): State<SharedState>,
-    req: Request<Body>,
-) -> Response {
-    let snap = state.snapshot();
-    placeholder_post(
-        state,
-        req,
-        PlaceholderSpec {
-            service: ServiceKind::Station,
-            version: STATION_VERSION,
-            enabled: snap.config.services.station,
-            require_auth: false,
-            allowed_formats: &["xml", "text"],
-            wave_note: "fdsnws-station StationCache backend is scheduled for Wave F4",
-        },
-    )
-    .await
 }
 
 async fn handle_event_method_not_allowed(

@@ -28,6 +28,7 @@ use crate::index::{
     AvailabilityIndexDriver, IndexError, SqlAvailabilityIndexDriver, spawn_availability_indexer,
 };
 use crate::server::{build_tls_acceptor, install_rustls_ring_provider, serve_http, serve_tls};
+use crate::station::{StationCache, StationError, spawn_station_cache_watcher};
 
 const DEFAULT_PLUGIN_NAME: &str = "crust-fdsnws";
 
@@ -54,6 +55,9 @@ pub enum RuntimeError {
 
     #[error("availability index error: {0}")]
     Index(#[from] IndexError),
+
+    #[error("station inventory error: {0}")]
+    Station(#[from] StationError),
 
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
@@ -127,7 +131,8 @@ impl VisibilityState {
     }
 }
 
-/// Atomic lock-free snapshot of active config, visibility, authenticator, event driver, and index driver.
+/// Atomic lock-free snapshot of active config, visibility, authenticator, event driver, index driver,
+/// and station inventory cache.
 #[derive(Clone)]
 pub struct FdsnwsRuntimeSnapshot {
     pub config: FdsnwsConfig,
@@ -135,6 +140,7 @@ pub struct FdsnwsRuntimeSnapshot {
     pub authenticator: Authenticator,
     pub event_driver: Option<Arc<dyn EventDriver>>,
     pub availability_index: Option<Arc<dyn AvailabilityIndexDriver>>,
+    pub station_cache: Option<Arc<StationCache>>,
 }
 
 impl fmt::Debug for FdsnwsRuntimeSnapshot {
@@ -147,6 +153,13 @@ impl fmt::Debug for FdsnwsRuntimeSnapshot {
             .field(
                 "availability_index",
                 &self.availability_index.as_ref().map(|d| d.backend_name()),
+            )
+            .field(
+                "station_cache",
+                &self
+                    .station_cache
+                    .as_ref()
+                    .map(|c| c.snapshot().networks.len()),
             )
             .finish()
     }
@@ -164,7 +177,7 @@ pub type SharedState = Arc<FdsnwsState>;
 impl FdsnwsState {
     /// Construct a new shared state initialized with `config` and validated [`Authenticator`].
     pub fn new(config: FdsnwsConfig) -> Result<SharedState, RuntimeError> {
-        Self::build(config, None, None)
+        Self::build(config, None, None, None)
     }
 
     /// Construct a new shared state with an optional [`EventDriver`] attached.
@@ -172,7 +185,7 @@ impl FdsnwsState {
         config: FdsnwsConfig,
         event_driver: Option<Arc<dyn EventDriver>>,
     ) -> Result<SharedState, RuntimeError> {
-        Self::build(config, event_driver, None)
+        Self::build(config, event_driver, None, None)
     }
 
     /// Construct a new shared state initialized with `config`, validated [`Authenticator`],
@@ -181,13 +194,23 @@ impl FdsnwsState {
         config: FdsnwsConfig,
         availability_index: Arc<dyn AvailabilityIndexDriver>,
     ) -> Result<SharedState, RuntimeError> {
-        Self::build(config, None, Some(availability_index))
+        Self::build(config, None, Some(availability_index), None)
+    }
+
+    /// Construct a new shared state initialized with `config`, validated [`Authenticator`],
+    /// and an attached [`StationCache`].
+    pub fn with_station_cache(
+        config: FdsnwsConfig,
+        station_cache: Arc<StationCache>,
+    ) -> Result<SharedState, RuntimeError> {
+        Self::build(config, None, None, Some(station_cache))
     }
 
     fn build(
         config: FdsnwsConfig,
         event_driver: Option<Arc<dyn EventDriver>>,
         availability_index: Option<Arc<dyn AvailabilityIndexDriver>>,
+        station_cache: Option<Arc<StationCache>>,
     ) -> Result<SharedState, RuntimeError> {
         let authenticator = Authenticator::from_config(false, &config.auth)
             .map_err(|e| RuntimeError::Auth(e.to_string()))?;
@@ -198,6 +221,7 @@ impl FdsnwsState {
                 authenticator,
                 event_driver,
                 availability_index,
+                station_cache,
             }),
             requests_total: AtomicU64::new(0),
             errors_total: AtomicU64::new(0),
@@ -212,10 +236,11 @@ impl FdsnwsState {
             authenticator: current.authenticator.clone(),
             event_driver: event_driver.clone(),
             availability_index: current.availability_index.clone(),
+            station_cache: current.station_cache.clone(),
         });
     }
 
-    /// Lock-free load of the active configuration, visibility, authenticator, event, and index snapshot.
+    /// Lock-free load of the active configuration, visibility, authenticator, event, index, and station snapshot.
     pub fn snapshot(&self) -> Arc<FdsnwsRuntimeSnapshot> {
         self.snapshot.load_full()
     }
@@ -231,11 +256,24 @@ impl FdsnwsState {
             authenticator: current.authenticator.clone(),
             event_driver: current.event_driver.clone(),
             availability_index: availability_index.clone(),
+            station_cache: current.station_cache.clone(),
+        });
+    }
+
+    /// Atomically replace or clear the active [`StationCache`].
+    pub fn set_station_cache(&self, station_cache: Option<Arc<StationCache>>) {
+        self.snapshot.rcu(|current| FdsnwsRuntimeSnapshot {
+            config: current.config.clone(),
+            visibility: current.visibility.clone(),
+            authenticator: current.authenticator.clone(),
+            event_driver: current.event_driver.clone(),
+            availability_index: current.availability_index.clone(),
+            station_cache: station_cache.clone(),
         });
     }
 
     /// Atomically replace the active [`FdsnwsConfig`] and rebuilt [`Authenticator`] while
-    /// preserving current visibility rules, event driver, and attached index driver.
+    /// preserving current visibility rules, event driver, index driver, and station cache.
     pub fn update_config(&self, config: FdsnwsConfig) -> Result<(), String> {
         let authenticator = Authenticator::from_config(false, &config.auth)
             .map_err(|e| format!("invalid [auth] configuration: {e}"))?;
@@ -245,6 +283,7 @@ impl FdsnwsState {
             authenticator: authenticator.clone(),
             event_driver: current.event_driver.clone(),
             availability_index: current.availability_index.clone(),
+            station_cache: current.station_cache.clone(),
         });
         Ok(())
     }
@@ -260,6 +299,7 @@ impl FdsnwsState {
                 authenticator: current.authenticator.clone(),
                 event_driver: current.event_driver.clone(),
                 availability_index: current.availability_index.clone(),
+                station_cache: current.station_cache.clone(),
             }
         });
     }
@@ -496,6 +536,34 @@ pub fn run_fdsnws_with_root(
             Some(root.path().to_path_buf()),
             Arc::clone(&state),
             driver,
+            reload_rx.clone(),
+            shutdown_rx.clone(),
+        ));
+    }
+
+    if cfg.services.station {
+        let inventory_dir = resolve_root_path(&root, &cfg.inventory.inventory_dir);
+        let cache_path = resolve_root_path(&root, &cfg.inventory.cache_path);
+        let station_cache = match StationCache::load_or_build(&inventory_dir, &cache_path) {
+            Ok(cache) => Arc::new(cache),
+            Err(err) => {
+                log_structured(
+                    "WARN",
+                    plugin_name,
+                    &format!(
+                        "failed to load/build StationCache on startup: {err}; starting with empty cache"
+                    ),
+                );
+                Arc::new(StationCache::with_paths(inventory_dir, cache_path))
+            }
+        };
+        state.set_station_cache(Some(Arc::clone(&station_cache)));
+        let _guard = rt.enter();
+        handles.push(spawn_station_cache_watcher(
+            plugin_name.to_string(),
+            Some(root.path().to_path_buf()),
+            Arc::clone(&state),
+            station_cache,
             reload_rx,
             shutdown_rx.clone(),
         ));
