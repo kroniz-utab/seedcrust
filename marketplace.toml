@@ -1,13 +1,13 @@
 [marketplace]
 name = "seedcrust"
-description = "SeedCrust multi-plugin Marketplace for seismic waveform acquisition, archiving, and latency monitoring"
+description = "SeedCrust multi-plugin Marketplace for seismic waveform acquisition, archiving, latency monitoring, and FDSN web services"
 
 [[plugins]]
 name = "seedcrust"
-version = "0.1.0"
+version = "0.1.2"
 description = "Unified persistent mmap Ringbuffer, shm:// waveform egress, and dual-version SeedLink v3.1/v4.0 TCP/TLS server"
-archive = "dist/seedcrust-0.1.0.tar.zst"
-sha256 = "26b62dfc65c82a5ddbeecf9d8113cfd244c09be611e2d06c399fe503f8193253"
+archive = "dist/seedcrust-0.1.2.tar.zst"
+sha256 = "3bbab4e77e33720fe5a3bf7f4d7440600295e95ad73ec8fd76decb1d6270eba4"
 crustcomp_api = "^0.1.0"
 ipc_proto = "1.0"
 os = "linux"
@@ -16,10 +16,10 @@ dependencies = []
 
 [[plugins]]
 name = "crustarc"
-version = "0.1.0"
+version = "0.1.2"
 description = "SeedLink & shared-memory miniSEED waveform archiver replacing slarchive"
-archive = "dist/crustarc-0.1.0.tar.zst"
-sha256 = "0111ee10fca3e1b1d746a0bf0c3c07ddd9ec6882fd4550383fafd036c90b2c5d"
+archive = "dist/crustarc-0.1.2.tar.zst"
+sha256 = "0ab2bbe5eb7e4b4d491eba99d8ce57a11663cf37ea6c0b2bae4eda29a38c3e1f"
 crustcomp_api = "^0.1.0"
 ipc_proto = "1.0"
 os = "linux"
@@ -28,10 +28,22 @@ dependencies = []
 
 [[plugins]]
 name = "crust-watcher"
-version = "0.1.0"
+version = "0.1.2"
 description = "Real-time seismic stream latency monitor with JSON API and opt-in Prometheus metrics"
-archive = "dist/crust-watcher-0.1.0.tar.zst"
-sha256 = "6b3606efe3269b98a148ea806f352f50a77702cfc73b55c461b6c85ef2977c48"
+archive = "dist/crust-watcher-0.1.2.tar.zst"
+sha256 = "ed444300ba41b20310a643bc49a63ec69ac1d4c030d15df8a1ef5e2820b1da76"
+crustcomp_api = "^0.1.0"
+ipc_proto = "1.0"
+os = "linux"
+arch = "x86_64"
+dependencies = []
+
+[[plugins]]
+name = "crust-fdsnws"
+version = "0.1.2"
+description = "FDSN Web Services v1.x (dataselect, station, event, availability) server with HTTP/2 TLS, ObsPy-hardened WADL, and hot-cold SeedLink stitching"
+archive = "dist/crust-fdsnws-0.1.2.tar.zst"
+sha256 = "a6549af2058b345ffd76cdbd8efde0cf8d4a152773dc87456b3619b83cac07ab"
 crustcomp_api = "^0.1.0"
 ipc_proto = "1.0"
 os = "linux"
@@ -40,3 +52,5 @@ dependencies = []
 
 [bundles]
 acquisition = ["seedcrust", "crustarc", "crust-watcher"]
+webservices = ["crust-fdsnws"]
+full = ["seedcrust", "crustarc", "crust-watcher", "crust-fdsnws"]

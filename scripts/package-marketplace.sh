@@ -32,10 +32,10 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-PLUGINS=("seedcrust" "crustarc" "crust-watcher")
+PLUGINS=("seedcrust" "crustarc" "crust-watcher" "crust-fdsnws")
 
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
-  cargo build --release -p seedcrust -p crustarc -p crust-watcher
+  cargo build --release -p seedcrust -p crustarc -p crust-watcher -p crust-fdsnws
 fi
 
 mkdir -p "$ROOT_DIR/dist"
@@ -117,7 +117,7 @@ def q(s: str) -> str:
 lines = [
     "[marketplace]",
     'name = "seedcrust"',
-    'description = "SeedCrust multi-plugin Marketplace for seismic waveform acquisition, archiving, and latency monitoring"',
+    'description = "SeedCrust multi-plugin Marketplace for seismic waveform acquisition, archiving, latency monitoring, and FDSN web services"',
 ]
 if pub_hex:
     lines.append(f"public_key = {q(pub_hex)}")
@@ -144,6 +144,8 @@ lines.extend([
     "",
     "[bundles]",
     'acquisition = ["seedcrust", "crustarc", "crust-watcher"]',
+    'webservices = ["crust-fdsnws"]',
+    'full = ["seedcrust", "crustarc", "crust-watcher", "crust-fdsnws"]',
     "",
 ])
 
