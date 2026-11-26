@@ -1,0 +1,16 @@
+[package]
+name = "plugin-oracle"
+description = "Differential C-ABI verification oracle comparing seedcrust legacy_pipe (fd 63) and mseedscan against reference/seedlink"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dev-dependencies]
+crust-mseed = { path = "../../../crates/crust-mseed" }
+libc = { workspace = true }
+seedcrust = { path = "../../../plugins/seedcrust" }
+tempfile = { workspace = true }
+
+[build-dependencies]
+cc = { workspace = true }

@@ -1,0 +1,12 @@
+[package]
+name = "crust-slink-proto"
+description = "Pure-Rust, zero-unsafe SeedLink v3.1 and FDSN SeedLink v4.0 wire protocol codec and state machines"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+crust-mseed = { path = "../crust-mseed" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }

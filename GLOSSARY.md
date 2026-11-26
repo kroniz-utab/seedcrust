@@ -1,0 +1,101 @@
+# SeedCrust
+
+SeedCrust is a multi-plugin CrustComP Marketplace providing real-time seismic waveform acquisition, archiving, and latency monitoring across legacy and modern SeedLink and miniSEED protocols.
+
+## Language
+
+### Platform & Packaging (Inherited from CrustComP)
+
+**Plugin**:
+An independently installable, out-of-process service or CLI binary managed under `$CRUSTCOMP_ROOT/plugins/<name>/` with a `plugin.toml` manifest (`seedcrust`, `crustarc`, `crust-watcher`).
+_Avoid_: Module, addon, extension
+
+**Driver**:
+An internal acquisition protocol or waveform ingestion backend compiled inside `seedcrust` (such as `chain`, `mseedscan`, `mseedfifo`).
+_Avoid_: Plugin (reserved for installable units), seedlink plugin, adapter
+
+**Marketplace**:
+A registered catalog repository (`marketplace.toml`) publishing one or more Plugins and optional Bundles for selective installation.
+_Avoid_: Store, repo, feed
+
+**Bundle**:
+A curated group of Plugins installed together for a role (such as `acquisition` grouping `seedcrust`, `crustarc`, and `crust-watcher`).
+_Avoid_: Profile (reserved for Binding Profile), suite, package group
+
+**Supervisor**:
+The CrustComP `crustcompd` daemon that starts enabled Plugins in dependency order, monitors health, and restarts crashed processes.
+_Avoid_: Init script, kernel, watchdog
+
+**Inventory**:
+Station, channel, epoch, and instrument-response metadata maintained by CrustComP and shared read-only with Plugins.
+_Avoid_: Metadata DB, station list
+
+**Station Binding**:
+Per-station configuration overrides linking a seismic station (`NET_STA`) to one or more Plugins.
+_Avoid_: Key file, station config
+
+**Binding Profile**:
+A reusable named set of Plugin parameters shared across multiple stations.
+_Avoid_: Bundle (reserved for Plugin install groups), template
+
+**Scope**:
+A station-visibility filter rule (network, station, wildcard, or tag) enforced by serving and monitoring Plugins to restrict visible stations.
+_Avoid_: Tenant, view, ACL
+
+### Waveform & Stream Identity
+
+**SourceId**:
+The canonical identifier for a seismic data stream, representing network, station, location, band, source, and subsource across FDSN URNs (`FDSN:NN_SSSSS_LL_B_S_SS`) and legacy SEED (`NET.STA.LOC.CHA`) forms.
+_Avoid_: Stream key, channel ID, NSLC string
+
+**NsTime**:
+A leap-second-aware UTC instant measured in signed nanoseconds since the Unix epoch.
+_Avoid_: Epoch millis, hptime, raw timestamp
+
+**Sequence**:
+A monotonic 64-bit packet position in the acquisition Ringbuffer, exposed verbatim in SeedLink v4 and masked to 24-bit wrapping uppercase hex in SeedLink v3.
+_Avoid_: Offset, packet ID, cursor
+
+### Acquisition & Archiving
+
+**Ringbuffer**:
+The unified persistent circular packet store maintained by `seedcrust` to serve real-time streaming, `FETCH`, and `TIME` recovery across restarts.
+_Avoid_: Segment store, filebase, queue
+
+**Legacy Shim**:
+The opt-in `fd 63` child-process Driver inside `seedcrust` that ingests pre-formatted miniSEED and log packets from legacy SeisComP external plugins.
+_Avoid_: Legacy plugin, pipe bridge
+
+**Archive Layout**:
+The directory and filename scheme (`SDS`, `BUD`, `DLOG`, or custom format template) used by `crustarc` to persist waveform records on disk.
+_Avoid_: Folder schema, storage format
+
+**State File**:
+The atomically persisted per-stream Sequence checkpoint file (`#V2` or legacy format) enabling gap-free restart and backfill recovery.
+_Avoid_: Bookmark, offset file
+
+**Overlap Filter**:
+The out-of-order record check (`-Fi` / `-Fc`) that suppresses duplicate or older waveform records within a configurable overlap window.
+_Avoid_: Dedup cache, time gate
+
+**RecordStream**:
+The transport-transparent waveform consumer abstraction (`crates/crust-recordstream`) supporting local zero-copy `shm://` (with automatic SeedLink backfill on `OverrunGap`), remote `slink://` / `slinks://`, and `auto` local-first fallback across co-located and processing-only nodes.
+_Avoid_: Waveform client, data pipe, stream adapter
+
+### Monitoring & Latency
+
+**Data Latency**:
+Elapsed wall-clock time since the timestamp of the newest waveform sample observed on a stream (`now - last_data`).
+_Avoid_: Total lag, sample age
+
+**Feed Latency**:
+Elapsed wall-clock time since the most recent packet arrived from the upstream feed for a stream (`now - last_feed`).
+_Avoid_: Network lag, receive delay
+
+**Diff Latency**:
+The offset between packet arrival time and the newest sample timestamp (`last_feed - last_data`), capturing digitizer buffering and telemetry transit delay.
+_Avoid_: Clock drift, transport offset
+
+**Station Rollup**:
+The aggregated health status of a station derived from its monitored streams using channel-band priority and worst-channel semantics.
+_Avoid_: Station ping, heartbeat summary

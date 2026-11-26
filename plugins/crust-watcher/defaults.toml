@@ -1,0 +1,35 @@
+[logging]
+level = "info"
+
+[http]
+bind = "127.0.0.1:18080"
+bearer_token = ""
+api_key = ""
+cors_allowed_origins = []
+
+[metrics]
+prometheus_enabled = false
+
+[polling]
+interval_secs = 15
+io_timeout_secs = 15
+fetch_gaps = true
+persist_interval_secs = 30
+
+[thresholds.default]
+warn_secs = 60.0
+critical_secs = 21600.0
+offline_secs = 432000.0
+
+[thresholds.bands.LH]
+warn_secs = 1800.0
+critical_secs = 86400.0
+offline_secs = 604800.0
+
+[[targets]]
+name = "local"
+endpoint = "slink://127.0.0.1:18000"
+stations = ["*"]
+selectors = []
+live_stream = false
+group = "default"

@@ -1,0 +1,511 @@
+use crust_mseed::{
+    Encoding, NsTime, PackOptions, SampleSlice, SourceId, pack_v2, pack_v3, parse_header,
+};
+use crust_slink_proto::{
+    AuthCredentials, ClientHandshake, ClientSession, Command, CrossVersionEncoder, DataSeq,
+    HelloResponse, InfoLevel, ProtocolVersion, ServerAction, ServerPhase, ServerReply,
+    ServerSession, StationArg, StreamConfig, StreamSelector, V3Frame, V4ErrorCode, V4Frame,
+    chunk_v3_info_xml, doy_to_md, extract_v3_info_xml, format_v3_seq, glob_match, parse_v3_seq,
+    parse_v4_seq, selectors_match, to_comma_datetime, to_iso_datetime, v3_to_v4_selector,
+    v3_wire_seq,
+};
+
+fn make_ms2(net: &str, sta: &str, loc: &str, cha: &str) -> Vec<u8> {
+    let sid = SourceId::from_nslc(net, sta, loc, cha).unwrap();
+    let t = NsTime::from_ymd_hms_ns(2024, 1, 1, 0, 0, 0, 0).unwrap();
+    let mut opts = PackOptions::new(sid, t, 100.0);
+    opts.encoding = Encoding::Steim2;
+    opts.record_len = 512;
+    pack_v2(&opts, SampleSlice::I32(&[1, 2, 3, 4, 5]))
+        .unwrap()
+        .0
+        .pop()
+        .unwrap()
+}
+
+fn make_ms3(sid_str: &str) -> Vec<u8> {
+    let sid = SourceId::parse(sid_str).unwrap();
+    let t = NsTime::from_ymd_hms_ns(2024, 1, 1, 0, 0, 0, 0).unwrap();
+    let mut opts = PackOptions::new(sid, t, 100.0);
+    opts.encoding = Encoding::Steim2;
+    pack_v3(&opts, SampleSlice::I32(&[10, 20, 30, 40]))
+        .unwrap()
+        .0
+        .pop()
+        .unwrap()
+}
+
+#[test]
+fn glob_and_genutils_edge_cases() {
+    assert!(glob_match("XX_TEST", "XX_*"));
+    assert!(glob_match("aaaa", "a*a*a"));
+    assert!(!glob_match("aaab", "a*a*a"));
+    assert!(glob_match("]", "[]a]"));
+    assert!(glob_match("-", "[-az]"));
+    assert!(!glob_match("m", "[-az]"));
+    assert!(!glob_match("a", "[abc"));
+    assert!(glob_match("*.txt", "\\**.txt"));
+
+    assert_eq!(doy_to_md(2024, 60).unwrap(), (2, 29));
+    assert_eq!(doy_to_md(2023, 60).unwrap(), (3, 1));
+    assert_eq!(
+        to_iso_datetime("2024,08,03,17,23,18").unwrap(),
+        "2024-08-03T17:23:18Z"
+    );
+    assert_eq!(
+        to_comma_datetime("2024-08-03T17:23:18.5Z").unwrap(),
+        "2024,08,03,17,23,18"
+    );
+    assert_eq!(v3_to_v4_selector("BHZ").unwrap(), "*_B_H_Z");
+    assert_eq!(v3_to_v4_selector("!--BHZ").unwrap(), "!_B_H_Z");
+    assert_eq!(v3_to_v4_selector("!EH?.D").unwrap(), "!*_E_H_?.D");
+
+    assert_eq!(v3_wire_seq(16_777_216), 0);
+    assert_eq!(v3_wire_seq(16_777_217), 1);
+    assert_eq!(&format_v3_seq(0xABCDEF), b"ABCDEF");
+    assert_eq!(parse_v3_seq(b"ABCDEF").unwrap(), 0xABCDEF);
+    assert!(parse_v3_seq(b"+00001").is_err());
+    assert_eq!(parse_v4_seq("99999999999").unwrap(), 99_999_999_999);
+    assert!(parse_v4_seq("-1").is_err());
+}
+
+#[test]
+fn hello_capability_negotiation_matches_libslink_spec() {
+    let h4 = HelloResponse::parse(
+        "SeedLink v4.0 (seedcrust) :: SLPROTO:3.1 SLPROTO:4.0 CAP AUTH:USERPASS",
+        "Test Org",
+    )
+    .unwrap();
+    assert!(h4.supports_v3());
+    assert!(h4.supports_v4());
+    assert!(h4.has_cap_flag());
+    assert!(h4.has_capability("AUTH:USERPASS"));
+
+    // Future minor v4.1 is accepted as v4.0
+    let h41 = HelloResponse::parse("SeedLink v4.1 (test) :: SLPROTO:4.1", "Org").unwrap();
+    assert!(h41.supports_v4());
+
+    // Unknown future major v5.0 only falls back to v3.x
+    let h5 = HelloResponse::parse("SeedLink v5.0 (test) :: SLPROTO:5.0", "Org").unwrap();
+    assert!(!h5.supports_v4());
+    assert!(h5.supports_v3());
+
+    let hs = ClientHandshake::new("test-client", vec![]);
+    assert_eq!(hs.select_protocol(&h5).unwrap(), ProtocolVersion::V3_1);
+    assert_eq!(hs.select_protocol(&h4).unwrap(), ProtocolVersion::V4_0);
+}
+
+#[test]
+fn v3_and_v4_command_roundtrip_and_length_limits() {
+    let c = Command::parse("STATION TEST XX\r\n", Some(ProtocolVersion::V3_1)).unwrap();
+    assert_eq!(
+        c,
+        Command::Station(StationArg::V3 {
+            station: "TEST".into(),
+            network: Some("XX".into())
+        })
+    );
+    assert_eq!(
+        c.to_wire(ProtocolVersion::V3_1).unwrap(),
+        "STATION TEST XX\r\n"
+    );
+
+    let c4 = Command::parse(
+        "DATA ALL 2024-01-01T00:00:00Z 2024-01-02T00:00:00Z\r",
+        Some(ProtocolVersion::V4_0),
+    )
+    .unwrap();
+    assert_eq!(
+        c4,
+        Command::Data {
+            seq: Some(DataSeq::All),
+            start_time: Some("2024-01-01T00:00:00Z".into()),
+            end_time: Some("2024-01-02T00:00:00Z".into()),
+        }
+    );
+
+    // v3 TIME rejected on v4
+    assert!(Command::parse("TIME 2024,01,01,00,00,00\r\n", Some(ProtocolVersion::V4_0)).is_err());
+    // v4 line > 255 bytes rejected
+    let too_long = format!("USERAGENT {}\r", "a".repeat(250));
+    assert!(Command::parse(&too_long, Some(ProtocolVersion::V4_0)).is_err());
+
+    let auth_up = Command::Auth(AuthCredentials::UserPass {
+        username: "alice".into(),
+        password: "secret".into(),
+    });
+    assert_eq!(
+        auth_up.to_wire(ProtocolVersion::V4_0).unwrap(),
+        "AUTH USERPASS alice secret\r\n"
+    );
+
+    let info_filt = Command::parse("INFO STREAMS XX_*\r", Some(ProtocolVersion::V4_0)).unwrap();
+    assert_eq!(
+        info_filt,
+        Command::Info {
+            level: InfoLevel::Streams,
+            filter: Some("XX_*".into()),
+        }
+    );
+
+    let reply_ext = ServerReply::parse("OK\rextra info\r\n").unwrap();
+    assert_eq!(reply_ext.to_wire_v3(), "OK\rextra info\r\n");
+    let reply_err4 = ServerReply::parse("ERROR AUTH invalid credentials\r\n").unwrap();
+    assert_eq!(
+        reply_err4,
+        ServerReply::Error {
+            code: Some(V4ErrorCode::Auth),
+            message: Some("invalid credentials".into()),
+            extended: None,
+        }
+    );
+}
+
+#[test]
+fn v3_sl_and_slinfo_and_v4_se_frame_codecs() {
+    let ms2 = make_ms2("XX", "TEST", "00", "BHZ");
+    let v3_pkt = V3Frame::Data {
+        seq: 0x1234AB,
+        payload: ms2.clone(),
+    };
+    let wire_v3 = v3_pkt.encode().unwrap();
+    assert_eq!(wire_v3.len(), 520);
+    assert_eq!(&wire_v3[..8], b"SL1234AB");
+    let (decoded_v3, consumed) = V3Frame::try_decode(&wire_v3).unwrap().unwrap();
+    assert_eq!(consumed, 520);
+    assert_eq!(decoded_v3, v3_pkt);
+
+    // Multi-packet SLINFO chunking & reassembly
+    let big_xml = format!("<seedlink>{}</seedlink>", "x".repeat(900));
+    let info_frames = chunk_v3_info_xml(big_xml.as_bytes()).unwrap();
+    assert!(info_frames.len() >= 2);
+    let mut stream_bytes = Vec::new();
+    for f in &info_frames {
+        stream_bytes.extend_from_slice(&f.encode().unwrap());
+    }
+    stream_bytes.extend_from_slice(b"END");
+
+    let mut off = 0;
+    let mut reassembled = Vec::new();
+    let mut saw_end = false;
+    while off < stream_bytes.len() {
+        let (frame, used) = V3Frame::try_decode(&stream_bytes[off..]).unwrap().unwrap();
+        off += used;
+        match frame {
+            V3Frame::Info { continued, payload } => {
+                reassembled.extend_from_slice(extract_v3_info_xml(&payload).unwrap());
+                if !continued {
+                    assert_eq!(String::from_utf8(reassembled.clone()).unwrap(), big_xml);
+                }
+            }
+            V3Frame::End => saw_end = true,
+            V3Frame::Data { .. } => panic!("unexpected data"),
+        }
+    }
+    assert!(saw_end);
+
+    // v4 SE 17-byte LE framing + 64-bit seq + zero-length JSON error
+    let ms3 = make_ms3("FDSN:XX_TEST_00_B_H_Z");
+    let big_seq = (1u64 << 63) + 77;
+    let v4_pkt = V4Frame::mseed_data(3, big_seq, "XX_TEST", ms3.clone()).unwrap();
+    let wire_v4 = v4_pkt.encode().unwrap();
+    assert_eq!(&wire_v4[..4], b"SE3D");
+    let (dec_v4, used_v4) = V4Frame::try_decode(&wire_v4).unwrap().unwrap();
+    assert_eq!(used_v4, wire_v4.len());
+    assert_eq!(dec_v4, v4_pkt);
+
+    let zero_err = V4Frame::json_error(1, "XX_TEST", Vec::new())
+        .encode()
+        .unwrap();
+    let (dec_err, _) = V4Frame::try_decode(&zero_err).unwrap().unwrap();
+    assert_eq!(
+        dec_err,
+        V4Frame::Packet {
+            format: b'J',
+            subformat: b'E',
+            seq: 1,
+            station_id: "XX_TEST".into(),
+            payload: Vec::new(),
+        }
+    );
+}
+
+#[test]
+fn server_single_station_prior_exclusion_and_select_negation() {
+    // 1. Single-station v3 mode (DATA directly without STATION or OK)
+    let mut uni_srv = ServerSession::new(false).with_single_station("XX_TEST");
+    assert_eq!(
+        uni_srv.handle_command("SELECT 00BHZ.D\r\n"),
+        vec![ServerAction::SendReply(ServerReply::Ok { extended: None })]
+    );
+    assert_eq!(
+        uni_srv.handle_command("DATA 00000A\r\n"),
+        vec![ServerAction::StartTransfer { fetch_only: false }]
+    );
+    assert_eq!(uni_srv.phase, ServerPhase::Streaming);
+
+    // 2. Multi-station v4 prior-match exclusion + SELECT reset + !negation + :filter
+    let mut srv = ServerSession::new(false);
+    srv.handle_command("SLPROTO 4.0\r\n");
+    srv.handle_command("STATION XX_A\r\n");
+    srv.handle_command("SELECT 00_B_H_Z\r\n");
+    srv.handle_command("SELECT\r\n"); // reset
+    srv.handle_command("SELECT 00_B_H_?:decim\r\n");
+    srv.handle_command("SELECT !00_B_H_N\r\n");
+    srv.handle_command("DATA 5\r\n");
+    srv.handle_command("STATION XX_*\r\n");
+    srv.handle_command("DATA\r\n");
+    srv.handle_command("END\r\n");
+
+    // Slot 0 matches XX_A BHZ, excludes BHN; Slot 1 matches XX_B but excludes XX_A (prior match!)
+    let sid_a_z = SourceId::parse("FDSN:XX_A_00_B_H_Z").unwrap();
+    let sid_a_n = SourceId::parse("FDSN:XX_A_00_B_H_N").unwrap();
+    let sid_b_z = SourceId::parse("FDSN:XX_B_00_B_H_Z").unwrap();
+    assert!(srv.slots[0].matches("XX_A", &sid_a_z, 'D'));
+    assert!(!srv.slots[0].matches("XX_A", &sid_a_n, 'D'));
+    assert!(!srv.slots[1].matches("XX_A", &sid_a_n, 'D'));
+    assert!(srv.slots[1].matches("XX_B", &sid_b_z, 'D'));
+    assert!(srv.matches_packet("XX_A", &sid_a_z, 'D'));
+    assert!(!srv.matches_packet("XX_A", &sid_a_n, 'D'));
+    assert!(srv.matches_packet("XX_B", &sid_b_z, 'D'));
+
+    // Selector semantics standalone
+    let sels = vec![
+        StreamSelector::parse("00_B_H_?").unwrap(),
+        StreamSelector::parse("!00_B_H_N").unwrap(),
+    ];
+    assert!(selectors_match(&sels, &sid_a_z, 'D'));
+    assert!(!selectors_match(&sels, &sid_a_n, 'D'));
+}
+
+#[test]
+fn client_wildcard_resume_ordering_and_cross_version_bridge() {
+    let hs = ClientHandshake::new(
+        "test",
+        vec![StreamConfig {
+            station_id: "XX_*".into(),
+            selectors: vec!["BHZ".into()],
+            last_seq: None,
+            last_timestamp: None,
+        }],
+    );
+    let mut sess = ClientSession::new(hs);
+    sess.record_packet("XX_A", 2, None);
+    sess.record_packet("XX_B", 4, None);
+
+    let cmds = sess
+        .handshake
+        .build_stream_commands(ProtocolVersion::V4_0)
+        .unwrap();
+    let wire: Vec<String> = cmds
+        .iter()
+        .map(|c| {
+            c.to_wire(ProtocolVersion::V4_0)
+                .unwrap()
+                .trim_end()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(
+        wire,
+        vec![
+            "STATION XX_A",
+            "SELECT *_B_H_Z",
+            "DATA 3",
+            "STATION XX_B",
+            "SELECT *_B_H_Z",
+            "DATA 5",
+            "STATION XX_*",
+            "SELECT *_B_H_Z",
+            "DATA",
+            "END",
+        ]
+    );
+
+    // Cross-version bridge: v3 record -> v3 client (repacked 512B v2), v3 long SID -> cleanly skipped
+    let ms3_ok = make_ms3("FDSN:XX_TEST_00_B_H_Z");
+    let v3_pkts =
+        CrossVersionEncoder::encode(ProtocolVersion::V3_1, 0x100_0005, "XX_TEST", &ms3_ok).unwrap();
+    assert_eq!(v3_pkts.len(), 1);
+    assert_eq!(v3_pkts[0].bytes.len(), 520);
+    assert_eq!(&v3_pkts[0].bytes[..8], b"SL000005");
+    assert_eq!(
+        parse_header(&v3_pkts[0].bytes[8..]).unwrap().format_version,
+        2
+    );
+
+    let ms3_long = make_ms3("FDSN:LONGNET_LONGSTA_00_B_H_Z");
+    let skipped =
+        CrossVersionEncoder::encode(ProtocolVersion::V3_1, 9, "LONGNET_LONGSTA", &ms3_long)
+            .unwrap();
+    assert!(skipped.is_empty());
+
+    let v4_pkts =
+        CrossVersionEncoder::encode(ProtocolVersion::V4_0, 9, "LONGNET_LONGSTA", &ms3_long)
+            .unwrap();
+    assert_eq!(v4_pkts.len(), 1);
+    assert_eq!(&v4_pkts[0].bytes[..4], b"SE3D");
+}
+
+#[test]
+fn v4_frame_rejects_oversized_payload_len_immediately() {
+    use crust_slink_proto::{ProtoError, SL_HEAD_SIZE_V4};
+
+    let make_header = |payload_len: u32| -> Vec<u8> {
+        let mut buf = Vec::with_capacity(SL_HEAD_SIZE_V4);
+        buf.extend_from_slice(b"SE3D");
+        buf.extend_from_slice(&payload_len.to_le_bytes());
+        buf.extend_from_slice(&1u64.to_le_bytes());
+        buf.push(0); // sid_len
+        buf
+    };
+
+    // Exactly 16 MiB payload_len is accepted at header check (needs more bytes).
+    let at_limit = make_header(16 * 1024 * 1024);
+    assert_eq!(V4Frame::try_decode(&at_limit).unwrap(), None);
+
+    // 16 MiB + 1 byte must be rejected immediately without waiting for payload bytes.
+    let over_limit = make_header(16 * 1024 * 1024 + 1);
+    let err = V4Frame::try_decode(&over_limit).unwrap_err();
+    assert!(
+        matches!(err, ProtoError::InvalidFrame(_)),
+        "expected InvalidFrame, got {err:?}"
+    );
+
+    // 4 GiB - 1 header must also be rejected immediately.
+    let max_u32 = make_header(u32::MAX);
+    assert!(matches!(
+        V4Frame::try_decode(&max_u32),
+        Err(ProtoError::InvalidFrame(_))
+    ));
+}
+
+#[test]
+fn server_v3_mixed_fetch_and_data_preserves_per_slot_fetch_mode() {
+    let mut srv = ServerSession::new(false);
+    srv.handle_command("STATION FSTA XX\r\n");
+    srv.handle_command("FETCH 000000\r\n");
+    srv.handle_command("STATION DSTA XX\r\n");
+    srv.handle_command("DATA 000000\r\n");
+    let actions = srv.handle_command("END\r\n");
+    assert_eq!(
+        actions,
+        vec![ServerAction::StartTransfer { fetch_only: false }]
+    );
+    assert_eq!(srv.phase, ServerPhase::Streaming);
+    assert_eq!(srv.slots.len(), 2);
+    assert!(srv.slots[0].fetch_mode);
+    assert!(!srv.slots[1].fetch_mode);
+
+    // Overriding FETCH with TIME resets fetch_mode; overriding TIME with FETCH clears end_time.
+    let mut srv2 = ServerSession::new(false);
+    srv2.handle_command("STATION S1 XX\r\n");
+    srv2.handle_command("FETCH 000000\r\n");
+    srv2.handle_command("TIME 2024,05,01,12,00,00 2024,05,01,12,01,00\r\n");
+    srv2.handle_command("STATION S2 XX\r\n");
+    srv2.handle_command("TIME 2024,05,01,12,00,00 2024,05,01,12,01,00\r\n");
+    srv2.handle_command("FETCH 000000\r\n");
+    srv2.handle_command("END\r\n");
+    assert!(!srv2.slots[0].fetch_mode);
+    assert_eq!(srv2.slots[0].start_seq, None);
+    assert!(srv2.slots[1].fetch_mode);
+    assert_eq!(srv2.slots[1].end_time, None);
+}
+
+#[test]
+fn dialup_wildcard_with_concrete_stream_preserves_wildcard_last_seq() {
+    let mut hs = ClientHandshake::new(
+        "test",
+        vec![
+            StreamConfig {
+                station_id: "*".into(),
+                selectors: vec![],
+                last_seq: Some(42),
+                last_timestamp: None,
+            },
+            StreamConfig {
+                station_id: "XX_A".into(),
+                selectors: vec![],
+                last_seq: Some(42),
+                last_timestamp: None,
+            },
+        ],
+    );
+    hs.dialup = true;
+
+    let cmds = hs.build_stream_commands(ProtocolVersion::V4_0).unwrap();
+    let rendered: Vec<String> = cmds
+        .iter()
+        .map(|c| c.to_wire(ProtocolVersion::V4_0).unwrap())
+        .collect();
+    assert_eq!(
+        rendered,
+        vec![
+            "STATION XX_A\r\n",
+            "DATA 43\r\n",
+            "STATION *\r\n",
+            "DATA 43\r\n",
+            "ENDFETCH\r\n",
+        ],
+        "dialup ENDFETCH must preserve wildcard resume sequence when concrete stations overlap"
+    );
+}
+
+#[test]
+fn v3_data_and_fetch_digit_only_hex_sequences_without_slproto() {
+    // v3 client without SLPROTO: DATA 000010 must parse as hex 0x10 (16), not decimal 10.
+    let mut srv1 = ServerSession::new(false).with_single_station("XX_TEST");
+    assert_eq!(
+        srv1.handle_command("HELLO\r\n"),
+        vec![ServerAction::SendHello]
+    );
+    assert!(!srv1.protocol_locked);
+    assert_eq!(
+        srv1.handle_command("DATA 000010\r\n"),
+        vec![ServerAction::StartTransfer { fetch_only: false }]
+    );
+    assert_eq!(srv1.slots[0].start_seq, Some(16));
+
+    // DATA 000100 -> hex 0x100 (256)
+    let mut srv2 = ServerSession::new(false).with_single_station("XX_TEST");
+    assert_eq!(
+        srv2.handle_command("DATA 000100\r\n"),
+        vec![ServerAction::StartTransfer { fetch_only: false }]
+    );
+    assert_eq!(srv2.slots[0].start_seq, Some(256));
+
+    // FETCH 000010 -> hex 0x10 (16)
+    let mut srv3 = ServerSession::new(false).with_single_station("XX_TEST");
+    assert_eq!(
+        srv3.handle_command("FETCH 000010\r\n"),
+        vec![ServerAction::StartTransfer { fetch_only: true }]
+    );
+    assert_eq!(srv3.slots[0].start_seq, Some(16));
+    assert!(srv3.slots[0].fetch_mode);
+
+    // v4 negotiation via HELLO + SLPROTO 4.0 still parses decimal DATA 10 (= 10)
+    // and rejects v3-only FETCH.
+    let mut srv4 = ServerSession::new(false);
+    assert_eq!(
+        srv4.handle_command("HELLO\r\n"),
+        vec![ServerAction::SendHello]
+    );
+    assert_eq!(
+        srv4.handle_command("SLPROTO 4.0\r\n"),
+        vec![ServerAction::SendReply(ServerReply::Ok { extended: None })]
+    );
+    assert!(srv4.protocol_locked);
+    assert_eq!(srv4.protocol, ProtocolVersion::V4_0);
+    srv4.handle_command("STATION XX_TEST\r\n");
+    srv4.handle_command("DATA 10\r\n");
+    srv4.handle_command("END\r\n");
+    assert_eq!(srv4.slots[0].start_seq, Some(10));
+
+    let mut srv4_fetch = ServerSession::new(false);
+    srv4_fetch.handle_command("SLPROTO 4.0\r\n");
+    let err_actions = srv4_fetch.handle_command("FETCH 000010\r\n");
+    assert!(matches!(
+        err_actions.as_slice(),
+        [ServerAction::SendReply(ServerReply::Error { .. })]
+    ));
+}

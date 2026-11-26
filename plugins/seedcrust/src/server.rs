@@ -1,0 +1,941 @@
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::BufReader;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crust_mseed::{NsTime, Subseconds, TimeFormat};
+use crust_plugin_sdk::log_structured;
+use crust_slink_proto::{
+    Command, CrossVersionEncoder, HelloResponse, ProtocolVersion, SL_ALL_DATA_SEQUENCE,
+    ServerAction, ServerPhase, ServerReply, ServerSession, ServerStationSlot, V4ErrorCode, V4Frame,
+    chunk_v3_info_xml, try_read_command_line,
+};
+use rustls::ServerConfig as RustlsServerConfig;
+use rustls_pki_types::CertificateDer;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::{Semaphore, watch};
+use tokio::time::{Instant, sleep_until, timeout};
+use tokio_rustls::TlsAcceptor;
+
+use crate::auth::{AuthIdentity, Authenticator};
+use crate::config::SeedcrustConfig;
+use crate::info::{
+    ConnectionInfo, ServerMetadata, build_cat_response, build_v3_info_xml, build_v4_info_json,
+};
+use crate::ringbuffer::{RingBuffer, RingPacket};
+use crate::scope::ScopeState;
+
+const STREAM_BATCH_LIMIT: usize = 64;
+
+pub type ConnectionRegistry = Arc<RwLock<BTreeMap<u64, ConnectionInfo>>>;
+
+struct ConnectionRegistryGuard {
+    id: u64,
+    registry: ConnectionRegistry,
+}
+
+impl Drop for ConnectionRegistryGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.registry.write() {
+            guard.remove(&self.id);
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct ServerState {
+    pub ring: Arc<RwLock<RingBuffer>>,
+    pub seq_rx: watch::Receiver<u64>,
+    pub scope: ScopeState,
+    pub config: Arc<RwLock<SeedcrustRuntimeSnapshot>>,
+    pub connections: ConnectionRegistry,
+    pub next_conn_id: Arc<AtomicU64>,
+    pub started_iso: String,
+}
+
+#[derive(Clone)]
+pub struct SeedcrustRuntimeSnapshot {
+    pub software: String,
+    pub organization: String,
+    pub single_station: Option<String>,
+    pub io_timeout: Duration,
+    pub max_connections: usize,
+    pub auth: Authenticator,
+}
+
+impl SeedcrustRuntimeSnapshot {
+    pub fn from_config(cfg: &SeedcrustConfig) -> Result<Self, String> {
+        let auth = Authenticator::from_config(cfg.server.require_auth, &cfg.auth)?;
+        let single_station = if cfg.server.single_station.trim().is_empty() {
+            None
+        } else {
+            Some(cfg.server.single_station.trim().to_string())
+        };
+        Ok(Self {
+            software: cfg.server.software.clone(),
+            organization: cfg.server.organization.clone(),
+            single_station,
+            io_timeout: Duration::from_secs(cfg.server.io_timeout_secs.max(1)),
+            max_connections: cfg.server.max_connections.max(1),
+            auth,
+        })
+    }
+
+    pub fn metadata(&self, started_iso: &str) -> ServerMetadata {
+        let mut caps = vec![
+            "SLPROTO:3.1".to_string(),
+            "SLPROTO:4.0".to_string(),
+            "CAP".to_string(),
+            "EXTREPLY".to_string(),
+            "TIME".to_string(),
+            "SEQWILDCARD".to_string(),
+        ];
+        if self.auth.supports_userpass() {
+            caps.push("AUTH:USERPASS".to_string());
+        }
+        if self.auth.supports_jwt() {
+            caps.push("AUTH:JWT".to_string());
+        }
+        ServerMetadata {
+            software: self.software.clone(),
+            organization: self.organization.clone(),
+            started_iso: started_iso.to_string(),
+            capabilities: caps,
+        }
+    }
+}
+
+pub fn build_tls_acceptor(cert_path: &str, key_path: &str) -> Result<TlsAcceptor, String> {
+    let cert_file =
+        File::open(cert_path).map_err(|e| format!("failed to open TLS cert '{cert_path}': {e}"))?;
+    let mut cert_reader = BufReader::new(cert_file);
+    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_reader)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("failed to parse TLS cert '{cert_path}': {e}"))?;
+    if certs.is_empty() {
+        return Err(format!("no certificates found in '{cert_path}'"));
+    }
+
+    let key_file =
+        File::open(key_path).map_err(|e| format!("failed to open TLS key '{key_path}': {e}"))?;
+    let mut key_reader = BufReader::new(key_file);
+    let key = rustls_pemfile::private_key(&mut key_reader)
+        .map_err(|e| format!("failed to parse TLS key '{key_path}': {e}"))?
+        .ok_or_else(|| format!("no private key found in '{key_path}'"))?;
+
+    let server_cfg = RustlsServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|e| format!("TLS protocol config error: {e}"))?
+    .with_no_client_auth()
+    .with_single_cert(certs, key)
+    .map_err(|e| format!("TLS cert/key mismatch: {e}"))?;
+
+    Ok(TlsAcceptor::from(Arc::new(server_cfg)))
+}
+
+pub fn current_utc_iso() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    NsTime::from_unix_secs(secs, 0)
+        .and_then(|t| t.format(TimeFormat::IsoMonthDayZ, Subseconds::None))
+        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
+}
+
+/// Run the plaintext TCP SeedLink accept loop until `shutdown_rx` becomes `true`.
+pub async fn run_tcp_listener(
+    listener: TcpListener,
+    state: ServerState,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let max_conns = state
+        .config
+        .read()
+        .map(|g| g.max_connections)
+        .unwrap_or(1024);
+    let permits = Arc::new(Semaphore::new(max_conns));
+
+    loop {
+        tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((stream, peer)) => {
+                        let Ok(permit) = permits.clone().try_acquire_owned() else {
+                            drop(stream);
+                            continue;
+                        };
+                        let conn_id = state.next_conn_id.fetch_add(1, Ordering::Relaxed);
+                        let reg = Arc::clone(&state.connections);
+                        let st = state.clone();
+                        let sd = shutdown_rx.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let _ = stream.set_nodelay(true);
+                            handle_client_stream(stream, peer, st, sd, reg, conn_id).await;
+                        });
+                    }
+                    Err(err) => {
+                        log_structured("WARN", "seedcrust", &format!("TCP accept error: {err}"));
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Run the TLS SeedLink accept loop until `shutdown_rx` becomes `true`.
+pub async fn run_tls_listener(
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+    state: ServerState,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let max_conns = state
+        .config
+        .read()
+        .map(|g| g.max_connections)
+        .unwrap_or(1024);
+    let permits = Arc::new(Semaphore::new(max_conns));
+
+    loop {
+        tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((tcp, peer)) => {
+                        let Ok(permit) = permits.clone().try_acquire_owned() else {
+                            drop(tcp);
+                            continue;
+                        };
+                        let conn_id = state.next_conn_id.fetch_add(1, Ordering::Relaxed);
+                        let reg = Arc::clone(&state.connections);
+                        let acc = acceptor.clone();
+                        let st = state.clone();
+                        let sd = shutdown_rx.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let _ = tcp.set_nodelay(true);
+                            let io_timeout = st
+                                .config
+                                .read()
+                                .map(|g| g.io_timeout)
+                                .unwrap_or(Duration::from_secs(30));
+                            match timeout(io_timeout, acc.accept(tcp)).await {
+                                Ok(Ok(tls_stream)) => {
+                                    handle_client_stream(tls_stream, peer, st, sd, reg, conn_id).await;
+                                }
+                                Ok(Err(err)) => {
+                                    log_structured(
+                                        "WARN",
+                                        "seedcrust",
+                                        &format!("TLS handshake failed from {peer}: {err}"),
+                                    );
+                                }
+                                Err(_) => {
+                                    log_structured(
+                                        "WARN",
+                                        "seedcrust",
+                                        &format!("TLS handshake timed out from {peer}"),
+                                    );
+                                }
+                            }
+                        });
+                    }
+                    Err(err) => {
+                        log_structured("WARN", "seedcrust", &format!("TLS accept error: {err}"));
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ActiveSlotRuntime {
+    slot: ServerStationSlot,
+    cursor_seq: u64,
+    start_time: Option<NsTime>,
+    end_time: Option<NsTime>,
+    saw_past_end: bool,
+    finished: bool,
+}
+
+async fn handle_client_stream<S>(
+    mut stream: S,
+    peer: SocketAddr,
+    state: ServerState,
+    mut shutdown_rx: watch::Receiver<bool>,
+    connections: ConnectionRegistry,
+    conn_id: u64,
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let snapshot = match state.config.read() {
+        Ok(g) => g.clone(),
+        Err(_) => return,
+    };
+
+    let mut session = ServerSession::new(snapshot.auth.require_auth());
+    if let Some(single) = &snapshot.single_station {
+        session = session.with_single_station(single.clone());
+    }
+    let ctime = current_utc_iso();
+    let mut pending_station: Option<String> = None;
+    sync_connection_info(&connections, conn_id, peer, &ctime, &session, None);
+    let _conn_guard = ConnectionRegistryGuard {
+        id: conn_id,
+        registry: Arc::clone(&connections),
+    };
+    let mut identity: Option<AuthIdentity> = None;
+    let mut recv_buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 2048];
+    let mut seq_rx = state.seq_rx.clone();
+    let mut scope_rx = state.scope.subscribe();
+
+    let mut active_slots: Vec<ActiveSlotRuntime> = Vec::new();
+    let mut fetch_only_mode = false;
+    let mut fetch_snapshot_end: u64 = 0;
+    let mut transfer_finished = false;
+    let mut pending_lf = false;
+    let mut idle_deadline = Instant::now() + snapshot.io_timeout;
+
+    loop {
+        // Process any buffered complete command lines before waiting on I/O.
+        while let Some((line_bytes, term, consumed)) = try_read_command_line(&recv_buf) {
+            pending_lf = term == b"\r" && consumed == recv_buf.len();
+            let line = String::from_utf8_lossy(line_bytes).into_owned();
+            recv_buf.drain(..consumed);
+            let cur_snap = current_snapshot(&state, &snapshot);
+            idle_deadline = Instant::now() + cur_snap.io_timeout;
+
+            session.auth_required = cur_snap.auth.require_auth();
+            session.authenticated = identity.is_some() || !session.auth_required;
+
+            if let Some(rejection) = check_station_precondition(
+                &line,
+                &session,
+                &state.scope,
+                &cur_snap.auth,
+                identity.as_ref(),
+            ) {
+                if !session.batch_mode {
+                    let wire = match session.protocol {
+                        ProtocolVersion::V3_1 => rejection.to_wire_v3(),
+                        ProtocolVersion::V4_0 => rejection.to_wire_v4(),
+                    };
+                    if write_all_timed(&mut stream, wire.as_bytes(), cur_snap.io_timeout)
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                continue;
+            }
+
+            let candidate_pending = if session.phase == ServerPhase::Handshaking
+                && session.authenticated
+            {
+                if let Ok(Command::Station(arg)) = Command::parse(&line, Some(session.protocol)) {
+                    Some(arg.to_station_id())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let actions = session.handle_command(&line);
+            let station_errored = actions
+                .iter()
+                .any(|a| matches!(a, ServerAction::SendReply(ServerReply::Error { .. })));
+            if let Some(sta) = candidate_pending
+                && !station_errored
+            {
+                pending_station = Some(sta);
+            }
+            if session.phase != ServerPhase::Handshaking {
+                pending_station = None;
+            }
+            sync_connection_info(
+                &connections,
+                conn_id,
+                peer,
+                &ctime,
+                &session,
+                pending_station.as_deref(),
+            );
+            for action in actions {
+                match action {
+                    ServerAction::SendHello => {
+                        let cur_snap = current_snapshot(&state, &snapshot);
+                        let meta = cur_snap.metadata(&state.started_iso);
+                        let hello = HelloResponse {
+                            software: meta.software,
+                            organization: meta.organization,
+                            capabilities: meta.capabilities,
+                        };
+                        if write_all_timed(
+                            &mut stream,
+                            hello.to_wire().as_bytes(),
+                            cur_snap.io_timeout,
+                        )
+                        .await
+                        .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    ServerAction::SendReply(rep) => {
+                        let wire = match session.protocol {
+                            ProtocolVersion::V3_1 => rep.to_wire_v3(),
+                            ProtocolVersion::V4_0 => rep.to_wire_v4(),
+                        };
+                        if write_all_timed(&mut stream, wire.as_bytes(), cur_snap.io_timeout)
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    ServerAction::VerifyAuth(creds) => {
+                        let cur_snap = current_snapshot(&state, &snapshot);
+                        let rep = match cur_snap.auth.verify(&creds) {
+                            Ok(id) => {
+                                identity = Some(id);
+                                session.set_authenticated(true)
+                            }
+                            Err(_) => {
+                                identity = None;
+                                session.set_authenticated(false)
+                            }
+                        };
+                        let wire = match session.protocol {
+                            ProtocolVersion::V3_1 => rep.to_wire_v3(),
+                            ProtocolVersion::V4_0 => rep.to_wire_v4(),
+                        };
+                        if write_all_timed(&mut stream, wire.as_bytes(), cur_snap.io_timeout)
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    ServerAction::SendCat => {
+                        let cur_snap = current_snapshot(&state, &snapshot);
+                        let cat_bytes = match state.ring.read() {
+                            Ok(guard) => build_cat_response(
+                                &guard,
+                                &state.scope,
+                                &cur_snap.auth,
+                                identity.as_ref(),
+                            ),
+                            Err(_) => b"END".to_vec(),
+                        };
+                        if write_all_timed(&mut stream, &cat_bytes, cur_snap.io_timeout)
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    ServerAction::SendInfo { level, filter } => {
+                        let cur_snap = current_snapshot(&state, &snapshot);
+                        let meta = cur_snap.metadata(&state.started_iso);
+                        let conns_snapshot: Vec<ConnectionInfo> = connections
+                            .read()
+                            .map(|g| g.values().cloned().collect())
+                            .unwrap_or_default();
+                        let info_bytes = match state.ring.read() {
+                            Ok(guard) => match session.protocol {
+                                ProtocolVersion::V3_1 => {
+                                    let xml = build_v3_info_xml(
+                                        &meta,
+                                        &guard,
+                                        &state.scope,
+                                        &cur_snap.auth,
+                                        identity.as_ref(),
+                                        &conns_snapshot,
+                                        level,
+                                    );
+                                    let frames = match chunk_v3_info_xml(xml.as_bytes()) {
+                                        Ok(f) => f,
+                                        Err(_) => return,
+                                    };
+                                    let mut out = Vec::new();
+                                    for f in frames {
+                                        if let Ok(enc) = f.encode() {
+                                            out.extend_from_slice(&enc);
+                                        }
+                                    }
+                                    out
+                                }
+                                ProtocolVersion::V4_0 => {
+                                    let json_body = build_v4_info_json(
+                                        &meta,
+                                        &guard,
+                                        &state.scope,
+                                        &cur_snap.auth,
+                                        identity.as_ref(),
+                                        &conns_snapshot,
+                                        level,
+                                        filter.as_deref(),
+                                    );
+                                    V4Frame::json_info(1, json_body)
+                                        .encode()
+                                        .unwrap_or_default()
+                                }
+                            },
+                            Err(_) => return,
+                        };
+                        if write_all_timed(&mut stream, &info_bytes, cur_snap.io_timeout)
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    ServerAction::StartTransfer { fetch_only } => {
+                        if session_sole_station_revoked(&session, &state.scope) {
+                            return;
+                        }
+                        let (slots, snap_end) = init_active_slots(&session, &state.ring);
+                        active_slots = slots;
+                        fetch_only_mode = fetch_only;
+                        fetch_snapshot_end = snap_end;
+                        transfer_finished = false;
+                    }
+                    ServerAction::Close => return,
+                }
+            }
+        }
+
+        // If streaming or fetching, drain available matching packets from RingBuffer.
+        if !transfer_finished
+            && matches!(
+                session.phase,
+                ServerPhase::Streaming | ServerPhase::Fetching
+            )
+        {
+            if session_sole_station_revoked(&session, &state.scope) {
+                return;
+            }
+            let cur_snap = current_snapshot(&state, &snapshot);
+
+            match drain_matching_packets(
+                &mut stream,
+                &session,
+                &mut active_slots,
+                &state.ring,
+                &state.scope,
+                &cur_snap.auth,
+                identity.as_ref(),
+                fetch_only_mode,
+                fetch_snapshot_end,
+                cur_snap.io_timeout,
+            )
+            .await
+            {
+                Ok(DrainResult::MorePending) => continue,
+                Ok(DrainResult::Finished) => {
+                    if write_all_timed(&mut stream, b"END", cur_snap.io_timeout)
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let _ = timeout(cur_snap.io_timeout, stream.flush()).await;
+                    if fetch_only_mode {
+                        return;
+                    }
+                    // Bounded TIME/DATA window completed; wait for INFO/BYE or EOF without re-emitting END.
+                    transfer_finished = true;
+                    session.phase = ServerPhase::Fetching;
+                    idle_deadline = Instant::now() + cur_snap.io_timeout;
+                    sync_connection_info(&connections, conn_id, peer, &ctime, &session, None);
+                }
+                Ok(DrainResult::CaughtUp) => {}
+                Err(()) => return,
+            }
+        }
+
+        tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    return;
+                }
+            }
+            scope_changed = scope_rx.changed() => {
+                if scope_changed.is_ok() && session_sole_station_revoked(&session, &state.scope) {
+                    return;
+                }
+            }
+            seq_changed = seq_rx.changed(), if session.phase == ServerPhase::Streaming => {
+                if seq_changed.is_err() {
+                    return;
+                }
+            }
+            _ = sleep_until(idle_deadline), if session.phase != ServerPhase::Streaming => {
+                return;
+            }
+            read_res = stream.read(&mut tmp) => {
+                match read_res {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => {
+                        let slice = if pending_lf {
+                            pending_lf = false;
+                            tmp[..n].strip_prefix(b"\n").unwrap_or(&tmp[..n])
+                        } else {
+                            &tmp[..n]
+                        };
+                        recv_buf.extend_from_slice(slice);
+                        if recv_buf.len() > 65_536 {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn current_snapshot(
+    state: &ServerState,
+    fallback: &SeedcrustRuntimeSnapshot,
+) -> SeedcrustRuntimeSnapshot {
+    state
+        .config
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| fallback.clone())
+}
+
+async fn write_all_timed<S>(stream: &mut S, bytes: &[u8], io_timeout: Duration) -> Result<(), ()>
+where
+    S: AsyncWrite + Unpin,
+{
+    match timeout(io_timeout, stream.write_all(bytes)).await {
+        Ok(Ok(())) => Ok(()),
+        _ => Err(()),
+    }
+}
+
+fn sync_connection_info(
+    registry: &ConnectionRegistry,
+    conn_id: u64,
+    peer: SocketAddr,
+    ctime: &str,
+    session: &ServerSession,
+    pending_station: Option<&str>,
+) {
+    let mut stations: Vec<String> = session
+        .slots
+        .iter()
+        .map(|s| s.station_pattern.clone())
+        .collect();
+    if let Some(pending) = pending_station
+        && !stations.iter().any(|s| s == pending)
+    {
+        stations.push(pending.to_string());
+    }
+    let phase = match session.phase {
+        ServerPhase::Handshaking => "handshaking",
+        ServerPhase::Streaming => "streaming",
+        ServerPhase::Fetching => "fetching",
+        ServerPhase::Closed => "closed",
+    };
+    let info = ConnectionInfo {
+        host: peer.ip().to_string(),
+        port: peer.port(),
+        ctime: ctime.to_string(),
+        protocol: session.protocol.to_string(),
+        user_agent: session.user_agent.clone(),
+        phase: phase.to_string(),
+        stations,
+    };
+    if let Ok(mut guard) = registry.write() {
+        guard.insert(conn_id, info);
+    }
+}
+
+fn check_station_precondition(
+    raw_line: &str,
+    session: &ServerSession,
+    scope: &ScopeState,
+    auth: &Authenticator,
+    identity: Option<&AuthIdentity>,
+) -> Option<ServerReply> {
+    if !session.authenticated || session.phase != ServerPhase::Handshaking {
+        return None;
+    }
+    let Ok(Command::Station(arg)) = Command::parse(raw_line, Some(session.protocol)) else {
+        return None;
+    };
+    let pat = arg.to_station_id();
+    if pat.contains('*') || pat.contains('?') {
+        return None;
+    }
+    if !scope.is_station_visible(&pat) || !auth.allows_station(identity, &pat) {
+        return Some(ServerReply::Error {
+            code: Some(V4ErrorCode::Unauthorized),
+            message: Some(format!("station {pat} not visible or unauthorized")),
+            extended: Some(format!("station {pat} not visible or unauthorized")),
+        });
+    }
+    None
+}
+
+fn session_sole_station_revoked(session: &ServerSession, scope: &ScopeState) -> bool {
+    if session.phase == ServerPhase::Handshaking {
+        return false;
+    }
+    if let Some(single) = &session.single_station_default
+        && session.slots.len() == 1
+        && session.slots[0].station_pattern == *single
+        && !single.contains('*')
+        && !single.contains('?')
+        && !scope.is_station_visible(single)
+    {
+        return true;
+    }
+    session.protocol == ProtocolVersion::V3_1
+        && session.slots.len() == 1
+        && !session.slots[0].station_pattern.contains('*')
+        && !session.slots[0].station_pattern.contains('?')
+        && !scope.is_station_visible(&session.slots[0].station_pattern)
+}
+
+fn parse_window_time(raw: Option<&String>) -> Option<NsTime> {
+    let s = raw?;
+    let iso = crust_slink_proto::to_iso_datetime(s).ok()?;
+    NsTime::parse_str(&iso).ok()
+}
+
+fn init_active_slots(
+    session: &ServerSession,
+    ring: &Arc<RwLock<RingBuffer>>,
+) -> (Vec<ActiveSlotRuntime>, u64) {
+    let guard = match ring.read() {
+        Ok(g) => g,
+        Err(_) => return (Vec::new(), 1),
+    };
+    let next_seq = guard.next_seq();
+    let oldest_seq = guard.oldest_seq().unwrap_or(next_seq);
+
+    let mut slots = Vec::with_capacity(session.slots.len());
+    for slot in &session.slots {
+        let start_time = parse_window_time(slot.start_time.as_ref());
+        let end_time = parse_window_time(slot.end_time.as_ref());
+        let cursor_seq = match slot.start_seq {
+            Some(SL_ALL_DATA_SEQUENCE) => oldest_seq,
+            Some(n) => match session.protocol {
+                ProtocolVersion::V4_0 => n.max(oldest_seq),
+                ProtocolVersion::V3_1 => guard.resolve_v3_start_seq(n as u32),
+            },
+            None => {
+                if start_time.is_some() || slot.fetch_mode {
+                    oldest_seq
+                } else {
+                    next_seq
+                }
+            }
+        };
+        slots.push(ActiveSlotRuntime {
+            slot: slot.clone(),
+            cursor_seq,
+            start_time,
+            end_time,
+            saw_past_end: false,
+            finished: false,
+        });
+    }
+    (slots, next_seq)
+}
+
+enum DrainResult {
+    MorePending,
+    CaughtUp,
+    Finished,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drain_matching_packets<S>(
+    stream: &mut S,
+    session: &ServerSession,
+    slots: &mut [ActiveSlotRuntime],
+    ring: &Arc<RwLock<RingBuffer>>,
+    scope: &ScopeState,
+    auth: &Authenticator,
+    identity: Option<&AuthIdentity>,
+    fetch_only: bool,
+    fetch_snapshot_end: u64,
+    io_timeout: Duration,
+) -> Result<DrainResult, ()>
+where
+    S: AsyncWrite + Unpin,
+{
+    if slots.is_empty() {
+        return Ok(if fetch_only {
+            DrainResult::Finished
+        } else {
+            DrainResult::CaughtUp
+        });
+    }
+
+    for s in slots.iter_mut() {
+        if !s.finished && (fetch_only || s.slot.fetch_mode) && s.cursor_seq >= fetch_snapshot_end {
+            s.finished = true;
+        }
+    }
+
+    // Track minimum cursor across unfinished slots so we read each packet once.
+    let min_cursor = slots
+        .iter()
+        .filter(|s| !s.finished)
+        .map(|s| s.cursor_seq)
+        .min();
+    let Some(min_cursor) = min_cursor else {
+        return Ok(DrainResult::Finished);
+    };
+
+    let (packets, next_cursor, current_head): (Vec<RingPacket>, u64, u64) = {
+        let guard = ring.read().map_err(|_| ())?;
+        let head = guard.next_seq();
+        let (pkts, next_c) = guard.read_from(min_cursor, STREAM_BATCH_LIMIT);
+        (pkts, next_c, head)
+    };
+
+    if packets.is_empty() {
+        if fetch_only {
+            for s in slots.iter_mut() {
+                s.finished = true;
+            }
+            return Ok(DrainResult::Finished);
+        }
+        for s in slots.iter_mut() {
+            if !s.finished {
+                s.cursor_seq = s.cursor_seq.max(next_cursor);
+                if s.slot.fetch_mode && s.cursor_seq >= fetch_snapshot_end {
+                    s.finished = true;
+                }
+            }
+        }
+        return Ok(if slots.iter().all(|s| s.finished) {
+            DrainResult::Finished
+        } else {
+            DrainResult::CaughtUp
+        });
+    }
+
+    for pkt in &packets {
+        if fetch_only && pkt.seq >= fetch_snapshot_end {
+            for s in slots.iter_mut() {
+                s.finished = true;
+            }
+            return Ok(DrainResult::Finished);
+        }
+
+        let station_visible = scope.is_station_visible(&pkt.station_id)
+            && auth.allows_station(identity, &pkt.station_id);
+
+        for s in slots.iter_mut() {
+            if s.finished {
+                continue;
+            }
+            let slot_is_fetch = fetch_only || s.slot.fetch_mode;
+            if slot_is_fetch && pkt.seq >= fetch_snapshot_end {
+                s.finished = true;
+                continue;
+            }
+            if pkt.seq < s.cursor_seq {
+                continue;
+            }
+
+            if !station_visible {
+                continue;
+            }
+            if !s
+                .slot
+                .matches(&pkt.station_id, &pkt.source_id, pkt.data_type)
+            {
+                continue;
+            }
+            if let Some(t0) = s.start_time
+                && pkt.end_time < t0
+            {
+                continue;
+            }
+            if let Some(t1) = s.end_time
+                && pkt.start_time > t1
+            {
+                if !slot_is_fetch {
+                    s.saw_past_end = true;
+                }
+                continue;
+            }
+
+            if let Ok(frames) =
+                CrossVersionEncoder::encode(session.protocol, pkt.seq, &pkt.station_id, &pkt.raw)
+            {
+                for frame in frames {
+                    write_all_timed(stream, &frame.bytes, io_timeout).await?;
+                }
+            }
+            // Prior-match exclusion: at most one slot delivers a given packet.
+            break;
+        }
+    }
+
+    for s in slots.iter_mut() {
+        if !s.finished {
+            s.cursor_seq = s.cursor_seq.max(next_cursor);
+            let slot_is_fetch = fetch_only || s.slot.fetch_mode;
+            if (slot_is_fetch && s.cursor_seq >= fetch_snapshot_end)
+                || (!slot_is_fetch && s.saw_past_end && s.cursor_seq >= current_head)
+            {
+                s.finished = true;
+            }
+        }
+    }
+
+    if slots.iter().all(|s| s.finished) {
+        return Ok(DrainResult::Finished);
+    }
+
+    if fetch_only {
+        if slots
+            .iter()
+            .any(|s| !s.finished && s.cursor_seq < fetch_snapshot_end)
+        {
+            return Ok(DrainResult::MorePending);
+        }
+        for s in slots.iter_mut() {
+            s.finished = true;
+        }
+        return Ok(DrainResult::Finished);
+    }
+
+    if next_cursor < current_head {
+        Ok(DrainResult::MorePending)
+    } else {
+        Ok(DrainResult::CaughtUp)
+    }
+}

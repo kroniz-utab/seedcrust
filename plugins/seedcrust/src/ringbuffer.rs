@@ -1,0 +1,1197 @@
+use std::collections::{BTreeMap, VecDeque};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{Ordering, fence};
+
+use crust_mseed::{NsTime, SourceId, crc32c, parse_header};
+use crust_slink_proto::{SL_ALL_DATA_SEQUENCE, v3_wire_seq};
+use memmap2::{MmapMut, MmapOptions};
+use thiserror::Error;
+
+const RING_MAGIC: [u8; 8] = *b"SCRING01";
+const RING_VERSION: u32 = 1;
+const RING_HEADER_SIZE: usize = 4096;
+const SLOT_HEADER_SIZE: usize = 40;
+
+const FLAG_DIRTY: u32 = 0;
+const FLAG_CLEAN: u32 = 1;
+
+const SLOT_MAGIC_PKCR: u32 = 0x5243_4B50; // "PKCR"
+const SLOT_MAGIC_SKIP: u32 = 0x5049_4B53; // "SKIP"
+const SLOT_MAGIC_WRITING: u32 = 0x5752_4954; // "WRIT"
+
+#[derive(Debug, Error)]
+pub enum RingError {
+    #[error("ringbuffer I/O error at {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("invalid ringbuffer configuration: {0}")]
+    InvalidConfig(String),
+    #[error("miniSEED error: {0}")]
+    Mseed(#[from] crust_mseed::MseedError),
+    #[error("record length {len} exceeds ringbuffer data capacity {cap}")]
+    RecordTooLarge { len: usize, cap: usize },
+}
+
+#[derive(Debug, Clone)]
+pub struct RingPacket {
+    pub seq: u64,
+    pub mseed_version: u8,
+    pub data_type: char,
+    pub source_id: SourceId,
+    pub station_id: String,
+    pub start_time: NsTime,
+    pub end_time: NsTime,
+    pub raw: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RingIndexEntry {
+    pub seq: u64,
+    pub virt_pos: u64,
+    pub phys_off: usize,
+    pub aligned_len: usize,
+    pub record_len: usize,
+    pub mseed_version: u8,
+    pub data_type: char,
+    pub source_id: SourceId,
+    pub station_id: String,
+    pub start_time: NsTime,
+    pub end_time: NsTime,
+}
+
+#[derive(Debug, Clone)]
+pub struct StreamRingStats {
+    pub location: String,
+    pub channel: String,
+    pub data_type: char,
+    pub mseed_version: u8,
+    pub begin_time: NsTime,
+    pub end_time: NsTime,
+    pub begin_seq: u64,
+    pub end_seq: u64,
+    pub packet_count: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct StationRingStats {
+    pub station_id: String,
+    pub network: String,
+    pub station: String,
+    pub begin_seq: u64,
+    pub end_seq: u64,
+    pub streams: BTreeMap<(String, String, char), StreamRingStats>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct StreamWindow {
+    seqs: VecDeque<u64>,
+    min_start: VecDeque<(u64, NsTime)>,
+    max_end: VecDeque<(u64, NsTime)>,
+}
+
+type StreamWindowKey = (String, String, String, char);
+
+/// Persistent `mmap`-backed circular miniSEED packet store (`ring.bin`).
+pub struct RingBuffer {
+    path: PathBuf,
+    _file: File,
+    mmap: MmapMut,
+    data_capacity: usize,
+    write_pos: u64,
+    oldest_pos: u64,
+    next_seq: u64,
+    generation: u64,
+    last_flushed_write_pos: u64,
+    header_dirty: bool,
+    header_is_clean: bool,
+    entries: VecDeque<RingIndexEntry>,
+    stations: BTreeMap<String, StationRingStats>,
+    stream_windows: BTreeMap<StreamWindowKey, StreamWindow>,
+    recovered_from_scan: bool,
+}
+
+impl RingBuffer {
+    /// Open an existing `ring.bin` (recovering cleanly after crash or graceful shutdown)
+    /// or create and format a new ringbuffer of `size_bytes`.
+    pub fn open_or_create(path: impl AsRef<Path>, size_bytes: usize) -> Result<Self, RingError> {
+        let path = path.as_ref().to_path_buf();
+        if size_bytes < RING_HEADER_SIZE + 4096 {
+            return Err(RingError::InvalidConfig(format!(
+                "ringbuffer size_bytes ({size_bytes}) must be >= {}",
+                RING_HEADER_SIZE + 4096
+            )));
+        }
+
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|source| RingError::Io {
+                path: path.clone(),
+                source,
+            })?;
+        }
+
+        let aligned_total = RING_HEADER_SIZE + ((size_bytes - RING_HEADER_SIZE) & !7);
+        let existed = path.exists();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|source| RingError::Io {
+                path: path.clone(),
+                source,
+            })?;
+
+        let existing_len = file
+            .metadata()
+            .map_err(|source| RingError::Io {
+                path: path.clone(),
+                source,
+            })?
+            .len() as usize;
+
+        if !existed || existing_len < RING_HEADER_SIZE + 4096 {
+            file.set_len(aligned_total as u64)
+                .map_err(|source| RingError::Io {
+                    path: path.clone(),
+                    source,
+                })?;
+            // SAFETY: `file` was just sized to `aligned_total` bytes and is exclusively owned here.
+            let mut mmap = unsafe { MmapOptions::new().len(aligned_total).map_mut(&file) }
+                .map_err(|source| RingError::Io {
+                    path: path.clone(),
+                    source,
+                })?;
+            let data_capacity = aligned_total - RING_HEADER_SIZE;
+            mmap[..RING_HEADER_SIZE].fill(0);
+            let mut rb = Self {
+                path,
+                _file: file,
+                mmap,
+                data_capacity,
+                write_pos: 0,
+                oldest_pos: 0,
+                next_seq: 1,
+                generation: 1,
+                last_flushed_write_pos: 0,
+                header_dirty: false,
+                header_is_clean: false,
+                entries: VecDeque::new(),
+                stations: BTreeMap::new(),
+                stream_windows: BTreeMap::new(),
+                recovered_from_scan: false,
+            };
+            rb.write_header_bytes(FLAG_DIRTY);
+            rb.mmap
+                .flush_async_range(0, 64)
+                .map_err(|source| RingError::Io {
+                    path: rb.path.clone(),
+                    source,
+                })?;
+            return Ok(rb);
+        }
+
+        let map_len = (existing_len - RING_HEADER_SIZE) & !7;
+        let total_len = RING_HEADER_SIZE + map_len;
+        // SAFETY: `file` has at least `total_len` bytes on disk.
+        let mmap =
+            unsafe { MmapOptions::new().len(total_len).map_mut(&file) }.map_err(|source| {
+                RingError::Io {
+                    path: path.clone(),
+                    source,
+                }
+            })?;
+
+        let mut rb = Self {
+            path,
+            _file: file,
+            mmap,
+            data_capacity: map_len,
+            write_pos: 0,
+            oldest_pos: 0,
+            next_seq: 1,
+            generation: 1,
+            last_flushed_write_pos: 0,
+            header_dirty: false,
+            header_is_clean: false,
+            entries: VecDeque::new(),
+            stations: BTreeMap::new(),
+            stream_windows: BTreeMap::new(),
+            recovered_from_scan: false,
+        };
+
+        rb.load_or_recover()?;
+        Ok(rb)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn recovered_from_scan(&self) -> bool {
+        self.recovered_from_scan
+    }
+
+    pub fn has_pending_flush(&self) -> bool {
+        self.write_pos != self.last_flushed_write_pos || self.header_dirty
+    }
+
+    pub fn next_seq(&self) -> u64 {
+        self.next_seq
+    }
+
+    pub fn oldest_seq(&self) -> Option<u64> {
+        self.entries.front().map(|e| e.seq)
+    }
+
+    pub fn newest_seq(&self) -> Option<u64> {
+        self.entries.back().map(|e| e.seq)
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn station_stats(&self) -> &BTreeMap<String, StationRingStats> {
+        &self.stations
+    }
+
+    /// Append a raw miniSEED v2 or v3 record, returning its newly assigned 64-bit [`Sequence`](u64).
+    pub fn append(&mut self, raw: &[u8]) -> Result<RingPacket, RingError> {
+        let hdr = parse_header(raw)?;
+        let record_len = raw.len();
+        let aligned_len = (SLOT_HEADER_SIZE + record_len + 7) & !7;
+        if aligned_len > self.data_capacity {
+            return Err(RingError::RecordTooLarge {
+                len: aligned_len,
+                cap: self.data_capacity,
+            });
+        }
+
+        if self.header_is_clean {
+            // Transition header from FLAG_CLEAN -> FLAG_DIRTY once without synchronous msync
+            // before mutating ring slots so any subsequent crash triggers scan recovery.
+            self.write_header_bytes(FLAG_DIRTY);
+            fence(Ordering::Release);
+            self.header_is_clean = false;
+            self.header_dirty = true;
+        }
+
+        let phys_off = (self.write_pos % self.data_capacity as u64) as usize;
+        let remaining = self.data_capacity - phys_off;
+        let (need_skip, slot_virt_pos, slot_phys_off, total_advance) = if remaining < aligned_len {
+            (
+                Some((phys_off, remaining)),
+                self.write_pos + remaining as u64,
+                0usize,
+                remaining + aligned_len,
+            )
+        } else {
+            (None, self.write_pos, phys_off, aligned_len)
+        };
+
+        // Evict oldest slots before overwriting their ring bytes.
+        let required_end = self.write_pos + total_advance as u64;
+        while let Some(front) = self.entries.front() {
+            if required_end.saturating_sub(front.virt_pos) > self.data_capacity as u64 {
+                if let Some(evicted) = self.entries.pop_front() {
+                    self.evict_station_entry(&evicted);
+                }
+            } else {
+                break;
+            }
+        }
+        self.oldest_pos = self.entries.front().map_or(slot_virt_pos, |e| e.virt_pos);
+
+        if let Some((skip_phys, skip_len)) = need_skip {
+            let abs = RING_HEADER_SIZE + skip_phys;
+            self.mmap[abs..abs + 4].copy_from_slice(&SLOT_MAGIC_SKIP.to_le_bytes());
+            self.mmap[abs + 4..abs + 8].copy_from_slice(&(skip_len as u32).to_le_bytes());
+        }
+
+        let seq = self.next_seq;
+        let start_time = hdr.start_time;
+        let end_time = hdr.end_time();
+        let data_type = hdr.v2.as_ref().map(|v| v.data_quality).unwrap_or('D');
+        let station_id = format!("{}_{}", hdr.source_id.network(), hdr.source_id.station());
+
+        let slot_abs = RING_HEADER_SIZE + slot_phys_off;
+        // 1. Mark slot as WRITING before writing payload/header fields.
+        self.mmap[slot_abs..slot_abs + 4].copy_from_slice(&SLOT_MAGIC_WRITING.to_le_bytes());
+        fence(Ordering::Release);
+
+        let crc = compute_slot_crc(
+            seq,
+            start_time.as_nanos(),
+            end_time.as_nanos(),
+            record_len as u32,
+            raw,
+        );
+
+        self.mmap[slot_abs + 4..slot_abs + 8].copy_from_slice(&(record_len as u32).to_le_bytes());
+        self.mmap[slot_abs + 8..slot_abs + 16].copy_from_slice(&seq.to_le_bytes());
+        self.mmap[slot_abs + 16..slot_abs + 24]
+            .copy_from_slice(&start_time.as_nanos().to_le_bytes());
+        self.mmap[slot_abs + 24..slot_abs + 32].copy_from_slice(&end_time.as_nanos().to_le_bytes());
+        self.mmap[slot_abs + 32..slot_abs + 36].copy_from_slice(&crc.to_le_bytes());
+        self.mmap[slot_abs + 36] = hdr.format_version;
+        self.mmap[slot_abs + 37] = data_type as u8;
+        self.mmap[slot_abs + 38..slot_abs + 40].fill(0);
+
+        let payload_start = slot_abs + SLOT_HEADER_SIZE;
+        let payload_end = payload_start + record_len;
+        let aligned_end = slot_abs + aligned_len;
+        self.mmap[payload_start..payload_end].copy_from_slice(raw);
+        if aligned_end > payload_end {
+            self.mmap[payload_end..aligned_end].fill(0);
+        }
+
+        // 2. Commit slot magic after all payload and checksum bytes are written.
+        fence(Ordering::Release);
+        self.mmap[slot_abs..slot_abs + 4].copy_from_slice(&SLOT_MAGIC_PKCR.to_le_bytes());
+
+        self.write_pos = required_end;
+        self.next_seq = seq + 1;
+
+        let entry = RingIndexEntry {
+            seq,
+            virt_pos: slot_virt_pos,
+            phys_off: slot_phys_off,
+            aligned_len,
+            record_len,
+            mseed_version: hdr.format_version,
+            data_type,
+            source_id: hdr.source_id.clone(),
+            station_id: station_id.clone(),
+            start_time,
+            end_time,
+        };
+
+        self.entries.push_back(entry.clone());
+        self.record_station_entry(&entry);
+
+        Ok(RingPacket {
+            seq,
+            mseed_version: hdr.format_version,
+            data_type,
+            source_id: hdr.source_id,
+            station_id,
+            start_time,
+            end_time,
+            raw: raw.to_vec(),
+        })
+    }
+
+    /// Resolve a SeedLink v3 24-bit wire sequence number to the corresponding 64-bit [`Sequence`](u64)
+    /// inside the ringbuffer window.
+    pub fn resolve_v3_start_seq(&self, req_v3_seq: u32) -> u64 {
+        let Some(oldest) = self.entries.front().map(|e| e.seq) else {
+            return self.next_seq;
+        };
+        if req_v3_seq == 0 {
+            return oldest;
+        }
+        if v3_wire_seq(self.next_seq) == req_v3_seq {
+            return self.next_seq;
+        }
+        // Scan newest-to-oldest so any recent wrapped sequence matches first.
+        for entry in self.entries.iter().rev() {
+            if v3_wire_seq(entry.seq) == req_v3_seq {
+                return entry.seq;
+            }
+        }
+        oldest
+    }
+
+    /// Read up to `limit` packets starting at `start_seq`, returning `(packets, next_cursor_seq)`.
+    pub fn read_from(&self, start_seq: u64, limit: usize) -> (Vec<RingPacket>, u64) {
+        let Some(first) = self.entries.front() else {
+            return (Vec::new(), self.next_seq);
+        };
+        let effective_start = start_seq.max(first.seq);
+        if effective_start >= self.next_seq {
+            return (Vec::new(), self.next_seq);
+        }
+        let start_idx = (effective_start - first.seq) as usize;
+        let mut out = Vec::new();
+        let mut cursor = effective_start;
+        for entry in self.entries.iter().skip(start_idx).take(limit) {
+            let abs = RING_HEADER_SIZE + entry.phys_off + SLOT_HEADER_SIZE;
+            let raw = self.mmap[abs..abs + entry.record_len].to_vec();
+            out.push(RingPacket {
+                seq: entry.seq,
+                mseed_version: entry.mseed_version,
+                data_type: entry.data_type,
+                source_id: entry.source_id.clone(),
+                station_id: entry.station_id.clone(),
+                start_time: entry.start_time,
+                end_time: entry.end_time,
+                raw,
+            });
+            cursor = entry.seq + 1;
+        }
+        (out, cursor)
+    }
+
+    /// Flush newly dirtied mmap ranges asynchronously during periodic checkpoints.
+    pub fn flush(&mut self) -> Result<(), RingError> {
+        if self.write_pos == self.last_flushed_write_pos && !self.header_dirty {
+            return Ok(());
+        }
+
+        if self.header_dirty {
+            self.mmap
+                .flush_async_range(0, 64)
+                .map_err(|source| RingError::Io {
+                    path: self.path.clone(),
+                    source,
+                })?;
+            self.header_dirty = false;
+        }
+
+        let dirty_bytes = self.write_pos.saturating_sub(self.last_flushed_write_pos);
+        if dirty_bytes > 0 {
+            let cap = self.data_capacity as u64;
+            if dirty_bytes >= cap {
+                self.mmap
+                    .flush_async_range(RING_HEADER_SIZE, self.data_capacity)
+                    .map_err(|source| RingError::Io {
+                        path: self.path.clone(),
+                        source,
+                    })?;
+            } else {
+                let start_off = (self.last_flushed_write_pos % cap) as usize;
+                let dirty_len = dirty_bytes as usize;
+                let end_in_ring = start_off + dirty_len;
+                if end_in_ring <= self.data_capacity {
+                    self.mmap
+                        .flush_async_range(RING_HEADER_SIZE + start_off, dirty_len)
+                        .map_err(|source| RingError::Io {
+                            path: self.path.clone(),
+                            source,
+                        })?;
+                } else {
+                    let tail_len = self.data_capacity - start_off;
+                    let head_len = dirty_len - tail_len;
+                    self.mmap
+                        .flush_async_range(RING_HEADER_SIZE + start_off, tail_len)
+                        .map_err(|source| RingError::Io {
+                            path: self.path.clone(),
+                            source,
+                        })?;
+                    self.mmap
+                        .flush_async_range(RING_HEADER_SIZE, head_len)
+                        .map_err(|source| RingError::Io {
+                            path: self.path.clone(),
+                            source,
+                        })?;
+                }
+            }
+            self.last_flushed_write_pos = self.write_pos;
+        }
+
+        Ok(())
+    }
+
+    /// Persist clean-shutdown header (`FLAG_CLEAN`) and synchronously flush `ring.bin`.
+    pub fn graceful_shutdown(&mut self) -> Result<(), RingError> {
+        self.mmap.flush().map_err(|source| RingError::Io {
+            path: self.path.clone(),
+            source,
+        })?;
+        self.write_header_sync(FLAG_CLEAN)?;
+        self.last_flushed_write_pos = self.write_pos;
+        self.header_dirty = false;
+        self.header_is_clean = true;
+        Ok(())
+    }
+
+    fn write_header_bytes(&mut self, flags: u32) {
+        self.generation = self.generation.saturating_add(1);
+        let mut hdr = [0u8; 60];
+        hdr[0..8].copy_from_slice(&RING_MAGIC);
+        hdr[8..12].copy_from_slice(&RING_VERSION.to_le_bytes());
+        hdr[12..16].copy_from_slice(&flags.to_le_bytes());
+        hdr[16..24].copy_from_slice(&(self.data_capacity as u64).to_le_bytes());
+        hdr[24..32].copy_from_slice(&self.write_pos.to_le_bytes());
+        hdr[32..40].copy_from_slice(&self.oldest_pos.to_le_bytes());
+        hdr[40..48].copy_from_slice(&self.next_seq.to_le_bytes());
+        hdr[48..56].copy_from_slice(&self.generation.to_le_bytes());
+        let crc = crc32c(&hdr[..56], 0);
+        hdr[56..60].copy_from_slice(&crc.to_le_bytes());
+
+        self.mmap[..60].copy_from_slice(&hdr);
+    }
+
+    fn write_header_sync(&mut self, flags: u32) -> Result<(), RingError> {
+        self.write_header_bytes(flags);
+        self.mmap
+            .flush_range(0, 64)
+            .map_err(|source| RingError::Io {
+                path: self.path.clone(),
+                source,
+            })
+    }
+
+    fn load_or_recover(&mut self) -> Result<(), RingError> {
+        let valid_clean_header = self.try_read_clean_header();
+        if let Some((hdr_cap, write_pos, oldest_pos, next_seq, generation)) = valid_clean_header
+            && hdr_cap == self.data_capacity
+            && self.try_fast_walk(oldest_pos, write_pos, next_seq)
+        {
+            self.write_pos = write_pos;
+            self.oldest_pos = oldest_pos;
+            self.next_seq = next_seq;
+            self.generation = generation;
+            self.last_flushed_write_pos = write_pos;
+            self.header_dirty = false;
+            self.header_is_clean = true;
+            self.recovered_from_scan = false;
+            return Ok(());
+        }
+
+        // Crash recovery or resized file: scan the entire data region and rebuild indices.
+        self.scan_recover()?;
+        self.recovered_from_scan = true;
+        self.last_flushed_write_pos = self.write_pos;
+        self.header_is_clean = false;
+        self.write_header_bytes(FLAG_DIRTY);
+        self.mmap
+            .flush_async_range(0, 64)
+            .map_err(|source| RingError::Io {
+                path: self.path.clone(),
+                source,
+            })?;
+        self.header_dirty = false;
+        Ok(())
+    }
+
+    fn try_read_clean_header(&self) -> Option<(usize, u64, u64, u64, u64)> {
+        if self.mmap.len() < RING_HEADER_SIZE {
+            return None;
+        }
+        if self.mmap[0..8] != RING_MAGIC {
+            return None;
+        }
+        let version = u32::from_le_bytes(self.mmap[8..12].try_into().ok()?);
+        let flags = u32::from_le_bytes(self.mmap[12..16].try_into().ok()?);
+        if version != RING_VERSION || flags != FLAG_CLEAN {
+            return None;
+        }
+        let stored_crc = u32::from_le_bytes(self.mmap[56..60].try_into().ok()?);
+        if crc32c(&self.mmap[..56], 0) != stored_crc {
+            return None;
+        }
+        let data_cap = u64::from_le_bytes(self.mmap[16..24].try_into().ok()?) as usize;
+        let write_pos = u64::from_le_bytes(self.mmap[24..32].try_into().ok()?);
+        let oldest_pos = u64::from_le_bytes(self.mmap[32..40].try_into().ok()?);
+        let next_seq = u64::from_le_bytes(self.mmap[40..48].try_into().ok()?);
+        let generation = u64::from_le_bytes(self.mmap[48..56].try_into().ok()?);
+        if write_pos < oldest_pos || write_pos - oldest_pos > data_cap as u64 || next_seq == 0 {
+            return None;
+        }
+        Some((data_cap, write_pos, oldest_pos, next_seq, generation))
+    }
+
+    fn try_fast_walk(&mut self, oldest_pos: u64, write_pos: u64, expected_next_seq: u64) -> bool {
+        self.entries.clear();
+        self.stations.clear();
+        self.stream_windows.clear();
+
+        let mut pos = oldest_pos;
+        let mut expected_seq: Option<u64> = None;
+
+        while pos < write_pos {
+            let phys_off = (pos % self.data_capacity as u64) as usize;
+            let abs = RING_HEADER_SIZE + phys_off;
+            if phys_off + 8 > self.data_capacity {
+                return false;
+            }
+            let magic = u32::from_le_bytes([
+                self.mmap[abs],
+                self.mmap[abs + 1],
+                self.mmap[abs + 2],
+                self.mmap[abs + 3],
+            ]);
+            if magic == SLOT_MAGIC_SKIP {
+                let skip_len = u32::from_le_bytes([
+                    self.mmap[abs + 4],
+                    self.mmap[abs + 5],
+                    self.mmap[abs + 6],
+                    self.mmap[abs + 7],
+                ]) as usize;
+                if skip_len < 8 || phys_off + skip_len > self.data_capacity {
+                    return false;
+                }
+                pos += skip_len as u64;
+                continue;
+            }
+            if magic != SLOT_MAGIC_PKCR {
+                return false;
+            }
+            let Some(entry) = self.validate_slot_at(phys_off, pos) else {
+                return false;
+            };
+            if let Some(exp) = expected_seq
+                && entry.seq != exp
+            {
+                return false;
+            }
+            expected_seq = Some(entry.seq + 1);
+            pos += entry.aligned_len as u64;
+            self.record_station_entry(&entry);
+            self.entries.push_back(entry);
+        }
+
+        if pos != write_pos {
+            return false;
+        }
+        if let Some(last) = self.entries.back()
+            && last.seq + 1 != expected_next_seq
+        {
+            return false;
+        }
+
+        // Guard against power-loss stale FLAG_CLEAN header where appended data pages
+        // beyond `write_pos` reached disk before header page 0 (`FLAG_DIRTY`).
+        let mut probe_pos = write_pos;
+        let mut probe_off = (probe_pos % self.data_capacity as u64) as usize;
+        if probe_off + 8 <= self.data_capacity {
+            let mut probe_abs = RING_HEADER_SIZE + probe_off;
+            let mut magic = u32::from_le_bytes([
+                self.mmap[probe_abs],
+                self.mmap[probe_abs + 1],
+                self.mmap[probe_abs + 2],
+                self.mmap[probe_abs + 3],
+            ]);
+            if magic == SLOT_MAGIC_SKIP {
+                let skip_len = u32::from_le_bytes([
+                    self.mmap[probe_abs + 4],
+                    self.mmap[probe_abs + 5],
+                    self.mmap[probe_abs + 6],
+                    self.mmap[probe_abs + 7],
+                ]) as usize;
+                if skip_len >= 8 && probe_off + skip_len <= self.data_capacity {
+                    probe_pos += skip_len as u64;
+                    probe_off = (probe_pos % self.data_capacity as u64) as usize;
+                    if probe_off + 8 <= self.data_capacity {
+                        probe_abs = RING_HEADER_SIZE + probe_off;
+                        magic = u32::from_le_bytes([
+                            self.mmap[probe_abs],
+                            self.mmap[probe_abs + 1],
+                            self.mmap[probe_abs + 2],
+                            self.mmap[probe_abs + 3],
+                        ]);
+                    }
+                }
+            }
+            if magic == SLOT_MAGIC_WRITING {
+                return false;
+            }
+            if magic == SLOT_MAGIC_PKCR
+                && let Some(extra) = self.validate_slot_at(probe_off, probe_pos)
+                && extra.seq == expected_next_seq
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn scan_recover(&mut self) -> Result<(), RingError> {
+        self.entries.clear();
+        self.stations.clear();
+        self.stream_windows.clear();
+
+        let mut found: Vec<RingIndexEntry> = Vec::new();
+        let mut phys_off = 0usize;
+
+        while phys_off + 8 <= self.data_capacity {
+            let abs = RING_HEADER_SIZE + phys_off;
+            let magic = u32::from_le_bytes([
+                self.mmap[abs],
+                self.mmap[abs + 1],
+                self.mmap[abs + 2],
+                self.mmap[abs + 3],
+            ]);
+            if magic == SLOT_MAGIC_SKIP {
+                let skip_len = u32::from_le_bytes([
+                    self.mmap[abs + 4],
+                    self.mmap[abs + 5],
+                    self.mmap[abs + 6],
+                    self.mmap[abs + 7],
+                ]) as usize;
+                if skip_len >= 8
+                    && skip_len.is_multiple_of(8)
+                    && phys_off + skip_len <= self.data_capacity
+                {
+                    phys_off += skip_len;
+                    continue;
+                }
+                phys_off += 8;
+                continue;
+            }
+            if magic == SLOT_MAGIC_PKCR
+                && phys_off + SLOT_HEADER_SIZE <= self.data_capacity
+                && let Some(entry) = self.validate_slot_at(phys_off, 0)
+            {
+                let step = entry.aligned_len;
+                found.push(entry);
+                phys_off += step;
+                continue;
+            }
+            phys_off += 8;
+        }
+
+        if found.is_empty() {
+            self.write_pos = 0;
+            self.oldest_pos = 0;
+            self.next_seq = 1;
+            return Ok(());
+        }
+
+        // Sort descending by monotonic sequence and keep the newest contiguous run.
+        found.sort_by_key(|a| std::cmp::Reverse(a.seq));
+        let mut contiguous = Vec::new();
+        let mut expected_seq = found[0].seq;
+        for slot in found {
+            if slot.seq == expected_seq {
+                contiguous.push(slot);
+                if expected_seq == 0 {
+                    break;
+                }
+                expected_seq -= 1;
+            } else if slot.seq < expected_seq {
+                break;
+            }
+        }
+        contiguous.reverse();
+
+        // Reconstruct virtual coordinates preserving wrap-around distances.
+        let first_phys = contiguous[0].phys_off as u64;
+        let mut base = 0u64;
+        let mut prev_phys = contiguous[0].phys_off;
+        for entry in &mut contiguous {
+            if entry.phys_off < prev_phys {
+                base += self.data_capacity as u64;
+            }
+            entry.virt_pos = base + entry.phys_off as u64;
+            prev_phys = entry.phys_off;
+        }
+
+        let last = &contiguous[contiguous.len() - 1];
+        self.oldest_pos = first_phys;
+        self.write_pos = last.virt_pos + last.aligned_len as u64;
+        self.next_seq = last.seq + 1;
+
+        for entry in contiguous {
+            self.record_station_entry(&entry);
+            self.entries.push_back(entry);
+        }
+
+        Ok(())
+    }
+
+    fn validate_slot_at(&self, phys_off: usize, virt_pos: u64) -> Option<RingIndexEntry> {
+        if phys_off + SLOT_HEADER_SIZE > self.data_capacity {
+            return None;
+        }
+        let abs = RING_HEADER_SIZE + phys_off;
+        let record_len = u32::from_le_bytes(self.mmap[abs + 4..abs + 8].try_into().ok()?) as usize;
+        if !(40..=10_485_760).contains(&record_len) {
+            return None;
+        }
+        let aligned_len = (SLOT_HEADER_SIZE + record_len + 7) & !7;
+        if phys_off + aligned_len > self.data_capacity {
+            return None;
+        }
+
+        let seq = u64::from_le_bytes(self.mmap[abs + 8..abs + 16].try_into().ok()?);
+        if seq == 0 || seq >= SL_ALL_DATA_SEQUENCE {
+            return None;
+        }
+        let start_ns = i64::from_le_bytes(self.mmap[abs + 16..abs + 24].try_into().ok()?);
+        let end_ns = i64::from_le_bytes(self.mmap[abs + 24..abs + 32].try_into().ok()?);
+        let stored_crc = u32::from_le_bytes(self.mmap[abs + 32..abs + 36].try_into().ok()?);
+        let payload = &self.mmap[abs + SLOT_HEADER_SIZE..abs + SLOT_HEADER_SIZE + record_len];
+        let computed_crc = compute_slot_crc(seq, start_ns, end_ns, record_len as u32, payload);
+        if stored_crc != computed_crc {
+            return None;
+        }
+
+        let hdr = parse_header(payload).ok()?;
+        let data_type = hdr.v2.as_ref().map(|v| v.data_quality).unwrap_or('D');
+        let station_id = format!("{}_{}", hdr.source_id.network(), hdr.source_id.station());
+
+        Some(RingIndexEntry {
+            seq,
+            virt_pos,
+            phys_off,
+            aligned_len,
+            record_len,
+            mseed_version: hdr.format_version,
+            data_type,
+            source_id: hdr.source_id,
+            station_id,
+            start_time: NsTime(start_ns),
+            end_time: NsTime(end_ns),
+        })
+    }
+
+    fn record_station_entry(&mut self, entry: &RingIndexEntry) {
+        update_station_stats(&mut self.stations, entry);
+        let loc = entry.source_id.location().to_string();
+        let cha = entry.source_id.channel_code();
+        let win = self
+            .stream_windows
+            .entry((entry.station_id.clone(), loc, cha, entry.data_type))
+            .or_default();
+        win.seqs.push_back(entry.seq);
+        while let Some(&(_, t)) = win.min_start.back() {
+            if t >= entry.start_time {
+                win.min_start.pop_back();
+            } else {
+                break;
+            }
+        }
+        win.min_start.push_back((entry.seq, entry.start_time));
+        while let Some(&(_, t)) = win.max_end.back() {
+            if t <= entry.end_time {
+                win.max_end.pop_back();
+            } else {
+                break;
+            }
+        }
+        win.max_end.push_back((entry.seq, entry.end_time));
+    }
+
+    fn evict_station_entry(&mut self, entry: &RingIndexEntry) {
+        let loc = entry.source_id.location().to_string();
+        let cha = entry.source_id.channel_code();
+        let wkey = (
+            entry.station_id.clone(),
+            loc.clone(),
+            cha.clone(),
+            entry.data_type,
+        );
+        let skey = (loc, cha, entry.data_type);
+
+        let mut stream_empty = false;
+        let mut next_stream_stats = None;
+        if let Some(win) = self.stream_windows.get_mut(&wkey) {
+            if win.seqs.front().copied() == Some(entry.seq) {
+                win.seqs.pop_front();
+            }
+            if win.min_start.front().is_some_and(|&(s, _)| s == entry.seq) {
+                win.min_start.pop_front();
+            }
+            if win.max_end.front().is_some_and(|&(s, _)| s == entry.seq) {
+                win.max_end.pop_front();
+            }
+            if let (Some(&b_seq), Some(&e_seq), Some(&(_, b_time)), Some(&(_, e_time))) = (
+                win.seqs.front(),
+                win.seqs.back(),
+                win.min_start.front(),
+                win.max_end.front(),
+            ) {
+                next_stream_stats = Some((b_seq, e_seq, b_time, e_time, win.seqs.len() as u64));
+            } else {
+                stream_empty = true;
+            }
+        }
+        if stream_empty {
+            self.stream_windows.remove(&wkey);
+        }
+
+        let mut remove_station = false;
+        if let Some(st) = self.stations.get_mut(&entry.station_id) {
+            if stream_empty {
+                st.streams.remove(&skey);
+            } else if let Some((b_seq, e_seq, b_time, e_time, count)) = next_stream_stats
+                && let Some(stream) = st.streams.get_mut(&skey)
+            {
+                stream.begin_seq = b_seq;
+                stream.end_seq = e_seq;
+                stream.begin_time = b_time;
+                stream.end_time = e_time;
+                stream.packet_count = count;
+            }
+
+            if st.streams.is_empty() {
+                remove_station = true;
+            } else if st.begin_seq == entry.seq {
+                st.begin_seq = st.streams.values().map(|s| s.begin_seq).min().unwrap_or(0);
+            }
+        }
+        if remove_station {
+            self.stations.remove(&entry.station_id);
+        }
+    }
+}
+
+fn compute_slot_crc(seq: u64, start_ns: i64, end_ns: i64, record_len: u32, payload: &[u8]) -> u32 {
+    let mut buf = Vec::with_capacity(28 + payload.len());
+    buf.extend_from_slice(&seq.to_le_bytes());
+    buf.extend_from_slice(&start_ns.to_le_bytes());
+    buf.extend_from_slice(&end_ns.to_le_bytes());
+    buf.extend_from_slice(&record_len.to_le_bytes());
+    buf.extend_from_slice(payload);
+    crc32c(&buf, 0)
+}
+
+fn update_station_stats(stations: &mut BTreeMap<String, StationRingStats>, entry: &RingIndexEntry) {
+    let st = stations
+        .entry(entry.station_id.clone())
+        .or_insert_with(|| StationRingStats {
+            station_id: entry.station_id.clone(),
+            network: entry.source_id.network().to_string(),
+            station: entry.source_id.station().to_string(),
+            begin_seq: entry.seq,
+            end_seq: entry.seq,
+            streams: BTreeMap::new(),
+        });
+    st.begin_seq = st.begin_seq.min(entry.seq);
+    st.end_seq = st.end_seq.max(entry.seq);
+
+    let key = (
+        entry.source_id.location().to_string(),
+        entry.source_id.channel_code(),
+        entry.data_type,
+    );
+    let stream = st.streams.entry(key).or_insert_with(|| StreamRingStats {
+        location: entry.source_id.location().to_string(),
+        channel: entry.source_id.channel_code(),
+        data_type: entry.data_type,
+        mseed_version: entry.mseed_version,
+        begin_time: entry.start_time,
+        end_time: entry.end_time,
+        begin_seq: entry.seq,
+        end_seq: entry.seq,
+        packet_count: 0,
+    });
+    stream.mseed_version = entry.mseed_version;
+    stream.begin_time = stream.begin_time.min(entry.start_time);
+    stream.end_time = stream.end_time.max(entry.end_time);
+    stream.begin_seq = stream.begin_seq.min(entry.seq);
+    stream.end_seq = stream.end_seq.max(entry.seq);
+    stream.packet_count = stream.packet_count.saturating_add(1);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crust_mseed::{Encoding, PackOptions, SampleSlice, pack_v2};
+    use tempfile::TempDir;
+
+    #[test]
+    fn v3_24bit_sequence_resolution_across_ffffff_wraparound() {
+        let dir = TempDir::new().unwrap();
+        let mut rb = RingBuffer::open_or_create(dir.path().join("wrap.bin"), 32 * 1024).unwrap();
+        rb.next_seq = 0x00FF_FFFE;
+
+        let sid = SourceId::from_nslc("XX", "WRAP", "00", "BHZ").unwrap();
+        let t = NsTime::from_ymd_hms_ns(2024, 1, 1, 0, 0, 0, 0).unwrap();
+        let mut opts = PackOptions::new(sid, t, 100.0);
+        opts.encoding = Encoding::Steim2;
+        opts.record_len = 512;
+        let rec = pack_v2(&opts, SampleSlice::I32(&[1, 2, 3]))
+            .unwrap()
+            .0
+            .pop()
+            .unwrap();
+
+        for _ in 0..4 {
+            rb.append(&rec).unwrap();
+        }
+        // Buffer holds: 0x00FF_FFFE, 0x00FF_FFFF, 0x0100_0000, 0x0100_0001; next_seq = 0x0100_0002
+        assert_eq!(rb.resolve_v3_start_seq(0x00FF_FFFE), 0x00FF_FFFE);
+        assert_eq!(rb.resolve_v3_start_seq(0x00FF_FFFF), 0x00FF_FFFF);
+        assert_eq!(rb.resolve_v3_start_seq(0x0000_0000), 0x00FF_FFFE);
+        assert_eq!(rb.resolve_v3_start_seq(0x0000_0001), 0x0100_0001);
+        assert_eq!(rb.resolve_v3_start_seq(0x0000_0002), 0x0100_0002);
+    }
+
+    #[test]
+    fn resolve_v3_start_seq_zero_returns_oldest_with_wrapped_sequence_present() {
+        let dir = TempDir::new().unwrap();
+        let mut rb =
+            RingBuffer::open_or_create(dir.path().join("wrap_zero.bin"), 32 * 1024).unwrap();
+        rb.next_seq = 0x00FF_FFFE;
+
+        let sid = SourceId::from_nslc("XX", "WRAP", "00", "BHZ").unwrap();
+        let t = NsTime::from_ymd_hms_ns(2024, 1, 1, 0, 0, 0, 0).unwrap();
+        let mut opts = PackOptions::new(sid, t, 100.0);
+        opts.encoding = Encoding::Steim2;
+        opts.record_len = 512;
+        let rec = pack_v2(&opts, SampleSlice::I32(&[1, 2, 3]))
+            .unwrap()
+            .0
+            .pop()
+            .unwrap();
+
+        // Buffer holds 0x00FF_FFFE, 0x00FF_FFFF; next_seq == 0x0100_0000 (v3_wire_seq == 0).
+        rb.append(&rec).unwrap();
+        rb.append(&rec).unwrap();
+        assert_eq!(
+            rb.resolve_v3_start_seq(0),
+            0x00FF_FFFE,
+            "v3 seq 0 must return oldest even when next_seq wraps to 0x0100_0000"
+        );
+
+        // Buffer now also holds wrapped 0x0100_0000 and 0x0100_0001; next_seq == 0x0100_0002.
+        rb.append(&rec).unwrap();
+        rb.append(&rec).unwrap();
+        assert_eq!(
+            rb.resolve_v3_start_seq(0),
+            0x00FF_FFFE,
+            "v3 seq 0 must return oldest instead of matching wrapped 0x0100_0000"
+        );
+    }
+
+    #[test]
+    fn stale_flag_clean_header_recovers_post_write_pos_records_via_scan() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("stale_clean.bin");
+
+        let sid = SourceId::from_nslc("XX", "CLN", "00", "BHZ").unwrap();
+        let t = NsTime::from_ymd_hms_ns(2024, 1, 1, 0, 0, 0, 0).unwrap();
+        let mut opts = PackOptions::new(sid, t, 100.0);
+        opts.encoding = Encoding::Steim2;
+        opts.record_len = 512;
+        let rec = pack_v2(&opts, SampleSlice::I32(&[10, 20, 30]))
+            .unwrap()
+            .0
+            .pop()
+            .unwrap();
+
+        {
+            let mut rb = RingBuffer::open_or_create(&path, 32 * 1024).unwrap();
+            rb.append(&rec).unwrap();
+            rb.append(&rec).unwrap();
+            rb.graceful_shutdown().unwrap();
+        }
+
+        // Snapshot clean 64-byte header (FLAG_CLEAN at write_pos = W, next_seq = 3).
+        let clean_header = std::fs::read(&path).unwrap()[..RING_HEADER_SIZE].to_vec();
+
+        // Append a third record (seq = 3), then overwrite page 0 header with the stale
+        // clean header to simulate power loss where data pages flushed before page 0.
+        {
+            let mut rb = RingBuffer::open_or_create(&path, 32 * 1024).unwrap();
+            assert!(!rb.recovered_from_scan());
+            let pkt = rb.append(&rec).unwrap();
+            assert_eq!(pkt.seq, 3);
+            rb.mmap[..RING_HEADER_SIZE].copy_from_slice(&clean_header);
+            rb.mmap.flush().unwrap();
+        }
+
+        let reopened = RingBuffer::open_or_create(&path, 32 * 1024).unwrap();
+        assert!(
+            reopened.recovered_from_scan(),
+            "stale FLAG_CLEAN header with committed slot at write_pos must fall back to scan_recover"
+        );
+        assert_eq!(reopened.len(), 3);
+        assert_eq!(reopened.newest_seq(), Some(3));
+    }
+
+    #[test]
+    fn single_packet_survives_clean_shutdown_and_reopen() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("single_pkt.bin");
+
+        let sid = SourceId::from_nslc("XX", "ONE", "00", "BHZ").unwrap();
+        let t = NsTime::from_ymd_hms_ns(2024, 2, 1, 0, 0, 0, 0).unwrap();
+        let mut opts = PackOptions::new(sid, t, 100.0);
+        opts.encoding = Encoding::Steim2;
+        opts.record_len = 512;
+        let rec = pack_v2(&opts, SampleSlice::I32(&[7, 8, 9]))
+            .unwrap()
+            .0
+            .pop()
+            .unwrap();
+
+        {
+            let mut rb = RingBuffer::open_or_create(&path, 32 * 1024).unwrap();
+            let pkt = rb.append(&rec).unwrap();
+            assert_eq!(pkt.seq, 1);
+            assert_eq!(rb.len(), 1);
+            rb.graceful_shutdown().unwrap();
+        }
+
+        let reopened = RingBuffer::open_or_create(&path, 32 * 1024).unwrap();
+        assert!(!reopened.recovered_from_scan());
+        assert_eq!(reopened.len(), 1);
+        assert_eq!(reopened.oldest_seq(), Some(1));
+        assert_eq!(reopened.newest_seq(), Some(1));
+        let (pkts, next) = reopened.read_from(1, 10);
+        assert_eq!(pkts.len(), 1);
+        assert_eq!(pkts[0].seq, 1);
+        assert_eq!(pkts[0].raw, rec);
+        assert_eq!(next, 2);
+    }
+
+    #[test]
+    fn single_large_packet_evicting_all_prior_entries_survives_clean_restart() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("evict_all.bin");
+
+        let sid = SourceId::from_nslc("XX", "EVICT", "00", "BHZ").unwrap();
+        let t = NsTime::from_ymd_hms_ns(2024, 2, 1, 0, 0, 0, 0).unwrap();
+
+        let mut small_opts = PackOptions::new(sid.clone(), t, 100.0);
+        small_opts.encoding = Encoding::Steim2;
+        small_opts.record_len = 512;
+        let small_rec = pack_v2(&small_opts, SampleSlice::I32(&[1, 2, 3]))
+            .unwrap()
+            .0
+            .pop()
+            .unwrap();
+
+        let mut big_opts = PackOptions::new(sid, t, 100.0);
+        big_opts.encoding = Encoding::Steim2;
+        big_opts.record_len = 2048;
+        let big_rec = pack_v2(&big_opts, SampleSlice::I32(&[42, 43, 44]))
+            .unwrap()
+            .0
+            .pop()
+            .unwrap();
+
+        {
+            // 8192-byte ring (4096 header + 4096 data): 4 small records (4 * (40 + 512) = 2208 bytes),
+            // leaving 1888 bytes. A 2048-byte record requires 40 + 2048 = 2088 bytes, forcing a wrap
+            // skip and evicting all 4 prior entries so `entries` becomes empty before pushing it.
+            let mut rb = RingBuffer::open_or_create(&path, 8192).unwrap();
+            for _ in 0..4 {
+                rb.append(&small_rec).unwrap();
+            }
+            assert_eq!(rb.len(), 4);
+
+            let pkt = rb.append(&big_rec).unwrap();
+            assert_eq!(pkt.seq, 5);
+            assert_eq!(rb.len(), 1);
+            rb.graceful_shutdown().unwrap();
+        }
+
+        let reopened = RingBuffer::open_or_create(&path, 8192).unwrap();
+        assert!(!reopened.recovered_from_scan());
+        assert_eq!(reopened.len(), 1);
+        assert_eq!(reopened.oldest_seq(), Some(5));
+        assert_eq!(reopened.newest_seq(), Some(5));
+        let (pkts, next) = reopened.read_from(1, 10);
+        assert_eq!(pkts.len(), 1);
+        assert_eq!(pkts[0].seq, 5);
+        assert_eq!(pkts[0].raw, big_rec);
+        assert_eq!(next, 6);
+    }
+}
