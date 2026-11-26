@@ -276,7 +276,7 @@ async fn live_routes_version_wadl_openapi_healthz_metrics_and_placeholders() {
         }
     }
 
-    // Valid query hits clean FDSN 501 placeholder; invalid query returns FDSN 400; event POST -> 405
+    // Valid unindexed dataselect query returns 204 No Content; invalid query returns FDSN 400; event POST -> 405
     let resp = app
         .clone()
         .oneshot(
@@ -287,13 +287,9 @@ async fn live_routes_version_wadl_openapi_healthz_metrics_and_placeholders() {
         )
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
-    let body = read_body_string(resp.into_body()).await;
-    assert!(body.starts_with("Error 501: Not Implemented\n\n"));
-    assert!(body.contains("Usage details are available from"));
-    assert!(body.contains("Request:\n"));
-    assert!(body.contains("Request Submitted:\n"));
-    assert!(body.contains("Service version:\n1.1.0\n"));
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert!(resp.headers().get(CONTENT_TYPE).is_none());
+    assert!(resp.headers().get(CONTENT_DISPOSITION).is_none());
 
     let resp = app
         .clone()
@@ -944,13 +940,8 @@ async fn queryauth_extentauth_options_and_digest_jwt_verification() {
             )
             .await
             .unwrap();
-        // Passes auth layer cleanly: dataselect remains Wave F3 placeholder, while availability returns 204 when empty.
-        let expected_status = if path.starts_with("/fdsnws/dataselect/") {
-            StatusCode::NOT_IMPLEMENTED
-        } else {
-            StatusCode::NO_CONTENT
-        };
-        assert_eq!(authed.status(), expected_status, "authed {uri}");
+        // Passes auth layer cleanly and returns 204 when unindexed/empty.
+        assert_eq!(authed.status(), StatusCode::NO_CONTENT, "authed {uri}");
     }
 
     // 2. Verify MD5 Digest path via dynamic config update
@@ -1010,7 +1001,7 @@ async fn queryauth_extentauth_options_and_digest_jwt_verification() {
         )
         .await
         .unwrap();
-    assert_eq!(ok_bearer_queryauth.status(), StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(ok_bearer_queryauth.status(), StatusCode::NO_CONTENT);
 
     let ok_bearer_query = app
         .clone()
@@ -1023,7 +1014,7 @@ async fn queryauth_extentauth_options_and_digest_jwt_verification() {
         )
         .await
         .unwrap();
-    assert_eq!(ok_bearer_query.status(), StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(ok_bearer_query.status(), StatusCode::NO_CONTENT);
 
     let bad_jwt = sign_hs256_jwt(
         "wrong-secret-01234567890123456789",
@@ -1190,5 +1181,5 @@ async fn eida_auth_bridge_token_exchange_and_digest_roundtrip() {
         )
         .await
         .unwrap();
-    assert_eq!(authed_resp.status(), StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(authed_resp.status(), StatusCode::NO_CONTENT);
 }

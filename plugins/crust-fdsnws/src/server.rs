@@ -206,11 +206,13 @@ pub fn build_router(state: SharedState, listener: ListenerContext) -> Router {
         )
         .route(
             "/fdsnws/dataselect/1/query",
-            get(handle_dataselect_query_get).post(handle_dataselect_query_post),
+            get(crate::dataselect::handler::handle_dataselect_query_get)
+                .post(crate::dataselect::handler::handle_dataselect_query_post),
         )
         .route(
             "/fdsnws/dataselect/1/queryauth",
-            get(handle_dataselect_queryauth_get).post(handle_dataselect_queryauth_post),
+            get(crate::dataselect::handler::handle_dataselect_queryauth_get)
+                .post(crate::dataselect::handler::handle_dataselect_queryauth_post),
         )
         .route("/fdsnws/dataselect/1/auth", post(handle_dataselect_auth))
         // fdsnws-station v1.1
@@ -691,14 +693,6 @@ async fn handle_ext_availability_wadl(
     wadl_response(WadlService::ExtAvailability, &snap.config, &public_base)
 }
 
-fn dataselect_formats(cfg: &FdsnwsConfig) -> Vec<&'static str> {
-    if cfg.services.allow_miniseed3 {
-        vec!["miniseed", "mseed", "miniseed3", "mseed3"]
-    } else {
-        vec!["miniseed", "mseed"]
-    }
-}
-
 struct PlaceholderSpec<'a> {
     service: ServiceKind,
     version: &'static str,
@@ -813,90 +807,6 @@ async fn placeholder_post(
         return fdsn_error_response(err.status_code(), &err.to_string(), &ctx);
     }
     fdsn_error_response(StatusCode::NOT_IMPLEMENTED, spec.wave_note, &ctx)
-}
-
-async fn handle_dataselect_query_get(
-    State(state): State<SharedState>,
-    req: Request<Body>,
-) -> Response {
-    let snap = state.snapshot();
-    let formats = dataselect_formats(&snap.config);
-    placeholder_get(
-        state,
-        req,
-        PlaceholderSpec {
-            service: ServiceKind::Dataselect,
-            version: DATASELECT_VERSION,
-            enabled: snap.config.services.dataselect,
-            require_auth: false,
-            allowed_formats: &formats,
-            wave_note: "fdsnws-dataselect waveform backend is scheduled for Wave F3",
-        },
-    )
-    .await
-}
-
-async fn handle_dataselect_query_post(
-    State(state): State<SharedState>,
-    req: Request<Body>,
-) -> Response {
-    let snap = state.snapshot();
-    let formats = dataselect_formats(&snap.config);
-    placeholder_post(
-        state,
-        req,
-        PlaceholderSpec {
-            service: ServiceKind::Dataselect,
-            version: DATASELECT_VERSION,
-            enabled: snap.config.services.dataselect,
-            require_auth: false,
-            allowed_formats: &formats,
-            wave_note: "fdsnws-dataselect waveform backend is scheduled for Wave F3",
-        },
-    )
-    .await
-}
-
-async fn handle_dataselect_queryauth_get(
-    State(state): State<SharedState>,
-    req: Request<Body>,
-) -> Response {
-    let snap = state.snapshot();
-    let formats = dataselect_formats(&snap.config);
-    placeholder_get(
-        state,
-        req,
-        PlaceholderSpec {
-            service: ServiceKind::Dataselect,
-            version: DATASELECT_VERSION,
-            enabled: snap.config.services.dataselect,
-            require_auth: true,
-            allowed_formats: &formats,
-            wave_note: "fdsnws-dataselect waveform backend is scheduled for Wave F3",
-        },
-    )
-    .await
-}
-
-async fn handle_dataselect_queryauth_post(
-    State(state): State<SharedState>,
-    req: Request<Body>,
-) -> Response {
-    let snap = state.snapshot();
-    let formats = dataselect_formats(&snap.config);
-    placeholder_post(
-        state,
-        req,
-        PlaceholderSpec {
-            service: ServiceKind::Dataselect,
-            version: DATASELECT_VERSION,
-            enabled: snap.config.services.dataselect,
-            require_auth: true,
-            allowed_formats: &formats,
-            wave_note: "fdsnws-dataselect waveform backend is scheduled for Wave F3",
-        },
-    )
-    .await
 }
 
 async fn handle_dataselect_auth(State(state): State<SharedState>, req: Request<Body>) -> Response {

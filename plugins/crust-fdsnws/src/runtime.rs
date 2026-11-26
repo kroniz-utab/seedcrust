@@ -16,10 +16,11 @@ use crust_plugin_sdk::{
 };
 use thiserror::Error;
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 
 use crate::auth::spawn_jwks_refresh_task;
 use crate::config::{ConfigValidationError, FdsnwsConfig};
+use crate::dataselect::{HotWaveformCache, spawn_hot_cache_consumer};
 use crate::event::{
     EventDriver, EventError, ImportStats, SqlEventDriver, import_quakeml_path,
     resolve_database_url, spawn_quakeml_ingest_task,
@@ -127,7 +128,8 @@ impl VisibilityState {
     }
 }
 
-/// Atomic lock-free snapshot of active config, visibility, authenticator, event driver, and index driver.
+/// Atomic lock-free snapshot of active config, visibility, authenticator, event driver, index driver,
+/// archive base directory, dataselect concurrency limiter, and optional hot waveform cache.
 #[derive(Clone)]
 pub struct FdsnwsRuntimeSnapshot {
     pub config: FdsnwsConfig,
@@ -135,6 +137,9 @@ pub struct FdsnwsRuntimeSnapshot {
     pub authenticator: Authenticator,
     pub event_driver: Option<Arc<dyn EventDriver>>,
     pub availability_index: Option<Arc<dyn AvailabilityIndexDriver>>,
+    pub base_dir: Option<PathBuf>,
+    pub dataselect_semaphore: Arc<Semaphore>,
+    pub hot_cache: Option<Arc<HotWaveformCache>>,
 }
 
 impl fmt::Debug for FdsnwsRuntimeSnapshot {
@@ -148,6 +153,12 @@ impl fmt::Debug for FdsnwsRuntimeSnapshot {
                 "availability_index",
                 &self.availability_index.as_ref().map(|d| d.backend_name()),
             )
+            .field("base_dir", &self.base_dir)
+            .field(
+                "dataselect_semaphore_permits",
+                &self.dataselect_semaphore.available_permits(),
+            )
+            .field("hot_cache_len", &self.hot_cache.as_ref().map(|c| c.len()))
             .finish()
     }
 }
@@ -164,7 +175,7 @@ pub type SharedState = Arc<FdsnwsState>;
 impl FdsnwsState {
     /// Construct a new shared state initialized with `config` and validated [`Authenticator`].
     pub fn new(config: FdsnwsConfig) -> Result<SharedState, RuntimeError> {
-        Self::build(config, None, None)
+        Self::build(config, None, None, None)
     }
 
     /// Construct a new shared state with an optional [`EventDriver`] attached.
@@ -172,7 +183,7 @@ impl FdsnwsState {
         config: FdsnwsConfig,
         event_driver: Option<Arc<dyn EventDriver>>,
     ) -> Result<SharedState, RuntimeError> {
-        Self::build(config, event_driver, None)
+        Self::build(config, event_driver, None, None)
     }
 
     /// Construct a new shared state initialized with `config`, validated [`Authenticator`],
@@ -181,16 +192,30 @@ impl FdsnwsState {
         config: FdsnwsConfig,
         availability_index: Arc<dyn AvailabilityIndexDriver>,
     ) -> Result<SharedState, RuntimeError> {
-        Self::build(config, None, Some(availability_index))
+        Self::build(config, None, Some(availability_index), None)
+    }
+
+    /// Construct a new shared state with an attached [`AvailabilityIndexDriver`] and archive
+    /// `base_dir` for resolving relative `[[archives]]` paths.
+    pub fn with_archive_base_dir(
+        config: FdsnwsConfig,
+        availability_index: Arc<dyn AvailabilityIndexDriver>,
+        base_dir: PathBuf,
+    ) -> Result<SharedState, RuntimeError> {
+        Self::build(config, None, Some(availability_index), Some(base_dir))
     }
 
     fn build(
         config: FdsnwsConfig,
         event_driver: Option<Arc<dyn EventDriver>>,
         availability_index: Option<Arc<dyn AvailabilityIndexDriver>>,
+        base_dir: Option<PathBuf>,
     ) -> Result<SharedState, RuntimeError> {
         let authenticator = Authenticator::from_config(false, &config.auth)
             .map_err(|e| RuntimeError::Auth(e.to_string()))?;
+        let dataselect_semaphore = Arc::new(Semaphore::new(
+            config.limits.max_concurrent_dataselect.max(1),
+        ));
         Ok(Arc::new(Self {
             snapshot: ArcSwap::from_pointee(FdsnwsRuntimeSnapshot {
                 config,
@@ -198,6 +223,9 @@ impl FdsnwsState {
                 authenticator,
                 event_driver,
                 availability_index,
+                base_dir,
+                dataselect_semaphore,
+                hot_cache: None,
             }),
             requests_total: AtomicU64::new(0),
             errors_total: AtomicU64::new(0),
@@ -212,6 +240,9 @@ impl FdsnwsState {
             authenticator: current.authenticator.clone(),
             event_driver: event_driver.clone(),
             availability_index: current.availability_index.clone(),
+            base_dir: current.base_dir.clone(),
+            dataselect_semaphore: Arc::clone(&current.dataselect_semaphore),
+            hot_cache: current.hot_cache.clone(),
         });
     }
 
@@ -231,20 +262,66 @@ impl FdsnwsState {
             authenticator: current.authenticator.clone(),
             event_driver: current.event_driver.clone(),
             availability_index: availability_index.clone(),
+            base_dir: current.base_dir.clone(),
+            dataselect_semaphore: Arc::clone(&current.dataselect_semaphore),
+            hot_cache: current.hot_cache.clone(),
+        });
+    }
+
+    /// Atomically set or clear the archive `base_dir` used to resolve relative `[[archives]]` paths.
+    pub fn set_base_dir(&self, base_dir: Option<PathBuf>) {
+        self.snapshot.rcu(|current| FdsnwsRuntimeSnapshot {
+            config: current.config.clone(),
+            visibility: current.visibility.clone(),
+            authenticator: current.authenticator.clone(),
+            event_driver: current.event_driver.clone(),
+            availability_index: current.availability_index.clone(),
+            base_dir: base_dir.clone(),
+            dataselect_semaphore: Arc::clone(&current.dataselect_semaphore),
+            hot_cache: current.hot_cache.clone(),
+        });
+    }
+
+    /// Atomically attach or clear the active [`HotWaveformCache`].
+    pub fn set_hot_cache(&self, hot_cache: Option<Arc<HotWaveformCache>>) {
+        self.snapshot.rcu(|current| FdsnwsRuntimeSnapshot {
+            config: current.config.clone(),
+            visibility: current.visibility.clone(),
+            authenticator: current.authenticator.clone(),
+            event_driver: current.event_driver.clone(),
+            availability_index: current.availability_index.clone(),
+            base_dir: current.base_dir.clone(),
+            dataselect_semaphore: Arc::clone(&current.dataselect_semaphore),
+            hot_cache: hot_cache.clone(),
         });
     }
 
     /// Atomically replace the active [`FdsnwsConfig`] and rebuilt [`Authenticator`] while
-    /// preserving current visibility rules, event driver, and attached index driver.
+    /// preserving current visibility rules, event driver, attached index driver, base directory,
+    /// and hot cache.
     pub fn update_config(&self, config: FdsnwsConfig) -> Result<(), String> {
         let authenticator = Authenticator::from_config(false, &config.auth)
             .map_err(|e| format!("invalid [auth] configuration: {e}"))?;
-        self.snapshot.rcu(|current| FdsnwsRuntimeSnapshot {
-            config: config.clone(),
-            visibility: current.visibility.clone(),
-            authenticator: authenticator.clone(),
-            event_driver: current.event_driver.clone(),
-            availability_index: current.availability_index.clone(),
+        self.snapshot.rcu(|current| {
+            let dataselect_semaphore = if config.limits.max_concurrent_dataselect
+                != current.config.limits.max_concurrent_dataselect
+            {
+                Arc::new(Semaphore::new(
+                    config.limits.max_concurrent_dataselect.max(1),
+                ))
+            } else {
+                Arc::clone(&current.dataselect_semaphore)
+            };
+            FdsnwsRuntimeSnapshot {
+                config: config.clone(),
+                visibility: current.visibility.clone(),
+                authenticator: authenticator.clone(),
+                event_driver: current.event_driver.clone(),
+                availability_index: current.availability_index.clone(),
+                base_dir: current.base_dir.clone(),
+                dataselect_semaphore,
+                hot_cache: current.hot_cache.clone(),
+            }
         });
         Ok(())
     }
@@ -260,6 +337,9 @@ impl FdsnwsState {
                 authenticator: current.authenticator.clone(),
                 event_driver: current.event_driver.clone(),
                 availability_index: current.availability_index.clone(),
+                base_dir: current.base_dir.clone(),
+                dataselect_semaphore: Arc::clone(&current.dataselect_semaphore),
+                hot_cache: current.hot_cache.clone(),
             }
         });
     }
@@ -456,6 +536,7 @@ pub fn run_fdsnws_with_root(
     cfg.validate()?;
 
     let state = FdsnwsState::new(cfg.clone())?;
+    state.set_base_dir(Some(root.path().to_path_buf()));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (reload_tx, reload_rx) = watch::channel(0u64);
 
@@ -496,6 +577,20 @@ pub fn run_fdsnws_with_root(
             Some(root.path().to_path_buf()),
             Arc::clone(&state),
             driver,
+            reload_rx.clone(),
+            shutdown_rx.clone(),
+        ));
+    }
+
+    if cfg.services.dataselect && cfg.realtime.enabled && cfg.realtime.hot_cache_secs > 0 {
+        let hot_cache = Arc::new(HotWaveformCache::new(cfg.realtime.hot_cache_secs));
+        state.set_hot_cache(Some(Arc::clone(&hot_cache)));
+        let _guard = rt.enter();
+        handles.push(spawn_hot_cache_consumer(
+            plugin_name.to_string(),
+            Some(root.path().to_path_buf()),
+            Arc::clone(&state),
+            hot_cache,
             reload_rx,
             shutdown_rx.clone(),
         ));
