@@ -459,6 +459,7 @@ dependencies = [
  "crust-plugin-sdk",
  "crust-recordstream",
  "crust-slink-proto",
+ "futures-core",
  "hex",
  "http-body-util",
  "notify",

@@ -1521,3 +1521,24 @@ pub async fn serve_tls(
     })
     .await
 }
+
+/// Streaming `axum::body::Body` adapter backed by a bounded `tokio::sync::mpsc` channel.
+pub struct ChannelByteStream {
+    rx: mpsc::Receiver<Result<axum::body::Bytes, std::io::Error>>,
+}
+
+impl futures_core::Stream for ChannelByteStream {
+    type Item = Result<axum::body::Bytes, std::io::Error>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        self.rx.poll_recv(cx)
+    }
+}
+
+/// Wrap a bounded byte-chunk receiver into a streaming [`Body`].
+pub fn streaming_body(rx: mpsc::Receiver<Result<axum::body::Bytes, std::io::Error>>) -> Body {
+    Body::from_stream(ChannelByteStream { rx })
+}
