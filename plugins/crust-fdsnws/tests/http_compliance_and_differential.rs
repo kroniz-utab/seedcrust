@@ -944,8 +944,13 @@ async fn queryauth_extentauth_options_and_digest_jwt_verification() {
             )
             .await
             .unwrap();
-        // Passes auth layer cleanly and reaches the Wave placeholder handler (not 401).
-        assert_eq!(authed.status(), StatusCode::NOT_IMPLEMENTED, "authed {uri}");
+        // Passes auth layer cleanly: dataselect remains Wave F3 placeholder, while availability returns 204 when empty.
+        let expected_status = if path.starts_with("/fdsnws/dataselect/") {
+            StatusCode::NOT_IMPLEMENTED
+        } else {
+            StatusCode::NO_CONTENT
+        };
+        assert_eq!(authed.status(), expected_status, "authed {uri}");
     }
 
     // 2. Verify MD5 Digest path via dynamic config update
@@ -981,7 +986,7 @@ async fn queryauth_extentauth_options_and_digest_jwt_verification() {
         )
         .await
         .unwrap();
-    assert_eq!(md5_ok.status(), StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(md5_ok.status(), StatusCode::NO_CONTENT);
 
     // 3. Bearer JWT authentication on /queryauth and /query, plus invalid token rejection on /query
     let now_secs = SystemTime::now()

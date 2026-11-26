@@ -27,8 +27,11 @@ use tokio_rustls::server::TlsStream;
 use tower_http::compression::{CompressionLayer, DefaultPredicate, Predicate};
 
 use crate::auth::{authenticate_optional, authenticate_required, exchange_eida_auth_token};
+use crate::availability::execute_availability_request;
 use crate::config::FdsnwsConfig;
-use crate::error::{ErrorContext, fdsn_error_response, sanitize_empty_status_headers};
+use crate::error::{
+    ErrorContext, fdsn_error_response, fdsn_nodata_response, sanitize_empty_status_headers,
+};
 use crate::openapi::build_openapi_document;
 use crate::request::{RequestOptions, ServiceKind};
 use crate::runtime::SharedState;
@@ -991,164 +994,200 @@ async fn handle_event_method_not_allowed(
 
 const AVAILABILITY_FORMATS: &[&str] = &["text", "geocsv", "json", "request"];
 
+async fn availability_get(
+    state: SharedState,
+    req: Request<Body>,
+    service: ServiceKind,
+    enabled: bool,
+    require_auth: bool,
+) -> Response {
+    let snap = state.snapshot();
+    let (_, ctx) = resolve_request_context(
+        &snap.config,
+        req.headers(),
+        req.extensions(),
+        req.uri(),
+        AVAILABILITY_VERSION,
+    );
+    if !enabled {
+        return disabled_service_response(&ctx, service.as_str());
+    }
+    let uri_str = req.uri().to_string();
+    let method_str = req.method().as_str();
+    let identity = if require_auth {
+        match authenticate_required(
+            &snap.authenticator,
+            method_str,
+            &uri_str,
+            req.headers(),
+            &ctx,
+        ) {
+            Ok(id) => Some(id),
+            Err(resp) => return *resp,
+        }
+    } else {
+        match authenticate_optional(
+            &snap.authenticator,
+            method_str,
+            &uri_str,
+            req.headers(),
+            &ctx,
+        ) {
+            Ok(opt_id) => opt_id,
+            Err(resp) => return *resp,
+        }
+    };
+    let query = req.uri().query().unwrap_or("");
+    let ro = match RequestOptions::parse_get(service, query, AVAILABILITY_FORMATS) {
+        Ok(ro) => ro,
+        Err(err) => return fdsn_error_response(err.status_code(), &err.to_string(), &ctx),
+    };
+    let Some(driver) = snap.availability_index.as_ref() else {
+        return fdsn_nodata_response(
+            ro.nodata,
+            "no matching availability information found",
+            &ctx,
+        );
+    };
+    execute_availability_request(&snap, driver.as_ref(), identity.as_ref(), &ro, &ctx).await
+}
+
+async fn availability_post(
+    state: SharedState,
+    req: Request<Body>,
+    service: ServiceKind,
+    enabled: bool,
+    require_auth: bool,
+) -> Response {
+    let (parts, body_stream) = req.into_parts();
+    let snap = state.snapshot();
+    let (_, ctx) = resolve_request_context(
+        &snap.config,
+        &parts.headers,
+        &parts.extensions,
+        &parts.uri,
+        AVAILABILITY_VERSION,
+    );
+    if !enabled {
+        return disabled_service_response(&ctx, service.as_str());
+    }
+    let uri_str = parts.uri.to_string();
+    let method_str = parts.method.as_str();
+    let identity = if require_auth {
+        match authenticate_required(
+            &snap.authenticator,
+            method_str,
+            &uri_str,
+            &parts.headers,
+            &ctx,
+        ) {
+            Ok(id) => Some(id),
+            Err(resp) => return *resp,
+        }
+    } else {
+        match authenticate_optional(
+            &snap.authenticator,
+            method_str,
+            &uri_str,
+            &parts.headers,
+            &ctx,
+        ) {
+            Ok(opt_id) => opt_id,
+            Err(resp) => return *resp,
+        }
+    };
+    let max_read = snap.config.limits.max_post_body_bytes.saturating_add(1);
+    let body = match axum::body::to_bytes(body_stream, max_read).await {
+        Ok(b) => b,
+        Err(_) => {
+            return fdsn_error_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                &format!(
+                    "POST request body exceeds maximum allowed size of {} bytes",
+                    snap.config.limits.max_post_body_bytes
+                ),
+                &ctx,
+            );
+        }
+    };
+    let ro =
+        match RequestOptions::parse_post(service, &body, &snap.config.limits, AVAILABILITY_FORMATS)
+        {
+            Ok(ro) => ro,
+            Err(err) => return fdsn_error_response(err.status_code(), &err.to_string(), &ctx),
+        };
+    let Some(driver) = snap.availability_index.as_ref() else {
+        return fdsn_nodata_response(
+            ro.nodata,
+            "no matching availability information found",
+            &ctx,
+        );
+    };
+    execute_availability_request(&snap, driver.as_ref(), identity.as_ref(), &ro, &ctx).await
+}
+
 async fn handle_availability_query_get(
     State(state): State<SharedState>,
     req: Request<Body>,
 ) -> Response {
-    let snap = state.snapshot();
-    placeholder_get(
-        state,
-        req,
-        PlaceholderSpec {
-            service: ServiceKind::AvailabilityQuery,
-            version: AVAILABILITY_VERSION,
-            enabled: snap.config.services.availability,
-            require_auth: false,
-            allowed_formats: AVAILABILITY_FORMATS,
-            wave_note: "fdsnws-availability query backend is scheduled for Wave F2",
-        },
-    )
-    .await
+    let enabled = state.snapshot().config.services.availability;
+    availability_get(state, req, ServiceKind::AvailabilityQuery, enabled, false).await
 }
 
 async fn handle_availability_query_post(
     State(state): State<SharedState>,
     req: Request<Body>,
 ) -> Response {
-    let snap = state.snapshot();
-    placeholder_post(
-        state,
-        req,
-        PlaceholderSpec {
-            service: ServiceKind::AvailabilityQuery,
-            version: AVAILABILITY_VERSION,
-            enabled: snap.config.services.availability,
-            require_auth: false,
-            allowed_formats: AVAILABILITY_FORMATS,
-            wave_note: "fdsnws-availability query backend is scheduled for Wave F2",
-        },
-    )
-    .await
+    let enabled = state.snapshot().config.services.availability;
+    availability_post(state, req, ServiceKind::AvailabilityQuery, enabled, false).await
 }
 
 async fn handle_availability_queryauth_get(
     State(state): State<SharedState>,
     req: Request<Body>,
 ) -> Response {
-    let snap = state.snapshot();
-    placeholder_get(
-        state,
-        req,
-        PlaceholderSpec {
-            service: ServiceKind::AvailabilityQuery,
-            version: AVAILABILITY_VERSION,
-            enabled: snap.config.services.availability,
-            require_auth: true,
-            allowed_formats: AVAILABILITY_FORMATS,
-            wave_note: "fdsnws-availability query backend is scheduled for Wave F2",
-        },
-    )
-    .await
+    let enabled = state.snapshot().config.services.availability;
+    availability_get(state, req, ServiceKind::AvailabilityQuery, enabled, true).await
 }
 
 async fn handle_availability_queryauth_post(
     State(state): State<SharedState>,
     req: Request<Body>,
 ) -> Response {
-    let snap = state.snapshot();
-    placeholder_post(
-        state,
-        req,
-        PlaceholderSpec {
-            service: ServiceKind::AvailabilityQuery,
-            version: AVAILABILITY_VERSION,
-            enabled: snap.config.services.availability,
-            require_auth: true,
-            allowed_formats: AVAILABILITY_FORMATS,
-            wave_note: "fdsnws-availability query backend is scheduled for Wave F2",
-        },
-    )
-    .await
+    let enabled = state.snapshot().config.services.availability;
+    availability_post(state, req, ServiceKind::AvailabilityQuery, enabled, true).await
 }
 
 async fn handle_availability_extent_get(
     State(state): State<SharedState>,
     req: Request<Body>,
 ) -> Response {
-    let snap = state.snapshot();
-    placeholder_get(
-        state,
-        req,
-        PlaceholderSpec {
-            service: ServiceKind::AvailabilityExtent,
-            version: AVAILABILITY_VERSION,
-            enabled: snap.config.services.availability,
-            require_auth: false,
-            allowed_formats: AVAILABILITY_FORMATS,
-            wave_note: "fdsnws-availability extent backend is scheduled for Wave F2",
-        },
-    )
-    .await
+    let enabled = state.snapshot().config.services.availability;
+    availability_get(state, req, ServiceKind::AvailabilityExtent, enabled, false).await
 }
 
 async fn handle_availability_extent_post(
     State(state): State<SharedState>,
     req: Request<Body>,
 ) -> Response {
-    let snap = state.snapshot();
-    placeholder_post(
-        state,
-        req,
-        PlaceholderSpec {
-            service: ServiceKind::AvailabilityExtent,
-            version: AVAILABILITY_VERSION,
-            enabled: snap.config.services.availability,
-            require_auth: false,
-            allowed_formats: AVAILABILITY_FORMATS,
-            wave_note: "fdsnws-availability extent backend is scheduled for Wave F2",
-        },
-    )
-    .await
+    let enabled = state.snapshot().config.services.availability;
+    availability_post(state, req, ServiceKind::AvailabilityExtent, enabled, false).await
 }
 
 async fn handle_availability_extentauth_get(
     State(state): State<SharedState>,
     req: Request<Body>,
 ) -> Response {
-    let snap = state.snapshot();
-    placeholder_get(
-        state,
-        req,
-        PlaceholderSpec {
-            service: ServiceKind::AvailabilityExtent,
-            version: AVAILABILITY_VERSION,
-            enabled: snap.config.services.availability,
-            require_auth: true,
-            allowed_formats: AVAILABILITY_FORMATS,
-            wave_note: "fdsnws-availability extent backend is scheduled for Wave F2",
-        },
-    )
-    .await
+    let enabled = state.snapshot().config.services.availability;
+    availability_get(state, req, ServiceKind::AvailabilityExtent, enabled, true).await
 }
 
 async fn handle_availability_extentauth_post(
     State(state): State<SharedState>,
     req: Request<Body>,
 ) -> Response {
-    let snap = state.snapshot();
-    placeholder_post(
-        state,
-        req,
-        PlaceholderSpec {
-            service: ServiceKind::AvailabilityExtent,
-            version: AVAILABILITY_VERSION,
-            enabled: snap.config.services.availability,
-            require_auth: true,
-            allowed_formats: AVAILABILITY_FORMATS,
-            wave_note: "fdsnws-availability extent backend is scheduled for Wave F2",
-        },
-    )
-    .await
+    let enabled = state.snapshot().config.services.availability;
+    availability_post(state, req, ServiceKind::AvailabilityExtent, enabled, true).await
 }
 
 async fn handle_ext_availability_query_get(
@@ -1156,20 +1195,8 @@ async fn handle_ext_availability_query_get(
     req: Request<Body>,
 ) -> Response {
     let snap = state.snapshot();
-    placeholder_get(
-        state,
-        req,
-        PlaceholderSpec {
-            service: ServiceKind::AvailabilityQuery,
-            version: AVAILABILITY_VERSION,
-            enabled: snap.config.services.availability
-                && snap.config.services.ext_availability_alias,
-            require_auth: false,
-            allowed_formats: AVAILABILITY_FORMATS,
-            wave_note: "fdsnws-availability query backend is scheduled for Wave F2",
-        },
-    )
-    .await
+    let enabled = snap.config.services.availability && snap.config.services.ext_availability_alias;
+    availability_get(state, req, ServiceKind::AvailabilityQuery, enabled, false).await
 }
 
 async fn handle_ext_availability_query_post(
@@ -1177,20 +1204,8 @@ async fn handle_ext_availability_query_post(
     req: Request<Body>,
 ) -> Response {
     let snap = state.snapshot();
-    placeholder_post(
-        state,
-        req,
-        PlaceholderSpec {
-            service: ServiceKind::AvailabilityQuery,
-            version: AVAILABILITY_VERSION,
-            enabled: snap.config.services.availability
-                && snap.config.services.ext_availability_alias,
-            require_auth: false,
-            allowed_formats: AVAILABILITY_FORMATS,
-            wave_note: "fdsnws-availability query backend is scheduled for Wave F2",
-        },
-    )
-    .await
+    let enabled = snap.config.services.availability && snap.config.services.ext_availability_alias;
+    availability_post(state, req, ServiceKind::AvailabilityQuery, enabled, false).await
 }
 
 async fn handle_ext_availability_queryauth_get(
@@ -1198,20 +1213,8 @@ async fn handle_ext_availability_queryauth_get(
     req: Request<Body>,
 ) -> Response {
     let snap = state.snapshot();
-    placeholder_get(
-        state,
-        req,
-        PlaceholderSpec {
-            service: ServiceKind::AvailabilityQuery,
-            version: AVAILABILITY_VERSION,
-            enabled: snap.config.services.availability
-                && snap.config.services.ext_availability_alias,
-            require_auth: true,
-            allowed_formats: AVAILABILITY_FORMATS,
-            wave_note: "fdsnws-availability query backend is scheduled for Wave F2",
-        },
-    )
-    .await
+    let enabled = snap.config.services.availability && snap.config.services.ext_availability_alias;
+    availability_get(state, req, ServiceKind::AvailabilityQuery, enabled, true).await
 }
 
 async fn handle_ext_availability_queryauth_post(
@@ -1219,20 +1222,8 @@ async fn handle_ext_availability_queryauth_post(
     req: Request<Body>,
 ) -> Response {
     let snap = state.snapshot();
-    placeholder_post(
-        state,
-        req,
-        PlaceholderSpec {
-            service: ServiceKind::AvailabilityQuery,
-            version: AVAILABILITY_VERSION,
-            enabled: snap.config.services.availability
-                && snap.config.services.ext_availability_alias,
-            require_auth: true,
-            allowed_formats: AVAILABILITY_FORMATS,
-            wave_note: "fdsnws-availability query backend is scheduled for Wave F2",
-        },
-    )
-    .await
+    let enabled = snap.config.services.availability && snap.config.services.ext_availability_alias;
+    availability_post(state, req, ServiceKind::AvailabilityQuery, enabled, true).await
 }
 
 async fn handle_ext_availability_extent_get(
@@ -1240,20 +1231,8 @@ async fn handle_ext_availability_extent_get(
     req: Request<Body>,
 ) -> Response {
     let snap = state.snapshot();
-    placeholder_get(
-        state,
-        req,
-        PlaceholderSpec {
-            service: ServiceKind::AvailabilityExtent,
-            version: AVAILABILITY_VERSION,
-            enabled: snap.config.services.availability
-                && snap.config.services.ext_availability_alias,
-            require_auth: false,
-            allowed_formats: AVAILABILITY_FORMATS,
-            wave_note: "fdsnws-availability extent backend is scheduled for Wave F2",
-        },
-    )
-    .await
+    let enabled = snap.config.services.availability && snap.config.services.ext_availability_alias;
+    availability_get(state, req, ServiceKind::AvailabilityExtent, enabled, false).await
 }
 
 async fn handle_ext_availability_extent_post(
@@ -1261,20 +1240,8 @@ async fn handle_ext_availability_extent_post(
     req: Request<Body>,
 ) -> Response {
     let snap = state.snapshot();
-    placeholder_post(
-        state,
-        req,
-        PlaceholderSpec {
-            service: ServiceKind::AvailabilityExtent,
-            version: AVAILABILITY_VERSION,
-            enabled: snap.config.services.availability
-                && snap.config.services.ext_availability_alias,
-            require_auth: false,
-            allowed_formats: AVAILABILITY_FORMATS,
-            wave_note: "fdsnws-availability extent backend is scheduled for Wave F2",
-        },
-    )
-    .await
+    let enabled = snap.config.services.availability && snap.config.services.ext_availability_alias;
+    availability_post(state, req, ServiceKind::AvailabilityExtent, enabled, false).await
 }
 
 async fn handle_ext_availability_extentauth_get(
@@ -1282,20 +1249,8 @@ async fn handle_ext_availability_extentauth_get(
     req: Request<Body>,
 ) -> Response {
     let snap = state.snapshot();
-    placeholder_get(
-        state,
-        req,
-        PlaceholderSpec {
-            service: ServiceKind::AvailabilityExtent,
-            version: AVAILABILITY_VERSION,
-            enabled: snap.config.services.availability
-                && snap.config.services.ext_availability_alias,
-            require_auth: true,
-            allowed_formats: AVAILABILITY_FORMATS,
-            wave_note: "fdsnws-availability extent backend is scheduled for Wave F2",
-        },
-    )
-    .await
+    let enabled = snap.config.services.availability && snap.config.services.ext_availability_alias;
+    availability_get(state, req, ServiceKind::AvailabilityExtent, enabled, true).await
 }
 
 async fn handle_ext_availability_extentauth_post(
@@ -1303,20 +1258,8 @@ async fn handle_ext_availability_extentauth_post(
     req: Request<Body>,
 ) -> Response {
     let snap = state.snapshot();
-    placeholder_post(
-        state,
-        req,
-        PlaceholderSpec {
-            service: ServiceKind::AvailabilityExtent,
-            version: AVAILABILITY_VERSION,
-            enabled: snap.config.services.availability
-                && snap.config.services.ext_availability_alias,
-            require_auth: true,
-            allowed_formats: AVAILABILITY_FORMATS,
-            wave_note: "fdsnws-availability extent backend is scheduled for Wave F2",
-        },
-    )
-    .await
+    let enabled = snap.config.services.availability && snap.config.services.ext_availability_alias;
+    availability_post(state, req, ServiceKind::AvailabilityExtent, enabled, true).await
 }
 
 async fn handle_not_found(State(state): State<SharedState>, req: Request<Body>) -> Response {

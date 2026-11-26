@@ -1,0 +1,1298 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::collections::BTreeSet;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use axum::body::Body;
+use axum::http::header::{
+    AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_TYPE, WWW_AUTHENTICATE,
+};
+use axum::http::{Method, Request, StatusCode};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use crust_auth::{
+    DigestAlgorithm, DigestQop, UserPassEntry, compute_digest_response, format_digest_ha1_entry,
+};
+use crust_fdsnws::config::{ArchiveConfig, FdsnwsConfig, IndexConfig};
+use crust_fdsnws::index::{
+    AvailabilityIndexDriver, ResolvedArchiveRoot, SpanQuery, SqlAvailabilityIndexDriver,
+    decode_timeindex, lookup_timeindex_offset, reconcile_all_archives, reconcile_archive_root,
+    spawn_availability_indexer,
+};
+use crust_fdsnws::runtime::FdsnwsState;
+use crust_fdsnws::server::{ListenerContext, build_router};
+use crust_mseed::{Encoding, NsTime, PackOptions, SampleSlice, SourceId, pack_v2, pack_v3};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::sync::watch;
+use tower::ServiceExt;
+
+async fn read_body_string(body: Body) -> String {
+    let bytes = body.collect().await.unwrap().to_bytes();
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_mseed_v2_records(
+    net: &str,
+    sta: &str,
+    loc: &str,
+    cha: &str,
+    quality: char,
+    start_iso: &str,
+    sample_rate: f64,
+    sample_count: usize,
+) -> Vec<u8> {
+    let sid = SourceId::from_nslc(net, sta, loc, cha).unwrap();
+    let start = NsTime::parse_str(start_iso).unwrap();
+    let mut opts = PackOptions::new(sid, start, sample_rate);
+    opts.encoding = Encoding::Int32;
+    opts.record_len = 512;
+    let samples: Vec<i32> = (0..sample_count).map(|i| i as i32).collect();
+    let (recs, packed) = pack_v2(&opts, SampleSlice::I32(&samples)).unwrap();
+    assert_eq!(packed, sample_count);
+    let mut out = Vec::new();
+    for mut rec in recs {
+        rec[6] = quality as u8;
+        out.extend_from_slice(&rec);
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_mseed_v3_record(
+    net: &str,
+    sta: &str,
+    loc: &str,
+    cha: &str,
+    quality: &str,
+    start_iso: &str,
+    sample_rate: f64,
+    sample_count: usize,
+) -> Vec<u8> {
+    let sid = SourceId::from_nslc(net, sta, loc, cha).unwrap();
+    let start = NsTime::parse_str(start_iso).unwrap();
+    let mut opts = PackOptions::new(sid, start, sample_rate);
+    opts.encoding = Encoding::Int32;
+    opts.record_len = 4096;
+    opts.extra_json = Some(json!({ "FDSN": { "DataQuality": quality } }));
+    let samples: Vec<i32> = (0..sample_count).map(|i| (i * 2) as i32).collect();
+    let (recs, packed) = pack_v3(&opts, SampleSlice::I32(&samples)).unwrap();
+    assert_eq!(packed, sample_count);
+    recs.into_iter().flatten().collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_sds_file(
+    root: &Path,
+    net: &str,
+    sta: &str,
+    loc: &str,
+    cha: &str,
+    year: &str,
+    jday: &str,
+    bytes: &[u8],
+) -> std::path::PathBuf {
+    let dir = root.join(year).join(net).join(sta).join(format!("{cha}.D"));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{net}.{sta}.{loc}.{cha}.D.{year}.{jday}"));
+    fs::write(&path, bytes).unwrap();
+    path
+}
+
+fn sign_hs256_jwt(secret: &str, sub: &str, stations: &[&str], exp_secs: u64) -> String {
+    let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"HS256","typ":"JWT"}"#);
+    let stations_json: Vec<String> = stations.iter().map(|s| format!("\"{s}\"")).collect();
+    let payload_json = format!(
+        r#"{{"sub":"{sub}","exp":{exp_secs},"stations":[{}]}}"#,
+        stations_json.join(",")
+    );
+    let payload = URL_SAFE_NO_PAD.encode(payload_json.as_bytes());
+    let signing_input = format!("{header}.{payload}");
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.as_bytes());
+    let sig = ring::hmac::sign(&key, signing_input.as_bytes());
+    format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(sig.as_ref()))
+}
+
+fn parse_digest_challenge_field<'a>(header: &'a str, key: &str) -> Option<&'a str> {
+    let rest = header.strip_prefix("Digest ")?;
+    let prefix = format!("{key}=");
+    for part in rest.split(',') {
+        let trimmed = part.trim();
+        if let Some(val) = trimmed.strip_prefix(&prefix) {
+            return Some(val.trim_matches('"'));
+        }
+    }
+    None
+}
+
+fn build_digest_auth_header(
+    www_auth: &str,
+    username: &str,
+    password: &str,
+    method: &str,
+    uri: &str,
+) -> String {
+    let realm = parse_digest_challenge_field(www_auth, "realm").unwrap();
+    let nonce = parse_digest_challenge_field(www_auth, "nonce").unwrap();
+    let opaque = parse_digest_challenge_field(www_auth, "opaque").unwrap();
+    let qop = parse_digest_challenge_field(www_auth, "qop").unwrap_or("auth");
+    let alg_str = parse_digest_challenge_field(www_auth, "algorithm").unwrap_or("MD5");
+    let alg = DigestAlgorithm::parse_rfc(alg_str).unwrap();
+    let ha1 = crust_auth::compute_digest_ha1(alg, username, realm, password);
+    let nc = "00000001";
+    let cnonce = "0a4f113b";
+    let response = compute_digest_response(
+        alg,
+        &ha1,
+        method,
+        uri,
+        nonce,
+        Some(DigestQop { qop, nc, cnonce }),
+    );
+    format!(
+        "Digest username=\"{username}\", realm=\"{realm}\", nonce=\"{nonce}\", uri=\"{uri}\", algorithm={alg_str}, qop={qop}, nc={nc}, cnonce=\"{cnonce}\", opaque=\"{opaque}\", response=\"{response}\""
+    )
+}
+
+#[tokio::test]
+async fn sqlite_wal_incremental_indexing_append_rotate_truncate_delete_and_restart() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("var/data/crust-fdsnws/availability.db");
+    let archive_dir = tmp.path().join("archive");
+    fs::create_dir_all(&archive_dir).unwrap();
+
+    let index_cfg = IndexConfig {
+        database_url: format!("sqlite://{}", db_path.display()),
+        subindex_secs: 60,
+        sweep_interval_secs: 60,
+        watch_enabled: false,
+        read_pool_size: 4,
+    };
+    let driver_impl = SqlAvailabilityIndexDriver::connect(&index_cfg, None)
+        .await
+        .unwrap();
+    assert_eq!(driver_impl.backend_name(), "sqlite");
+    assert_eq!(
+        driver_impl.sqlite_journal_mode().await.unwrap().as_deref(),
+        Some("wal")
+    );
+    let driver: Arc<dyn AvailabilityIndexDriver> = Arc::new(driver_impl);
+
+    let root = ResolvedArchiveRoot {
+        root_id: 0,
+        name: "default".to_string(),
+        layout: "sds".to_string(),
+        root_path: archive_dir.clone(),
+        template: String::new(),
+    };
+
+    // Write initial miniSEED v2 file with 200 samples @ 1 Hz (200s, spanning > subindex_secs=60)
+    // so multiple timeindex_blob anchors are produced.
+    let part1 = make_mseed_v2_records(
+        "IU",
+        "ANMO",
+        "00",
+        "LHZ",
+        'D',
+        "2024-01-01T00:00:00Z",
+        1.0,
+        200,
+    );
+    let sds_file = write_sds_file(
+        &archive_dir,
+        "IU",
+        "ANMO",
+        "00",
+        "LHZ",
+        "2024",
+        "001",
+        &part1,
+    );
+
+    // Write miniSEED v3 file in BUD-like path with FDSN.DataQuality="M" and empty location.
+    let v3_bytes = make_mseed_v3_record(
+        "GE",
+        "BER",
+        "",
+        "BHZ",
+        "M",
+        "2024-01-01T01:00:00Z",
+        10.0,
+        100,
+    );
+    let bud_file = archive_dir.join("GE/BER/BER.GE..BHZ.2024.001");
+    fs::create_dir_all(bud_file.parent().unwrap()).unwrap();
+    fs::write(&bud_file, &v3_bytes).unwrap();
+
+    let r1 = reconcile_archive_root(&driver, &root, 60).await.unwrap();
+    assert_eq!(r1.files_seen, 2);
+    assert_eq!(r1.files_reindexed, 2);
+    assert_eq!(r1.files_appended, 0);
+
+    // Verify sparse timeindex_blob entries on the v2 file.
+    let sections = driver.query_sections(&SpanQuery::default()).await.unwrap();
+    assert_eq!(sections.len(), 2);
+    let lhz_sec = sections
+        .iter()
+        .find(|s| s.section.channel == "LHZ")
+        .unwrap();
+    let blob = lhz_sec
+        .section
+        .timeindex_blob
+        .as_ref()
+        .expect("monotonic timeindex_blob");
+    let entries = decode_timeindex(blob);
+    assert!(
+        entries.len() >= 2,
+        "expected multiple sparse timeindex anchors, got {}",
+        entries.len()
+    );
+    let t_start = NsTime::parse_str("2024-01-01T00:00:00Z")
+        .unwrap()
+        .as_nanos();
+    let t_mid = NsTime::parse_str("2024-01-01T00:02:00Z")
+        .unwrap()
+        .as_nanos();
+    assert_eq!(lookup_timeindex_offset(blob, t_start), Some(0));
+    assert!(lookup_timeindex_offset(blob, t_mid).unwrap() > 0);
+
+    let bhz_sec = sections
+        .iter()
+        .find(|s| s.section.channel == "BHZ")
+        .unwrap();
+    assert_eq!(bhz_sec.section.format_version, 3);
+    assert_eq!(bhz_sec.section.quality, "M");
+    assert_eq!(bhz_sec.section.location, "");
+
+    // Second scan with no changes -> zero reads, skipped unchanged.
+    let r2 = reconcile_archive_root(&driver, &root, 60).await.unwrap();
+    assert_eq!(r2.files_seen, 2);
+    assert_eq!(r2.files_skipped_unchanged, 2);
+    assert_eq!(r2.files_appended, 0);
+    assert_eq!(r2.files_reindexed, 0);
+
+    // Append contiguous data (200s -> 320s) on same inode -> append-only fast path.
+    let part2_cont = make_mseed_v2_records(
+        "IU",
+        "ANMO",
+        "00",
+        "LHZ",
+        'D',
+        "2024-01-01T00:03:20Z",
+        1.0,
+        120,
+    );
+    {
+        let mut f = OpenOptions::new().append(true).open(&sds_file).unwrap();
+        f.write_all(&part2_cont).unwrap();
+    }
+    let r3 = reconcile_archive_root(&driver, &root, 60).await.unwrap();
+    assert_eq!(r3.files_appended, 1);
+    assert_eq!(r3.files_skipped_unchanged, 1);
+    let spans = driver.query_spans(&SpanQuery::default()).await.unwrap();
+    let lhz_spans: Vec<_> = spans.iter().filter(|s| s.channel == "LHZ").collect();
+    assert_eq!(lhz_spans.len(), 1);
+    assert_eq!(
+        lhz_spans[0].end_ns,
+        NsTime::parse_str("2024-01-01T00:05:20Z")
+            .unwrap()
+            .as_nanos()
+    );
+
+    // Append gapped data (starting at 00:06:00Z) on same inode -> extends section, adds 2nd span.
+    let part3_gap = make_mseed_v2_records(
+        "IU",
+        "ANMO",
+        "00",
+        "LHZ",
+        'D',
+        "2024-01-01T00:06:00Z",
+        1.0,
+        60,
+    );
+    {
+        let mut f = OpenOptions::new().append(true).open(&sds_file).unwrap();
+        f.write_all(&part3_gap).unwrap();
+    }
+    let r4 = reconcile_archive_root(&driver, &root, 60).await.unwrap();
+    assert_eq!(r4.files_appended, 1);
+    let lhz_spans: Vec<_> = driver
+        .query_spans(&SpanQuery::default())
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|s| s.channel == "LHZ")
+        .collect();
+    assert_eq!(lhz_spans.len(), 2);
+
+    // Restart recovery: drop driver, reconnect new SqlAvailabilityIndexDriver on same SQLite WAL DB.
+    drop(driver);
+    let reopened: Arc<dyn AvailabilityIndexDriver> = Arc::new(
+        SqlAvailabilityIndexDriver::connect(&index_cfg, None)
+            .await
+            .unwrap(),
+    );
+    let r5 = reconcile_archive_root(&reopened, &root, 60).await.unwrap();
+    assert_eq!(r5.files_skipped_unchanged, 2);
+
+    // Truncate/shrink file -> triggers full reindex instead of append.
+    fs::write(&sds_file, &part1).unwrap();
+    let r6 = reconcile_archive_root(&reopened, &root, 60).await.unwrap();
+    assert_eq!(r6.files_reindexed, 1);
+    let lhz_spans: Vec<_> = reopened
+        .query_spans(&SpanQuery::default())
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|s| s.channel == "LHZ")
+        .collect();
+    assert_eq!(lhz_spans.len(), 1);
+    assert_eq!(
+        lhz_spans[0].end_ns,
+        NsTime::parse_str("2024-01-01T00:03:20Z")
+            .unwrap()
+            .as_nanos()
+    );
+
+    // Rotation via atomic rename (new inode at same path, larger size) -> triggers full reindex.
+    let rotated_tmp = archive_dir.join(".tmp-rotate");
+    let mut rotated_bytes = make_mseed_v2_records(
+        "IU",
+        "ANMO",
+        "00",
+        "LHZ",
+        'R',
+        "2024-01-01T02:00:00Z",
+        1.0,
+        300,
+    );
+    rotated_bytes.extend_from_slice(&part1); // extra size so size > old_size
+    fs::write(&rotated_tmp, &rotated_bytes).unwrap();
+    fs::rename(&rotated_tmp, &sds_file).unwrap();
+    let r7 = reconcile_archive_root(&reopened, &root, 60).await.unwrap();
+    assert_eq!(r7.files_reindexed, 1);
+    let lhz_spans: Vec<_> = reopened
+        .query_spans(&SpanQuery::default())
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|s| s.channel == "LHZ")
+        .collect();
+    assert!(lhz_spans.iter().any(|s| s.quality == "R"));
+
+    // Out-of-order timestamps inside one section clear timeindex_blob to None.
+    let mut ooo_bytes = make_mseed_v2_records(
+        "IU",
+        "ANMO",
+        "00",
+        "LHZ",
+        'D',
+        "2024-01-01T05:00:00Z",
+        1.0,
+        10,
+    );
+    ooo_bytes.extend_from_slice(&make_mseed_v2_records(
+        "IU",
+        "ANMO",
+        "00",
+        "LHZ",
+        'D',
+        "2024-01-01T04:00:00Z",
+        1.0,
+        10,
+    ));
+    fs::write(&sds_file, &ooo_bytes).unwrap();
+    reconcile_archive_root(&reopened, &root, 60).await.unwrap();
+    let ooo_secs = reopened
+        .query_sections(&SpanQuery::default())
+        .await
+        .unwrap();
+    let ooo_lhz = ooo_secs
+        .iter()
+        .find(|s| s.section.channel == "LHZ")
+        .unwrap();
+    assert!(ooo_lhz.section.timeindex_blob.is_none());
+
+    // Delete file from disk -> pruned from archive_files, sections, and spans.
+    fs::remove_file(&bud_file).unwrap();
+    let r8 = reconcile_archive_root(&reopened, &root, 60).await.unwrap();
+    assert_eq!(r8.files_deleted, 1);
+    let remaining_files = reopened.list_files_for_root(0).await.unwrap();
+    assert_eq!(remaining_files.len(), 1);
+    assert!(!remaining_files.iter().any(|f| f.rel_path.contains("BER")));
+}
+
+#[tokio::test]
+async fn background_indexer_reconciles_non_blockingly_and_reacts_to_changes() {
+    let tmp = TempDir::new().unwrap();
+    let archive_dir = tmp.path().join("var/data/archive");
+    fs::create_dir_all(&archive_dir).unwrap();
+
+    let cfg = FdsnwsConfig {
+        archives: vec![ArchiveConfig {
+            name: "default".to_string(),
+            layout: "sds".to_string(),
+            path: "var/data/archive".to_string(),
+            template: String::new(),
+        }],
+        index: IndexConfig {
+            database_url: "sqlite://var/data/crust-fdsnws/availability.db".to_string(),
+            subindex_secs: 3600,
+            sweep_interval_secs: 1,
+            watch_enabled: true,
+            read_pool_size: 2,
+        },
+        ..Default::default()
+    };
+
+    let bytes = make_mseed_v2_records(
+        "IU",
+        "ANMO",
+        "00",
+        "BHZ",
+        'D',
+        "2024-02-01T00:00:00Z",
+        10.0,
+        100,
+    );
+    write_sds_file(
+        &archive_dir,
+        "IU",
+        "ANMO",
+        "00",
+        "BHZ",
+        "2024",
+        "032",
+        &bytes,
+    );
+
+    let driver: Arc<dyn AvailabilityIndexDriver> = Arc::new(
+        SqlAvailabilityIndexDriver::connect(&cfg.index, Some(tmp.path()))
+            .await
+            .unwrap(),
+    );
+    let state = FdsnwsState::with_availability_index(cfg, Arc::clone(&driver)).unwrap();
+    let (_reload_tx, reload_rx) = watch::channel(0u64);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let handle = spawn_availability_indexer(
+        "crust-fdsnws".to_string(),
+        Some(tmp.path().to_path_buf()),
+        Arc::clone(&state),
+        Arc::clone(&driver),
+        reload_rx,
+        shutdown_rx,
+    );
+
+    // Wait for startup reconciliation to populate the index.
+    let mut found = false;
+    for _ in 0..40 {
+        let spans = driver.query_spans(&SpanQuery::default()).await.unwrap();
+        if !spans.is_empty() {
+            found = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(found, "background indexer did not index initial file");
+
+    // Add a second channel file and let watcher/sweep pick it up.
+    let bytes2 = make_mseed_v2_records(
+        "IU",
+        "HRV",
+        "--",
+        "LHZ",
+        'D',
+        "2024-02-01T00:00:00Z",
+        1.0,
+        20,
+    );
+    write_sds_file(&archive_dir, "IU", "HRV", "", "LHZ", "2024", "032", &bytes2);
+
+    let mut found_second = false;
+    for _ in 0..80 {
+        let spans = driver.query_spans(&SpanQuery::default()).await.unwrap();
+        if spans.iter().any(|s| s.station == "HRV") {
+            found_second = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(found_second, "background indexer did not detect new file");
+
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(3), handle)
+        .await
+        .expect("indexer shutdown timeout")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn jitter_boundary_merge_mergegaps_orderby_limit_and_extent_error() {
+    let tmp = TempDir::new().unwrap();
+    let archive_dir = tmp.path().join("archive");
+    fs::create_dir_all(&archive_dir).unwrap();
+
+    // Build 100 Hz channel IU.JITT.00.BHZ using miniSEED v3 (nanosecond precision) with exact
+    // jitter boundary tests (jitter = 5_000_000 ns = 5 ms):
+    // Seg 1: [00:00:00.000, 00:00:01.000) (100 samples @ 100 Hz)
+    // Seg 2: [00:00:01.005, 00:00:02.005) (+5ms == jitter -> MERGES with Seg 1!)
+    // Seg 3: [00:00:02.010000001, 00:00:03.010000001) (+5ms + 1ns -> SPLITS!)
+    let mut jitt_bytes = Vec::new();
+    jitt_bytes.extend_from_slice(&make_mseed_v3_record(
+        "IU",
+        "JITT",
+        "00",
+        "BHZ",
+        "D",
+        "2024-03-01T00:00:00.000000Z",
+        100.0,
+        100,
+    ));
+    jitt_bytes.extend_from_slice(&make_mseed_v3_record(
+        "IU",
+        "JITT",
+        "00",
+        "BHZ",
+        "D",
+        "2024-03-01T00:00:01.005000Z",
+        100.0,
+        100,
+    ));
+    jitt_bytes.extend_from_slice(&make_mseed_v3_record(
+        "IU",
+        "JITT",
+        "00",
+        "BHZ",
+        "D",
+        "2024-03-01T00:00:02.010000001Z",
+        100.0,
+        100,
+    ));
+    write_sds_file(
+        &archive_dir,
+        "IU",
+        "JITT",
+        "00",
+        "BHZ",
+        "2024",
+        "061",
+        &jitt_bytes,
+    );
+
+    // Channel IU.OVLP..BHZ with overlapping segments, different quality, and different sample rate:
+    // - Q=D, 100 Hz: [00:00:00, 00:00:10) and overlapping [00:00:05, 00:00:15)
+    // - Q=M, 100 Hz: [00:00:15, 00:00:25)
+    // - Q=D, 1 Hz:   [00:00:25, 00:00:35) and [00:00:35.400, 00:00:45.400) (+400ms <= 500ms jitter @ 1Hz!)
+    let mut ovlp_bytes = Vec::new();
+    ovlp_bytes.extend_from_slice(&make_mseed_v2_records(
+        "IU",
+        "OVLP",
+        "",
+        "BHZ",
+        'D',
+        "2024-03-01T00:00:00Z",
+        100.0,
+        1000,
+    ));
+    ovlp_bytes.extend_from_slice(&make_mseed_v2_records(
+        "IU",
+        "OVLP",
+        "",
+        "BHZ",
+        'D',
+        "2024-03-01T00:00:05Z",
+        100.0,
+        1000,
+    ));
+    ovlp_bytes.extend_from_slice(&make_mseed_v2_records(
+        "IU",
+        "OVLP",
+        "",
+        "BHZ",
+        'M',
+        "2024-03-01T00:00:15Z",
+        100.0,
+        1000,
+    ));
+    ovlp_bytes.extend_from_slice(&make_mseed_v2_records(
+        "IU",
+        "OVLP",
+        "",
+        "BHZ",
+        'D',
+        "2024-03-01T00:00:25Z",
+        1.0,
+        10,
+    ));
+    ovlp_bytes.extend_from_slice(&make_mseed_v2_records(
+        "IU",
+        "OVLP",
+        "",
+        "BHZ",
+        'D',
+        "2024-03-01T00:00:35.400Z",
+        1.0,
+        10,
+    ));
+    write_sds_file(
+        &archive_dir,
+        "IU",
+        "OVLP",
+        "",
+        "BHZ",
+        "2024",
+        "061",
+        &ovlp_bytes,
+    );
+
+    let driver: Arc<dyn AvailabilityIndexDriver> = Arc::new(
+        SqlAvailabilityIndexDriver::connect_in_memory()
+            .await
+            .unwrap(),
+    );
+    let roots = vec![ResolvedArchiveRoot {
+        root_id: 0,
+        name: "default".to_string(),
+        layout: "sds".to_string(),
+        root_path: archive_dir,
+        template: String::new(),
+    }];
+    reconcile_all_archives(&driver, &roots, 3600).await.unwrap();
+
+    let jwt_secret = "jitt-jwt-secret-key-0123456789abcdef";
+    let mut cfg = FdsnwsConfig::default();
+    cfg.auth.jwt_hs256_secret = jwt_secret.to_string();
+    let state = FdsnwsState::with_availability_index(cfg, driver).unwrap();
+    let app = build_router(state, ListenerContext::default());
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let jwt = sign_hs256_jwt(jwt_secret, "tester@example.org", &["*.*"], now_secs + 600);
+
+    // 1. Exact jitter check on IU.JITT -> 2 spans (Seg1+Seg2 merged, Seg3 split by 1ns)
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/fdsnws/availability/1/query?net=IU&sta=JITT&format=json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let doc: Value = serde_json::from_str(&read_body_string(resp.into_body()).await).unwrap();
+    assert_eq!(doc["version"], json!(1.0));
+    let spans = doc["datasources"][0]["timespans"].as_array().unwrap();
+    assert_eq!(spans.len(), 2);
+    assert_eq!(spans[0][0], "2024-03-01T00:00:00.000000Z");
+    assert_eq!(spans[0][1], "2024-03-01T00:00:02.005000Z");
+    assert_eq!(spans[1][0], "2024-03-01T00:00:02.010000Z");
+
+    // 2. mergegaps=0.01 bridges that 5ms+1ns gap -> 1 span!
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/fdsnws/availability/1/query?net=IU&sta=JITT&mergegaps=0.01&format=json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let doc: Value = serde_json::from_str(&read_body_string(resp.into_body()).await).unwrap();
+    assert_eq!(
+        doc["datasources"][0]["timespans"].as_array().unwrap().len(),
+        1
+    );
+
+    // 3. Query window truncation vs /extent untruncated bounds.
+    let q_trunc = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/fdsnws/availability/1/query?net=IU&sta=JITT&starttime=2024-03-01T00:00:00.500Z&endtime=2024-03-01T00:00:01.500Z&format=json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let q_doc: Value = serde_json::from_str(&read_body_string(q_trunc.into_body()).await).unwrap();
+    let q_spans = q_doc["datasources"][0]["timespans"].as_array().unwrap();
+    assert_eq!(q_spans.len(), 1);
+    assert_eq!(q_spans[0][0], "2024-03-01T00:00:00.500000Z");
+    assert_eq!(q_spans[0][1], "2024-03-01T00:00:01.500000Z");
+
+    let ext_full = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/fdsnws/availability/1/extent?net=IU&sta=JITT&starttime=2024-03-01T00:00:00.500Z&endtime=2024-03-01T00:00:01.500Z&format=json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let ext_doc: Value =
+        serde_json::from_str(&read_body_string(ext_full.into_body()).await).unwrap();
+    let ext_ds = &ext_doc["datasources"][0];
+    assert_eq!(ext_ds["earliest"], "2024-03-01T00:00:00.000000Z");
+    assert_eq!(ext_ds["latest"], "2024-03-01T00:00:03.010000Z");
+    assert_eq!(ext_ds["timespanCount"], 2);
+    assert_eq!(ext_ds["restriction"], "OPEN");
+
+    // 4. merge=overlap,quality,samplerate on IU.OVLP merges ALL 5 segments (including trailing 1Hz 400ms jitter!).
+    let merged_all = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/fdsnws/availability/1/query?net=IU&sta=OVLP&merge=overlap,quality,samplerate&show=latestupdate&format=json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let m_doc: Value =
+        serde_json::from_str(&read_body_string(merged_all.into_body()).await).unwrap();
+    let m_ds = &m_doc["datasources"][0];
+    assert!(m_ds.get("quality").is_none());
+    assert!(m_ds.get("samplerate").is_none());
+    assert!(m_ds.get("updated").is_some());
+    assert_eq!(m_ds["timespans"].as_array().unwrap().len(), 1);
+    assert_eq!(m_ds["timespans"][0][0], "2024-03-01T00:00:00.000000Z");
+    assert_eq!(m_ds["timespans"][0][1], "2024-03-01T00:00:45.400000Z");
+
+    // 5. merge=overlap on /extent and /extentauth (GET + POST) MUST return 400 Bad Request 5-section error.
+    for (method, uri, body) in [
+        (
+            Method::GET,
+            "/fdsnws/availability/1/extent?merge=overlap",
+            Body::empty(),
+        ),
+        (
+            Method::GET,
+            "/fdsnws/availability/1/extentauth?merge=quality,overlap",
+            Body::empty(),
+        ),
+        (
+            Method::GET,
+            "/fdsnws/ext/availability/1/extent?merge=overlap",
+            Body::empty(),
+        ),
+        (
+            Method::POST,
+            "/fdsnws/availability/1/extent",
+            Body::from("merge=overlap\nIU * * * 2024-03-01T00:00:00Z 2024-03-01T01:00:00Z\n"),
+        ),
+    ] {
+        let mut builder = Request::builder().method(method).uri(uri);
+        if uri.contains("extentauth") {
+            builder = builder.header(AUTHORIZATION, format!("Bearer {jwt}"));
+        }
+        let err_resp = app
+            .clone()
+            .oneshot(builder.body(body).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            err_resp.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 for {uri}"
+        );
+        let err_body = read_body_string(err_resp.into_body()).await;
+        assert!(err_body.starts_with("Error 400: Bad Request\n\n"));
+        assert!(err_body.contains("Service version:\n1.0.0\n"));
+    }
+
+    // 6. All orderby modes and limit on /extent
+    for orderby in [
+        "nslc_time_quality_samplerate",
+        "timespancount",
+        "timespancount_desc",
+        "latestupdate",
+        "latestupdate_desc",
+    ] {
+        let ord_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/fdsnws/availability/1/extent?merge=quality,samplerate&orderby={orderby}&format=json"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ord_resp.status(), StatusCode::OK, "orderby={orderby}");
+        let ord_doc: Value =
+            serde_json::from_str(&read_body_string(ord_resp.into_body()).await).unwrap();
+        let arr = ord_doc["datasources"].as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        if orderby == "timespancount" {
+            assert!(
+                arr[0]["timespanCount"].as_u64().unwrap()
+                    <= arr[1]["timespanCount"].as_u64().unwrap()
+            );
+        } else if orderby == "timespancount_desc" {
+            assert!(
+                arr[0]["timespanCount"].as_u64().unwrap()
+                    >= arr[1]["timespanCount"].as_u64().unwrap()
+            );
+        }
+    }
+
+    let lim_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/fdsnws/availability/1/extent?merge=quality,samplerate&limit=1&format=json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let lim_doc: Value =
+        serde_json::from_str(&read_body_string(lim_resp.into_body()).await).unwrap();
+    assert_eq!(lim_doc["datasources"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn all_four_formats_post_ext_alias_and_clean_nodata_headers() {
+    let tmp = TempDir::new().unwrap();
+    let archive_dir = tmp.path().join("archive");
+    fs::create_dir_all(&archive_dir).unwrap();
+
+    // Empty location code + sub-1Hz sample rate (0.5 Hz) + normal 20 Hz channel.
+    write_sds_file(
+        &archive_dir,
+        "GE",
+        "BER",
+        "",
+        "VHZ",
+        "2024",
+        "001",
+        &make_mseed_v2_records("GE", "BER", "", "VHZ", 'D', "2024-01-01T00:00:00Z", 0.5, 10),
+    );
+    write_sds_file(
+        &archive_dir,
+        "IU",
+        "ANMO",
+        "00",
+        "BHZ",
+        "2024",
+        "001",
+        &make_mseed_v2_records(
+            "IU",
+            "ANMO",
+            "00",
+            "BHZ",
+            'M',
+            "2024-01-01T00:00:00Z",
+            20.0,
+            200,
+        ),
+    );
+
+    let driver: Arc<dyn AvailabilityIndexDriver> = Arc::new(
+        SqlAvailabilityIndexDriver::connect_in_memory()
+            .await
+            .unwrap(),
+    );
+    let roots = vec![ResolvedArchiveRoot {
+        root_id: 0,
+        name: "default".to_string(),
+        layout: "sds".to_string(),
+        root_path: archive_dir,
+        template: String::new(),
+    }];
+    reconcile_all_archives(&driver, &roots, 3600).await.unwrap();
+
+    let state = FdsnwsState::with_availability_index(FdsnwsConfig::default(), driver).unwrap();
+    let app = build_router(Arc::clone(&state), ListenerContext::default());
+
+    // 1. format=text (query + show=latestupdate)
+    let text_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/fdsnws/availability/1/query?net=GE&show=latestupdate&format=text")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(text_resp.status(), StatusCode::OK);
+    assert!(
+        text_resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("text/plain")
+    );
+    assert!(
+        text_resp
+            .headers()
+            .get(CONTENT_DISPOSITION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("fdsnws-availability_")
+    );
+    let text_body = read_body_string(text_resp.into_body()).await;
+    assert!(text_body.starts_with("#N  S      L   C"));
+    assert!(text_body.contains("Updated"));
+    assert!(text_body.contains("GE  BER    --  VHZ"));
+    assert!(text_body.contains("0.5"));
+
+    // 2. format=geocsv (GeoCSV 2.0, clean pipes, empty location stays "")
+    let csv_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/fdsnws/ext/availability/1/extent?net=GE&format=geocsv")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(csv_resp.status(), StatusCode::OK);
+    assert!(
+        csv_resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("text/csv")
+    );
+    let csv_body = read_body_string(csv_resp.into_body()).await;
+    assert!(csv_body.starts_with("#dataset: GeoCSV 2.0\n#delimiter: |\n"));
+    assert!(
+        !csv_body.lines().skip(2).any(|line| line.contains(" |")),
+        "GeoCSV must not contain SeisComP space-before-pipe bug"
+    );
+    assert!(
+        csv_body
+            .contains("GE|BER||VHZ|D|0.5|2024-01-01T00:00:00.000000Z|2024-01-01T00:00:20.000000Z|")
+    );
+    assert!(csv_body.contains("|1|OPEN\n"));
+
+    // 3. format=request via POST with both 5-token (no END) and 6-token (with END) lines!
+    let post_body = "\
+# batch request
+format=request
+GE BER -- VHZ 2024-01-01T00:00:00Z
+IU ANMO 00 BHZ 2024-01-01T00:00:02Z 2024-01-01T00:00:08Z
+";
+    let post_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/fdsnws/ext/availability/1/query")
+                .body(Body::from(post_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(post_resp.status(), StatusCode::OK);
+    let req_body = read_body_string(post_resp.into_body()).await;
+    let lines: Vec<&str> = req_body.lines().collect();
+    assert_eq!(lines.len(), 2);
+    assert!(!lines[0].starts_with('#'));
+    assert_eq!(
+        lines[0],
+        "GE BER -- VHZ 2024-01-01T00:00:00.000000Z 2024-01-01T00:00:20.000000Z"
+    );
+    assert_eq!(
+        lines[1],
+        "IU ANMO 00 BHZ 2024-01-01T00:00:02.000000Z 2024-01-01T00:00:08.000000Z"
+    );
+
+    // 4. nodata=204 has ZERO Content-Type, ZERO Content-Disposition, ZERO Content-Encoding, empty body.
+    let nodata_204 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/fdsnws/availability/1/query?net=NOPE&format=json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(nodata_204.status(), StatusCode::NO_CONTENT);
+    assert!(nodata_204.headers().get(CONTENT_TYPE).is_none());
+    assert!(nodata_204.headers().get(CONTENT_DISPOSITION).is_none());
+    assert!(nodata_204.headers().get(CONTENT_ENCODING).is_none());
+    assert!(read_body_string(nodata_204.into_body()).await.is_empty());
+
+    // 5. nodata=404 returns 404 FDSN 5-section error.
+    let nodata_404 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/fdsnws/availability/1/extent?net=NOPE&nodata=404")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(nodata_404.status(), StatusCode::NOT_FOUND);
+    assert!(
+        read_body_string(nodata_404.into_body())
+            .await
+            .starts_with("Error 404: Not Found\n\n")
+    );
+
+    // 6. Disabling ext_availability_alias returns 404 on /fdsnws/ext/availability/1/* while keeping /fdsnws/availability/1/*.
+    let mut no_ext_cfg = FdsnwsConfig::default();
+    no_ext_cfg.services.ext_availability_alias = false;
+    state.update_config(no_ext_cfg).unwrap();
+
+    let ext_disabled = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/fdsnws/ext/availability/1/query?net=IU")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ext_disabled.status(), StatusCode::NOT_FOUND);
+
+    let canonical_ok = app
+        .oneshot(
+            Request::builder()
+                .uri("/fdsnws/availability/1/query?net=IU")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(canonical_ok.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn includerestricted_auth_and_scope_filter_intersection() {
+    let tmp = TempDir::new().unwrap();
+    let archive_dir = tmp.path().join("archive");
+    fs::create_dir_all(&archive_dir).unwrap();
+
+    // Open station IU.ANMO + Restricted stations XX.PRIV1 and XX.PRIV2.
+    write_sds_file(
+        &archive_dir,
+        "IU",
+        "ANMO",
+        "00",
+        "BHZ",
+        "2024",
+        "001",
+        &make_mseed_v2_records(
+            "IU",
+            "ANMO",
+            "00",
+            "BHZ",
+            'D',
+            "2024-01-01T00:00:00Z",
+            10.0,
+            50,
+        ),
+    );
+    write_sds_file(
+        &archive_dir,
+        "XX",
+        "PRIV1",
+        "00",
+        "BHZ",
+        "2024",
+        "001",
+        &make_mseed_v2_records(
+            "XX",
+            "PRIV1",
+            "00",
+            "BHZ",
+            'D',
+            "2024-01-01T00:00:00Z",
+            10.0,
+            50,
+        ),
+    );
+    write_sds_file(
+        &archive_dir,
+        "XX",
+        "PRIV2",
+        "00",
+        "BHZ",
+        "2024",
+        "001",
+        &make_mseed_v2_records(
+            "XX",
+            "PRIV2",
+            "00",
+            "BHZ",
+            'D',
+            "2024-01-01T00:00:00Z",
+            10.0,
+            50,
+        ),
+    );
+
+    let driver: Arc<dyn AvailabilityIndexDriver> = Arc::new(
+        SqlAvailabilityIndexDriver::connect_in_memory()
+            .await
+            .unwrap(),
+    );
+    let roots = vec![ResolvedArchiveRoot {
+        root_id: 0,
+        name: "default".to_string(),
+        layout: "sds".to_string(),
+        root_path: archive_dir,
+        template: String::new(),
+    }];
+    reconcile_all_archives(&driver, &roots, 3600).await.unwrap();
+
+    let jwt_secret = "avail-jwt-secret-key-0123456789abcd";
+    let mut cfg = FdsnwsConfig::default();
+    cfg.auth.restricted_stations = vec!["XX.*".to_string()];
+    cfg.auth.digest_realm = "fdsnws".to_string();
+    cfg.auth.digest_nonce_secret = "avail-nonce-secret-key-0123456789abcd".to_string();
+    cfg.auth.digest_algorithm = DigestAlgorithm::Sha256;
+    cfg.auth.jwt_hs256_secret = jwt_secret.to_string();
+    cfg.auth.users = vec![UserPassEntry {
+        username: "alice".to_string(),
+        password_hash: format_digest_ha1_entry(
+            DigestAlgorithm::Sha256,
+            "alice",
+            "fdsnws",
+            "alice-secret",
+        ),
+        allow_stations: vec!["IU.*".to_string(), "XX.PRIV1".to_string()],
+    }];
+
+    let state = FdsnwsState::with_availability_index(cfg, driver).unwrap();
+    let app = build_router(Arc::clone(&state), ListenerContext::default());
+
+    // 1. Anonymous /query and /extent omit restricted stations even if includerestricted=true.
+    for uri in [
+        "/fdsnws/availability/1/query?format=json",
+        "/fdsnws/availability/1/query?includerestricted=true&format=json",
+        "/fdsnws/availability/1/extent?includerestricted=true&format=json",
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+        let doc: Value = serde_json::from_str(&read_body_string(resp.into_body()).await).unwrap();
+        let stations: Vec<&str> = doc["datasources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["station"].as_str().unwrap())
+            .collect();
+        assert_eq!(stations, vec!["ANMO"], "anonymous {uri}");
+    }
+
+    // 2. Digest auth on /extentauth includes authorized XX.PRIV1 (RESTRICTED) and IU.ANMO (OPEN), excludes unauthorized XX.PRIV2.
+    let ext_uri = "/fdsnws/availability/1/extentauth?format=json";
+    let challenge = app
+        .clone()
+        .oneshot(Request::builder().uri(ext_uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(challenge.status(), StatusCode::UNAUTHORIZED);
+    let www = challenge
+        .headers()
+        .get(WWW_AUTHENTICATE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let digest_hdr = build_digest_auth_header(&www, "alice", "alice-secret", "GET", ext_uri);
+
+    let ext_authed = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(ext_uri)
+                .header(AUTHORIZATION, digest_hdr)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ext_authed.status(), StatusCode::OK);
+    let ext_doc: Value =
+        serde_json::from_str(&read_body_string(ext_authed.into_body()).await).unwrap();
+    let ds = ext_doc["datasources"].as_array().unwrap();
+    assert_eq!(ds.len(), 2);
+    assert_eq!(ds[0]["station"], "ANMO");
+    assert_eq!(ds[0]["restriction"], "OPEN");
+    assert_eq!(ds[1]["station"], "PRIV1");
+    assert_eq!(ds[1]["restriction"], "RESTRICTED");
+
+    // 3. Explicit includerestricted=false on /queryauth excludes XX.PRIV1 even for authorized caller.
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let jwt = sign_hs256_jwt(jwt_secret, "alice@example.org", &["*.*"], now_secs + 600);
+    let excl_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/fdsnws/availability/1/queryauth?includerestricted=false&format=json")
+                .header(AUTHORIZATION, format!("Bearer {jwt}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(excl_resp.status(), StatusCode::OK);
+    let excl_doc: Value =
+        serde_json::from_str(&read_body_string(excl_resp.into_body()).await).unwrap();
+    let excl_stas: Vec<&str> = excl_doc["datasources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["station"].as_str().unwrap())
+        .collect();
+    assert_eq!(excl_stas, vec!["ANMO"]);
+
+    // 4. ScopeFilter + AssignStations intersection: restrict visibility to XX.PRIV1 only -> hides IU.ANMO and XX.PRIV2 even for *.* JWT!
+    state.update_visibility(|vis| {
+        vis.set_assigned(1, &["XX.PRIV1".to_string(), "IU.ANMO".to_string()]);
+        vis.set_scope(&["net:XX".to_string()]).unwrap();
+    });
+
+    let scoped_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/fdsnws/availability/1/queryauth?format=json")
+                .header(AUTHORIZATION, format!("Bearer {jwt}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(scoped_resp.status(), StatusCode::OK);
+    let scoped_doc: Value =
+        serde_json::from_str(&read_body_string(scoped_resp.into_body()).await).unwrap();
+    let scoped_stas: BTreeSet<&str> = scoped_doc["datasources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["station"].as_str().unwrap())
+        .collect();
+    assert_eq!(scoped_stas, BTreeSet::from(["PRIV1"]));
+}
