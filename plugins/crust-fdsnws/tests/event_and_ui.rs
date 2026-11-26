@@ -6,16 +6,22 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::http::header::{CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_TYPE};
+use axum::http::header::{ALLOW, CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_TYPE, HOST};
 use axum::http::{Method, Request, StatusCode};
 use crust_config::{CrustRoot, init_root};
-use crust_fdsnws::config::{EventsConfig, FdsnwsConfig};
+use crust_fdsnws::config::{EventsConfig, FdsnwsConfig, ServicesConfig};
 use crust_fdsnws::event::{
-    EventDriver, EventOrderBy, EventQuery, SqlEventDriver, parse_quakeml_str,
+    EventDriver, EventOrderBy, EventQuery, QuakeMlRenderOptions, SqlEventDriver,
+    filter_quakeml_event_xml, import_quakeml_dir, parse_quakeml_str, render_events_quakeml,
     spawn_quakeml_ingest_task,
 };
+use crust_fdsnws::request::{GeoBCircle, GeoFilter};
 use crust_fdsnws::runtime::FdsnwsState;
 use crust_fdsnws::server::{ListenerContext, build_router};
+use crust_fdsnws::ui::UiService;
+use crust_fdsnws::ui::render::{
+    render_root_index_html, render_service_builder_html, render_service_index_html,
+};
 use http_body_util::BodyExt;
 use serde_json::Value;
 use tempfile::TempDir;
@@ -301,18 +307,22 @@ async fn directory_watcher_ingests_initial_and_atomic_renamed_quakeml_files() {
     fs::write(qml_dir.join("broken.xml"), "<not-valid-xml").unwrap();
 
     let driver = Arc::new(SqlEventDriver::connect("sqlite::memory:").await.unwrap());
-    let cfg = EventsConfig {
-        watch_enabled: true,
-        sweep_interval_secs: 1,
+    let full_cfg = FdsnwsConfig {
+        events: EventsConfig {
+            watch_enabled: true,
+            sweep_interval_secs: 1,
+            ..Default::default()
+        },
         ..Default::default()
     };
+    let state = FdsnwsState::new(full_cfg).unwrap();
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let task = spawn_quakeml_ingest_task(
         "crust-fdsnws".to_string(),
+        state,
         driver.clone(),
         qml_dir.clone(),
-        cfg,
         shutdown_rx,
     );
 
@@ -616,6 +626,12 @@ async fn event_query_supports_updatedafter_pagination_orderby_and_catalogs_contr
     let (_, driver) = setup_test_router(false).await;
     let radial_page = driver
         .query_events(&EventQuery {
+            geo: Some(GeoFilter::BCircle(GeoBCircle {
+                lat: 38.0,
+                lon: 142.0,
+                min_radius: None,
+                max_radius: Some(1.0),
+            })),
             order_by: EventOrderBy::TimeDesc,
             offset: 1,
             limit: Some(1),
@@ -624,6 +640,24 @@ async fn event_query_supports_updatedafter_pagination_orderby_and_catalogs_contr
         .await
         .unwrap();
     assert_eq!(radial_page.len(), 1);
+    assert_eq!(radial_page[0].public_id, "smi:org.example/event/ev-jp-1");
+
+    // max_results=0, limit=None, offset>0 works on SQLite (LIMIT i64::MAX OFFSET ?)
+    let uncapped_offset = driver
+        .query_events(&EventQuery {
+            max_results: 0,
+            limit: None,
+            offset: 2,
+            order_by: EventOrderBy::TimeAsc,
+            ..EventQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(uncapped_offset.len(), 3);
+    assert_eq!(
+        uncapped_offset[0].public_id,
+        "smi:org.example/event/ev-anti-east"
+    );
 
     // /catalogs and /contributors XML
     let cat_resp = app
@@ -734,19 +768,36 @@ async fn event_xml_detail_flags_strict_eventid_post_405_geojson_and_nodata_heade
         );
     }
 
-    // POST on fdsnws-event -> 405 Method Not Allowed
-    let post_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/fdsnws/event/1/query")
-                .body(Body::from("eventid=smi:org.example/event/ev-jp-1"))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(post_resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+    // POST on fdsnws-event endpoints -> 405 Method Not Allowed with Allow: GET, OPTIONS
+    for post_path in [
+        "/fdsnws/event/1/query",
+        "/fdsnws/event/1/catalogs",
+        "/fdsnws/event/1/contributors",
+    ] {
+        let post_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(post_path)
+                    .body(Body::from("eventid=smi:org.example/event/ev-jp-1"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            post_resp.status(),
+            StatusCode::METHOD_NOT_ALLOWED,
+            "expected 405 on POST {post_path}"
+        );
+        assert_eq!(
+            post_resp.headers().get(ALLOW).unwrap(),
+            "GET, OPTIONS",
+            "expected Allow: GET, OPTIONS on POST {post_path}"
+        );
+        let body = read_body_string(post_resp.into_body()).await;
+        assert!(body.starts_with("Error 405: Method Not Allowed\n\n"));
+    }
 
     // GeoJSON output when enabled
     let gj_resp = app
@@ -996,4 +1047,356 @@ async fn event_limits_disabled_service_and_xml_hide_flags() {
             "expected 404 for {path}"
         );
     }
+    for post_path in [
+        "/fdsnws/event/1/query",
+        "/fdsnws/event/1/catalogs",
+        "/fdsnws/event/1/contributors",
+    ] {
+        let post_disabled = disabled_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(post_path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            post_disabled.status(),
+            StatusCode::NOT_FOUND,
+            "expected 404 for POST {post_path} when event service is disabled"
+        );
+    }
+}
+
+#[tokio::test]
+async fn update_config_preserves_event_driver_across_live_reloads() {
+    let driver = Arc::new(SqlEventDriver::connect("sqlite::memory:").await.unwrap());
+    let cfg = FdsnwsConfig::default();
+    let records = parse_quakeml_str(SAMPLE_QUAKEML, &cfg.events).unwrap();
+    driver.upsert_events(&records).await.unwrap();
+
+    let driver_dyn: Arc<dyn EventDriver> = driver;
+    let state = FdsnwsState::with_event_driver(cfg.clone(), Some(driver_dyn)).unwrap();
+    assert!(state.snapshot().event_driver.is_some());
+
+    let mut reloaded = cfg;
+    reloaded.services.event_geojson = true;
+    reloaded.events.hide_comments = true;
+    state.update_config(reloaded).unwrap();
+
+    let snap = state.snapshot();
+    assert!(snap.event_driver.is_some());
+    assert!(snap.config.services.event_geojson);
+    assert!(snap.config.events.hide_comments);
+}
+
+#[tokio::test]
+async fn ui_escapes_hostile_headers_and_config_and_uses_prefixed_brand_link() {
+    let mut cfg = FdsnwsConfig::default();
+    cfg.services.source = "Net<script>\"'&".to_string();
+    cfg.services.agency_id = "AG&\"'<>".to_string();
+
+    let hostile_base = "https://evil.example/\"><script>alert(1)</script>";
+    let root_html = render_root_index_html(&cfg, hostile_base);
+    assert!(!root_html.contains("<script>alert(1)</script>"));
+    assert!(!root_html.contains("Net<script>"));
+    assert!(root_html.contains("Net&lt;script&gt;&quot;&#39;&amp;"));
+    assert!(root_html.contains("AG&amp;&quot;&#39;&lt;&gt;"));
+    assert!(root_html.contains(
+        "class=\"brand\" href=\"https://evil.example/&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;/\""
+    ));
+
+    let idx_html = render_service_index_html(UiService::Event, &cfg, hostile_base);
+    assert!(!idx_html.contains("<script>alert(1)</script>"));
+
+    let builder_html = render_service_builder_html(UiService::Dataselect, &cfg, hostile_base);
+    assert!(!builder_html.contains("<script>alert(1)</script>"));
+    assert!(builder_html.contains("replace(/(\\.\\d{3})\\d+/, \"$1\")"));
+
+    // Prefixed public_base_url preserves prefix on brand link
+    let mut prefixed_cfg = FdsnwsConfig::default();
+    prefixed_cfg.http.public_base_url = "https://fdsn.example.org/crust".to_string();
+    let prefixed_root = render_root_index_html(&prefixed_cfg, &prefixed_cfg.http.public_base_url);
+    assert!(prefixed_root.contains("<a class=\"brand\" href=\"https://fdsn.example.org/crust/\">"));
+
+    // Hostile Host header through router when public_base_url is unset (no '/' so sanitize_host passes it through)
+    let state = FdsnwsState::new(cfg).unwrap();
+    let app = build_router(state, ListenerContext::default());
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/")
+                .header(HOST, "evil.example\"onmouseover=\"alert(1)&'<>")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = read_body_string(resp.into_body()).await;
+    assert!(!body.contains("\"onmouseover=\""));
+    assert!(body.contains("evil.example&quot;onmouseover=&quot;alert(1)&amp;&#39;&lt;&gt;"));
+}
+
+#[test]
+fn quakeml_preserves_xml_entities_ancestor_xmlns_and_multiline_text_when_formatted() {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<q:quakeml xmlns="http://quakeml.org/xmlns/bed/1.2"
+           xmlns:q="http://quakeml.org/xmlns/quakeml/1.2"
+           xmlns:catalog="http://anss.org/xmlns/catalog/0.1"
+           xmlns:iris="http://service.iris.edu/fdsnws/event/1/">
+  <eventParameters publicID="smi:a/ep" xmlns:bed="http://quakeml.org/xmlns/bed/1.2">
+    <event publicID="smi:ent/1" catalog:datasource="us" iris:catalog="ISC">
+      <preferredOriginID>smi:ent/o1</preferredOriginID>
+      <description>
+        <text>Foo &amp; Bar &lt;1&gt; &#x2014; Baz
+line2 &amp; trailing
+&amp; start and end &amp;
+&amp; &lt; spaced</text>
+        <type>region name</type>
+      </description>
+      <origin publicID="smi:ent/o1">
+        <time><value>2024-05-01T00:00:00Z</value></time>
+        <latitude><value>10.0</value></latitude>
+        <longitude><value>20.0</value></longitude>
+      </origin>
+    </event>
+  </eventParameters>
+</q:quakeml>"#;
+
+    let records = parse_quakeml_str(xml, &EventsConfig::default()).unwrap();
+    assert_eq!(records.len(), 1);
+    let ev = &records[0];
+    assert_eq!(
+        ev.region_name,
+        "Foo & Bar <1> \u{2014} Baz\nline2 & trailing\n& start and end &\n& < spaced"
+    );
+    assert!(
+        ev.quakeml_event_xml
+            .contains("xmlns:catalog=\"http://anss.org/xmlns/catalog/0.1\"")
+    );
+    assert!(
+        ev.quakeml_event_xml
+            .contains("xmlns:iris=\"http://service.iris.edu/fdsnws/event/1/\"")
+    );
+    assert!(
+        ev.quakeml_event_xml
+            .contains("xmlns:bed=\"http://quakeml.org/xmlns/bed/1.2\"")
+    );
+    // Do not duplicate envelope default namespaces onto <event>
+    assert!(
+        !ev.quakeml_event_xml
+            .contains("xmlns=\"http://quakeml.org/xmlns/bed/1.2\"")
+    );
+    assert!(
+        !ev.quakeml_event_xml
+            .contains("xmlns:q=\"http://quakeml.org/xmlns/quakeml/1.2\"")
+    );
+
+    let rendered_pretty = render_events_quakeml(
+        &records,
+        &ServicesConfig::default(),
+        QuakeMlRenderOptions {
+            formatted: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(rendered_pretty.contains("Foo &amp; Bar &lt;1&gt; &#x2014; Baz\nline2 &amp; trailing\n&amp; start and end &amp;\n&amp; &lt; spaced</text>"));
+    assert!(!rendered_pretty.contains("\n    line2"));
+    assert!(rendered_pretty.contains("xmlns:catalog=\"http://anss.org/xmlns/catalog/0.1\""));
+    assert!(rendered_pretty.contains("xmlns:iris=\"http://service.iris.edu/fdsnws/event/1/\""));
+
+    // Round-trip re-parse of rendered pretty QuakeML must yield identical region_name
+    let reparsed = parse_quakeml_str(&rendered_pretty, &EventsConfig::default()).unwrap();
+    assert_eq!(reparsed.len(), 1);
+    assert_eq!(reparsed[0].region_name, ev.region_name);
+}
+
+#[test]
+fn quakeml_fallback_untrimmed_preferred_ids_and_derived_origin_retention() {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<q:quakeml xmlns="http://quakeml.org/xmlns/bed/1.2" xmlns:q="http://quakeml.org/xmlns/quakeml/1.2">
+  <eventParameters publicID="smi:a/ep">
+    <event publicID="smi:fb/1">
+      <preferredOriginID>smi:missing/origin</preferredOriginID>
+      <preferredMagnitudeID>smi:missing/mag</preferredMagnitudeID>
+      <origin publicID=" smi:fb/o1 ">
+        <time><value>2024-05-01T00:00:00Z</value></time>
+        <latitude><value>1.0</value></latitude>
+        <longitude><value>2.0</value></longitude>
+      </origin>
+      <origin publicID="smi:fb/o2">
+        <time><value>2024-05-01T00:00:05Z</value></time>
+        <latitude><value>3.0</value></latitude>
+        <longitude><value>4.0</value></longitude>
+      </origin>
+      <magnitude publicID=" smi:fb/m1 ">
+        <mag><value>4.5</value></mag>
+        <type>ML</type>
+      </magnitude>
+    </event>
+    <event publicID="smi:derived/1">
+      <preferredOriginID> smi:derived/o-pref </preferredOriginID>
+      <preferredMagnitudeID> smi:derived/m-mw </preferredMagnitudeID>
+      <origin publicID="smi:derived/o-pref">
+        <time><value>2024-05-02T00:00:00Z</value></time>
+        <latitude><value>10.0</value></latitude>
+        <longitude><value>20.0</value></longitude>
+      </origin>
+      <origin publicID="smi:derived/o-mag">
+        <time><value>2024-05-02T00:00:01Z</value></time>
+        <latitude><value>10.1</value></latitude>
+        <longitude><value>20.1</value></longitude>
+      </origin>
+      <origin publicID="smi:derived/o-extra">
+        <time><value>2024-05-02T00:00:02Z</value></time>
+        <latitude><value>10.2</value></latitude>
+        <longitude><value>20.2</value></longitude>
+      </origin>
+      <magnitude publicID="smi:derived/m-mw">
+        <mag><value>5.7</value></mag>
+        <type>Mw</type>
+        <originID>smi:derived/o-mag</originID>
+      </magnitude>
+    </event>
+  </eventParameters>
+</q:quakeml>"#;
+
+    let records = parse_quakeml_str(xml, &EventsConfig::default()).unwrap();
+    assert_eq!(records.len(), 2);
+
+    // Fallback when <preferredOriginID>/<preferredMagnitudeID> are unmatched
+    let fb = &records[0];
+    assert_eq!(fb.preferred_origin_id.as_deref(), Some("smi:fb/o1"));
+    assert_eq!(fb.preferred_magnitude_id.as_deref(), Some("smi:fb/m1"));
+    assert_eq!(fb.magnitude, Some(4.5));
+    let fb_filtered = filter_quakeml_event_xml(
+        &fb.quakeml_event_xml,
+        fb.preferred_origin_id.as_deref(),
+        fb.preferred_magnitude_id.as_deref(),
+        QuakeMlRenderOptions::default(),
+    )
+    .unwrap();
+    assert!(fb_filtered.contains("smi:fb/o1"));
+    assert!(!fb_filtered.contains("smi:fb/o2"));
+    assert!(fb_filtered.contains("smi:fb/m1"));
+
+    // Untrimmed preferred IDs match + derived origin referenced by preferred magnitude is retained
+    let drv = &records[1];
+    assert_eq!(
+        drv.preferred_origin_id.as_deref(),
+        Some("smi:derived/o-pref")
+    );
+    assert_eq!(
+        drv.preferred_magnitude_id.as_deref(),
+        Some("smi:derived/m-mw")
+    );
+    let drv_filtered = filter_quakeml_event_xml(
+        &drv.quakeml_event_xml,
+        drv.preferred_origin_id.as_deref(),
+        drv.preferred_magnitude_id.as_deref(),
+        QuakeMlRenderOptions::default(),
+    )
+    .unwrap();
+    assert!(drv_filtered.contains("smi:derived/o-pref"));
+    assert!(drv_filtered.contains("smi:derived/o-mag"));
+    assert!(!drv_filtered.contains("smi:derived/o-extra"));
+}
+
+#[tokio::test]
+async fn orderby_magnitude_with_magnitudetype_sorts_by_matched_secondary_magnitude() {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<q:quakeml xmlns="http://quakeml.org/xmlns/bed/1.2" xmlns:q="http://quakeml.org/xmlns/quakeml/1.2">
+  <eventParameters publicID="smi:a/ep">
+    <event publicID="smi:sort/ev-high-ml-low-mw">
+      <preferredOriginID>smi:sort/o1</preferredOriginID>
+      <preferredMagnitudeID>smi:sort/m1-ml</preferredMagnitudeID>
+      <origin publicID="smi:sort/o1">
+        <time><value>2024-05-01T00:00:00Z</value></time>
+        <latitude><value>1.0</value></latitude>
+        <longitude><value>1.0</value></longitude>
+      </origin>
+      <magnitude publicID="smi:sort/m1-ml"><mag><value>6.5</value></mag><type>ML</type></magnitude>
+      <magnitude publicID="smi:sort/m1-mw"><mag><value>5.4</value></mag><type>Mw</type></magnitude>
+    </event>
+    <event publicID="smi:sort/ev-low-ml-high-mw">
+      <preferredOriginID>smi:sort/o2</preferredOriginID>
+      <preferredMagnitudeID>smi:sort/m2-ml</preferredMagnitudeID>
+      <origin publicID="smi:sort/o2">
+        <time><value>2024-05-01T01:00:00Z</value></time>
+        <latitude><value>2.0</value></latitude>
+        <longitude><value>2.0</value></longitude>
+      </origin>
+      <magnitude publicID="smi:sort/m2-ml"><mag><value>4.9</value></mag><type>ML</type></magnitude>
+      <magnitude publicID="smi:sort/m2-mw"><mag><value>5.9</value></mag><type>Mw</type></magnitude>
+    </event>
+  </eventParameters>
+</q:quakeml>"#;
+
+    let driver = Arc::new(SqlEventDriver::connect("sqlite::memory:").await.unwrap());
+    let cfg = FdsnwsConfig::default();
+    let records = parse_quakeml_str(xml, &cfg.events).unwrap();
+    driver.upsert_events(&records).await.unwrap();
+    let driver_dyn: Arc<dyn EventDriver> = driver;
+    let state = FdsnwsState::with_event_driver(cfg, Some(driver_dyn)).unwrap();
+    let app = build_router(state, ListenerContext::default());
+
+    let desc_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/fdsnws/event/1/query?magnitudetype=Mw&orderby=magnitude&format=text")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(desc_resp.status(), StatusCode::OK);
+    let desc_txt = read_body_string(desc_resp.into_body()).await;
+    let desc_lines: Vec<&str> = desc_txt.lines().collect();
+    assert_eq!(desc_lines.len(), 3);
+    assert!(desc_lines[1].starts_with("smi:sort/ev-low-ml-high-mw|"));
+    assert!(desc_lines[2].starts_with("smi:sort/ev-high-ml-low-mw|"));
+
+    let asc_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/fdsnws/event/1/query?magnitudetype=Mw&orderby=magnitude-asc&format=text")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(asc_resp.status(), StatusCode::OK);
+    let asc_txt = read_body_string(asc_resp.into_body()).await;
+    let asc_lines: Vec<&str> = asc_txt.lines().collect();
+    assert_eq!(asc_lines.len(), 3);
+    assert!(asc_lines[1].starts_with("smi:sort/ev-high-ml-low-mw|"));
+    assert!(asc_lines[2].starts_with("smi:sort/ev-low-ml-high-mw|"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn quakeml_directory_import_guards_against_symlink_cycles() {
+    let dir = TempDir::new().unwrap();
+    let root_dir = dir.path().join("qml");
+    let sub_dir = root_dir.join("sub");
+    fs::create_dir_all(&sub_dir).unwrap();
+
+    let ev_xml = r#"<q:quakeml xmlns="http://quakeml.org/xmlns/bed/1.2" xmlns:q="http://quakeml.org/xmlns/quakeml/1.2"><eventParameters publicID="smi:a/ep"><event publicID="smi:sym/1"><origin publicID="smi:sym/o1"><time><value>2024-06-01T00:00:00Z</value></time><latitude><value>1.0</value></latitude><longitude><value>2.0</value></longitude></origin></event></eventParameters></q:quakeml>"#;
+    fs::write(sub_dir.join("ev.xml"), ev_xml).unwrap();
+    std::os::unix::fs::symlink(&root_dir, sub_dir.join("loop")).unwrap();
+    std::os::unix::fs::symlink(root_dir.join("missing.xml"), sub_dir.join("broken.xml")).unwrap();
+
+    let driver = SqlEventDriver::connect("sqlite::memory:").await.unwrap();
+    let stats = import_quakeml_dir(&driver, &root_dir, &EventsConfig::default(), true)
+        .await
+        .unwrap();
+    assert_eq!(stats.files_scanned, 1);
+    assert_eq!(stats.events_upserted, 1);
 }

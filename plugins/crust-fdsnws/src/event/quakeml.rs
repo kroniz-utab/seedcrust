@@ -1,6 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Cursor;
+use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -8,13 +8,14 @@ use std::time::{Duration, SystemTime};
 use crust_mseed::NsTime;
 use crust_plugin_sdk::log_structured;
 use notify::{Event as NotifyEvent, RecursiveMode, Watcher};
-use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
+use quick_xml::events::{BytesEnd, BytesRef, BytesStart, BytesText, Event};
 use quick_xml::{Reader, Writer};
 use tokio::sync::{mpsc, watch};
 
 use crate::config::EventsConfig;
 use crate::event::driver::{EventDriver, EventError, EventMagnitudeRecord, EventRecord};
 use crate::event::format::QuakeMlRenderOptions;
+use crate::runtime::SharedState;
 
 type ActiveEventParse = (EventAccumulator, Writer<Cursor<Vec<u8>>>, usize);
 
@@ -178,6 +179,55 @@ fn unescape_xml_entities(raw: &str) -> String {
     out
 }
 
+fn append_resolved_general_ref(ref_ev: &BytesRef<'_>, out: &mut String) {
+    match ref_ev.as_ref() {
+        "amp" => out.push('&'),
+        "lt" => out.push('<'),
+        "gt" => out.push('>'),
+        "quot" => out.push('"'),
+        "apos" => out.push('\''),
+        _ => match ref_ev.resolve_char_ref() {
+            Ok(Some(ch)) => out.push(ch),
+            _ => {
+                out.push('&');
+                out.push_str(ref_ev.as_ref());
+                out.push(';');
+            }
+        },
+    }
+}
+
+fn collect_xmlns_bindings(e: &BytesStart<'_>) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for attr in e.attributes().filter_map(Result::ok) {
+        let key: &str = attr.key.as_ref();
+        if key == "xmlns" || key.starts_with("xmlns:") {
+            out.push((key.to_string(), unescape_xml_entities(&attr.value)));
+        }
+    }
+    out
+}
+
+fn active_ancestor_xmlns(stack: &[Vec<(String, String)>]) -> Vec<(String, String)> {
+    let mut merged: Vec<(String, String)> = Vec::new();
+    for frame in stack {
+        for (k, v) in frame {
+            if let Some(existing) = merged.iter_mut().find(|(ek, _)| ek == k) {
+                existing.1 = v.clone();
+            } else {
+                merged.push((k.clone(), v.clone()));
+            }
+        }
+    }
+    merged
+        .into_iter()
+        .filter(|(k, v)| {
+            !((k == "xmlns" && v == "http://quakeml.org/xmlns/bed/1.2")
+                || (k == "xmlns:q" && v == "http://quakeml.org/xmlns/quakeml/1.2"))
+        })
+        .collect()
+}
+
 fn parse_quakeml_time_ns(raw: &str) -> Option<i64> {
     NsTime::parse_str(raw.trim()).ok().map(NsTime::as_nanos)
 }
@@ -190,6 +240,7 @@ fn parse_quakeml_time_ns(raw: &str) -> Option<i64> {
 pub fn parse_quakeml_str(xml: &str, cfg: &EventsConfig) -> Result<Vec<EventRecord>, EventError> {
     let mut reader = Reader::from_str(xml);
     let mut events = Vec::new();
+    let mut ns_stack: Vec<Vec<(String, String)>> = Vec::new();
 
     let mut active: Option<ActiveEventParse> = None;
 
@@ -207,7 +258,8 @@ pub fn parse_quakeml_str(xml: &str, cfg: &EventsConfig) -> Result<Vec<EventRecor
                         ));
                     }
                     let mut writer = Writer::new(Cursor::new(Vec::new()));
-                    write_cloned_start(&mut writer, &e)?;
+                    let extra_xmlns = active_ancestor_xmlns(&ns_stack);
+                    write_cloned_start_with_attrs(&mut writer, &e, &extra_xmlns)?;
                     let acc = EventAccumulator {
                         public_id: public_id.trim().to_string(),
                         explicit_catalog: explicit_catalog.trim().to_string(),
@@ -219,6 +271,8 @@ pub fn parse_quakeml_str(xml: &str, cfg: &EventsConfig) -> Result<Vec<EventRecor
                     *depth += 1;
                     write_cloned_start(writer, &e)?;
                     acc.on_start(&lname, &e);
+                } else {
+                    ns_stack.push(collect_xmlns_bindings(&e));
                 }
             }
             Ok(Event::Empty(e)) => {
@@ -234,6 +288,14 @@ pub fn parse_quakeml_str(xml: &str, cfg: &EventsConfig) -> Result<Vec<EventRecor
                     acc.current_text.push_str(&unescaped);
                     writer
                         .write_event(Event::Text(BytesText::new(&unescaped)))
+                        .map_err(|err| EventError::Parse(err.to_string()))?;
+                }
+            }
+            Ok(Event::GeneralRef(ref_ev)) => {
+                if let Some((acc, writer, _)) = active.as_mut() {
+                    append_resolved_general_ref(&ref_ev, &mut acc.current_text);
+                    writer
+                        .write_event(Event::GeneralRef(ref_ev.into_owned()))
                         .map_err(|err| EventError::Parse(err.to_string()))?;
                 }
             }
@@ -259,6 +321,8 @@ pub fn parse_quakeml_str(xml: &str, cfg: &EventsConfig) -> Result<Vec<EventRecor
                     } else {
                         acc.on_end(&lname);
                     }
+                } else {
+                    let _ = ns_stack.pop();
                 }
                 if let Some((acc, writer, _)) = finished {
                     let raw_bytes = writer.into_inner().into_inner();
@@ -282,9 +346,17 @@ pub fn parse_quakeml_str(xml: &str, cfg: &EventsConfig) -> Result<Vec<EventRecor
     Ok(events)
 }
 
-fn write_cloned_start(
-    writer: &mut Writer<Cursor<Vec<u8>>>,
+fn write_cloned_start<W: Write>(
+    writer: &mut Writer<W>,
     e: &BytesStart<'_>,
+) -> Result<(), EventError> {
+    write_cloned_start_with_attrs(writer, e, &[])
+}
+
+fn write_cloned_start_with_attrs<W: Write>(
+    writer: &mut Writer<W>,
+    e: &BytesStart<'_>,
+    extra_attrs: &[(String, String)],
 ) -> Result<(), EventError> {
     let tag_name = e.name();
     let mut start = BytesStart::new(tag_name.as_ref());
@@ -301,13 +373,18 @@ fn write_cloned_start(
     for (k, v) in &attrs {
         start.push_attribute((k.as_str(), v.as_str()));
     }
+    for (k, v) in extra_attrs {
+        if !attrs.iter().any(|(ak, _)| ak == k) {
+            start.push_attribute((k.as_str(), v.as_str()));
+        }
+    }
     writer
         .write_event(Event::Start(start))
         .map_err(|err| EventError::Parse(err.to_string()))
 }
 
-fn write_cloned_empty(
-    writer: &mut Writer<Cursor<Vec<u8>>>,
+fn write_cloned_empty<W: Write>(
+    writer: &mut Writer<W>,
     e: &BytesStart<'_>,
 ) -> Result<(), EventError> {
     let tag_name = e.name();
@@ -340,19 +417,25 @@ impl EventAccumulator {
             }
             ("event", "origin") => {
                 self.current_origin = Some(ParsedOrigin {
-                    public_id: attr_value_ci(e, "publicID").unwrap_or_default(),
+                    public_id: attr_value_ci(e, "publicID")
+                        .map(|s| s.trim().to_string())
+                        .unwrap_or_default(),
                     ..ParsedOrigin::default()
                 });
             }
             ("event", "magnitude") => {
                 self.current_magnitude = Some(ParsedMagnitude {
-                    public_id: attr_value_ci(e, "publicID").unwrap_or_default(),
+                    public_id: attr_value_ci(e, "publicID")
+                        .map(|s| s.trim().to_string())
+                        .unwrap_or_default(),
                     ..ParsedMagnitude::default()
                 });
             }
             ("event", "focalMechanism") => {
                 self.current_fm = Some(ParsedFocalMechanism {
-                    public_id: attr_value_ci(e, "publicID").unwrap_or_default(),
+                    public_id: attr_value_ci(e, "publicID")
+                        .map(|s| s.trim().to_string())
+                        .unwrap_or_default(),
                     ..ParsedFocalMechanism::default()
                 });
             }
@@ -571,13 +654,7 @@ impl EventAccumulator {
             .preferred_magnitude_id
             .as_deref()
             .and_then(|id| self.magnitudes.iter().find(|m| m.public_id == id))
-            .or_else(|| {
-                if self.preferred_magnitude_id.is_none() {
-                    self.magnitudes.first()
-                } else {
-                    None
-                }
-            });
+            .or_else(|| self.magnitudes.first());
 
         let pref_fm = self
             .preferred_focal_mechanism_id
@@ -646,12 +723,10 @@ impl EventAccumulator {
             .map(|o| o.arrival_count)
             .fold(0i32, i32::saturating_add);
 
-        let preferred_origin_id = self
-            .preferred_origin_id
-            .or_else(|| (!pref_origin.public_id.is_empty()).then(|| pref_origin.public_id.clone()));
-        let preferred_magnitude_id = self.preferred_magnitude_id.or_else(|| {
-            pref_mag.and_then(|m| (!m.public_id.is_empty()).then(|| m.public_id.clone()))
-        });
+        let preferred_origin_id =
+            (!pref_origin.public_id.is_empty()).then(|| pref_origin.public_id.clone());
+        let preferred_magnitude_id =
+            pref_mag.and_then(|m| (!m.public_id.is_empty()).then(|| m.public_id.clone()));
 
         let magnitudes: Vec<EventMagnitudeRecord> = self
             .magnitudes
@@ -720,23 +795,64 @@ pub fn filter_quakeml_event_xml(
     preferred_magnitude_id: Option<&str>,
     opts: QuakeMlRenderOptions,
 ) -> Result<String, EventError> {
-    let mut reader = Reader::from_str(raw_event_xml);
-    reader.config_mut().trim_text(opts.formatted);
-
     let mut writer = if opts.formatted {
         Writer::new_with_indent(Cursor::new(Vec::new()), b' ', 2)
     } else {
         Writer::new(Cursor::new(Vec::new()))
     };
+    filter_quakeml_event_xml_into(
+        raw_event_xml,
+        preferred_origin_id,
+        preferred_magnitude_id,
+        opts,
+        &mut writer,
+    )?;
+    let bytes = writer.into_inner().into_inner();
+    String::from_utf8(bytes).map_err(|err| EventError::Parse(err.to_string()))
+}
+
+pub(crate) fn filter_quakeml_event_xml_into<W: Write>(
+    raw_event_xml: &str,
+    preferred_origin_id: Option<&str>,
+    preferred_magnitude_id: Option<&str>,
+    opts: QuakeMlRenderOptions,
+    writer: &mut Writer<W>,
+) -> Result<(), EventError> {
+    let derived_origin_id = if opts.include_all_origins {
+        None
+    } else {
+        find_preferred_magnitude_origin_id(raw_event_xml, preferred_magnitude_id)?
+    };
+
+    let mut reader = Reader::from_str(raw_event_xml);
+    // Keep trim_text(false) so whitespace adjacent to split Event::GeneralRef tokens is preserved.
 
     let mut depth: usize = 0;
     let mut skip_depth: Option<usize> = None;
     let mut seen_origin = false;
     let mut seen_magnitude = false;
+    let mut has_inline_content = false;
+    let mut pending_ws: Option<String> = None;
+
+    let flush_pending_ws =
+        |writer: &mut Writer<W>, pending: &mut Option<String>| -> Result<(), EventError> {
+            if let Some(ws) = pending.take() {
+                writer
+                    .write_event(Event::Text(BytesText::new(&ws)))
+                    .map_err(|err| EventError::Parse(err.to_string()))?;
+            }
+            Ok(())
+        };
 
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
+                if has_inline_content {
+                    flush_pending_ws(writer, &mut pending_ws)?;
+                } else {
+                    pending_ws = None;
+                }
+                has_inline_content = false;
                 depth += 1;
                 if skip_depth.is_some() {
                     continue;
@@ -748,6 +864,7 @@ pub fn filter_quakeml_event_xml(
                     lname,
                     &e,
                     preferred_origin_id,
+                    derived_origin_id.as_deref(),
                     preferred_magnitude_id,
                     opts,
                     &mut seen_origin,
@@ -756,10 +873,16 @@ pub fn filter_quakeml_event_xml(
                 if should_skip {
                     skip_depth = Some(depth);
                 } else {
-                    write_cloned_start(&mut writer, &e)?;
+                    write_cloned_start(writer, &e)?;
                 }
             }
             Ok(Event::Empty(e)) => {
+                if has_inline_content {
+                    flush_pending_ws(writer, &mut pending_ws)?;
+                } else {
+                    pending_ws = None;
+                }
+                has_inline_content = false;
                 if skip_depth.is_some() {
                     continue;
                 }
@@ -771,33 +894,68 @@ pub fn filter_quakeml_event_xml(
                     lname,
                     &e,
                     preferred_origin_id,
+                    derived_origin_id.as_deref(),
                     preferred_magnitude_id,
                     opts,
                     &mut seen_origin,
                     &mut seen_magnitude,
                 );
                 if !should_skip {
-                    write_cloned_empty(&mut writer, &e)?;
+                    write_cloned_empty(writer, &e)?;
                 }
             }
             Ok(Event::Text(t)) => {
                 if skip_depth.is_none() {
                     let unescaped = unescape_xml_entities(t.as_ref());
-                    if !opts.formatted || !unescaped.is_empty() {
+                    if opts.formatted && unescaped.chars().all(char::is_whitespace) {
+                        if !unescaped.is_empty() {
+                            pending_ws
+                                .get_or_insert_with(String::new)
+                                .push_str(&unescaped);
+                        }
+                    } else {
+                        flush_pending_ws(writer, &mut pending_ws)?;
+                        has_inline_content = true;
                         writer
                             .write_event(Event::Text(BytesText::new(&unescaped)))
                             .map_err(|err| EventError::Parse(err.to_string()))?;
                     }
                 }
             }
+            Ok(Event::GeneralRef(ref_ev)) => {
+                if skip_depth.is_none() {
+                    flush_pending_ws(writer, &mut pending_ws)?;
+                    has_inline_content = true;
+                    if opts.formatted {
+                        // Emit as pre-escaped inline text so Writer::new_with_indent does not
+                        // treat GeneralRef as a block element and inject line-break indentation.
+                        let raw_ref = format!("&{};", ref_ev.as_ref());
+                        writer
+                            .write_event(Event::Text(BytesText::from_escaped(raw_ref)))
+                            .map_err(|err| EventError::Parse(err.to_string()))?;
+                    } else {
+                        writer
+                            .write_event(Event::GeneralRef(ref_ev.into_owned()))
+                            .map_err(|err| EventError::Parse(err.to_string()))?;
+                    }
+                }
+            }
             Ok(Event::CData(c)) => {
                 if skip_depth.is_none() {
+                    flush_pending_ws(writer, &mut pending_ws)?;
+                    has_inline_content = true;
                     writer
                         .write_event(Event::Text(BytesText::new(c.as_ref())))
                         .map_err(|err| EventError::Parse(err.to_string()))?;
                 }
             }
             Ok(Event::End(e)) => {
+                if has_inline_content {
+                    flush_pending_ws(writer, &mut pending_ws)?;
+                } else {
+                    pending_ws = None;
+                }
+                has_inline_content = false;
                 if let Some(sd) = skip_depth {
                     if depth == sd {
                         skip_depth = None;
@@ -819,8 +977,74 @@ pub fn filter_quakeml_event_xml(
         }
     }
 
-    let bytes = writer.into_inner().into_inner();
-    String::from_utf8(bytes).map_err(|err| EventError::Parse(err.to_string()))
+    Ok(())
+}
+
+fn find_preferred_magnitude_origin_id(
+    raw_event_xml: &str,
+    preferred_magnitude_id: Option<&str>,
+) -> Result<Option<String>, EventError> {
+    let mut reader = Reader::from_str(raw_event_xml);
+    let mut depth: usize = 0;
+    let mut in_target_mag = false;
+    let mut in_origin_id = false;
+    let mut seen_first_mag = false;
+    let mut origin_id_text = String::new();
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                depth += 1;
+                let qname = e.name();
+                let lname = local_name(qname.as_ref());
+                if depth == 2 && lname == "magnitude" {
+                    let is_match = match preferred_magnitude_id {
+                        Some(pref) => {
+                            attr_value_ci(&e, "publicID").as_deref().map(str::trim)
+                                == Some(pref.trim())
+                        }
+                        None => !seen_first_mag,
+                    };
+                    seen_first_mag = true;
+                    if is_match {
+                        in_target_mag = true;
+                    }
+                } else if in_target_mag && depth == 3 && lname == "originID" {
+                    in_origin_id = true;
+                    origin_id_text.clear();
+                }
+            }
+            Ok(Event::Text(t)) if in_origin_id => {
+                origin_id_text.push_str(&unescape_xml_entities(t.as_ref()));
+            }
+            Ok(Event::GeneralRef(ref_ev)) if in_origin_id => {
+                append_resolved_general_ref(&ref_ev, &mut origin_id_text);
+            }
+            Ok(Event::CData(c)) if in_origin_id => {
+                origin_id_text.push_str(c.as_ref());
+            }
+            Ok(Event::End(_)) => {
+                if in_origin_id && depth == 3 {
+                    let trimmed = origin_id_text.trim();
+                    if !trimmed.is_empty() {
+                        return Ok(Some(trimmed.to_string()));
+                    }
+                    in_origin_id = false;
+                } else if in_target_mag && depth == 2 {
+                    return Ok(None);
+                }
+                depth = depth.saturating_sub(1);
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(err) => {
+                return Err(EventError::Parse(format!(
+                    "failed to scan stored QuakeML event XML: {err}"
+                )));
+            }
+        }
+    }
+    Ok(None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -829,6 +1053,7 @@ fn should_skip_element(
     lname: &str,
     e: &BytesStart<'_>,
     preferred_origin_id: Option<&str>,
+    derived_origin_id: Option<&str>,
     preferred_magnitude_id: Option<&str>,
     opts: QuakeMlRenderOptions,
     seen_origin: &mut bool,
@@ -849,16 +1074,22 @@ fn should_skip_element(
         return true;
     }
     if depth == 2 && lname == "origin" && !opts.include_all_origins {
-        let keep = match preferred_origin_id {
-            Some(pref) => attr_value_ci(e, "publicID").as_deref() == Some(pref),
+        let pid = attr_value_ci(e, "publicID");
+        let pid_trimmed = pid.as_deref().map(str::trim);
+        let is_pref = match preferred_origin_id {
+            Some(pref) => pid_trimmed == Some(pref.trim()),
             None => !*seen_origin,
         };
+        let is_derived =
+            derived_origin_id.is_some_and(|derived| pid_trimmed == Some(derived.trim()));
         *seen_origin = true;
-        return !keep;
+        return !(is_pref || is_derived);
     }
     if depth == 2 && lname == "magnitude" && !opts.include_all_magnitudes {
+        let pid = attr_value_ci(e, "publicID");
+        let pid_trimmed = pid.as_deref().map(str::trim);
         let keep = match preferred_magnitude_id {
-            Some(pref) => attr_value_ci(e, "publicID").as_deref() == Some(pref),
+            Some(pref) => pid_trimmed == Some(pref.trim()),
             None => !*seen_magnitude,
         };
         *seen_magnitude = true;
@@ -948,12 +1179,21 @@ fn collect_xml_files(dir: &Path) -> Result<Vec<PathBuf>, EventError> {
         return Ok(Vec::new());
     }
     let mut files = Vec::new();
-    collect_xml_files_recursive(dir, &mut files)?;
+    let mut visited_dirs = HashSet::new();
+    collect_xml_files_recursive(dir, &mut visited_dirs, &mut files)?;
     files.sort();
     Ok(files)
 }
 
-fn collect_xml_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), EventError> {
+fn collect_xml_files_recursive(
+    dir: &Path,
+    visited_dirs: &mut HashSet<PathBuf>,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), EventError> {
+    let canonical = fs::canonicalize(dir)?;
+    if !visited_dirs.insert(canonical) {
+        return Ok(());
+    }
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
@@ -963,9 +1203,11 @@ fn collect_xml_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(),
         if file_name.starts_with('.') {
             continue;
         }
-        let meta = entry.metadata()?;
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
         if meta.is_dir() {
-            collect_xml_files_recursive(&path, out)?;
+            collect_xml_files_recursive(&path, visited_dirs, out)?;
         } else if meta.is_file()
             && path
                 .extension()
@@ -984,18 +1226,19 @@ fn collect_xml_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(),
 /// - Watches the directory (surviving atomic temp-file + `rename()` replacements).
 /// - Bridges sync `notify` callbacks via a bounded channel using non-blocking `try_send`.
 /// - Runs filesystem scanning/parsing on `spawn_blocking` and debounces bursts before upserting.
+/// - Reads live `state.snapshot().config.events` across hot reloads.
 pub fn spawn_quakeml_ingest_task(
     plugin_name: String,
+    state: SharedState,
     driver: Arc<dyn EventDriver>,
     quakeml_dir: PathBuf,
-    events_cfg: EventsConfig,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let (notify_tx, mut notify_rx) = mpsc::channel::<()>(16);
         let mut _watcher_guard = None;
 
-        if events_cfg.watch_enabled {
+        if state.snapshot().config.events.watch_enabled {
             if let Err(err) = fs::create_dir_all(&quakeml_dir) {
                 log_structured(
                     "WARN",
@@ -1040,20 +1283,26 @@ pub fn spawn_quakeml_ingest_task(
         let mut seen: HashMap<PathBuf, (Option<SystemTime>, u64)> = HashMap::new();
 
         // Initial startup sweep
-        sweep_changed_quakeml_files(&plugin_name, &*driver, &quakeml_dir, &events_cfg, &mut seen)
-            .await;
-
-        let sweep_secs = events_cfg.sweep_interval_secs;
-        let sleep_dur = if sweep_secs == 0 {
-            Duration::from_secs(3600)
-        } else {
-            Duration::from_secs(sweep_secs)
-        };
+        sweep_changed_quakeml_files(
+            &plugin_name,
+            &state,
+            &*driver,
+            &quakeml_dir,
+            &shutdown_rx,
+            &mut seen,
+        )
+        .await;
 
         loop {
             if *shutdown_rx.borrow() {
                 break;
             }
+            let sweep_secs = state.snapshot().config.events.sweep_interval_secs;
+            let sleep_dur = if sweep_secs == 0 {
+                Duration::from_secs(3600)
+            } else {
+                Duration::from_secs(sweep_secs)
+            };
             tokio::select! {
                 biased;
                 res = shutdown_rx.changed() => {
@@ -1068,10 +1317,16 @@ pub fn spawn_quakeml_ingest_task(
                     // Debounce burst events (e.g., atomic write + rename)
                     tokio::time::sleep(Duration::from_millis(150)).await;
                     while notify_rx.try_recv().is_ok() {}
-                    sweep_changed_quakeml_files(&plugin_name, &*driver, &quakeml_dir, &events_cfg, &mut seen).await;
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                    sweep_changed_quakeml_files(&plugin_name, &state, &*driver, &quakeml_dir, &shutdown_rx, &mut seen).await;
                 }
                 _ = tokio::time::sleep(sleep_dur), if sweep_secs > 0 => {
-                    sweep_changed_quakeml_files(&plugin_name, &*driver, &quakeml_dir, &events_cfg, &mut seen).await;
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                    sweep_changed_quakeml_files(&plugin_name, &state, &*driver, &quakeml_dir, &shutdown_rx, &mut seen).await;
                 }
             }
         }
@@ -1080,9 +1335,10 @@ pub fn spawn_quakeml_ingest_task(
 
 async fn sweep_changed_quakeml_files(
     plugin_name: &str,
+    state: &SharedState,
     driver: &dyn EventDriver,
     quakeml_dir: &Path,
-    cfg: &EventsConfig,
+    shutdown_rx: &watch::Receiver<bool>,
     seen: &mut HashMap<PathBuf, (Option<SystemTime>, u64)>,
 ) {
     let dir_owned = quakeml_dir.to_path_buf();
@@ -1119,11 +1375,15 @@ async fn sweep_changed_quakeml_files(
         }
     };
 
+    let live_cfg = state.snapshot().config.events.clone();
     for (path, mtime, len) in discovered {
+        if *shutdown_rx.borrow() {
+            break;
+        }
         if seen.get(&path) == Some(&(mtime, len)) {
             continue;
         }
-        match import_quakeml_file(driver, &path, cfg).await {
+        match import_quakeml_file(driver, &path, &live_cfg).await {
             Ok(stats) => {
                 seen.insert(path.clone(), (mtime, len));
                 if stats.events_upserted > 0 {

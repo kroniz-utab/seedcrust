@@ -8,7 +8,6 @@ use serde_json::{Value, json};
 use crate::config::{EventsConfig, ServicesConfig};
 use crate::error::current_utc_nstime;
 use crate::event::driver::{EventError, EventRecord};
-use crate::event::quakeml::filter_quakeml_event_xml;
 use crate::server::EVENT_VERSION;
 
 /// Canonical 14-column FDSN `fdsnws-event` v1.2 `format=text` header line.
@@ -122,68 +121,94 @@ pub fn render_events_quakeml(
 ) -> Result<String, EventError> {
     let authority = sanitize_smi_authority(&services_cfg.agency_id, &services_cfg.source);
     let ep_public_id = format!("smi:{authority}/EventParameters");
-    let nl = if opts.formatted { "\n" } else { "" };
-    let ind1 = if opts.formatted { "  " } else { "" };
-    let ind2 = if opts.formatted { "    " } else { "" };
+    let mut writer = if opts.formatted {
+        Writer::new_with_indent(Cursor::new(Vec::new()), b' ', 2)
+    } else {
+        Writer::new(Cursor::new(Vec::new()))
+    };
 
-    let mut out = String::with_capacity(512 + events.len() * 1024);
-    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
-    out.push_str(nl);
-    out.push_str(
-        "<q:quakeml xmlns=\"http://quakeml.org/xmlns/bed/1.2\" xmlns:q=\"http://quakeml.org/xmlns/quakeml/1.2\">",
-    );
-    out.push_str(nl);
-    out.push_str(ind1);
-    out.push_str("<eventParameters publicID=\"");
-    out.push_str(&escape_xml_attr(&ep_public_id));
-    out.push_str("\">");
-    out.push_str(nl);
+    writer
+        .write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), None)))
+        .map_err(|err| EventError::Parse(err.to_string()))?;
+
+    let mut q_start = BytesStart::new("q:quakeml");
+    q_start.push_attribute(("xmlns", "http://quakeml.org/xmlns/bed/1.2"));
+    q_start.push_attribute(("xmlns:q", "http://quakeml.org/xmlns/quakeml/1.2"));
+    writer
+        .write_event(Event::Start(q_start))
+        .map_err(|err| EventError::Parse(err.to_string()))?;
+
+    let mut ep_start = BytesStart::new("eventParameters");
+    ep_start.push_attribute(("publicID", ep_public_id.as_str()));
+    writer
+        .write_event(Event::Start(ep_start))
+        .map_err(|err| EventError::Parse(err.to_string()))?;
 
     for ev in events {
-        let filtered = filter_quakeml_event_xml(
+        crate::event::quakeml::filter_quakeml_event_xml_into(
             &ev.quakeml_event_xml,
             ev.preferred_origin_id.as_deref(),
             ev.preferred_magnitude_id.as_deref(),
             opts,
+            &mut writer,
         )?;
-        if opts.formatted {
-            for line in filtered.lines() {
-                out.push_str(ind2);
-                out.push_str(line);
-                out.push('\n');
-            }
-        } else {
-            out.push_str(&filtered);
-        }
     }
 
     let created = format_iso_utc_z(current_utc_nstime().as_nanos());
     let agency = services_cfg.agency_id.trim();
     let source = services_cfg.source.trim();
     if !agency.is_empty() || !source.is_empty() {
-        out.push_str(ind2);
-        out.push_str("<creationInfo>");
+        writer
+            .write_event(Event::Start(BytesStart::new("creationInfo")))
+            .map_err(|err| EventError::Parse(err.to_string()))?;
         if !agency.is_empty() {
-            out.push_str("<agencyID>");
-            out.push_str(&escape_xml_text(agency));
-            out.push_str("</agencyID>");
+            writer
+                .write_event(Event::Start(BytesStart::new("agencyID")))
+                .map_err(|err| EventError::Parse(err.to_string()))?;
+            writer
+                .write_event(Event::Text(BytesText::new(agency)))
+                .map_err(|err| EventError::Parse(err.to_string()))?;
+            writer
+                .write_event(Event::End(BytesEnd::new("agencyID")))
+                .map_err(|err| EventError::Parse(err.to_string()))?;
         }
         if !source.is_empty() {
-            out.push_str("<author>");
-            out.push_str(&escape_xml_text(source));
-            out.push_str("</author>");
+            writer
+                .write_event(Event::Start(BytesStart::new("author")))
+                .map_err(|err| EventError::Parse(err.to_string()))?;
+            writer
+                .write_event(Event::Text(BytesText::new(source)))
+                .map_err(|err| EventError::Parse(err.to_string()))?;
+            writer
+                .write_event(Event::End(BytesEnd::new("author")))
+                .map_err(|err| EventError::Parse(err.to_string()))?;
         }
-        out.push_str("<creationTime>");
-        out.push_str(&created);
-        out.push_str("</creationTime></creationInfo>");
-        out.push_str(nl);
+        writer
+            .write_event(Event::Start(BytesStart::new("creationTime")))
+            .map_err(|err| EventError::Parse(err.to_string()))?;
+        writer
+            .write_event(Event::Text(BytesText::new(&created)))
+            .map_err(|err| EventError::Parse(err.to_string()))?;
+        writer
+            .write_event(Event::End(BytesEnd::new("creationTime")))
+            .map_err(|err| EventError::Parse(err.to_string()))?;
+        writer
+            .write_event(Event::End(BytesEnd::new("creationInfo")))
+            .map_err(|err| EventError::Parse(err.to_string()))?;
     }
 
-    out.push_str(ind1);
-    out.push_str("</eventParameters>");
-    out.push_str(nl);
-    out.push_str("</q:quakeml>");
-    out.push_str(nl);
+    writer
+        .write_event(Event::End(BytesEnd::new("eventParameters")))
+        .map_err(|err| EventError::Parse(err.to_string()))?;
+    writer
+        .write_event(Event::End(BytesEnd::new("q:quakeml")))
+        .map_err(|err| EventError::Parse(err.to_string()))?;
+
+    let mut out = String::from_utf8(writer.into_inner().into_inner())
+        .map_err(|err| EventError::Parse(err.to_string()))?;
+    if opts.formatted {
+        out.push('\n');
+    }
     Ok(out)
 }
 
@@ -287,16 +312,4 @@ fn sanitize_smi_authority(agency_id: &str, source: &str) -> String {
     } else {
         clean
     }
-}
-
-fn escape_xml_text(raw: &str) -> String {
-    raw.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
-
-fn escape_xml_attr(raw: &str) -> String {
-    escape_xml_text(raw)
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
 }

@@ -428,6 +428,7 @@ const BUILDER_JS: &str = r#"
         var cols = lines[1].split("|");
         if (cols.length < 2) throw new Error("Unexpected event text row");
         var isoStr = cols[1].trim();
+        isoStr = isoStr.replace(/(\.\d{3})\d+/, "$1");
         if (isoStr.charAt(isoStr.length - 1) !== "Z") isoStr += "Z";
         var ms = Date.parse(isoStr);
         if (isNaN(ms)) throw new Error("Unparseable origin time: " + cols[1]);
@@ -477,6 +478,7 @@ fn service_url(base: &str, path: &str) -> String {
 fn render_page_shell(
     title: &str,
     header_subtitle: &str,
+    brand_href: &str,
     breadcrumbs: &str,
     body_html: &str,
     include_builder_js: bool,
@@ -499,7 +501,7 @@ fn render_page_shell(
 <header>\n\
   <div class=\"header-inner\">\n\
     <div>\n\
-      <a class=\"brand\" href=\"/\">SeedCrust FDSN Web Services</a>\n\
+      <a class=\"brand\" href=\"{}\">SeedCrust FDSN Web Services</a>\n\
       <span class=\"meta\">{}</span>\n\
     </div>\n\
     <nav class=\"crumbs\">{breadcrumbs}</nav>\n\
@@ -512,6 +514,7 @@ fn render_page_shell(
 </body>\n\
 </html>\n",
         escape_html(title),
+        escape_html(brand_href),
         escape_html(header_subtitle),
     )
 }
@@ -595,10 +598,12 @@ pub fn render_root_index_html(cfg: &FdsnwsConfig, public_base: &str) -> String {
         escape_html(if base.is_empty() { "/" } else { &base }),
     );
 
+    let brand_url = service_url(&base, "/");
     let crumbs = format!("<a href=\"{openapi_url}\">openapi.json</a>");
     render_page_shell(
         "SeedCrust FDSN Web Services",
         &format!("v{}", env!("CARGO_PKG_VERSION")),
+        &brand_url,
         &crumbs,
         &body,
         false,
@@ -709,6 +714,7 @@ pub fn render_service_index_html(
         escape_html(service.version()),
     );
 
+    let brand_url = service_url(&base, "/");
     let crumbs = format!(
         "<a href=\"{root_url}\">Index</a> / <span>{}</span>",
         escape_html(service.slug())
@@ -716,6 +722,7 @@ pub fn render_service_index_html(
     render_page_shell(
         &format!("{} - Overview", service.title()),
         &format!("v{}", service.version()),
+        &brand_url,
         &crumbs,
         &body,
         false,
@@ -805,6 +812,7 @@ pub fn render_service_builder_html(
         escape_html(prefix),
     );
 
+    let brand_url = service_url(&base, "/");
     let crumbs = format!(
         "<a href=\"{root_url}\">Index</a> / <a href=\"{svc_url}\">{}</a> / <span>builder</span>",
         escape_html(service.slug())
@@ -812,6 +820,7 @@ pub fn render_service_builder_html(
     render_page_shell(
         &format!("{} - Query Builder", service.title()),
         &format!("v{}", service.version()),
+        &brand_url,
         &crumbs,
         &body,
         true,
