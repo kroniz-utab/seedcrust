@@ -78,7 +78,7 @@ impl DigestAlgorithm {
 ///
 /// All new fields carry serde defaults so existing `seedcrust` `[auth]` TOML files
 /// deserialize without modification.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct AuthConfig {
     pub users: Vec<UserPassEntry>,
