@@ -223,7 +223,8 @@ pub fn build_router(state: SharedState, listener: ListenerContext) -> Router {
         )
         .route(
             "/fdsnws/station/1/query",
-            get(handle_station_query_get).post(handle_station_query_post),
+            get(crate::station::handler::handle_station_query_get)
+                .post(crate::station::handler::handle_station_query_post),
         )
         // fdsnws-event v1.2 (GET only; POST rejected with FDSN 405)
         .route("/fdsnws/event/1/version", get(handle_event_version))
@@ -714,115 +715,6 @@ async fn handle_ext_availability_wadl(
     wadl_response(WadlService::ExtAvailability, &snap.config, &public_base)
 }
 
-struct PlaceholderSpec<'a> {
-    service: ServiceKind,
-    version: &'static str,
-    enabled: bool,
-    require_auth: bool,
-    allowed_formats: &'a [&'static str],
-    wave_note: &'static str,
-}
-
-async fn placeholder_get(
-    state: SharedState,
-    req: Request<Body>,
-    spec: PlaceholderSpec<'_>,
-) -> Response {
-    let snap = state.snapshot();
-    let (_, ctx) = resolve_request_context(
-        &snap.config,
-        req.headers(),
-        req.extensions(),
-        req.uri(),
-        spec.version,
-    );
-    if !spec.enabled {
-        return disabled_service_response(&ctx, spec.service.as_str());
-    }
-    let uri_str = req.uri().to_string();
-    let method_str = req.method().as_str();
-    if spec.require_auth {
-        if let Err(resp) = authenticate_required(
-            &snap.authenticator,
-            method_str,
-            &uri_str,
-            req.headers(),
-            &ctx,
-        ) {
-            return *resp;
-        }
-    } else if let Err(resp) = authenticate_optional(
-        &snap.authenticator,
-        method_str,
-        &uri_str,
-        req.headers(),
-        &ctx,
-    ) {
-        return *resp;
-    }
-    let query = req.uri().query().unwrap_or("");
-    if let Err(err) = RequestOptions::parse_get(spec.service, query, spec.allowed_formats) {
-        return fdsn_error_response(err.status_code(), &err.to_string(), &ctx);
-    }
-    fdsn_error_response(StatusCode::NOT_IMPLEMENTED, spec.wave_note, &ctx)
-}
-
-async fn placeholder_post(
-    state: SharedState,
-    req: Request<Body>,
-    spec: PlaceholderSpec<'_>,
-) -> Response {
-    let (parts, body_stream) = req.into_parts();
-    let snap = state.snapshot();
-    let (_, ctx) = resolve_request_context(
-        &snap.config,
-        &parts.headers,
-        &parts.extensions,
-        &parts.uri,
-        spec.version,
-    );
-    if !spec.enabled {
-        return disabled_service_response(&ctx, spec.service.as_str());
-    }
-    let uri_str = parts.uri.to_string();
-    let method_str = parts.method.as_str();
-    if spec.require_auth {
-        if let Err(resp) = authenticate_required(
-            &snap.authenticator,
-            method_str,
-            &uri_str,
-            &parts.headers,
-            &ctx,
-        ) {
-            return *resp;
-        }
-    } else if let Err(resp) = authenticate_optional(
-        &snap.authenticator,
-        method_str,
-        &uri_str,
-        &parts.headers,
-        &ctx,
-    ) {
-        return *resp;
-    }
-    let body =
-        match read_bounded_post_body(body_stream, snap.config.limits.max_post_body_bytes, &ctx)
-            .await
-        {
-            Ok(b) => b,
-            Err(resp) => return *resp,
-        };
-    if let Err(err) = RequestOptions::parse_post(
-        spec.service,
-        &body,
-        &snap.config.limits,
-        spec.allowed_formats,
-    ) {
-        return fdsn_error_response(err.status_code(), &err.to_string(), &ctx);
-    }
-    fdsn_error_response(StatusCode::NOT_IMPLEMENTED, spec.wave_note, &ctx)
-}
-
 async fn handle_dataselect_auth(State(state): State<SharedState>, req: Request<Body>) -> Response {
     let (parts, body_stream) = req.into_parts();
     let snap = state.snapshot();
@@ -848,46 +740,6 @@ async fn handle_dataselect_auth(State(state): State<SharedState>, req: Request<B
             Err(resp) => return *resp,
         };
     exchange_eida_auth_token(&snap, &parts.headers, &body, &ctx)
-}
-
-async fn handle_station_query_get(
-    State(state): State<SharedState>,
-    req: Request<Body>,
-) -> Response {
-    let snap = state.snapshot();
-    placeholder_get(
-        state,
-        req,
-        PlaceholderSpec {
-            service: ServiceKind::Station,
-            version: STATION_VERSION,
-            enabled: snap.config.services.station,
-            require_auth: false,
-            allowed_formats: &["xml", "text"],
-            wave_note: "fdsnws-station StationCache backend is scheduled for Wave F4",
-        },
-    )
-    .await
-}
-
-async fn handle_station_query_post(
-    State(state): State<SharedState>,
-    req: Request<Body>,
-) -> Response {
-    let snap = state.snapshot();
-    placeholder_post(
-        state,
-        req,
-        PlaceholderSpec {
-            service: ServiceKind::Station,
-            version: STATION_VERSION,
-            enabled: snap.config.services.station,
-            require_auth: false,
-            allowed_formats: &["xml", "text"],
-            wave_note: "fdsnws-station StationCache backend is scheduled for Wave F4",
-        },
-    )
-    .await
 }
 
 async fn handle_event_method_not_allowed(
