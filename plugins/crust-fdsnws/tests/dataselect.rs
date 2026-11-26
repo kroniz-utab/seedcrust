@@ -16,12 +16,18 @@ use crust_auth::{
     DigestAlgorithm, DigestQop, UserPassEntry, compute_digest_response, format_digest_ha1_entry,
 };
 use crust_fdsnws::config::{ArchiveConfig, FdsnwsConfig, IndexConfig};
-use crust_fdsnws::dataselect::HotWaveformCache;
+use crust_fdsnws::dataselect::archive::compute_hot_window;
+use crust_fdsnws::dataselect::hot::{HotWaveformCache, build_seedlink_stream_configs};
+use crust_fdsnws::dataselect::{
+    DataselectSelection, build_dataselect_selections, extract_record_quality,
+    spawn_hot_cache_consumer,
+};
 use crust_fdsnws::error::current_utc_nstime;
 use crust_fdsnws::index::{
     AvailabilityIndexDriver, ResolvedArchiveRoot, SpanQuery, SqlAvailabilityIndexDriver,
     decode_timeindex, lookup_timeindex_offset, reconcile_all_archives,
 };
+use crust_fdsnws::request::{ChannelFilter, RequestOptions, ServiceKind};
 use crust_fdsnws::runtime::FdsnwsState;
 use crust_fdsnws::server::{ListenerContext, build_router, serve_http};
 use crust_mseed::{
@@ -60,11 +66,9 @@ fn parse_all_mseed_records(mut bytes: &[u8]) -> Vec<(u8, String, i64, u32, char,
         let sid = rec.header.source_id.as_urn();
         let start_ns = rec.header.start_time.as_nanos();
         let count = rec.header.sample_count;
-        let quality = rec
-            .header
-            .v2
-            .as_ref()
-            .map(|v| v.data_quality)
+        let quality = extract_record_quality(&rec.header)
+            .chars()
+            .next()
             .unwrap_or('D');
         let samples = match rec.decode_samples().expect("decode samples") {
             crust_mseed::DecodedSamples::I32(v) => v,
@@ -297,11 +301,13 @@ async fn spawn_mock_seedlink_server(
                                     };
                                     let _ = socket.write_all(wire.as_bytes()).await;
                                 }
-                                ServerAction::StartTransfer { .. } => {
+                                ServerAction::StartTransfer { fetch_only } => {
                                     for (station_id, seq, raw_rec) in &pkts {
                                         let hdr = crust_mseed::parse_header(raw_rec).unwrap();
-                                        let dt =
-                                            hdr.v2.as_ref().map(|v| v.data_quality).unwrap_or('D');
+                                        let dt = extract_record_quality(&hdr)
+                                            .chars()
+                                            .next()
+                                            .unwrap_or('D');
                                         if session.matches_packet(station_id, &hdr.source_id, dt)
                                             && let Ok(encoded) = encode_packet_for_protocol(
                                                 session.protocol,
@@ -315,13 +321,22 @@ async fn spawn_mock_seedlink_server(
                                             }
                                         }
                                     }
-                                    let end_bytes = match session.protocol {
-                                        ProtocolVersion::V4_0 => V4Frame::End.encode().unwrap(),
-                                        ProtocolVersion::V3_1 => V3Frame::End.encode().unwrap(),
-                                    };
-                                    let _ = socket.write_all(&end_bytes).await;
+                                    if fetch_only {
+                                        let end_bytes = match session.protocol {
+                                            ProtocolVersion::V4_0 => V4Frame::End.encode().unwrap(),
+                                            ProtocolVersion::V3_1 => V3Frame::End.encode().unwrap(),
+                                        };
+                                        let _ = socket.write_all(&end_bytes).await;
+                                        let _ = socket.flush().await;
+                                        session.phase = ServerPhase::Closed;
+                                        return;
+                                    }
                                     let _ = socket.flush().await;
-                                    session.phase = ServerPhase::Closed;
+                                    while let Ok(n) = socket.read(&mut tmp).await {
+                                        if n == 0 {
+                                            break;
+                                        }
+                                    }
                                     return;
                                 }
                                 ServerAction::Close => return,
@@ -824,7 +839,8 @@ async fn dataselect_hot_cold_stitching_dedup_gap_and_hot_cache() {
     let cache_bases: Vec<i32> = recs_cache.iter().map(|r| r.5[0]).collect();
     assert_eq!(cache_bases, vec![100, 200, 300, 400]);
 
-    // Eviction when newer data exceeds retention window
+    // Clock-skewed future packet (+200s data time) must NOT poison healthy cache entries,
+    // while advancing wall-clock now_ns past retention_ns evicts expired entries (down to 0).
     let future_pkt = make_v2_records_with_offset(
         "IU",
         "ANMO",
@@ -837,7 +853,46 @@ async fn dataselect_hot_cold_stitching_dedup_gap_and_hot_cache() {
         500,
     );
     cache.insert_record(&future_pkt);
-    assert_eq!(cache.len(), 1, "expired older entries must be evicted");
+    assert_eq!(
+        cache.len(),
+        4,
+        "skewed future data timestamp must not evict healthy cache entries"
+    );
+
+    let later_now_ns = current_utc_nstime().as_nanos() + 120 * 1_000_000_000;
+    let later_pkt = make_v2_records_with_offset(
+        "IU",
+        "ANMO",
+        "00",
+        "BHZ",
+        'D',
+        NsTime(sec_align + 220 * 1_000_000_000),
+        1.0,
+        10,
+        600,
+    );
+    cache.insert_record_at(&later_pkt, later_now_ns);
+    assert_eq!(
+        cache.len(),
+        1,
+        "expired older entries must be evicted once received_ns exceeds retention"
+    );
+    let expired_q = cache.query_at(
+        &state.snapshot(),
+        None,
+        &[DataselectSelection {
+            channel: None,
+            start_ns: None,
+            end_ns: None,
+            eff_end_ns: None,
+        }],
+        &["D".to_string()],
+        later_now_ns + 120 * 1_000_000_000,
+    );
+    assert!(
+        expired_q.records.is_empty(),
+        "query_at must filter out expired entries"
+    );
 
     // 4. Unreachable SeedLink endpoint still serves cold archival data cleanly
     state.set_hot_cache(None);
@@ -1154,4 +1209,1117 @@ async fn dataselect_auth_restricted_403_limits_413_503_and_204_hygiene() {
 
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(2), srv_handle).await;
+}
+
+fn make_v3_record_with_pub_version(
+    sid: SourceId,
+    pub_version: u8,
+    start_ns: NsTime,
+    sample_rate: f64,
+    sample_count: usize,
+    sample_base: i32,
+    record_len: usize,
+) -> Vec<u8> {
+    let mut opts = PackOptions::new(sid, start_ns, sample_rate);
+    opts.encoding = Encoding::Int32;
+    opts.record_len = record_len;
+    opts.pub_version = pub_version;
+    let samples: Vec<i32> = (0..sample_count).map(|i| sample_base + i as i32).collect();
+    let (recs, packed) = pack_v3(&opts, SampleSlice::I32(&samples)).unwrap();
+    assert_eq!(packed, sample_count);
+    recs.into_iter().flatten().collect()
+}
+
+#[tokio::test]
+async fn dataselect_seiscomp_test_dataselect_py_parity() {
+    let dir = TempDir::new().unwrap();
+    let archive_dir = dir.path().join("archive");
+
+    // Port SeisComP/main@v7 test-dataselect.py scenario:
+    // AM.R187C.00.EHZ (open) and AM.R0F05.00.EHZ (restricted) on 2019-08-02 (jday 214)
+    let t_open_1 = NsTime::parse_str("2019-08-02T18:00:00Z").unwrap();
+    let t_open_2 = NsTime::parse_str("2019-08-02T18:00:30Z").unwrap();
+    let t_open_3 = NsTime::parse_str("2019-08-02T18:00:50Z").unwrap();
+    let mut open_bytes = Vec::new();
+    open_bytes.extend_from_slice(&make_v2_records_with_offset(
+        "AM", "R187C", "00", "EHZ", 'D', t_open_1, 1.0, 20, 100,
+    ));
+    open_bytes.extend_from_slice(&make_v2_records_with_offset(
+        "AM", "R187C", "00", "EHZ", 'D', t_open_2, 1.0, 10, 200,
+    ));
+    open_bytes.extend_from_slice(&make_v2_records_with_offset(
+        "AM", "R187C", "00", "EHZ", 'D', t_open_3, 1.0, 10, 300,
+    ));
+    write_sds_file(
+        &archive_dir,
+        "AM",
+        "R187C",
+        "00",
+        "EHZ",
+        "2019",
+        "214",
+        &open_bytes,
+    );
+
+    let t_priv = NsTime::parse_str("2019-08-02T12:00:00Z").unwrap();
+    let priv_bytes =
+        make_v2_records_with_offset("AM", "R0F05", "00", "EHZ", 'D', t_priv, 1.0, 30, 900);
+    write_sds_file(
+        &archive_dir,
+        "AM",
+        "R0F05",
+        "00",
+        "EHZ",
+        "2019",
+        "214",
+        &priv_bytes,
+    );
+
+    let mut cfg = FdsnwsConfig::default();
+    cfg.realtime.enabled = false;
+    cfg.auth.digest_realm = "fdsnws".to_string();
+    cfg.auth.digest_algorithm = DigestAlgorithm::Sha256;
+    cfg.auth.restricted_stations = vec!["AM.R0F05".to_string()];
+    cfg.auth.users = vec![UserPassEntry {
+        username: "sysop".to_string(),
+        password_hash: format_digest_ha1_entry(
+            DigestAlgorithm::Sha256,
+            "sysop",
+            "fdsnws",
+            "sysop-secret",
+        ),
+        allow_stations: vec!["AM.R0F05".to_string()],
+    }];
+
+    let (state, _) = setup_indexed_state(&dir, cfg).await;
+    let app = build_router(state, ListenerContext::default());
+
+    // 1. Unauthenticated /query?station=R0F05 -> 403 text/plain
+    let resp_403 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/fdsnws/dataselect/1/query?station=R0F05")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_403.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        resp_403.headers().get(CONTENT_TYPE).unwrap(),
+        "text/plain; charset=utf-8"
+    );
+
+    // 2. Mixed open + restricted ?channel=EHZ -> 200 serving open AM.R187C ONLY
+    let resp_mixed = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/fdsnws/dataselect/1/query?channel=EHZ")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_mixed.status(), StatusCode::OK);
+    assert_eq!(
+        resp_mixed.headers().get(CONTENT_TYPE).unwrap(),
+        "application/vnd.fdsn.mseed"
+    );
+    let mixed_recs = parse_all_mseed_records(&read_body_bytes(resp_mixed.into_body()).await);
+    assert_eq!(mixed_recs.len(), 3);
+    assert!(mixed_recs.iter().all(|r| r.1 == "FDSN:AM_R187C_00_E_H_Z"));
+
+    // 3. Windowed AM.R187C query
+    let resp_win = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/fdsnws/dataselect/1/query?net=AM&sta=R187C&loc=00&cha=EHZ&starttime=2019-08-02T18:00:30&endtime=2019-08-02T18:00:40")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_win.status(), StatusCode::OK);
+    let win_recs = parse_all_mseed_records(&read_body_bytes(resp_win.into_body()).await);
+    assert_eq!(win_recs.len(), 1);
+    assert_eq!(win_recs[0].5[0], 200);
+
+    // 4. Digest /queryauth for restricted AM.R0F05
+    let uri_auth =
+        "/fdsnws/dataselect/1/queryauth?network=AM&station=R0F05&starttime=2019-08-02T12:00:00";
+    let chal = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(uri_auth)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(chal.status(), StatusCode::UNAUTHORIZED);
+    let www = chal
+        .headers()
+        .get(WWW_AUTHENTICATE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let digest_hdr = build_digest_auth_header(&www, "sysop", "sysop-secret", "GET", uri_auth);
+    let resp_auth = app
+        .oneshot(
+            Request::builder()
+                .uri(uri_auth)
+                .header(AUTHORIZATION, digest_hdr)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_auth.status(), StatusCode::OK);
+    let auth_recs = parse_all_mseed_records(&read_body_bytes(resp_auth.into_body()).await);
+    assert_eq!(auth_recs.len(), 1);
+    assert_eq!(auth_recs[0].1, "FDSN:AM_R0F05_00_E_H_Z");
+    assert_eq!(auth_recs[0].5[0], 900);
+}
+
+#[tokio::test]
+async fn dataselect_time_boundaries_point_in_time_and_restricted_no_false_403() {
+    let dir = TempDir::new().unwrap();
+    let archive_dir = dir.path().join("archive");
+
+    // 10 samples @ 1 Hz starting at 00:01:00Z -> samples at 00:01:00..00:01:09, exclusive span end 00:01:10Z
+    let t_start = NsTime::parse_str("2024-04-01T00:01:00Z").unwrap();
+    let open_rec =
+        make_v2_records_with_offset("IU", "ANMO", "00", "BHZ", 'D', t_start, 1.0, 10, 100);
+    let priv_rec =
+        make_v2_records_with_offset("XX", "PRIV1", "00", "BHZ", 'D', t_start, 1.0, 10, 500);
+    write_sds_file(
+        &archive_dir,
+        "IU",
+        "ANMO",
+        "00",
+        "BHZ",
+        "2024",
+        "092",
+        &open_rec,
+    );
+    write_sds_file(
+        &archive_dir,
+        "XX",
+        "PRIV1",
+        "00",
+        "BHZ",
+        "2024",
+        "092",
+        &priv_rec,
+    );
+
+    let mut cfg = FdsnwsConfig::default();
+    cfg.realtime.enabled = false;
+    cfg.auth.restricted_stations = vec!["XX.*".to_string()];
+    let (state, _) = setup_indexed_state(&dir, cfg).await;
+    let app = build_router(state, ListenerContext::default());
+
+    // 1. starttime > endtime -> 400 Bad Request
+    let resp_400 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/fdsnws/dataselect/1/query?net=IU&sta=ANMO&starttime=2024-04-01T00:02:00Z&endtime=2024-04-01T00:01:00Z")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_400.status(), StatusCode::BAD_REQUEST);
+
+    // 2. starttime == endtime (point-in-time) inside record -> 200 OK
+    let resp_pit = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/fdsnws/dataselect/1/query?net=IU&sta=ANMO&starttime=2024-04-01T00:01:05Z&endtime=2024-04-01T00:01:05Z")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_pit.status(), StatusCode::OK);
+    assert_eq!(
+        parse_all_mseed_records(&read_body_bytes(resp_pit.into_body()).await).len(),
+        1
+    );
+
+    // 3. endtime == span.start_ns (sample 0 lies exactly at endtime) -> 200 OK on open, 403 on restricted
+    let resp_end_eq_start = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/fdsnws/dataselect/1/query?net=IU&sta=ANMO&starttime=2024-04-01T00:00:50Z&endtime=2024-04-01T00:01:00Z")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_end_eq_start.status(), StatusCode::OK);
+    assert_eq!(
+        parse_all_mseed_records(&read_body_bytes(resp_end_eq_start.into_body()).await).len(),
+        1
+    );
+
+    let resp_priv_end_eq_start = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/fdsnws/dataselect/1/query?net=XX&sta=PRIV1&starttime=2024-04-01T00:00:50Z&endtime=2024-04-01T00:01:00Z")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_priv_end_eq_start.status(), StatusCode::FORBIDDEN);
+
+    // 4. starttime == span.end_ns (exclusive span end, no samples >= 00:01:10Z) -> 204, NOT 403 even on restricted!
+    let resp_priv_start_eq_end = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/fdsnws/dataselect/1/query?net=XX&sta=PRIV1&starttime=2024-04-01T00:01:10Z&endtime=2024-04-01T00:02:00Z")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_priv_start_eq_end.status(), StatusCode::NO_CONTENT);
+
+    // 5. Short restricted span (10s) failing minimumlength=30 -> 204 (or 404), NOT 403!
+    let resp_priv_minlen = app
+        .oneshot(
+            Request::builder()
+                .uri("/fdsnws/dataselect/1/query?net=XX&sta=PRIV1&minimumlength=30&nodata=404")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_priv_minlen.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn dataselect_minimumlength_and_longestonly_across_cold_hot_boundary() {
+    let dir = TempDir::new().unwrap();
+    let archive_dir = dir.path().join("archive");
+
+    let now = current_utc_nstime();
+    let sec_align = (now.as_nanos() / 1_000_000_000) * 1_000_000_000;
+
+    // Channel 1 (IU.ANMO.00.BHZ): cold [now-120s, now-60s) (60s) + contiguous hot [now-60s, now-20s) (40s) = 100s contiguous!
+    let c1_cold_t = NsTime(sec_align - 120 * 1_000_000_000);
+    let c1_hot_t = NsTime(sec_align - 60 * 1_000_000_000);
+    let c1_cold =
+        make_v2_records_with_offset("IU", "ANMO", "00", "BHZ", 'D', c1_cold_t, 1.0, 60, 100);
+    let c1_hot =
+        make_v2_records_with_offset("IU", "ANMO", "00", "BHZ", 'D', c1_hot_t, 1.0, 40, 200);
+
+    // Channel 2 (IU.HRV.00.BHZ): non-contiguous cold [now-200s, now-170s) (30s) and hot [now-90s, now-20s) (70s)
+    let c2_cold_t = NsTime(sec_align - 200 * 1_000_000_000);
+    let c2_hot_t = NsTime(sec_align - 90 * 1_000_000_000);
+    let c2_cold =
+        make_v2_records_with_offset("IU", "HRV", "00", "BHZ", 'D', c2_cold_t, 1.0, 30, 300);
+    let c2_hot = make_v2_records_with_offset("IU", "HRV", "00", "BHZ", 'D', c2_hot_t, 1.0, 70, 400);
+
+    // Channel 3 (XX.PRIV1.00.BHZ): restricted short cold (5s) + short hot (5s) with gap -> 204 under minimumlength=20
+    let p_cold_t = NsTime(sec_align - 200 * 1_000_000_000);
+    let p_hot_t = NsTime(sec_align - 50 * 1_000_000_000);
+    let p_cold =
+        make_v2_records_with_offset("XX", "PRIV1", "00", "BHZ", 'D', p_cold_t, 1.0, 5, 500);
+    let p_hot = make_v2_records_with_offset("XX", "PRIV1", "00", "BHZ", 'D', p_hot_t, 1.0, 5, 600);
+
+    let (y, yday, _, _, _, _) = c1_cold_t.to_yday_hms_ns().unwrap();
+    let y_s = format!("{y:04}");
+    let d_s = format!("{yday:03}");
+    write_sds_file(
+        &archive_dir,
+        "IU",
+        "ANMO",
+        "00",
+        "BHZ",
+        &y_s,
+        &d_s,
+        &c1_cold,
+    );
+    write_sds_file(&archive_dir, "IU", "HRV", "00", "BHZ", &y_s, &d_s, &c2_cold);
+    write_sds_file(
+        &archive_dir,
+        "XX",
+        "PRIV1",
+        "00",
+        "BHZ",
+        &y_s,
+        &d_s,
+        &p_cold,
+    );
+
+    let (seedlink_url, server_handle) = spawn_mock_seedlink_server(vec![
+        ("IU_ANMO".to_string(), 1, c1_hot),
+        ("IU_HRV".to_string(), 2, c2_hot),
+        ("XX_PRIV1".to_string(), 3, p_hot),
+    ])
+    .await;
+
+    let mut cfg = FdsnwsConfig::default();
+    cfg.realtime.enabled = true;
+    cfg.realtime.seedlink_url = seedlink_url;
+    cfg.realtime.hot_cache_secs = 0;
+    cfg.realtime.io_timeout_secs = 5;
+    cfg.auth.restricted_stations = vec!["XX.*".to_string()];
+
+    let (state, _) = setup_indexed_state(&dir, cfg).await;
+    let app = build_router(state, ListenerContext::default());
+
+    let start_iso = NsTime(sec_align - 210 * 1_000_000_000)
+        .format(TimeFormat::IsoMonthDayZ, Subseconds::None)
+        .unwrap();
+    let end_iso = NsTime(sec_align)
+        .format(TimeFormat::IsoMonthDayZ, Subseconds::None)
+        .unwrap();
+
+    // 1. minimumlength=90: IU.ANMO cold(60s)+hot(40s)=100s passes! IU.HRV (30s and 70s) is dropped!
+    let resp_min = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/fdsnws/dataselect/1/query?net=IU&starttime={start_iso}&endtime={end_iso}&minimumlength=90"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_min.status(), StatusCode::OK);
+    let recs_min = parse_all_mseed_records(&read_body_bytes(resp_min.into_body()).await);
+    assert_eq!(recs_min.len(), 2);
+    assert_eq!(recs_min[0].5[0], 100);
+    assert_eq!(recs_min[1].5[0], 200);
+
+    // 2. minimumlength=110 on IU.ANMO -> 204 No Content (neither cold nor hot emitted)
+    let resp_none = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/fdsnws/dataselect/1/query?net=IU&sta=ANMO&starttime={start_iso}&endtime={end_iso}&minimumlength=110"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_none.status(), StatusCode::NO_CONTENT);
+
+    // 3. longestonly=true on IU.HRV picks the 70s hot segment and drops the 30s cold segment
+    let resp_long = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/fdsnws/dataselect/1/query?net=IU&sta=HRV&starttime={start_iso}&endtime={end_iso}&longestonly=true"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_long.status(), StatusCode::OK);
+    let recs_long = parse_all_mseed_records(&read_body_bytes(resp_long.into_body()).await);
+    assert_eq!(recs_long.len(), 1);
+    assert_eq!(recs_long[0].5[0], 400);
+
+    // 4. Restricted short cold (5s) + short hot (5s) failing minimumlength=20 -> 204, NOT 403
+    let resp_priv = app
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/fdsnws/dataselect/1/query?net=XX&sta=PRIV1&starttime={start_iso}&endtime={end_iso}&minimumlength=20"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_priv.status(), StatusCode::NO_CONTENT);
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn dataselect_truncated_eof_sourceid_exceeds_v2_and_v3_pub_version_quality() {
+    let dir = TempDir::new().unwrap();
+    let archive_dir = dir.path().join("archive");
+
+    // 1. Truncated-EOF file: valid v2 record + trailing 24 partial bytes
+    let t0 = NsTime::parse_str("2024-05-01T00:00:00Z").unwrap();
+    let mut trunc_bytes =
+        make_v2_records_with_offset("IU", "ANMO", "00", "BHZ", 'D', t0, 1.0, 20, 100);
+    trunc_bytes.extend_from_within(..24);
+    write_sds_file(
+        &archive_dir,
+        "IU",
+        "ANMO",
+        "00",
+        "BHZ",
+        "2024",
+        "122",
+        &trunc_bytes,
+    );
+
+    // 2. miniSEED v3 record with SourceId exceeding v2 limits
+    let long_sid = SourceId::new("LONGNET", "LONGSTA", "00", "B", "H", "Z").unwrap();
+    let long_v3 = make_v3_record_with_pub_version(long_sid, 2, t0, 1.0, 15, 700, 512);
+    write_sds_file(
+        &archive_dir,
+        "LONGNET",
+        "LONGSTA",
+        "00",
+        "BHZ",
+        "2024",
+        "122",
+        &long_v3,
+    );
+
+    // 3. miniSEED v3 pub_version quality mapping (no FDSN.DataQuality JSON): 1=R, 3=Q, 4=M
+    let sid_r = SourceId::from_nslc("IU", "HRV", "00", "BHZ").unwrap();
+    let sid_q = SourceId::from_nslc("IU", "HRV", "00", "BHN").unwrap();
+    let sid_m = SourceId::from_nslc("IU", "HRV", "00", "BHE").unwrap();
+    let v3_r = make_v3_record_with_pub_version(sid_r, 1, t0, 1.0, 10, 111, 512);
+    let v3_q = make_v3_record_with_pub_version(sid_q, 3, t0, 1.0, 10, 222, 512);
+    let v3_m = make_v3_record_with_pub_version(sid_m, 4, t0, 1.0, 10, 333, 512);
+    write_sds_file(&archive_dir, "IU", "HRV", "00", "BHZ", "2024", "122", &v3_r);
+    write_sds_file(&archive_dir, "IU", "HRV", "00", "BHN", "2024", "122", &v3_q);
+    write_sds_file(&archive_dir, "IU", "HRV", "00", "BHE", "2024", "122", &v3_m);
+
+    // 4. Competing qualities for IU.COL.00.BHZ: R (day file) and M (day file) -> quality=B prefers M
+    let col_r = make_v2_records_with_offset("IU", "COL", "00", "BHZ", 'R', t0, 1.0, 10, 888);
+    let col_m = make_v2_records_with_offset("IU", "COL", "00", "BHZ", 'M', t0, 1.0, 10, 999);
+    let mut col_dir = archive_dir.join("2024/IU/COL/BHZ.D");
+    fs::create_dir_all(&col_dir).unwrap();
+    fs::write(col_dir.join("IU.COL.00.BHZ.R.2024.122"), &col_r).unwrap();
+    col_dir = archive_dir.join("2024/IU/COL/BHZ.D");
+    fs::write(col_dir.join("IU.COL.00.BHZ.M.2024.122"), &col_m).unwrap();
+
+    let mut cfg = FdsnwsConfig::default();
+    cfg.realtime.enabled = false;
+    cfg.services.allow_miniseed3 = true;
+
+    let (state, _) = setup_indexed_state(&dir, cfg).await;
+    let app = build_router(state, ListenerContext::default());
+
+    // Truncated EOF file serves valid record cleanly
+    let resp_trunc = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/fdsnws/dataselect/1/query?net=IU&sta=ANMO")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_trunc.status(), StatusCode::OK);
+    let trunc_recs = parse_all_mseed_records(&read_body_bytes(resp_trunc.into_body()).await);
+    assert_eq!(trunc_recs.len(), 1);
+    assert_eq!(trunc_recs[0].5[0], 100);
+
+    // SourceIdExceedsV2 skipped under format=miniseed (204), served under format=miniseed3 (200)
+    let resp_long_v2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/fdsnws/dataselect/1/query?net=LONGNET&sta=LONGSTA")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_long_v2.status(), StatusCode::NO_CONTENT);
+
+    let resp_long_v3 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/fdsnws/dataselect/1/query?net=LONGNET&sta=LONGSTA&format=miniseed3")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_long_v3.status(), StatusCode::OK);
+    let long_recs = parse_all_mseed_records(&read_body_bytes(resp_long_v3.into_body()).await);
+    assert_eq!(long_recs.len(), 1);
+    assert_eq!(long_recs[0].0, 3);
+    assert_eq!(long_recs[0].5[0], 700);
+
+    // v3 pub_version quality filtering (including lowercase quality=r/q/m)
+    for (q_param, expected_q, expected_sample) in
+        [("r", 'R', 111), ("Q", 'Q', 222), ("m", 'M', 333)]
+    {
+        let resp_q = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/fdsnws/dataselect/1/query?net=IU&sta=HRV&quality={q_param}"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_q.status(), StatusCode::OK);
+        let recs_q = parse_all_mseed_records(&read_body_bytes(resp_q.into_body()).await);
+        assert_eq!(recs_q.len(), 1);
+        assert_eq!(recs_q[0].4, expected_q);
+        assert_eq!(recs_q[0].5[0], expected_sample);
+    }
+
+    // quality=b (lowercase B) picks M over R for competing IU.COL.00.BHZ
+    let resp_best = app
+        .oneshot(
+            Request::builder()
+                .uri("/fdsnws/dataselect/1/query?net=IU&sta=COL&quality=b")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_best.status(), StatusCode::OK);
+    let recs_best = parse_all_mseed_records(&read_body_bytes(resp_best.into_body()).await);
+    assert_eq!(recs_best.len(), 1);
+    assert_eq!(recs_best[0].4, 'M');
+    assert_eq!(recs_best[0].5[0], 999);
+}
+
+#[tokio::test]
+async fn dataselect_post_queryauth_and_accept_negotiation_and_format_explicit() {
+    let dir = TempDir::new().unwrap();
+    let archive_dir = dir.path().join("archive");
+    let t0 = NsTime::parse_str("2024-07-01T00:00:00Z").unwrap();
+    let priv_bytes = make_v2_records_with_offset("XX", "PRIV1", "00", "BHZ", 'D', t0, 1.0, 10, 42);
+    write_sds_file(
+        &archive_dir,
+        "XX",
+        "PRIV1",
+        "00",
+        "BHZ",
+        "2024",
+        "183",
+        &priv_bytes,
+    );
+
+    let mut cfg = FdsnwsConfig::default();
+    cfg.realtime.enabled = false;
+    cfg.services.allow_miniseed3 = true;
+    cfg.auth.digest_realm = "fdsnws".to_string();
+    cfg.auth.digest_algorithm = DigestAlgorithm::Sha256;
+    cfg.auth.restricted_stations = vec!["XX.*".to_string()];
+    cfg.auth.users = vec![
+        UserPassEntry {
+            username: "alice".to_string(),
+            password_hash: format_digest_ha1_entry(
+                DigestAlgorithm::Sha256,
+                "alice",
+                "fdsnws",
+                "alice-pw",
+            ),
+            allow_stations: vec!["IU.*".to_string()],
+        },
+        UserPassEntry {
+            username: "bob".to_string(),
+            password_hash: format_digest_ha1_entry(
+                DigestAlgorithm::Sha256,
+                "bob",
+                "fdsnws",
+                "bob-pw",
+            ),
+            allow_stations: vec!["XX.PRIV1".to_string()],
+        },
+    ];
+
+    let (state, _) = setup_indexed_state(&dir, cfg).await;
+    let app = build_router(state, ListenerContext::default());
+
+    let post_body = "XX PRIV1 00 BHZ 2024-07-01T00:00:00Z 2024-07-01T00:01:00Z\n";
+    let uri = "/fdsnws/dataselect/1/queryauth";
+
+    let chal = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(uri)
+                .body(Body::from(post_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(chal.status(), StatusCode::UNAUTHORIZED);
+    let www = chal
+        .headers()
+        .get(WWW_AUTHENTICATE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    // Unauthorized alice -> 403
+    let alice_hdr = build_digest_auth_header(&www, "alice", "alice-pw", "POST", uri);
+    let resp_403 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(uri)
+                .header(AUTHORIZATION, alice_hdr)
+                .body(Body::from(post_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_403.status(), StatusCode::FORBIDDEN);
+
+    // Authorized bob with higher q on mseed2 vs mseed3 -> mseed2
+    let bob_hdr = build_digest_auth_header(&www, "bob", "bob-pw", "POST", uri);
+    let resp_v2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(uri)
+                .header(AUTHORIZATION, bob_hdr.clone())
+                .header(
+                    ACCEPT,
+                    "application/vnd.fdsn.mseed;q=0.9, application/vnd.fdsn.mseed3;Q=0.5",
+                )
+                .body(Body::from(post_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_v2.status(), StatusCode::OK);
+    assert_eq!(
+        resp_v2.headers().get(CONTENT_TYPE).unwrap(),
+        "application/vnd.fdsn.mseed"
+    );
+
+    // Higher Q on mseed3 across multiple Accept headers -> mseed3
+    let resp_v3 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(uri)
+                .header(AUTHORIZATION, bob_hdr.clone())
+                .header(ACCEPT, "application/vnd.fdsn.mseed;q=0.5")
+                .header(ACCEPT, "application/vnd.fdsn.mseed3;Q=0.8")
+                .body(Body::from(post_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_v3.status(), StatusCode::OK);
+    assert_eq!(
+        resp_v3.headers().get(CONTENT_TYPE).unwrap(),
+        "application/vnd.fdsn.mseed3"
+    );
+
+    // Percent-encoded %66ormat=miniseed overrides Accept: application/vnd.fdsn.mseed3
+    let get_uri = "/fdsnws/dataselect/1/queryauth?net=XX&sta=PRIV1&%66ormat=miniseed";
+    let bob_get_hdr = build_digest_auth_header(&www, "bob", "bob-pw", "GET", get_uri);
+    let resp_pct = app
+        .oneshot(
+            Request::builder()
+                .uri(get_uri)
+                .header(AUTHORIZATION, bob_get_hdr)
+                .header(ACCEPT, "application/vnd.fdsn.mseed3")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_pct.status(), StatusCode::OK);
+    assert_eq!(
+        resp_pct.headers().get(CONTENT_TYPE).unwrap(),
+        "application/vnd.fdsn.mseed"
+    );
+}
+
+#[test]
+fn dataselect_hot_window_per_selection_and_seedlink_selector_merging() {
+    let mut cfg = FdsnwsConfig::default();
+    cfg.realtime.enabled = true;
+
+    let now_ns = 1_750_000_000_000_000_000i64;
+    let hist_start = 1_580_000_000_000_000_000i64; // ~2020
+    let hist_end = hist_start + 3600 * 1_000_000_000;
+    let recent_start = now_ns - 120 * 1_000_000_000;
+    let recent_end = now_ns - 10 * 1_000_000_000;
+
+    let exact_hist = DataselectSelection {
+        channel: Some(ChannelFilter {
+            net: Some(vec!["IU".to_string()]),
+            sta: Some(vec!["ANMO".to_string()]),
+            loc: Some(vec!["00".to_string()]),
+            cha: Some(vec!["BHZ".to_string()]),
+        }),
+        start_ns: Some(hist_start),
+        end_ns: Some(hist_end),
+        eff_end_ns: Some(hist_end),
+    };
+    let exact_recent = DataselectSelection {
+        channel: Some(ChannelFilter {
+            net: Some(vec!["IU".to_string()]),
+            sta: Some(vec!["HRV".to_string()]),
+            loc: Some(vec!["00".to_string()]),
+            cha: Some(vec!["BHZ".to_string()]),
+        }),
+        start_ns: Some(recent_start),
+        end_ns: Some(recent_end),
+        eff_end_ns: Some(recent_end),
+    };
+
+    let cold_spans = vec![crust_fdsnws::index::SpanRecord {
+        span_id: 1,
+        section_id: 1,
+        network: "IU".to_string(),
+        station: "ANMO".to_string(),
+        location: "00".to_string(),
+        channel: "BHZ".to_string(),
+        quality: "D".to_string(),
+        sample_rate: 1.0,
+        start_ns: hist_start,
+        end_ns: hist_end,
+        updated_ns: hist_end,
+    }];
+
+    // 1. All selections exact and covered -> hot window skipped!
+    assert!(
+        compute_hot_window(
+            &cfg,
+            std::slice::from_ref(&exact_hist),
+            &cold_spans,
+            now_ns,
+            None
+        )
+        .is_none()
+    );
+
+    // 2. Historical exact + recent unarchived -> hot window starts at recent_start (NOT hist_start!)
+    let plan = compute_hot_window(&cfg, &[exact_hist, exact_recent], &cold_spans, now_ns, None)
+        .expect("recent unarchived selection requires hot window");
+    assert_eq!(plan.window, (recent_start, recent_end));
+    assert_eq!(plan.selections.len(), 1);
+
+    // 3. SeedLink selector merging: All absorbs Specific; "*" preserves concrete station selectors
+    let post_body = "\
+IU ANMO 00 BHZ 2024-01-01T00:00:00Z 2024-01-01T00:01:00Z
+* * 00 HHZ 2024-01-01T00:00:00Z 2024-01-01T00:01:00Z
+IU HRV 00 BHZ 2024-01-01T00:00:00Z 2024-01-01T00:01:00Z
+IU HRV * * 2024-01-01T00:00:00Z 2024-01-01T00:01:00Z
+IU COL 00 BHZ 2024-01-01T00:00:00Z 2024-01-01T00:01:00Z
+IU COL 00 EXT4 2024-01-01T00:00:00Z 2024-01-01T00:01:00Z
+";
+    let ro = RequestOptions::parse_post(
+        ServiceKind::Dataselect,
+        post_body.as_bytes(),
+        &cfg.limits,
+        &["miniseed"],
+    )
+    .unwrap();
+    let sels = build_dataselect_selections(&ro, None).unwrap();
+    let configs = build_seedlink_stream_configs(&sels);
+
+    let anmo = configs.iter().find(|c| c.station_id == "IU_ANMO").unwrap();
+    assert_eq!(
+        anmo.selectors,
+        vec!["00BHZ".to_string(), "00HHZ".to_string()]
+    );
+    let hrv = configs.iter().find(|c| c.station_id == "IU_HRV").unwrap();
+    assert!(
+        hrv.selectors.is_empty(),
+        "All selector on IU_HRV must not be narrowed"
+    );
+    let col = configs.iter().find(|c| c.station_id == "IU_COL").unwrap();
+    assert!(
+        col.selectors.is_empty(),
+        "extended v3 channel on IU_COL must widen to All selectors"
+    );
+    let wild = configs.iter().find(|c| c.station_id == "*").unwrap();
+    assert_eq!(wild.selectors, vec!["00HHZ".to_string()]);
+}
+
+#[tokio::test]
+async fn dataselect_v3_to_v2_and_hot_tail_413_before_200_ok() {
+    let dir = TempDir::new().unwrap();
+    let archive_dir = dir.path().join("archive");
+
+    // Single compact v3 record (well under 4096 bytes) repacks to 4096 bytes in v2 -> exceeds 2048 limit!
+    let t0 = NsTime::parse_str("2024-08-01T00:00:00Z").unwrap();
+    let sid = SourceId::from_nslc("IU", "HRV", "00", "BHZ").unwrap();
+    let compact_v3 = make_v3_record_with_pub_version(sid, 2, t0, 1.0, 20, 100, 256);
+    assert!(compact_v3.len() < 1024);
+    write_sds_file(
+        &archive_dir,
+        "IU",
+        "HRV",
+        "00",
+        "BHZ",
+        "2024",
+        "214",
+        &compact_v3,
+    );
+
+    // Hot tail with > chunk_size bytes (e.g. 4 x 512 = 2048 bytes, chunk_size = 512, max_bytes = 1500)
+    let now = current_utc_nstime();
+    let sec_align = (now.as_nanos() / 1_000_000_000) * 1_000_000_000;
+    let mut cfg = FdsnwsConfig::default();
+    cfg.realtime.enabled = true;
+    cfg.realtime.hot_cache_secs = 120;
+    cfg.limits.dataselect_max_bytes = 1500;
+    cfg.limits.dataselect_stream_chunk_bytes = 512;
+
+    let (state, _) = setup_indexed_state(&dir, cfg).await;
+    let cache = Arc::new(HotWaveformCache::new(120));
+    for i in 0..4 {
+        let pkt = make_v2_records_with_offset(
+            "IU",
+            "ANMO",
+            "00",
+            "BHZ",
+            'D',
+            NsTime(sec_align - (60 - i * 10) * 1_000_000_000),
+            1.0,
+            10,
+            i as i32 * 10,
+        );
+        cache.insert_record(&pkt);
+    }
+    state.set_hot_cache(Some(cache));
+
+    let app = build_router(state, ListenerContext::default());
+
+    // 1. v3 -> v2 expansion returns 413 cleanly
+    let resp_v3 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/fdsnws/dataselect/1/query?net=IU&sta=HRV")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_v3.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    // 2. Hot-tail exceeding max_bytes across multiple chunks returns 413 BEFORE committing 200 OK
+    let resp_hot = app
+        .oneshot(
+            Request::builder()
+                .uri("/fdsnws/dataselect/1/query?net=IU&sta=ANMO")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_hot.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn dataselect_client_disconnect_releases_semaphore_permit() {
+    let dir = TempDir::new().unwrap();
+    let archive_dir = dir.path().join("archive");
+
+    // Write ~512 KiB archive data so streaming spans multiple 512-byte chunks
+    let t0 = NsTime::parse_str("2024-09-01T00:00:00Z").unwrap();
+    let mut big_bytes = Vec::new();
+    for step in 0..1024 {
+        let t = NsTime(t0.as_nanos() + step * 10 * 1_000_000_000);
+        big_bytes.extend_from_slice(&make_v2_records_with_offset(
+            "IU",
+            "ANMO",
+            "00",
+            "BHZ",
+            'D',
+            t,
+            1.0,
+            10,
+            step as i32,
+        ));
+    }
+    write_sds_file(
+        &archive_dir,
+        "IU",
+        "ANMO",
+        "00",
+        "BHZ",
+        "2024",
+        "245",
+        &big_bytes,
+    );
+
+    let mut cfg = FdsnwsConfig::default();
+    cfg.realtime.enabled = false;
+    cfg.limits.max_concurrent_dataselect = 1;
+    cfg.limits.dataselect_stream_chunk_bytes = 512;
+
+    let (state, _) = setup_indexed_state(&dir, cfg).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let srv_state = Arc::clone(&state);
+    let srv_handle = tokio::spawn(async move {
+        let _ = serve_http(listener, srv_state, shutdown_rx).await;
+    });
+
+    // Connect, read headers + first chunk, then abruptly drop the client TCP stream
+    {
+        let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        tcp.write_all(
+            b"GET /fdsnws/dataselect/1/query?net=IU&sta=ANMO HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut head = [0u8; 512];
+        let n = tcp.read(&mut head).await.unwrap();
+        assert!(String::from_utf8_lossy(&head[..n]).starts_with("HTTP/1.1 200 OK\r\n"));
+        // Drop tcp here mid-stream
+    }
+
+    // Permit must be released promptly upon client disconnect
+    let released = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if state.snapshot().dataselect_semaphore.available_permits() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        released.is_ok(),
+        "dataselect semaphore permit must be released on client disconnect"
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), srv_handle).await;
+}
+
+#[tokio::test]
+async fn dataselect_spawn_hot_cache_consumer_and_live_reload() {
+    let dir = TempDir::new().unwrap();
+    let now = current_utc_nstime();
+    let sec_align = (now.as_nanos() / 1_000_000_000) * 1_000_000_000;
+    let pkt = make_v2_records_with_offset(
+        "IU",
+        "ANMO",
+        "00",
+        "BHZ",
+        'D',
+        NsTime(sec_align - 10 * 1_000_000_000),
+        1.0,
+        10,
+        777,
+    );
+    let (seedlink_url, server_handle) =
+        spawn_mock_seedlink_server(vec![("IU_ANMO".to_string(), 1, pkt)]).await;
+
+    let mut cfg0 = FdsnwsConfig::default();
+    cfg0.realtime.enabled = true;
+    cfg0.realtime.source = "slink".to_string();
+    cfg0.realtime.seedlink_url = seedlink_url.clone();
+    cfg0.realtime.hot_cache_secs = 0;
+    cfg0.realtime.io_timeout_secs = 5;
+
+    let (state, _) = setup_indexed_state(&dir, cfg0.clone()).await;
+    let hot_cache = Arc::new(HotWaveformCache::new(0));
+    let (reload_tx, reload_rx) = watch::channel(0u64);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let consumer_handle = spawn_hot_cache_consumer(
+        "crust-fdsnws".to_string(),
+        Some(dir.path().to_path_buf()),
+        Arc::clone(&state),
+        Arc::clone(&hot_cache),
+        reload_rx,
+        shutdown_rx,
+    );
+
+    assert!(state.snapshot().hot_cache.is_none());
+
+    // Live reload 0 -> 60: attaches hot_cache and streams packet from mock SeedLink server
+    let mut cfg60 = cfg0.clone();
+    cfg60.realtime.hot_cache_secs = 60;
+    state.update_config(cfg60.clone()).unwrap();
+    let _ = reload_tx.send(1);
+
+    let populated = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if state.snapshot().hot_cache.is_some() && hot_cache.len() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await;
+    assert!(
+        populated.is_ok(),
+        "hot_cache must populate after live reload from 0 -> 60"
+    );
+
+    let app = build_router(Arc::clone(&state), ListenerContext::default());
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/fdsnws/dataselect/1/query?net=IU&sta=ANMO")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let recs = parse_all_mseed_records(&read_body_bytes(resp.into_body()).await);
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].5[0], 777);
+
+    // Live reload 60 -> 0: clears and detaches hot_cache
+    state.update_config(cfg0).unwrap();
+    let _ = reload_tx.send(2);
+    assert!(state.snapshot().hot_cache.is_none());
+    assert!(hot_cache.is_empty());
+
+    // Live reload 0 -> 60 again: re-attaches and repopulates hot_cache
+    state.update_config(cfg60).unwrap();
+    let _ = reload_tx.send(3);
+    let repopulated = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if state.snapshot().hot_cache.is_some() && hot_cache.len() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await;
+    assert!(
+        repopulated.is_ok(),
+        "hot_cache must repopulate after live reload back to 60"
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), consumer_handle).await;
+    server_handle.abort();
 }

@@ -13,7 +13,7 @@ use crate::error::{ErrorContext, current_utc_nstime, fdsn_error_response, fdsn_n
 use crate::index::{
     AvailabilityIndexDriver, SpanQuery, SpanRecord, jitter_ns_for_sample_rate, sample_rates_equal,
 };
-use crate::request::{ChannelFilter, RequestOptions, ServiceKind};
+use crate::request::{ChannelFilter, RequestOptions, ServiceKind, extract_exact_channel_literals};
 use crate::runtime::FdsnwsRuntimeSnapshot;
 
 /// Validate availability selection semantics (`starttime <= endtime`) independently of index state.
@@ -177,8 +177,14 @@ fn build_span_query(ro: &RequestOptions, selections: &[Selection]) -> SpanQuery 
         (None, None)
     };
 
-    let exact_networks = extract_exact_literals(selections, |cf| cf.net.as_deref());
-    let exact_stations = extract_exact_literals(selections, |cf| cf.sta.as_deref());
+    let exact_networks =
+        extract_exact_channel_literals(selections.iter().map(|s| s.channel.as_ref()), |cf| {
+            cf.net.as_deref()
+        });
+    let exact_stations =
+        extract_exact_channel_literals(selections.iter().map(|s| s.channel.as_ref()), |cf| {
+            cf.sta.as_deref()
+        });
 
     SpanQuery {
         start_ns,
@@ -187,29 +193,6 @@ fn build_span_query(ro: &RequestOptions, selections: &[Selection]) -> SpanQuery 
         exact_networks,
         exact_stations,
     }
-}
-
-fn extract_exact_literals(
-    selections: &[Selection],
-    getter: impl Fn(&ChannelFilter) -> Option<&[String]>,
-) -> Option<Vec<String>> {
-    let mut out = Vec::new();
-    for sel in selections {
-        let cf = sel.channel.as_ref()?;
-        let items = getter(cf)?;
-        if items.is_empty() {
-            return None;
-        }
-        for item in items {
-            if item.contains('*') || item.contains('?') {
-                return None;
-            }
-            if !out.contains(item) {
-                out.push(item.clone());
-            }
-        }
-    }
-    if out.is_empty() { None } else { Some(out) }
 }
 
 fn is_channel_restricted(snap: &FdsnwsRuntimeSnapshot, network: &str, station: &str) -> bool {

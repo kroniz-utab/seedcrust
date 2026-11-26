@@ -232,18 +232,17 @@ impl FdsnwsState {
         }))
     }
 
+    fn update_snapshot(&self, mutator: impl Fn(&mut FdsnwsRuntimeSnapshot)) {
+        self.snapshot.rcu(|current| {
+            let mut next = (**current).clone();
+            mutator(&mut next);
+            next
+        });
+    }
+
     /// Atomically attach or replace the active [`EventDriver`] in the snapshot.
     pub fn set_event_driver(&self, event_driver: Option<Arc<dyn EventDriver>>) {
-        self.snapshot.rcu(|current| FdsnwsRuntimeSnapshot {
-            config: current.config.clone(),
-            visibility: current.visibility.clone(),
-            authenticator: current.authenticator.clone(),
-            event_driver: event_driver.clone(),
-            availability_index: current.availability_index.clone(),
-            base_dir: current.base_dir.clone(),
-            dataselect_semaphore: Arc::clone(&current.dataselect_semaphore),
-            hot_cache: current.hot_cache.clone(),
-        });
+        self.update_snapshot(|s| s.event_driver = event_driver.clone());
     }
 
     /// Lock-free load of the active configuration, visibility, authenticator, event, and index snapshot.
@@ -256,92 +255,54 @@ impl FdsnwsState {
         &self,
         availability_index: Option<Arc<dyn AvailabilityIndexDriver>>,
     ) {
-        self.snapshot.rcu(|current| FdsnwsRuntimeSnapshot {
-            config: current.config.clone(),
-            visibility: current.visibility.clone(),
-            authenticator: current.authenticator.clone(),
-            event_driver: current.event_driver.clone(),
-            availability_index: availability_index.clone(),
-            base_dir: current.base_dir.clone(),
-            dataselect_semaphore: Arc::clone(&current.dataselect_semaphore),
-            hot_cache: current.hot_cache.clone(),
-        });
+        self.update_snapshot(|s| s.availability_index = availability_index.clone());
     }
 
     /// Atomically set or clear the archive `base_dir` used to resolve relative `[[archives]]` paths.
     pub fn set_base_dir(&self, base_dir: Option<PathBuf>) {
-        self.snapshot.rcu(|current| FdsnwsRuntimeSnapshot {
-            config: current.config.clone(),
-            visibility: current.visibility.clone(),
-            authenticator: current.authenticator.clone(),
-            event_driver: current.event_driver.clone(),
-            availability_index: current.availability_index.clone(),
-            base_dir: base_dir.clone(),
-            dataselect_semaphore: Arc::clone(&current.dataselect_semaphore),
-            hot_cache: current.hot_cache.clone(),
-        });
+        self.update_snapshot(|s| s.base_dir = base_dir.clone());
     }
 
     /// Atomically attach or clear the active [`HotWaveformCache`].
     pub fn set_hot_cache(&self, hot_cache: Option<Arc<HotWaveformCache>>) {
-        self.snapshot.rcu(|current| FdsnwsRuntimeSnapshot {
-            config: current.config.clone(),
-            visibility: current.visibility.clone(),
-            authenticator: current.authenticator.clone(),
-            event_driver: current.event_driver.clone(),
-            availability_index: current.availability_index.clone(),
-            base_dir: current.base_dir.clone(),
-            dataselect_semaphore: Arc::clone(&current.dataselect_semaphore),
-            hot_cache: hot_cache.clone(),
-        });
+        self.update_snapshot(|s| s.hot_cache = hot_cache.clone());
     }
 
     /// Atomically replace the active [`FdsnwsConfig`] and rebuilt [`Authenticator`] while
-    /// preserving current visibility rules, event driver, attached index driver, base directory,
-    /// and hot cache.
+    /// preserving current visibility rules, event driver, attached index driver, and base
+    /// directory, and syncing [`HotWaveformCache`] retention/clearing across `hot_cache_secs`
+    /// transitions.
     pub fn update_config(&self, config: FdsnwsConfig) -> Result<(), String> {
         let authenticator = Authenticator::from_config(false, &config.auth)
             .map_err(|e| format!("invalid [auth] configuration: {e}"))?;
-        self.snapshot.rcu(|current| {
-            let dataselect_semaphore = if config.limits.max_concurrent_dataselect
+        let disable_hot_cache = !config.realtime.enabled || config.realtime.hot_cache_secs == 0;
+        let new_retention_secs = config.realtime.hot_cache_secs;
+        self.update_snapshot(|current| {
+            if let Some(cache) = current.hot_cache.as_ref() {
+                cache.set_retention_secs(new_retention_secs);
+                if disable_hot_cache {
+                    cache.clear();
+                }
+            }
+            if disable_hot_cache {
+                current.hot_cache = None;
+            }
+            if config.limits.max_concurrent_dataselect
                 != current.config.limits.max_concurrent_dataselect
             {
-                Arc::new(Semaphore::new(
+                current.dataselect_semaphore = Arc::new(Semaphore::new(
                     config.limits.max_concurrent_dataselect.max(1),
-                ))
-            } else {
-                Arc::clone(&current.dataselect_semaphore)
-            };
-            FdsnwsRuntimeSnapshot {
-                config: config.clone(),
-                visibility: current.visibility.clone(),
-                authenticator: authenticator.clone(),
-                event_driver: current.event_driver.clone(),
-                availability_index: current.availability_index.clone(),
-                base_dir: current.base_dir.clone(),
-                dataselect_semaphore,
-                hot_cache: current.hot_cache.clone(),
+                ));
             }
+            current.config = config.clone();
+            current.authenticator = authenticator.clone();
         });
         Ok(())
     }
 
     /// Atomically mutate the active [`VisibilityState`] via read-copy-update.
     pub fn update_visibility(&self, mutator: impl Fn(&mut VisibilityState)) {
-        self.snapshot.rcu(|current| {
-            let mut next_vis = current.visibility.clone();
-            mutator(&mut next_vis);
-            FdsnwsRuntimeSnapshot {
-                config: current.config.clone(),
-                visibility: next_vis,
-                authenticator: current.authenticator.clone(),
-                event_driver: current.event_driver.clone(),
-                availability_index: current.availability_index.clone(),
-                base_dir: current.base_dir.clone(),
-                dataselect_semaphore: Arc::clone(&current.dataselect_semaphore),
-                hot_cache: current.hot_cache.clone(),
-            }
-        });
+        self.update_snapshot(|current| mutator(&mut current.visibility));
     }
 }
 
@@ -582,9 +543,11 @@ pub fn run_fdsnws_with_root(
         ));
     }
 
-    if cfg.services.dataselect && cfg.realtime.enabled && cfg.realtime.hot_cache_secs > 0 {
+    if cfg.services.dataselect {
         let hot_cache = Arc::new(HotWaveformCache::new(cfg.realtime.hot_cache_secs));
-        state.set_hot_cache(Some(Arc::clone(&hot_cache)));
+        if cfg.realtime.enabled && cfg.realtime.hot_cache_secs > 0 {
+            state.set_hot_cache(Some(Arc::clone(&hot_cache)));
+        }
         let _guard = rt.enter();
         handles.push(spawn_hot_cache_consumer(
             plugin_name.to_string(),

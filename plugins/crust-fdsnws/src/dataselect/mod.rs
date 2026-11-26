@@ -74,6 +74,69 @@ impl DataselectSelection {
         let ok_end = self.eff_end_ns.is_none_or(|e| rec_start_ns <= e);
         ok_start && ok_end
     }
+
+    /// Return `true` when indexed span `[span_start_ns, span_end_ns)` (half-open when
+    /// `span_end_ns > span_start_ns`, inclusive point when equal) overlaps `[start_ns, eff_end_ns]`.
+    pub fn overlaps_half_open_span(&self, span_start_ns: i64, span_end_ns: i64) -> bool {
+        if let (Some(s), Some(e)) = (self.start_ns, self.eff_end_ns)
+            && s > e
+        {
+            return false;
+        }
+        let ok_start = if span_end_ns > span_start_ns {
+            self.start_ns.is_none_or(|s| span_end_ns > s)
+        } else {
+            self.start_ns.is_none_or(|s| span_end_ns >= s)
+        };
+        let ok_end = self.eff_end_ns.is_none_or(|e| span_start_ns <= e);
+        ok_start && ok_end
+    }
+
+    /// Return all exact `(network, station, location, channel)` tuples if every component of this
+    /// selection is explicitly specified without wildcards (`*` or `?`), normalizing `"--"`
+    /// locations to `""`.
+    pub fn exact_nslc_tuples(&self) -> Option<Vec<(String, String, String, String)>> {
+        let cf = self.channel.as_ref()?;
+        let nets = cf.net.as_deref().filter(|v| !v.is_empty())?;
+        let stas = cf.sta.as_deref().filter(|v| !v.is_empty())?;
+        let locs = cf.loc.as_deref().filter(|v| !v.is_empty())?;
+        let chas = cf.cha.as_deref().filter(|v| !v.is_empty())?;
+
+        let is_exact_list = |items: &[String]| {
+            items
+                .iter()
+                .all(|item| !item.contains('*') && !item.contains('?'))
+        };
+        if !is_exact_list(nets)
+            || !is_exact_list(stas)
+            || !is_exact_list(locs)
+            || !is_exact_list(chas)
+        {
+            return None;
+        }
+
+        let total = nets
+            .len()
+            .saturating_mul(stas.len())
+            .saturating_mul(locs.len())
+            .saturating_mul(chas.len());
+        if total > 1024 {
+            return None;
+        }
+
+        let mut out = Vec::with_capacity(total);
+        for n in nets {
+            for s in stas {
+                for l in locs {
+                    let norm_l = if l == "--" { String::new() } else { l.clone() };
+                    for c in chas {
+                        out.push((n.clone(), s.clone(), norm_l.clone(), c.clone()));
+                    }
+                }
+            }
+        }
+        Some(out)
+    }
 }
 
 /// Build validated selections from [`RequestOptions`], rejecting `starttime > endtime`.
@@ -140,7 +203,21 @@ pub fn resolve_dataselect_qualities(ro: &RequestOptions) -> Vec<String> {
     }
 }
 
+/// Priority rank for FDSN `quality=B` best-quality selection (`M > Q > D > R`).
+pub fn quality_rank(q: &str) -> u8 {
+    match q {
+        "M" => 0,
+        "Q" => 1,
+        "D" => 2,
+        "R" => 3,
+        _ => 4,
+    }
+}
+
 /// Extract SEED data quality (`D`, `R`, `Q`, `M`) from a parsed miniSEED v2 or v3 header.
+///
+/// Checks miniSEED v2 `data_quality`, then miniSEED v3 `FDSN.DataQuality`, and falls back to
+/// `pub_version` (`1 => R`, `3 => Q`, `4 => M`, `_ => D`) matching `crust_mseed` encoding.
 pub fn extract_record_quality(header: &RecordHeader<'_>) -> String {
     if let Some(v2) = &header.v2 {
         let q = v2.data_quality.to_ascii_uppercase();
@@ -160,7 +237,12 @@ pub fn extract_record_quality(header: &RecordHeader<'_>) -> String {
             return upper;
         }
     }
-    "D".to_string()
+    match header.pub_version {
+        1 => "R".to_string(),
+        3 => "Q".to_string(),
+        4 => "M".to_string(),
+        _ => "D".to_string(),
+    }
 }
 
 /// Compute inclusive `[start_ns, last_sample_ns]` timestamps of a parsed miniSEED record.
@@ -175,7 +257,7 @@ pub fn record_time_bounds(header: &RecordHeader<'_>) -> (i64, i64) {
 }
 
 /// Deduplication key `(source_id_urn, start_time_ns, sample_count)` shared across cold and hot
-/// records regardless of v2/v3 source encoding, tracking seen `format_version`.
+/// records regardless of v2/v3 source encoding.
 #[derive(Debug, Default)]
 pub struct RecordDeduplicator {
     seen: HashSet<(String, i64, u32)>,
@@ -195,7 +277,6 @@ impl RecordDeduplicator {
         source_id_urn: String,
         start_ns: i64,
         sample_count: u32,
-        _format_version: u8,
     ) -> bool {
         self.seen.insert((source_id_urn, start_ns, sample_count))
     }

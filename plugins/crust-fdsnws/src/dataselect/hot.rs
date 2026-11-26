@@ -1,5 +1,6 @@
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -10,13 +11,15 @@ use crust_recordstream::{
     BackoffPolicy, RecordStream, RecordStreamConfig, SeedLinkEndpoint, StreamEndpoint,
     TlsClientOptions, parse_stream_uri,
 };
-use crust_slink_proto::StreamConfig;
+use crust_slink_proto::{StreamConfig, glob_match};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 
 use crate::auth::is_station_accessible;
 use crate::config::RealtimeConfig;
-use crate::dataselect::{DataselectSelection, extract_record_quality, record_time_bounds};
+use crate::dataselect::{
+    DataselectSelection, extract_record_quality, quality_rank, record_time_bounds,
+};
 use crate::error::current_utc_nstime;
 use crate::request::ChannelFilter;
 use crate::runtime::{FdsnwsRuntimeSnapshot, SharedState};
@@ -32,14 +35,61 @@ pub struct HotWaveformRecord {
     pub location: String,
     pub channel: String,
     pub quality: String,
+    pub sample_rate: f64,
     pub source_id_urn: String,
     pub start_ns: i64,
     pub end_ns: i64,
     pub last_sample_ns: i64,
     pub sample_count: u32,
     pub format_version: u8,
-    pub raw_record: Vec<u8>,
+    pub raw_record: Arc<[u8]>,
     pub received_ns: i64,
+}
+
+impl HotWaveformRecord {
+    /// Parse a raw miniSEED v2/v3 packet into a [`HotWaveformRecord`].
+    pub fn from_raw(raw_record: Arc<[u8]>, received_ns: i64) -> Option<Self> {
+        let hdr = parse_header(&raw_record).ok()?;
+        let (start_ns, last_sample_ns) = record_time_bounds(&hdr);
+        let sample_rate = hdr.sample_rate_hz();
+        let end_ns = if hdr.sample_count > 0 && sample_rate.is_finite() && sample_rate > 0.0 {
+            hdr.start_time
+                .sample_time(i64::from(hdr.sample_count), hdr.sample_rate)
+                .as_nanos()
+                .max(last_sample_ns)
+        } else {
+            last_sample_ns
+        };
+        Some(Self {
+            network: hdr.source_id.network().to_string(),
+            station: hdr.source_id.station().to_string(),
+            location: hdr.source_id.location().to_string(),
+            channel: hdr.source_id.channel_code(),
+            quality: extract_record_quality(&hdr),
+            sample_rate,
+            source_id_urn: hdr.source_id.as_urn(),
+            start_ns,
+            end_ns,
+            last_sample_ns,
+            sample_count: hdr.sample_count,
+            format_version: hdr.format_version,
+            raw_record,
+            received_ns,
+        })
+    }
+}
+
+/// Metadata span for a matching restricted hot record denied to the caller.
+#[derive(Debug, Clone)]
+pub struct DeniedHotSpan {
+    pub network: String,
+    pub station: String,
+    pub location: String,
+    pub channel: String,
+    pub sample_rate: f64,
+    pub start_ns: i64,
+    pub end_ns: i64,
+    pub last_sample_ns: i64,
 }
 
 #[derive(Debug)]
@@ -47,15 +97,20 @@ struct HotCacheInner {
     entries: VecDeque<HotWaveformRecord>,
     keys: HashSet<(String, i64, u32)>,
     total_bytes: usize,
-    newest_data_ns: Option<i64>,
 }
 
-/// Bounded in-memory ringbuffer holding recent live waveform records fed by `crust-recordstream`.
+/// Bounded in-memory hot-tail ring holding recent live waveform records fed by `crust-recordstream`.
 #[derive(Debug)]
 pub struct HotWaveformCache {
-    retention_ns: i64,
+    retention_ns: AtomicI64,
     max_bytes: usize,
     inner: RwLock<HotCacheInner>,
+}
+
+fn secs_to_ns(secs: u64) -> i64 {
+    i64::try_from(secs)
+        .unwrap_or(i64::MAX / 1_000_000_000)
+        .saturating_mul(1_000_000_000)
 }
 
 impl HotWaveformCache {
@@ -66,61 +121,52 @@ impl HotWaveformCache {
 
     /// Create a [`HotWaveformCache`] with explicit retention window and memory ceiling.
     pub fn with_max_bytes(retention_secs: u64, max_bytes: usize) -> Self {
-        let retention_ns = i64::try_from(retention_secs)
-            .unwrap_or(i64::MAX / 1_000_000_000)
-            .saturating_mul(1_000_000_000);
         Self {
-            retention_ns,
+            retention_ns: AtomicI64::new(secs_to_ns(retention_secs)),
             max_bytes: max_bytes.max(4096),
             inner: RwLock::new(HotCacheInner {
                 entries: VecDeque::new(),
                 keys: HashSet::new(),
                 total_bytes: 0,
-                newest_data_ns: None,
             }),
         }
     }
 
-    /// Number of buffered waveform records currently in the ringbuffer.
+    /// Update the hot-tail retention duration (used across live config reloads).
+    pub fn set_retention_secs(&self, retention_secs: u64) {
+        self.retention_ns
+            .store(secs_to_ns(retention_secs), Ordering::Relaxed);
+    }
+
+    /// Remove all buffered waveform records from the hot-tail ring.
+    pub fn clear(&self) {
+        if let Ok(mut guard) = self.inner.write() {
+            guard.entries.clear();
+            guard.keys.clear();
+            guard.total_bytes = 0;
+        }
+    }
+
+    /// Number of buffered waveform records currently in the hot-tail ring.
     pub fn len(&self) -> usize {
         self.inner.read().map(|g| g.entries.len()).unwrap_or(0)
     }
 
-    /// Whether the ringbuffer is currently empty.
+    /// Whether the hot-tail ring is currently empty.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    /// Parse and insert a raw miniSEED v2/v3 record into the bounded ringbuffer, evicting expired
-    /// or over-budget oldest entries.
+    /// Parse and insert a raw miniSEED v2/v3 record into the bounded hot-tail ring, evicting
+    /// expired or over-budget oldest entries.
     pub fn insert_record(&self, raw_record: &[u8]) {
-        let Ok(hdr) = parse_header(raw_record) else {
-            return;
-        };
-        let (start_ns, last_sample_ns) = record_time_bounds(&hdr);
-        let end_ns = if hdr.sample_count > 0 && hdr.sample_rate_hz() > 0.0 {
-            hdr.start_time
-                .sample_time(i64::from(hdr.sample_count), hdr.sample_rate)
-                .as_nanos()
-                .max(last_sample_ns)
-        } else {
-            last_sample_ns
-        };
+        self.insert_record_at(raw_record, current_utc_nstime().as_nanos());
+    }
 
-        let entry = HotWaveformRecord {
-            network: hdr.source_id.network().to_string(),
-            station: hdr.source_id.station().to_string(),
-            location: hdr.source_id.location().to_string(),
-            channel: hdr.source_id.channel_code(),
-            quality: extract_record_quality(&hdr),
-            source_id_urn: hdr.source_id.as_urn(),
-            start_ns,
-            end_ns,
-            last_sample_ns,
-            sample_count: hdr.sample_count,
-            format_version: hdr.format_version,
-            raw_record: raw_record.to_vec(),
-            received_ns: current_utc_nstime().as_nanos(),
+    /// Parse and insert a raw miniSEED v2/v3 record using an explicit `now_ns` timestamp.
+    pub fn insert_record_at(&self, raw_record: &[u8], now_ns: i64) {
+        let Some(entry) = HotWaveformRecord::from_raw(Arc::from(raw_record), now_ns) else {
+            return;
         };
 
         let Ok(mut guard) = self.inner.write() else {
@@ -137,25 +183,13 @@ impl HotWaveformCache {
 
         let rec_len = entry.raw_record.len();
         guard.total_bytes = guard.total_bytes.saturating_add(rec_len);
-        guard.newest_data_ns = Some(
-            guard
-                .newest_data_ns
-                .map_or(entry.end_ns, |cur| cur.max(entry.end_ns)),
-        );
-        let now_ns = entry.received_ns;
-        let newest_data_ns = guard.newest_data_ns.unwrap_or(entry.end_ns);
         guard.entries.push_back(entry);
 
-        while guard.entries.len() > 1 {
-            let evict = match guard.entries.front() {
-                Some(front) => {
-                    guard.total_bytes > self.max_bytes
-                        || now_ns.saturating_sub(front.received_ns) > self.retention_ns
-                        || newest_data_ns.saturating_sub(front.end_ns) > self.retention_ns
-                }
-                None => false,
-            };
-            if !evict {
+        let retention_ns = self.retention_ns.load(Ordering::Relaxed);
+        while let Some(front) = guard.entries.front() {
+            let expired = now_ns.saturating_sub(front.received_ns) > retention_ns;
+            let over_budget = guard.total_bytes > self.max_bytes;
+            if !expired && !over_budget {
                 break;
             }
             if let Some(removed) = guard.entries.pop_front() {
@@ -169,7 +203,7 @@ impl HotWaveformCache {
         }
     }
 
-    /// Query matching hot records from the ringbuffer enforcing `ScopeFilter` and `[auth]`.
+    /// Query matching hot records from the hot-tail ring enforcing `ScopeFilter` and `[auth]`.
     pub fn query(
         &self,
         snap: &FdsnwsRuntimeSnapshot,
@@ -177,20 +211,98 @@ impl HotWaveformCache {
         selections: &[DataselectSelection],
         qualities: &[String],
     ) -> HotQueryResult {
+        self.query_at(
+            snap,
+            identity,
+            selections,
+            qualities,
+            current_utc_nstime().as_nanos(),
+        )
+    }
+
+    /// Query matching hot records from the hot-tail ring at an explicit `now_ns` instant.
+    pub fn query_at(
+        &self,
+        snap: &FdsnwsRuntimeSnapshot,
+        identity: Option<&AuthIdentity>,
+        selections: &[DataselectSelection],
+        qualities: &[String],
+        now_ns: i64,
+    ) -> HotQueryResult {
         let Ok(guard) = self.inner.read() else {
             return HotQueryResult::default();
         };
-        let snapshot_records: Vec<HotWaveformRecord> = guard.entries.iter().cloned().collect();
+        let retention_ns = self.retention_ns.load(Ordering::Relaxed);
+        let mut out = HotQueryResult::default();
+        for rec in &guard.entries {
+            if now_ns.saturating_sub(rec.received_ns) > retention_ns {
+                continue;
+            }
+            classify_hot_record(rec, snap, identity, selections, qualities, &mut out);
+        }
         drop(guard);
-        filter_hot_records(snapshot_records, snap, identity, selections, qualities)
+        sort_hot_records(&mut out.records);
+        out
     }
 }
 
-/// Filtered hot-tail records along with restricted-channel denial signal.
+/// Filtered hot-tail records along with restricted-channel denial signals.
 #[derive(Debug, Default)]
 pub struct HotQueryResult {
     pub records: Vec<HotWaveformRecord>,
+    pub denied_spans: Vec<DeniedHotSpan>,
     pub saw_denied_restricted: bool,
+}
+
+fn classify_hot_record(
+    rec: &HotWaveformRecord,
+    snap: &FdsnwsRuntimeSnapshot,
+    identity: Option<&AuthIdentity>,
+    selections: &[DataselectSelection],
+    qualities: &[String],
+    out: &mut HotQueryResult,
+) {
+    let quality_ok = qualities.iter().any(|q| q == "*" || q == &rec.quality);
+    if !quality_ok {
+        return;
+    }
+    let matches_sel = selections.iter().any(|sel| {
+        sel.matches_channel(&rec.network, &rec.station, &rec.location, &rec.channel)
+            && sel.overlaps_interval(rec.start_ns, rec.last_sample_ns)
+    });
+    if !matches_sel {
+        return;
+    }
+    if !snap.visibility.allows(&rec.network, &rec.station, &[]) {
+        return;
+    }
+    if !is_station_accessible(snap, identity, &rec.network, &rec.station, &[]) {
+        out.saw_denied_restricted = true;
+        out.denied_spans.push(DeniedHotSpan {
+            network: rec.network.clone(),
+            station: rec.station.clone(),
+            location: rec.location.clone(),
+            channel: rec.channel.clone(),
+            sample_rate: rec.sample_rate,
+            start_ns: rec.start_ns,
+            end_ns: rec.end_ns,
+            last_sample_ns: rec.last_sample_ns,
+        });
+        return;
+    }
+    out.records.push(rec.clone());
+}
+
+fn sort_hot_records(records: &mut [HotWaveformRecord]) {
+    records.sort_by(|a, b| {
+        a.network
+            .cmp(&b.network)
+            .then_with(|| a.station.cmp(&b.station))
+            .then_with(|| a.location.cmp(&b.location))
+            .then_with(|| a.channel.cmp(&b.channel))
+            .then_with(|| a.start_ns.cmp(&b.start_ns))
+            .then_with(|| quality_rank(&a.quality).cmp(&quality_rank(&b.quality)))
+    });
 }
 
 fn filter_hot_records(
@@ -201,36 +313,10 @@ fn filter_hot_records(
     qualities: &[String],
 ) -> HotQueryResult {
     let mut out = HotQueryResult::default();
-    for rec in candidates {
-        let quality_ok = qualities.iter().any(|q| q == "*" || q == &rec.quality);
-        if !quality_ok {
-            continue;
-        }
-        let matches_sel = selections.iter().any(|sel| {
-            sel.matches_channel(&rec.network, &rec.station, &rec.location, &rec.channel)
-                && sel.overlaps_interval(rec.start_ns, rec.last_sample_ns)
-        });
-        if !matches_sel {
-            continue;
-        }
-        if !snap.visibility.allows(&rec.network, &rec.station, &[]) {
-            continue;
-        }
-        if !is_station_accessible(snap, identity, &rec.network, &rec.station, &[]) {
-            out.saw_denied_restricted = true;
-            continue;
-        }
-        out.records.push(rec);
+    for rec in &candidates {
+        classify_hot_record(rec, snap, identity, selections, qualities, &mut out);
     }
-
-    out.records.sort_by(|a, b| {
-        a.network
-            .cmp(&b.network)
-            .then_with(|| a.station.cmp(&b.station))
-            .then_with(|| a.location.cmp(&b.location))
-            .then_with(|| a.channel.cmp(&b.channel))
-            .then_with(|| a.start_ns.cmp(&b.start_ns))
-    });
+    sort_hot_records(&mut out.records);
     out
 }
 
@@ -289,8 +375,22 @@ fn build_consumer_endpoint(
     }
 }
 
+/// Wait for `duration`, waking early on reload or shutdown. Returns `true` when the consumer
+/// loop must terminate.
+async fn sleep_or_shutdown(
+    duration: Duration,
+    reload_rx: &mut watch::Receiver<u64>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    tokio::select! {
+        res = shutdown_rx.changed() => res.is_err() || *shutdown_rx.borrow(),
+        res = reload_rx.changed() => res.is_err(),
+        _ = tokio::time::sleep(duration) => false,
+    }
+}
+
 /// Spawn the background `crust-recordstream` continuous consumer populating `HotWaveformCache`
-/// when `[realtime].hot_cache_secs > 0`.
+/// when `[realtime].hot_cache_secs > 0`, handling live config reloads across `0 <-> >0`.
 pub fn spawn_hot_cache_consumer(
     plugin_name: String,
     base_dir: Option<PathBuf>,
@@ -304,9 +404,14 @@ pub fn spawn_hot_cache_consumer(
             if *shutdown_rx.borrow() {
                 break;
             }
+            let _ = reload_rx.borrow_and_update();
 
             let realtime = state.snapshot().config.realtime.clone();
             if !realtime.enabled || realtime.hot_cache_secs == 0 {
+                cache.clear();
+                if state.snapshot().hot_cache.is_some() {
+                    state.set_hot_cache(None);
+                }
                 tokio::select! {
                     res = shutdown_rx.changed() => {
                         if res.is_err() || *shutdown_rx.borrow() {
@@ -322,17 +427,23 @@ pub fn spawn_hot_cache_consumer(
                 continue;
             }
 
+            cache.set_retention_secs(realtime.hot_cache_secs);
+            if state.snapshot().hot_cache.is_none() {
+                state.set_hot_cache(Some(Arc::clone(&cache)));
+            }
+
             let endpoint = match build_consumer_endpoint(&realtime, base_dir.as_deref()) {
                 Ok(ep) => ep,
                 Err(err) => {
                     log_structured("WARN", &plugin_name, &err);
-                    tokio::select! {
-                        res = shutdown_rx.changed() => {
-                            if res.is_err() || *shutdown_rx.borrow() {
-                                break;
-                            }
-                        }
-                        _ = tokio::time::sleep(Duration::from_secs(CONSUMER_RECONNECT_BACKOFF_SECS)) => {}
+                    if sleep_or_shutdown(
+                        Duration::from_secs(CONSUMER_RECONNECT_BACKOFF_SECS),
+                        &mut reload_rx,
+                        &mut shutdown_rx,
+                    )
+                    .await
+                    {
+                        break;
                     }
                     continue;
                 }
@@ -378,13 +489,14 @@ pub fn spawn_hot_cache_consumer(
                         &format!("hot-cache RecordStream connect failed: {err}"),
                     );
                 }
-                tokio::select! {
-                    res = shutdown_rx.changed() => {
-                        if res.is_err() || *shutdown_rx.borrow() {
-                            break;
-                        }
-                    }
-                    _ = tokio::time::sleep(Duration::from_secs(CONSUMER_RECONNECT_BACKOFF_SECS)) => {}
+                if sleep_or_shutdown(
+                    Duration::from_secs(CONSUMER_RECONNECT_BACKOFF_SECS),
+                    &mut reload_rx,
+                    &mut shutdown_rx,
+                )
+                .await
+                {
+                    break;
                 }
                 continue;
             };
@@ -492,31 +604,11 @@ pub async fn fetch_seedlink_time_tail(
         let mut stream = RecordStream::connect(rs_cfg).await?;
         let mut raw_records = Vec::new();
         while let Some(rec) = stream.next_record().await? {
-            if let Ok(hdr) = parse_header(&rec.envelope.record) {
-                let (rec_start_ns, last_sample_ns) = record_time_bounds(&hdr);
-                let end_ns = if hdr.sample_count > 0 && hdr.sample_rate_hz() > 0.0 {
-                    hdr.start_time
-                        .sample_time(i64::from(hdr.sample_count), hdr.sample_rate)
-                        .as_nanos()
-                        .max(last_sample_ns)
-                } else {
-                    last_sample_ns
-                };
-                raw_records.push(HotWaveformRecord {
-                    network: hdr.source_id.network().to_string(),
-                    station: hdr.source_id.station().to_string(),
-                    location: hdr.source_id.location().to_string(),
-                    channel: hdr.source_id.channel_code(),
-                    quality: extract_record_quality(&hdr),
-                    source_id_urn: hdr.source_id.as_urn(),
-                    start_ns: rec_start_ns,
-                    end_ns,
-                    last_sample_ns,
-                    sample_count: hdr.sample_count,
-                    format_version: hdr.format_version,
-                    raw_record: rec.envelope.record,
-                    received_ns: current_utc_nstime().as_nanos(),
-                });
+            let received_ns = current_utc_nstime().as_nanos();
+            if let Some(entry) =
+                HotWaveformRecord::from_raw(Arc::from(rec.envelope.record), received_ns)
+            {
+                raw_records.push(entry);
             }
         }
         Ok::<Vec<HotWaveformRecord>, crust_recordstream::RecordStreamError>(raw_records)
@@ -558,40 +650,85 @@ fn format_seedlink_iso(ns: i64, round_up_sec: bool) -> String {
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
 }
 
-fn build_seedlink_stream_configs(selections: &[DataselectSelection]) -> Vec<StreamConfig> {
-    let mut station_selectors: std::collections::BTreeMap<String, BTreeSet<String>> =
-        std::collections::BTreeMap::new();
+#[derive(Debug, Clone)]
+enum StationSelectors {
+    All,
+    Specific(BTreeSet<String>),
+}
+
+impl StationSelectors {
+    fn merge(&mut self, other: Self) {
+        match (self, other) {
+            (Self::All, _) => {}
+            (slot @ Self::Specific(_), Self::All) => *slot = Self::All,
+            (Self::Specific(existing), Self::Specific(incoming)) => {
+                existing.extend(incoming);
+            }
+        }
+    }
+
+    fn into_vec(self) -> Vec<String> {
+        match self {
+            Self::All => Vec::new(),
+            Self::Specific(set) => set.into_iter().collect(),
+        }
+    }
+}
+
+/// Build SeedLink `StreamConfig` entries from dataselect selections without narrowing `All`
+/// selectors or dropping concrete station entries when `"*"` is present.
+pub fn build_seedlink_stream_configs(selections: &[DataselectSelection]) -> Vec<StreamConfig> {
+    let mut station_selectors: BTreeMap<String, StationSelectors> = BTreeMap::new();
 
     for sel in selections {
         let Some(cf) = &sel.channel else {
-            station_selectors.entry("*".to_string()).or_default();
+            station_selectors
+                .entry("*".to_string())
+                .and_modify(|cur| cur.merge(StationSelectors::All))
+                .or_insert(StationSelectors::All);
             continue;
         };
         let station_ids = expand_station_ids(cf);
         let selectors = expand_selectors(cf);
         for st_id in station_ids {
-            let entry = station_selectors.entry(st_id).or_default();
-            for s in &selectors {
-                entry.insert(s.clone());
-            }
+            station_selectors
+                .entry(st_id)
+                .and_modify(|cur| cur.merge(selectors.clone()))
+                .or_insert_with(|| selectors.clone());
         }
     }
 
-    if station_selectors.is_empty() || station_selectors.contains_key("*") {
-        let all_sels = station_selectors.remove("*").unwrap_or_default();
+    if station_selectors.is_empty() {
         return vec![StreamConfig {
             station_id: "*".to_string(),
-            selectors: all_sels.into_iter().collect(),
+            selectors: Vec::new(),
             last_seq: None,
             last_timestamp: None,
         }];
+    }
+
+    // Because SeedLink `ClientHandshake` orders concrete stations before wildcards and
+    // `ServerSession` excludes matched concrete stations from subsequent wildcard slots,
+    // propagate matching wildcard selectors into any matching concrete/more-specific entries.
+    let wildcard_entries: Vec<(String, StationSelectors)> = station_selectors
+        .iter()
+        .filter(|(k, _)| k.contains('*') || k.contains('?'))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+
+    for (station_id, sels) in &mut station_selectors {
+        for (pat, w_sels) in &wildcard_entries {
+            if station_id != pat && glob_match(station_id, pat) {
+                sels.merge(w_sels.clone());
+            }
+        }
     }
 
     station_selectors
         .into_iter()
         .map(|(station_id, sels)| StreamConfig {
             station_id,
-            selectors: sels.into_iter().collect(),
+            selectors: sels.into_vec(),
             last_seq: None,
             last_timestamp: None,
         })
@@ -628,11 +765,11 @@ fn expand_station_ids(cf: &ChannelFilter) -> Vec<String> {
     out
 }
 
-fn expand_selectors(cf: &ChannelFilter) -> Vec<String> {
+fn expand_selectors(cf: &ChannelFilter) -> StationSelectors {
     let locs = cf.loc.as_deref().unwrap_or(&[]);
     let chas = cf.cha.as_deref().unwrap_or(&[]);
     if locs.is_empty() && chas.is_empty() {
-        return Vec::new();
+        return StationSelectors::All;
     }
 
     let loc_list: Vec<&str> = if locs.is_empty() {
@@ -646,27 +783,30 @@ fn expand_selectors(cf: &ChannelFilter) -> Vec<String> {
         chas.iter().map(String::as_str).collect()
     };
 
-    let mut out = Vec::new();
+    let mut out = BTreeSet::new();
     for l in &loc_list {
         for c in &cha_list {
+            if *l == "*" && *c == "*" {
+                return StationSelectors::All;
+            }
             let Some(cha_pat) = normalize_cha_3(c) else {
                 // Extended miniSEED v3 channel length: request all streams on station and filter locally.
-                return Vec::new();
+                return StationSelectors::All;
             };
             if *l == "*" {
-                out.push(cha_pat);
+                out.insert(cha_pat);
             } else if *l == "--" || l.is_empty() {
-                out.push(format!("--{cha_pat}"));
+                out.insert(format!("--{cha_pat}"));
             } else if l.len() == 2 {
-                out.push(format!("{l}{cha_pat}"));
+                out.insert(format!("{l}{cha_pat}"));
             } else if l.len() == 1 {
-                out.push(format!("{l}*{cha_pat}"));
+                out.insert(format!("{l}*{cha_pat}"));
             } else {
-                return Vec::new();
+                return StationSelectors::All;
             }
         }
     }
-    out
+    StationSelectors::Specific(out)
 }
 
 fn normalize_cha_3(raw: &str) -> Option<String> {

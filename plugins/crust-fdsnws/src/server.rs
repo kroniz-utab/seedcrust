@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use axum::Router;
-use axum::body::{Body, HttpBody};
+use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::connect_info::Connected;
 use axum::extract::{ConnectInfo, State};
 use axum::http::header::{
@@ -386,6 +386,26 @@ fn service_version_for_path(path: &str) -> &'static str {
     } else {
         COMMONALITIES_VERSION
     }
+}
+
+pub(crate) async fn read_bounded_post_body(
+    body_stream: Body,
+    max_post_body_bytes: usize,
+    ctx: &ErrorContext,
+) -> Result<Bytes, Box<Response>> {
+    let max_read = max_post_body_bytes.saturating_add(1);
+    axum::body::to_bytes(body_stream, max_read)
+        .await
+        .map_err(|_| {
+            Box::new(fdsn_error_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                &format!(
+                    "POST request body exceeds maximum allowed size of {} bytes",
+                    max_post_body_bytes
+                ),
+                ctx,
+            ))
+        })
 }
 
 pub(crate) fn resolve_request_context(
@@ -784,20 +804,13 @@ async fn placeholder_post(
     ) {
         return *resp;
     }
-    let max_read = snap.config.limits.max_post_body_bytes.saturating_add(1);
-    let body = match axum::body::to_bytes(body_stream, max_read).await {
-        Ok(b) => b,
-        Err(_) => {
-            return fdsn_error_response(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                &format!(
-                    "POST request body exceeds maximum allowed size of {} bytes",
-                    snap.config.limits.max_post_body_bytes
-                ),
-                &ctx,
-            );
-        }
-    };
+    let body =
+        match read_bounded_post_body(body_stream, snap.config.limits.max_post_body_bytes, &ctx)
+            .await
+        {
+            Ok(b) => b,
+            Err(resp) => return *resp,
+        };
     if let Err(err) = RequestOptions::parse_post(
         spec.service,
         &body,
@@ -826,20 +839,13 @@ async fn handle_dataselect_auth(State(state): State<SharedState>, req: Request<B
             &ctx,
         );
     }
-    let max_read = snap.config.limits.max_post_body_bytes.saturating_add(1);
-    let body = match axum::body::to_bytes(body_stream, max_read).await {
-        Ok(b) => b,
-        Err(_) => {
-            return fdsn_error_response(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                &format!(
-                    "POST request body exceeds maximum allowed size of {} bytes",
-                    snap.config.limits.max_post_body_bytes
-                ),
-                &ctx,
-            );
-        }
-    };
+    let body =
+        match read_bounded_post_body(body_stream, snap.config.limits.max_post_body_bytes, &ctx)
+            .await
+        {
+            Ok(b) => b,
+            Err(resp) => return *resp,
+        };
     exchange_eida_auth_token(&snap, &parts.headers, &body, &ctx)
 }
 
@@ -1009,20 +1015,13 @@ async fn availability_post(
             Err(resp) => return *resp,
         }
     };
-    let max_read = snap.config.limits.max_post_body_bytes.saturating_add(1);
-    let body = match axum::body::to_bytes(body_stream, max_read).await {
-        Ok(b) => b,
-        Err(_) => {
-            return fdsn_error_response(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                &format!(
-                    "POST request body exceeds maximum allowed size of {} bytes",
-                    snap.config.limits.max_post_body_bytes
-                ),
-                &ctx,
-            );
-        }
-    };
+    let body =
+        match read_bounded_post_body(body_stream, snap.config.limits.max_post_body_bytes, &ctx)
+            .await
+        {
+            Ok(b) => b,
+            Err(resp) => return *resp,
+        };
     let ro =
         match RequestOptions::parse_post(service, &body, &snap.config.limits, AVAILABILITY_FORMATS)
         {
