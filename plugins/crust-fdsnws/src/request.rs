@@ -84,6 +84,33 @@ impl ChannelFilter {
     }
 }
 
+/// Extract deduplicated exact (non-wildcard) channel field literals across all selections.
+///
+/// Returns `None` if any selection omits the channel filter, omits the target field, or uses
+/// wildcard characters (`*` or `?`).
+pub fn extract_exact_channel_literals<'a>(
+    channels: impl IntoIterator<Item = Option<&'a ChannelFilter>>,
+    getter: impl Fn(&ChannelFilter) -> Option<&[String]>,
+) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    for cf_opt in channels {
+        let cf = cf_opt?;
+        let items = getter(cf)?;
+        if items.is_empty() {
+            return None;
+        }
+        for item in items {
+            if item.contains('*') || item.contains('?') {
+                return None;
+            }
+            if !out.contains(item) {
+                out.push(item.clone());
+            }
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
 /// Match `value` against a list of validated FDSN wildcard patterns (`*`, `?`, and `--` for empty
 /// location codes when `test_empty` is `true`).
 pub fn match_glob_list(value: &str, patterns: Option<&[String]>, test_empty: bool) -> bool {
@@ -348,6 +375,7 @@ pub struct RequestOptions {
     pub streams: Vec<PostStreamSelection>,
     pub nodata: NoDataCode,
     pub format: String,
+    pub format_explicit: bool,
 
     // Dataselect & Availability
     pub quality: Option<Vec<String>>,
@@ -588,7 +616,9 @@ impl RequestOptions {
             }
         };
 
-        let format = match get_first_value(args, &["format"]) {
+        let format_opt = get_first_value(args, &["format"]);
+        let format_explicit = format_opt.is_some();
+        let format = match format_opt {
             None => allowed_formats.first().copied().unwrap_or("").to_string(),
             Some((key, val)) => {
                 let lower = val.to_ascii_lowercase();
@@ -737,6 +767,7 @@ impl RequestOptions {
             streams,
             nodata,
             format,
+            format_explicit,
             quality,
             minimum_length,
             longest_only,
@@ -1152,9 +1183,9 @@ fn parse_quality_param(
     }
     match service {
         ServiceKind::Dataselect => {
-            let val = raw[0].trim();
-            match val {
-                "D" | "R" | "Q" | "M" | "B" => Ok(Some(vec![val.to_string()])),
+            let val = raw[0].trim().to_ascii_uppercase();
+            match val.as_str() {
+                "D" | "R" | "Q" | "M" | "B" => Ok(Some(vec![val])),
                 _ => Err(RequestError::BadRequest(
                     "invalid value in parameter: quality".to_string(),
                 )),

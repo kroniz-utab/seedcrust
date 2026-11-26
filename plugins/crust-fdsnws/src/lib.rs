@@ -8,6 +8,7 @@
 pub mod auth;
 pub mod availability;
 pub mod config;
+pub mod dataselect;
 pub mod error;
 pub mod event;
 pub mod index;

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crust_mseed::header::{MS2_FSDH_LEN, MS3_FSDH_LEN};
-use crust_mseed::{ParseOptions, RecordHeader, detect_record_len, parse_header_with_options};
+use crust_mseed::{ParseOptions, detect_record_len, parse_header_with_options};
 use tokio::sync::watch;
 
 use crate::config::ArchiveConfig;
@@ -573,7 +573,7 @@ fn parse_mseed_records_from_offset(
                 .start_time
                 .sample_time(i64::from(header.sample_count), header.sample_rate)
                 .as_nanos();
-            let quality = extract_quality(&header);
+            let quality = crate::dataselect::extract_record_quality(&header);
             records.push(ParsedMseedRecord {
                 network: header.source_id.network().to_string(),
                 station: header.source_id.station().to_string(),
@@ -599,28 +599,6 @@ fn parse_mseed_records_from_offset(
         valid_prefix_at_start,
         truncated_at_eof,
     })
-}
-
-fn extract_quality(header: &RecordHeader<'_>) -> String {
-    if let Some(v2) = &header.v2 {
-        let q = v2.data_quality.to_ascii_uppercase();
-        if matches!(q, 'D' | 'R' | 'Q' | 'M') {
-            return q.to_string();
-        }
-    }
-    if header.format_version == 3
-        && let Ok(Some(extra)) = header.extra_headers()
-        && let Some(q) = extra
-            .get("FDSN")
-            .and_then(|f| f.get("DataQuality"))
-            .and_then(|v| v.as_str())
-    {
-        let upper = q.trim().to_ascii_uppercase();
-        if matches!(upper.as_str(), "D" | "R" | "Q" | "M") {
-            return upper;
-        }
-    }
-    "D".to_string()
 }
 
 struct SectionBuilder {

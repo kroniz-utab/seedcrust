@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use axum::Router;
-use axum::body::{Body, HttpBody};
+use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::connect_info::Connected;
 use axum::extract::{ConnectInfo, State};
 use axum::http::header::{
@@ -206,11 +206,13 @@ pub fn build_router(state: SharedState, listener: ListenerContext) -> Router {
         )
         .route(
             "/fdsnws/dataselect/1/query",
-            get(handle_dataselect_query_get).post(handle_dataselect_query_post),
+            get(crate::dataselect::handler::handle_dataselect_query_get)
+                .post(crate::dataselect::handler::handle_dataselect_query_post),
         )
         .route(
             "/fdsnws/dataselect/1/queryauth",
-            get(handle_dataselect_queryauth_get).post(handle_dataselect_queryauth_post),
+            get(crate::dataselect::handler::handle_dataselect_queryauth_get)
+                .post(crate::dataselect::handler::handle_dataselect_queryauth_post),
         )
         .route("/fdsnws/dataselect/1/auth", post(handle_dataselect_auth))
         // fdsnws-station v1.1
@@ -385,6 +387,26 @@ fn service_version_for_path(path: &str) -> &'static str {
     } else {
         COMMONALITIES_VERSION
     }
+}
+
+pub(crate) async fn read_bounded_post_body(
+    body_stream: Body,
+    max_post_body_bytes: usize,
+    ctx: &ErrorContext,
+) -> Result<Bytes, Box<Response>> {
+    let max_read = max_post_body_bytes.saturating_add(1);
+    axum::body::to_bytes(body_stream, max_read)
+        .await
+        .map_err(|_| {
+            Box::new(fdsn_error_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                &format!(
+                    "POST request body exceeds maximum allowed size of {} bytes",
+                    max_post_body_bytes
+                ),
+                ctx,
+            ))
+        })
 }
 
 pub(crate) fn resolve_request_context(
@@ -692,14 +714,6 @@ async fn handle_ext_availability_wadl(
     wadl_response(WadlService::ExtAvailability, &snap.config, &public_base)
 }
 
-fn dataselect_formats(cfg: &FdsnwsConfig) -> Vec<&'static str> {
-    if cfg.services.allow_miniseed3 {
-        vec!["miniseed", "mseed", "miniseed3", "mseed3"]
-    } else {
-        vec!["miniseed", "mseed"]
-    }
-}
-
 struct PlaceholderSpec<'a> {
     service: ServiceKind,
     version: &'static str,
@@ -791,20 +805,13 @@ async fn placeholder_post(
     ) {
         return *resp;
     }
-    let max_read = snap.config.limits.max_post_body_bytes.saturating_add(1);
-    let body = match axum::body::to_bytes(body_stream, max_read).await {
-        Ok(b) => b,
-        Err(_) => {
-            return fdsn_error_response(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                &format!(
-                    "POST request body exceeds maximum allowed size of {} bytes",
-                    snap.config.limits.max_post_body_bytes
-                ),
-                &ctx,
-            );
-        }
-    };
+    let body =
+        match read_bounded_post_body(body_stream, snap.config.limits.max_post_body_bytes, &ctx)
+            .await
+        {
+            Ok(b) => b,
+            Err(resp) => return *resp,
+        };
     if let Err(err) = RequestOptions::parse_post(
         spec.service,
         &body,
@@ -814,90 +821,6 @@ async fn placeholder_post(
         return fdsn_error_response(err.status_code(), &err.to_string(), &ctx);
     }
     fdsn_error_response(StatusCode::NOT_IMPLEMENTED, spec.wave_note, &ctx)
-}
-
-async fn handle_dataselect_query_get(
-    State(state): State<SharedState>,
-    req: Request<Body>,
-) -> Response {
-    let snap = state.snapshot();
-    let formats = dataselect_formats(&snap.config);
-    placeholder_get(
-        state,
-        req,
-        PlaceholderSpec {
-            service: ServiceKind::Dataselect,
-            version: DATASELECT_VERSION,
-            enabled: snap.config.services.dataselect,
-            require_auth: false,
-            allowed_formats: &formats,
-            wave_note: "fdsnws-dataselect waveform backend is scheduled for Wave F3",
-        },
-    )
-    .await
-}
-
-async fn handle_dataselect_query_post(
-    State(state): State<SharedState>,
-    req: Request<Body>,
-) -> Response {
-    let snap = state.snapshot();
-    let formats = dataselect_formats(&snap.config);
-    placeholder_post(
-        state,
-        req,
-        PlaceholderSpec {
-            service: ServiceKind::Dataselect,
-            version: DATASELECT_VERSION,
-            enabled: snap.config.services.dataselect,
-            require_auth: false,
-            allowed_formats: &formats,
-            wave_note: "fdsnws-dataselect waveform backend is scheduled for Wave F3",
-        },
-    )
-    .await
-}
-
-async fn handle_dataselect_queryauth_get(
-    State(state): State<SharedState>,
-    req: Request<Body>,
-) -> Response {
-    let snap = state.snapshot();
-    let formats = dataselect_formats(&snap.config);
-    placeholder_get(
-        state,
-        req,
-        PlaceholderSpec {
-            service: ServiceKind::Dataselect,
-            version: DATASELECT_VERSION,
-            enabled: snap.config.services.dataselect,
-            require_auth: true,
-            allowed_formats: &formats,
-            wave_note: "fdsnws-dataselect waveform backend is scheduled for Wave F3",
-        },
-    )
-    .await
-}
-
-async fn handle_dataselect_queryauth_post(
-    State(state): State<SharedState>,
-    req: Request<Body>,
-) -> Response {
-    let snap = state.snapshot();
-    let formats = dataselect_formats(&snap.config);
-    placeholder_post(
-        state,
-        req,
-        PlaceholderSpec {
-            service: ServiceKind::Dataselect,
-            version: DATASELECT_VERSION,
-            enabled: snap.config.services.dataselect,
-            require_auth: true,
-            allowed_formats: &formats,
-            wave_note: "fdsnws-dataselect waveform backend is scheduled for Wave F3",
-        },
-    )
-    .await
 }
 
 async fn handle_dataselect_auth(State(state): State<SharedState>, req: Request<Body>) -> Response {
@@ -917,20 +840,13 @@ async fn handle_dataselect_auth(State(state): State<SharedState>, req: Request<B
             &ctx,
         );
     }
-    let max_read = snap.config.limits.max_post_body_bytes.saturating_add(1);
-    let body = match axum::body::to_bytes(body_stream, max_read).await {
-        Ok(b) => b,
-        Err(_) => {
-            return fdsn_error_response(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                &format!(
-                    "POST request body exceeds maximum allowed size of {} bytes",
-                    snap.config.limits.max_post_body_bytes
-                ),
-                &ctx,
-            );
-        }
-    };
+    let body =
+        match read_bounded_post_body(body_stream, snap.config.limits.max_post_body_bytes, &ctx)
+            .await
+        {
+            Ok(b) => b,
+            Err(resp) => return *resp,
+        };
     exchange_eida_auth_token(&snap, &parts.headers, &body, &ctx)
 }
 
@@ -1106,20 +1022,13 @@ async fn availability_post(
             Err(resp) => return *resp,
         }
     };
-    let max_read = snap.config.limits.max_post_body_bytes.saturating_add(1);
-    let body = match axum::body::to_bytes(body_stream, max_read).await {
-        Ok(b) => b,
-        Err(_) => {
-            return fdsn_error_response(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                &format!(
-                    "POST request body exceeds maximum allowed size of {} bytes",
-                    snap.config.limits.max_post_body_bytes
-                ),
-                &ctx,
-            );
-        }
-    };
+    let body =
+        match read_bounded_post_body(body_stream, snap.config.limits.max_post_body_bytes, &ctx)
+            .await
+        {
+            Ok(b) => b,
+            Err(resp) => return *resp,
+        };
     let ro =
         match RequestOptions::parse_post(service, &body, &snap.config.limits, AVAILABILITY_FORMATS)
         {
