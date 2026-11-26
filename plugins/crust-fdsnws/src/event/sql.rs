@@ -370,15 +370,43 @@ fn build_select_sql(dialect: Dialect, query: &EventQuery, apply_pagination: bool
          e.origin_time_ns, e.latitude, e.longitude, e.depth_km, e.magnitude, e.mag_type, \
          e.mag_author, e.author, e.region_name, e.updated_ns, e.origin_count, \
          e.magnitude_count, e.arrival_count, e.quakeml_event_xml \
-         FROM events AS e WHERE 1=1",
+         FROM events AS e",
     );
 
     if !query.event_ids.is_empty() {
-        b.push_sql(" AND e.public_id IN ");
+        b.push_sql(" WHERE e.public_id IN ");
         b.push_in_text(&query.event_ids);
         b.push_sql(" ORDER BY e.origin_time_ns DESC, e.public_id ASC");
         return b;
     }
+
+    let use_mag_join = query.magnitude_type.is_some()
+        && matches!(
+            query.order_by,
+            EventOrderBy::MagnitudeDesc | EventOrderBy::MagnitudeAsc
+        );
+    if use_mag_join && let Some(ref mag_type) = query.magnitude_type {
+        let agg_fn = match query.order_by {
+            EventOrderBy::MagnitudeAsc => "MIN",
+            _ => "MAX",
+        };
+        let ph_type = b.push_bind(SqlBind::Text(mag_type.clone()));
+        b.push_sql(&format!(
+            " INNER JOIN (SELECT m.event_public_id, {agg_fn}(m.mag_value) AS matched_mag \
+             FROM event_magnitudes AS m WHERE m.mag_type = {ph_type}"
+        ));
+        if let Some(min_m) = query.min_magnitude {
+            let ph = b.push_bind(SqlBind::Float(min_m));
+            b.push_sql(&format!(" AND m.mag_value >= {ph}"));
+        }
+        if let Some(max_m) = query.max_magnitude {
+            let ph = b.push_bind(SqlBind::Float(max_m));
+            b.push_sql(&format!(" AND m.mag_value <= {ph}"));
+        }
+        b.push_sql(" GROUP BY m.event_public_id) AS mm ON mm.event_public_id = e.public_id");
+    }
+
+    b.push_sql(" WHERE 1=1");
 
     if let Some(start_ns) = query.start_time_ns {
         let ph = b.push_bind(SqlBind::Int(start_ns));
@@ -434,29 +462,31 @@ fn build_select_sql(dialect: Dialect, query: &EventQuery, apply_pagination: bool
         }
     }
 
-    if let Some(ref mag_type) = query.magnitude_type {
-        let ph_type = b.push_bind(SqlBind::Text(mag_type.clone()));
-        b.push_sql(&format!(
-            " AND EXISTS (SELECT 1 FROM event_magnitudes AS m WHERE m.event_public_id = e.public_id AND m.mag_type = {ph_type}"
-        ));
-        if let Some(min_m) = query.min_magnitude {
-            let ph = b.push_bind(SqlBind::Float(min_m));
-            b.push_sql(&format!(" AND m.mag_value >= {ph}"));
-        }
-        if let Some(max_m) = query.max_magnitude {
-            let ph = b.push_bind(SqlBind::Float(max_m));
-            b.push_sql(&format!(" AND m.mag_value <= {ph}"));
-        }
-        b.push_sql(")");
-    } else if query.min_magnitude.is_some() || query.max_magnitude.is_some() {
-        b.push_sql(" AND e.magnitude IS NOT NULL");
-        if let Some(min_m) = query.min_magnitude {
-            let ph = b.push_bind(SqlBind::Float(min_m));
-            b.push_sql(&format!(" AND e.magnitude >= {ph}"));
-        }
-        if let Some(max_m) = query.max_magnitude {
-            let ph = b.push_bind(SqlBind::Float(max_m));
-            b.push_sql(&format!(" AND e.magnitude <= {ph}"));
+    if !use_mag_join {
+        if let Some(ref mag_type) = query.magnitude_type {
+            let ph_type = b.push_bind(SqlBind::Text(mag_type.clone()));
+            b.push_sql(&format!(
+                " AND EXISTS (SELECT 1 FROM event_magnitudes AS m WHERE m.event_public_id = e.public_id AND m.mag_type = {ph_type}"
+            ));
+            if let Some(min_m) = query.min_magnitude {
+                let ph = b.push_bind(SqlBind::Float(min_m));
+                b.push_sql(&format!(" AND m.mag_value >= {ph}"));
+            }
+            if let Some(max_m) = query.max_magnitude {
+                let ph = b.push_bind(SqlBind::Float(max_m));
+                b.push_sql(&format!(" AND m.mag_value <= {ph}"));
+            }
+            b.push_sql(")");
+        } else if query.min_magnitude.is_some() || query.max_magnitude.is_some() {
+            b.push_sql(" AND e.magnitude IS NOT NULL");
+            if let Some(min_m) = query.min_magnitude {
+                let ph = b.push_bind(SqlBind::Float(min_m));
+                b.push_sql(&format!(" AND e.magnitude >= {ph}"));
+            }
+            if let Some(max_m) = query.max_magnitude {
+                let ph = b.push_bind(SqlBind::Float(max_m));
+                b.push_sql(&format!(" AND e.magnitude <= {ph}"));
+            }
         }
     }
 
@@ -507,6 +537,11 @@ fn build_select_sql(dialect: Dialect, query: &EventQuery, apply_pagination: bool
     }
 
     // Outer sub-second nanosecond ordering with deterministic null-magnitude placement.
+    let sort_mag_col = if use_mag_join {
+        "mm.matched_mag"
+    } else {
+        "e.magnitude"
+    };
     match query.order_by {
         EventOrderBy::TimeDesc => {
             b.push_sql(" ORDER BY e.origin_time_ns DESC, e.public_id ASC");
@@ -515,16 +550,16 @@ fn build_select_sql(dialect: Dialect, query: &EventQuery, apply_pagination: bool
             b.push_sql(" ORDER BY e.origin_time_ns ASC, e.public_id ASC");
         }
         EventOrderBy::MagnitudeDesc => {
-            b.push_sql(
-                " ORDER BY CASE WHEN e.magnitude IS NULL THEN 1 ELSE 0 END ASC, \
-                 e.magnitude DESC, e.origin_time_ns DESC, e.public_id ASC",
-            );
+            b.push_sql(&format!(
+                " ORDER BY CASE WHEN {sort_mag_col} IS NULL THEN 1 ELSE 0 END ASC, \
+                 {sort_mag_col} DESC, e.origin_time_ns DESC, e.public_id ASC"
+            ));
         }
         EventOrderBy::MagnitudeAsc => {
-            b.push_sql(
-                " ORDER BY CASE WHEN e.magnitude IS NULL THEN 1 ELSE 0 END ASC, \
-                 e.magnitude ASC, e.origin_time_ns DESC, e.public_id ASC",
-            );
+            b.push_sql(&format!(
+                " ORDER BY CASE WHEN {sort_mag_col} IS NULL THEN 1 ELSE 0 END ASC, \
+                 {sort_mag_col} ASC, e.origin_time_ns DESC, e.public_id ASC"
+            ));
         }
     }
 
@@ -990,7 +1025,7 @@ const POSTGRES_MIGRATIONS: &[&str] = &[
 
 const MYSQL_MIGRATIONS: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS events (
-        public_id VARCHAR(255) PRIMARY KEY,
+        public_id VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin PRIMARY KEY,
         preferred_origin_id VARCHAR(255),
         preferred_magnitude_id VARCHAR(255),
         preferred_focal_mechanism_id VARCHAR(255),
@@ -1002,7 +1037,7 @@ const MYSQL_MIGRATIONS: &[&str] = &[
         longitude DOUBLE NOT NULL,
         depth_km DOUBLE,
         magnitude DOUBLE,
-        mag_type VARCHAR(64),
+        mag_type VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin,
         mag_author VARCHAR(255) NOT NULL DEFAULT '',
         author VARCHAR(255) NOT NULL DEFAULT '',
         region_name TEXT NOT NULL,
@@ -1019,10 +1054,10 @@ const MYSQL_MIGRATIONS: &[&str] = &[
         INDEX idx_events_contributor (contributor)
     )",
     "CREATE TABLE IF NOT EXISTS event_magnitudes (
-        event_public_id VARCHAR(255) NOT NULL,
-        mag_public_id VARCHAR(255) NOT NULL,
+        event_public_id VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+        mag_public_id VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
         origin_id VARCHAR(255),
-        mag_type VARCHAR(64) NOT NULL,
+        mag_type VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
         mag_value DOUBLE NOT NULL,
         mag_author VARCHAR(255) NOT NULL DEFAULT '',
         is_preferred INT NOT NULL DEFAULT 0,
@@ -1138,3 +1173,98 @@ ON DUPLICATE KEY UPDATE
     mag_value = VALUES(mag_value),
     mag_author = VALUES(mag_author),
     is_preferred = VALUES(is_preferred)";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pagination_without_limit_uses_i64_max_on_sqlite_and_mysql_and_bare_offset_on_postgres() {
+        let q = EventQuery {
+            max_results: 0,
+            limit: None,
+            offset: 5,
+            ..EventQuery::default()
+        };
+
+        let sqlite = build_select_sql(Dialect::Sqlite, &q, true);
+        assert!(sqlite.sql.ends_with(" LIMIT ? OFFSET ?"));
+        assert!(matches!(
+            sqlite.binds.as_slice(),
+            [SqlBind::Int(i64::MAX), SqlBind::Int(5)]
+        ));
+
+        let mysql = build_select_sql(Dialect::MySql, &q, true);
+        assert!(mysql.sql.ends_with(" LIMIT ? OFFSET ?"));
+        assert!(matches!(
+            mysql.binds.as_slice(),
+            [SqlBind::Int(i64::MAX), SqlBind::Int(5)]
+        ));
+
+        let pg = build_select_sql(Dialect::Postgres, &q, true);
+        assert!(pg.sql.ends_with(" OFFSET $1"));
+        assert!(!pg.sql.contains(" LIMIT "));
+        assert!(matches!(pg.binds.as_slice(), [SqlBind::Int(5)]));
+    }
+
+    #[test]
+    fn mysql_migrations_enforce_utf8mb4_bin_collation_on_case_sensitive_columns() {
+        let events_ddl = MYSQL_MIGRATIONS[0];
+        let mags_ddl = MYSQL_MIGRATIONS[1];
+        assert!(
+            events_ddl.contains("public_id VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin")
+        );
+        assert!(
+            events_ddl.contains("mag_type VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin")
+        );
+        assert!(
+            mags_ddl
+                .contains("event_public_id VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin")
+        );
+        assert!(
+            mags_ddl
+                .contains("mag_public_id VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin")
+        );
+        assert!(
+            mags_ddl.contains("mag_type VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin")
+        );
+    }
+
+    #[test]
+    fn magnitude_orderby_with_magnitudetype_sorts_by_matched_magnitude() {
+        let q_desc = EventQuery {
+            magnitude_type: Some("Mw".to_string()),
+            min_magnitude: Some(5.0),
+            max_magnitude: Some(7.0),
+            order_by: EventOrderBy::MagnitudeDesc,
+            ..EventQuery::default()
+        };
+        let pg = build_select_sql(Dialect::Postgres, &q_desc, false);
+        assert!(
+            pg.sql
+                .contains("INNER JOIN (SELECT m.event_public_id, MAX(m.mag_value) AS matched_mag")
+        );
+        assert!(
+            pg.sql
+                .contains("WHERE m.mag_type = $1 AND m.mag_value >= $2 AND m.mag_value <= $3")
+        );
+        assert!(pg.sql.contains(
+            "CASE WHEN mm.matched_mag IS NULL THEN 1 ELSE 0 END ASC, mm.matched_mag DESC"
+        ));
+
+        let q_asc = EventQuery {
+            magnitude_type: Some("Mw".to_string()),
+            order_by: EventOrderBy::MagnitudeAsc,
+            ..EventQuery::default()
+        };
+        let sqlite = build_select_sql(Dialect::Sqlite, &q_asc, false);
+        assert!(
+            sqlite
+                .sql
+                .contains("INNER JOIN (SELECT m.event_public_id, MIN(m.mag_value) AS matched_mag")
+        );
+        assert!(sqlite.sql.contains(
+            "CASE WHEN mm.matched_mag IS NULL THEN 1 ELSE 0 END ASC, mm.matched_mag ASC"
+        ));
+    }
+}

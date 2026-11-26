@@ -510,9 +510,9 @@ pub fn run_fdsnws_with_root(
         let _guard = rt.enter();
         handles.push(spawn_quakeml_ingest_task(
             plugin_name.to_string(),
+            Arc::clone(&state),
             driver_arc,
             quakeml_dir,
-            cfg.events.clone(),
             shutdown_rx.clone(),
         ));
     }

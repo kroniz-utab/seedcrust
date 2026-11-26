@@ -11,7 +11,7 @@ use axum::extract::connect_info::Connected;
 use axum::extract::{ConnectInfo, State};
 use axum::http::header::{
     ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
-    ACCESS_CONTROL_EXPOSE_HEADERS, CONTENT_TYPE, HeaderMap, HeaderValue, ORIGIN, VARY,
+    ACCESS_CONTROL_EXPOSE_HEADERS, ALLOW, CONTENT_TYPE, HeaderMap, HeaderValue, ORIGIN, VARY,
 };
 use axum::http::{Method, Request, StatusCode, Uri};
 use axum::middleware::{self, Next};
@@ -232,11 +232,12 @@ pub fn build_router(state: SharedState, listener: ListenerContext) -> Router {
         )
         .route(
             "/fdsnws/event/1/catalogs",
-            get(crate::event::handler::handle_event_catalogs),
+            get(crate::event::handler::handle_event_catalogs).post(handle_event_method_not_allowed),
         )
         .route(
             "/fdsnws/event/1/contributors",
-            get(crate::event::handler::handle_event_contributors),
+            get(crate::event::handler::handle_event_contributors)
+                .post(handle_event_method_not_allowed),
         )
         // fdsnws-availability v1.0
         .route(
@@ -985,11 +986,17 @@ async fn handle_event_method_not_allowed(
         req.uri(),
         EVENT_VERSION,
     );
-    fdsn_error_response(
+    if !snap.config.services.event {
+        return disabled_service_response(&ctx, "event");
+    }
+    let mut resp = fdsn_error_response(
         StatusCode::METHOD_NOT_ALLOWED,
         "POST method is not allowed on fdsnws-event; use GET",
         &ctx,
-    )
+    );
+    resp.headers_mut()
+        .insert(ALLOW, HeaderValue::from_static("GET, OPTIONS"));
+    resp
 }
 
 const AVAILABILITY_FORMATS: &[&str] = &["text", "geocsv", "json", "request"];
