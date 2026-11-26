@@ -1,0 +1,11 @@
+name = "crust-fdsnws"
+version = "0.1.2"
+description = "FDSN Web Services v1.x (dataselect, station, event, availability) server with HTTP/2 TLS, ObsPy-hardened WADL, and hot-cold SeedLink stitching"
+entrypoint = "crust-fdsnws"
+crustcomp_api = "^0.1.0"
+ipc_proto = "1.0"
+os = "linux"
+arch = "x86_64"
+dependencies = []
+provides = ["fdsnws"]
+consumes = ["waveform-shm", "seedlink-server"]

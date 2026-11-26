@@ -1,0 +1,452 @@
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::thread;
+
+use arc_swap::ArcSwap;
+use crust_config::{CliOverride, CrustRoot, ResolveRequest, resolve_config};
+use crust_logging::{extract_logging_level, init_daemon_tracing};
+use crust_plugin_sdk::{
+    PluginContext, PluginHooks, PluginRuntime, ScopeFilter, ScopeRule, ScopedStation,
+    log_structured,
+};
+use thiserror::Error;
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+
+use crate::config::{ConfigValidationError, FdsnwsConfig};
+use crate::server::{build_tls_acceptor, install_rustls_ring_provider, serve_http, serve_tls};
+
+const DEFAULT_PLUGIN_NAME: &str = "crust-fdsnws";
+
+/// Runtime startup and supervision errors for `crust-fdsnws`.
+#[derive(Debug, Error)]
+pub enum RuntimeError {
+    #[error("plugin SDK error: {0}")]
+    Sdk(#[from] Box<crust_plugin_sdk::PluginSdkError>),
+
+    #[error("configuration error: {0}")]
+    Config(#[from] Box<crust_config::ConfigError>),
+
+    #[error("configuration validation failed: {0}")]
+    Validation(#[from] ConfigValidationError),
+
+    #[error("TLS setup error: {0}")]
+    Tls(String),
+
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+impl From<crust_plugin_sdk::PluginSdkError> for RuntimeError {
+    fn from(err: crust_plugin_sdk::PluginSdkError) -> Self {
+        Self::Sdk(Box::new(err))
+    }
+}
+
+impl From<crust_config::ConfigError> for RuntimeError {
+    fn from(err: crust_config::ConfigError) -> Self {
+        Self::Config(Box::new(err))
+    }
+}
+
+/// Active CrustComP `Scope` and `AssignStations` visibility state enforced across FDSN endpoints.
+#[derive(Debug, Clone, Default)]
+pub struct VisibilityState {
+    pub assigned_stations: Option<BTreeSet<String>>,
+    pub fencing_generation: u64,
+    pub scope_rules: Vec<String>,
+    pub parsed_scope: Vec<ScopeRule>,
+}
+
+impl VisibilityState {
+    pub fn set_assigned(&mut self, generation: u64, stations: &[String]) {
+        if generation <= self.fencing_generation {
+            return;
+        }
+        self.fencing_generation = generation;
+        self.assigned_stations = Some(stations.iter().cloned().collect());
+    }
+
+    pub fn unassign(&mut self, generation: u64, stations: &[String]) {
+        if generation <= self.fencing_generation {
+            return;
+        }
+        self.fencing_generation = generation;
+        let set = self.assigned_stations.get_or_insert_with(BTreeSet::new);
+        for s in stations {
+            set.remove(s);
+        }
+    }
+
+    pub fn set_scope(&mut self, rules: &[String]) -> Result<(), String> {
+        let parsed = ScopeFilter::parse_rules(rules)?;
+        self.scope_rules = rules.to_vec();
+        self.parsed_scope = parsed;
+        Ok(())
+    }
+
+    pub fn allows(&self, network: &str, station: &str, tags: &[String]) -> bool {
+        if let Some(assigned) = &self.assigned_stations {
+            if assigned.is_empty() {
+                return false;
+            }
+            let dot_id = format!("{network}.{station}");
+            let under_id = format!("{network}_{station}");
+            if !assigned.contains(&dot_id) && !assigned.contains(&under_id) {
+                return false;
+            }
+        }
+        let scoped = ScopedStation {
+            network,
+            station,
+            tags,
+        };
+        ScopeFilter::matches_parsed(&self.parsed_scope, &scoped)
+    }
+}
+
+/// Atomic lock-free snapshot of active config and station visibility.
+#[derive(Debug, Clone)]
+pub struct FdsnwsRuntimeSnapshot {
+    pub config: FdsnwsConfig,
+    pub visibility: VisibilityState,
+}
+
+/// Shared state across HTTP/TLS servers and the dedicated `crust-plugin-sdk` control thread.
+pub struct FdsnwsState {
+    snapshot: ArcSwap<FdsnwsRuntimeSnapshot>,
+    pub requests_total: AtomicU64,
+    pub errors_total: AtomicU64,
+}
+
+pub type SharedState = Arc<FdsnwsState>;
+
+impl FdsnwsState {
+    /// Construct a new shared state initialized with `config`.
+    pub fn new(config: FdsnwsConfig) -> SharedState {
+        Arc::new(Self {
+            snapshot: ArcSwap::from_pointee(FdsnwsRuntimeSnapshot {
+                config,
+                visibility: VisibilityState::default(),
+            }),
+            requests_total: AtomicU64::new(0),
+            errors_total: AtomicU64::new(0),
+        })
+    }
+
+    /// Lock-free load of the active configuration and visibility snapshot.
+    pub fn snapshot(&self) -> Arc<FdsnwsRuntimeSnapshot> {
+        self.snapshot.load_full()
+    }
+
+    /// Atomically replace the active [`FdsnwsConfig`] while preserving current visibility rules.
+    pub fn update_config(&self, config: FdsnwsConfig) {
+        self.snapshot.rcu(|current| FdsnwsRuntimeSnapshot {
+            config: config.clone(),
+            visibility: current.visibility.clone(),
+        });
+    }
+
+    /// Atomically mutate the active [`VisibilityState`] via read-copy-update.
+    pub fn update_visibility(&self, mutator: impl Fn(&mut VisibilityState)) {
+        self.snapshot.rcu(|current| {
+            let mut next_vis = current.visibility.clone();
+            mutator(&mut next_vis);
+            FdsnwsRuntimeSnapshot {
+                config: current.config.clone(),
+                visibility: next_vis,
+            }
+        });
+    }
+}
+
+/// [`PluginHooks`] bridge forwarding CrustComP control RPCs into [`SharedState`] and Tokio channels.
+pub struct FdsnwsHooks {
+    plugin_name: String,
+    state: SharedState,
+    reload_tx: watch::Sender<u64>,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+impl FdsnwsHooks {
+    pub fn new(
+        plugin_name: impl Into<String>,
+        state: SharedState,
+        reload_tx: watch::Sender<u64>,
+        shutdown_tx: watch::Sender<bool>,
+    ) -> Self {
+        Self {
+            plugin_name: plugin_name.into(),
+            state,
+            reload_tx,
+            shutdown_tx,
+        }
+    }
+}
+
+impl PluginHooks for FdsnwsHooks {
+    fn on_reload(&mut self, ctx: &PluginContext) -> Result<(), String> {
+        let cfg: FdsnwsConfig = ctx
+            .config()
+            .deserialize()
+            .map_err(|e| format!("invalid crust-fdsnws config: {e}"))?;
+        cfg.validate()
+            .map_err(|e| format!("crust-fdsnws config validation failed: {e}"))?;
+        self.state.update_config(cfg);
+        let next = self.reload_tx.borrow().wrapping_add(1);
+        let _ = self.reload_tx.send(next);
+        log_structured(
+            "INFO",
+            &self.plugin_name,
+            "reloaded crust-fdsnws configuration",
+        );
+        Ok(())
+    }
+
+    fn on_assign_stations(&mut self, generation: u64, stations: &[String]) -> Result<(), String> {
+        self.state
+            .update_visibility(|vis| vis.set_assigned(generation, stations));
+        log_structured(
+            "INFO",
+            &self.plugin_name,
+            &format!(
+                "assigned {} station(s) at generation {generation}",
+                stations.len()
+            ),
+        );
+        Ok(())
+    }
+
+    fn on_unassign_stations(&mut self, generation: u64, stations: &[String]) -> Result<(), String> {
+        self.state
+            .update_visibility(|vis| vis.unassign(generation, stations));
+        log_structured(
+            "INFO",
+            &self.plugin_name,
+            &format!(
+                "unassigned {} station(s) at generation {generation}",
+                stations.len()
+            ),
+        );
+        Ok(())
+    }
+
+    fn on_scope_filter(&mut self, rules: &[String]) -> Result<(), String> {
+        let parsed = ScopeFilter::parse_rules(rules)?;
+        self.state.update_visibility(|vis| {
+            vis.scope_rules = rules.to_vec();
+            vis.parsed_scope = parsed.clone();
+        });
+        log_structured(
+            "INFO",
+            &self.plugin_name,
+            &format!("updated scope filter ({} rule(s))", rules.len()),
+        );
+        Ok(())
+    }
+
+    fn allows_station(
+        &self,
+        _rules: &[String],
+        network: &str,
+        station: &str,
+        tags: &[String],
+    ) -> bool {
+        self.state
+            .snapshot()
+            .visibility
+            .allows(network, station, tags)
+    }
+
+    fn on_shutdown(&mut self) {
+        log_structured(
+            "INFO",
+            &self.plugin_name,
+            "shutdown requested via plugin runtime",
+        );
+        let _ = self.shutdown_tx.send(true);
+    }
+}
+
+/// Resolve the active plugin name from `CRUSTCOMP_PLUGIN_NAME`, defaulting to `"crust-fdsnws"`.
+pub fn resolve_plugin_name() -> String {
+    match std::env::var("CRUSTCOMP_PLUGIN_NAME") {
+        Ok(val) if !val.trim().is_empty() => val,
+        _ => DEFAULT_PLUGIN_NAME.to_string(),
+    }
+}
+
+/// Run the full `crust-fdsnws` daemon using optional `--root` and `--set KEY=VALUE` overrides.
+pub fn run_fdsnws(root_override: Option<&Path>, overrides: &[String]) -> Result<(), RuntimeError> {
+    install_rustls_ring_provider();
+    let plugin_name = resolve_plugin_name();
+    let root = CrustRoot::resolve(root_override)?;
+    run_fdsnws_with_root(root, &plugin_name, overrides)
+}
+
+/// Run the full `crust-fdsnws` daemon against an explicit [`CrustRoot`].
+pub fn run_fdsnws_with_root(
+    root: CrustRoot,
+    plugin_name: &str,
+    overrides: &[String],
+) -> Result<(), RuntimeError> {
+    install_rustls_ring_provider();
+    fs::create_dir_all(root.var_run_dir())?;
+
+    let ctx = PluginContext::load_with_root(root.clone(), plugin_name)?;
+    let (cfg, log_level) = if overrides.is_empty() {
+        let cfg: FdsnwsConfig = ctx.config().deserialize()?;
+        let level = extract_logging_level(ctx.config());
+        (cfg, level)
+    } else {
+        let parsed: Vec<CliOverride> = overrides
+            .iter()
+            .map(|s| CliOverride::parse(s))
+            .collect::<Result<Vec<_>, _>>()?;
+        let req = ResolveRequest::new(plugin_name).with_overrides(parsed);
+        let resolved = resolve_config(&root, &req)?;
+        let cfg: FdsnwsConfig = resolved.deserialize()?;
+        let level = extract_logging_level(&resolved);
+        (cfg, level)
+    };
+    init_daemon_tracing(log_level.as_deref());
+    cfg.validate()?;
+
+    let state = FdsnwsState::new(cfg.clone());
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (reload_tx, _reload_rx) = watch::channel(0u64);
+
+    let hooks = FdsnwsHooks::new(
+        plugin_name,
+        Arc::clone(&state),
+        reload_tx,
+        shutdown_tx.clone(),
+    );
+    let mut plugin_runtime = PluginRuntime::with_hooks(ctx, Box::new(hooks))?;
+    plugin_runtime.bind()?;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+
+    let mut handles = Vec::new();
+
+    if cfg.http.enabled {
+        let http_listener = rt.block_on(TcpListener::bind(&cfg.http.bind))?;
+        let local_addr = http_listener.local_addr()?;
+        log_structured(
+            "INFO",
+            plugin_name,
+            &format!("FDSNWS HTTP listener bound on http://{local_addr}"),
+        );
+        let http_state = Arc::clone(&state);
+        let http_shutdown = shutdown_rx.clone();
+        let pname = plugin_name.to_string();
+        handles.push(rt.spawn(async move {
+            if let Err(err) = serve_http(http_listener, http_state, http_shutdown).await {
+                log_structured("ERROR", &pname, &format!("HTTP listener exited: {err}"));
+            }
+        }));
+    }
+
+    if cfg.tls.enabled {
+        let acceptor = build_tls_acceptor(&cfg.tls.cert_path, &cfg.tls.key_path, cfg.tls.http2)
+            .map_err(RuntimeError::Tls)?;
+        let tls_listener = rt.block_on(TcpListener::bind(&cfg.tls.bind))?;
+        let local_addr = tls_listener.local_addr()?;
+        log_structured(
+            "INFO",
+            plugin_name,
+            &format!(
+                "FDSNWS TLS listener bound on https://{local_addr} (http2={})",
+                cfg.tls.http2
+            ),
+        );
+        let tls_state = Arc::clone(&state);
+        let tls_shutdown = shutdown_rx.clone();
+        let pname = plugin_name.to_string();
+        handles.push(rt.spawn(async move {
+            if let Err(err) = serve_tls(tls_listener, acceptor, tls_state, tls_shutdown).await {
+                log_structured("ERROR", &pname, &format!("TLS listener exited: {err}"));
+            }
+        }));
+    }
+
+    let sdk_thread = thread::Builder::new()
+        .name("crust-plugin-sdk".to_string())
+        .spawn(move || plugin_runtime.run().map_err(Box::new))?;
+
+    let sdk_res = sdk_thread
+        .join()
+        .map_err(|_| std::io::Error::other("plugin SDK thread panicked"))?;
+
+    let _ = shutdown_tx.send(true);
+    rt.block_on(async {
+        for handle in handles {
+            let _ = handle.await;
+        }
+    });
+
+    sdk_res?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn visibility_state_enforces_fencing_generation_and_scope_rules() {
+        let mut vis = VisibilityState::default();
+        assert!(vis.allows("IU", "ANMO", &[]));
+
+        vis.set_assigned(2, &["IU.ANMO".to_string(), "GE_BER".to_string()]);
+        assert!(vis.allows("IU", "ANMO", &[]));
+        assert!(vis.allows("GE", "BER", &[]));
+        assert!(!vis.allows("IU", "HRV", &[]));
+
+        // Stale generation is ignored
+        vis.set_assigned(1, &["IU.HRV".to_string()]);
+        assert!(vis.allows("IU", "ANMO", &[]));
+        assert!(!vis.allows("IU", "HRV", &[]));
+
+        // Newer generation unassign removes station
+        vis.unassign(3, &["IU.ANMO".to_string()]);
+        assert!(!vis.allows("IU", "ANMO", &[]));
+        assert!(vis.allows("GE", "BER", &[]));
+
+        // Scope filter intersects with assigned stations
+        vis.set_scope(&["net:IU".to_string()]).unwrap();
+        assert!(!vis.allows("GE", "BER", &[]));
+    }
+
+    #[test]
+    fn hooks_bridge_assignment_scope_and_shutdown_into_state_and_watch() {
+        let state = FdsnwsState::new(FdsnwsConfig::default());
+        let (reload_tx, _reload_rx) = watch::channel(0u64);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut hooks =
+            FdsnwsHooks::new("crust-fdsnws", Arc::clone(&state), reload_tx, shutdown_tx);
+
+        hooks
+            .on_assign_stations(1, &["IU.ANMO".to_string()])
+            .unwrap();
+        assert!(hooks.allows_station(&[], "IU", "ANMO", &[]));
+        assert!(!hooks.allows_station(&[], "GE", "BER", &[]));
+
+        hooks.on_scope_filter(&["net:IU".to_string()]).unwrap();
+        assert!(hooks.allows_station(&[], "IU", "ANMO", &[]));
+
+        hooks
+            .on_unassign_stations(2, &["IU.ANMO".to_string()])
+            .unwrap();
+        assert!(!hooks.allows_station(&[], "IU", "ANMO", &[]));
+
+        assert!(!*shutdown_rx.borrow());
+        hooks.on_shutdown();
+        assert!(*shutdown_rx.borrow());
+    }
+}

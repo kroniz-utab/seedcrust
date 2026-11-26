@@ -1,0 +1,105 @@
+# Default layered configuration for the crust-fdsnws CrustComP Plugin.
+
+[logging]
+level = "info"
+
+[http]
+enabled = true
+bind = "127.0.0.1:8080"
+public_base_url = ""
+trust_proxy_headers = false
+trusted_proxies = ["127.0.0.1/32", "::1/128"]
+cors_allowed_origins = []
+compression_enabled = true
+
+[tls]
+enabled = false
+bind = "127.0.0.1:8443"
+cert_path = ""
+key_path = ""
+http2 = true
+
+[services]
+dataselect = true
+station = true
+event = true
+availability = true
+ext_availability_alias = true
+allow_miniseed3 = false
+event_geojson = false
+station_includerestricted_default = false
+availability_includerestricted_default = false
+agency_id = "CrustComP"
+source = "SeedCrust"
+
+[[archives]]
+name = "default"
+layout = "sds"
+path = "var/data/archive"
+template = ""
+
+[index]
+database_url = "sqlite://var/data/crust-fdsnws/availability.db"
+subindex_secs = 3600
+sweep_interval_secs = 60
+watch_enabled = true
+read_pool_size = 8
+
+[realtime]
+enabled = true
+source = "auto"
+shm_path = "var/run/seedcrust-waveforms.shm"
+seedlink_url = "slink://127.0.0.1:18000"
+realtime_gap_secs = 0
+hot_cache_secs = 0
+io_timeout_secs = 15
+tls_ca_file = ""
+tls_server_name = ""
+
+[inventory]
+inventory_dir = "etc/inventory"
+cache_path = "var/cache/crust-fdsnws/station-cache.rkyv"
+coordinate_precision = 0
+watch_enabled = true
+conditional_requests = true
+
+[events]
+database_url = "sqlite://var/data/crust-fdsnws/events.db"
+quakeml_dir = "var/data/crust-fdsnws/quakeml"
+sweep_interval_secs = 60
+watch_enabled = true
+hide_comments = false
+hide_station_magnitudes = true
+default_catalog = ""
+default_contributor = ""
+
+[auth]
+restricted_stations = []
+jwt_hs256_secret = ""
+jwt_eddsa_public_key_pem = ""
+jwt_eddsa_public_key_path = ""
+jwt_rs256_public_key_pem = ""
+jwt_rs256_public_key_path = ""
+jwt_issuer = ""
+jwt_audience = ""
+jwt_jwks_url = ""
+jwks_update_min_secs = 300
+jwks_update_max_secs = 86400
+digest_realm = "FDSNWS"
+eida_auth_enabled = false
+eida_hmac_secret = ""
+eida_token_ttl_secs = 86400
+
+[limits]
+max_uri_bytes = 2000
+max_post_body_bytes = 2097152
+dataselect_max_post_lines = 10000
+dataselect_max_bytes = 536870912
+dataselect_stream_chunk_bytes = 65536
+max_concurrent_dataselect = 32
+retry_after_secs = 5
+station_max_objects = 1000000
+event_max_results = 100000
+
+[metrics]
+prometheus_enabled = false

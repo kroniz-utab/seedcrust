@@ -7,6 +7,7 @@ members = [
     "plugins/seedcrust",
     "plugins/crustarc",
     "plugins/crust-watcher",
+    "plugins/crust-fdsnws",
     "rust/oracles/mseed-oracle",
     "rust/oracles/slink-oracle",
     "rust/oracles/plugin-oracle",
