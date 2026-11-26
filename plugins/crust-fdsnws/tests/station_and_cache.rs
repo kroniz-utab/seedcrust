@@ -1166,3 +1166,775 @@ async fn streaming_stationxml_exceeds_single_64kib_chunk_cleanly() {
     assert!(body.contains("S0349"));
     assert!(body.ends_with("</FDSNStationXML>"));
 }
+
+#[test]
+fn sc3ml_attributes_chains_iir_poly_fap_and_sample_to_second_conversion() {
+    let sc3ml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<seiscomp xmlns="http://geofon.gfz.de/ns/seiscomp-schema/0.14" version="0.14">
+  <Inventory>
+    <sensor publicID="Sensor/Attr" name="AttrSensor" response="ResponsePAZ/Pre">
+      <unit>M/S</unit>
+    </sensor>
+    <sensor publicID="Sensor/Poly" name="PolySensor" response="ResponsePoly/Baro">
+      <unit>PA</unit>
+    </sensor>
+    <sensor publicID="Sensor/Fap" name="FapSensor" response="ResponseFAP/Tab">
+      <unit>M/S</unit>
+    </sensor>
+    <datalogger publicID="Datalogger/Chain" name="ChainDL">
+      <gain>1000.0</gain>
+      <decimation sampleRateNumerator="50" sampleRateDenominator="1">
+        <analogueFilterChain>ResponsePAZ/Analog</analogueFilterChain>
+        <digitalFilterChain>ResponseIIR/IIR2 ResponseFIR/FIR4</digitalFilterChain>
+      </decimation>
+    </datalogger>
+    <responsePAZ publicID="ResponsePAZ/Pre">
+      <type>A</type>
+      <gain>2.0</gain>
+      <gainFrequency>1.0</gainFrequency>
+      <normalizationFactor>1.0</normalizationFactor>
+      <normalizationFrequency>1.0</normalizationFrequency>
+      <zeros>(0,0)</zeros>
+      <poles>(-1,0)</poles>
+    </responsePAZ>
+    <responsePAZ publicID="ResponsePAZ/Analog">
+      <type>B</type>
+      <gain>4.0</gain>
+      <gainFrequency>1.0</gainFrequency>
+      <normalizationFactor>1.0</normalizationFactor>
+      <normalizationFrequency>1.0</normalizationFrequency>
+      <zeros></zeros>
+      <poles>(-10,0)</poles>
+    </responsePAZ>
+    <responseIIR publicID="ResponseIIR/IIR2">
+      <type>D</type>
+      <gain>1.0</gain>
+      <gainFrequency>0.0</gainFrequency>
+      <decimationFactor>2</decimationFactor>
+      <delay>4.0</delay>
+      <correction>2.0</correction>
+      <numerators>0.5 0.5</numerators>
+      <denominators>1.0 -0.2</denominators>
+    </responseIIR>
+    <responseFIR publicID="ResponseFIR/FIR4">
+      <gain>1.0</gain>
+      <gainFrequency>0.0</gainFrequency>
+      <decimationFactor>4</decimationFactor>
+      <delay>10.0</delay>
+      <correction>4.0</correction>
+      <symmetry>B</symmetry>
+      <coefficients>0.25 0.5</coefficients>
+    </responseFIR>
+    <responsePolynomial publicID="ResponsePoly/Baro">
+      <gain>1.0</gain>
+      <gainFrequency>0.0</gainFrequency>
+      <approximationType>M</approximationType>
+      <frequencyLowerBound>0.01</frequencyLowerBound>
+      <frequencyUpperBound>10.0</frequencyUpperBound>
+      <approximationLowerBound>500.0</approximationLowerBound>
+      <approximationUpperBound>1100.0</approximationUpperBound>
+      <approximationError>0.1</approximationError>
+      <coefficients>0.0 1.5 0.002</coefficients>
+    </responsePolynomial>
+    <responseFAP publicID="ResponseFAP/Tab">
+      <gain>500.0</gain>
+      <gainFrequency>1.0</gainFrequency>
+      <tuples>(0.1,0.9,5.0) (1.0,1.0,0.0)</tuples>
+    </responseFAP>
+    <network code="SC">
+      <station code="TST">
+        <latitude>52.0</latitude>
+        <longitude>13.0</longitude>
+        <elevation>10.0</elevation>
+        <sensorLocation code="00">
+          <stream code="HHZ" sensor="Sensor/Attr" datalogger="Datalogger/Chain">
+            <sampleRate>50</sampleRate>
+            <depth>0.0</depth>
+            <azimuth>0.0</azimuth>
+            <dip>-90.0</dip>
+          </stream>
+          <stream code="LDO" sensor="Sensor/Poly">
+            <sampleRate>1</sampleRate>
+            <depth>0.0</depth>
+            <azimuth>0.0</azimuth>
+            <dip>0.0</dip>
+          </stream>
+          <stream code="BHZ" sensor="Sensor/Fap">
+            <sampleRate>20</sampleRate>
+            <depth>0.0</depth>
+            <azimuth>0.0</azimuth>
+            <dip>-90.0</dip>
+          </stream>
+        </sensorLocation>
+      </station>
+    </network>
+  </Inventory>
+</seiscomp>
+"#;
+
+    let data = parse_inventory_bytes(None, sc3ml.as_bytes()).unwrap();
+    let sta = &data.networks[0].stations[0];
+
+    // Channel HHZ: omitted sampleRateNumerator/Denominator -> matches decimation via sampleRate=50
+    let hhz = sta.channels.iter().find(|c| c.code == "HHZ").unwrap();
+    assert_eq!(hhz.sensor_description, "AttrSensor");
+    assert_eq!(
+        hhz.data_logger.as_ref().unwrap().description.as_deref(),
+        Some("ChainDL")
+    );
+    let hhz_xml = &data.response_blobs[hhz.response_blob_id.unwrap() as usize];
+    // Stage order: Stage 1 (sensor PAZ), Stage 2 (analogue PAZ), Stage 3 (digitizer Coefficients V->COUNTS),
+    // Stage 4 (digital IIR factor 2 @ 400 Hz -> delay 4/400 = 0.01s), Stage 5 (digital FIR factor 4 @ 200 Hz -> delay 10/200 = 0.05s)
+    let pos_analog = hhz_xml.find("<Stage number=\"2\"><PolesZeros>").unwrap();
+    let pos_dig = hhz_xml
+        .find("<Stage number=\"3\"><Coefficients><InputUnits><Name>V</Name></InputUnits><OutputUnits><Name>COUNTS</Name></OutputUnits><CfTransferFunctionType>DIGITAL</CfTransferFunctionType>")
+        .unwrap();
+    let pos_iir = hhz_xml.find("<Stage number=\"4\"><Coefficients>").unwrap();
+    let pos_fir = hhz_xml.find("<Stage number=\"5\"><FIR>").unwrap();
+    assert!(pos_analog < pos_dig && pos_dig < pos_iir && pos_iir < pos_fir);
+    assert!(hhz_xml.contains("<InputSampleRate>400</InputSampleRate><Factor>2</Factor><Offset>0</Offset><Delay>0.01</Delay><Correction>0.005</Correction>"));
+    assert!(hhz_xml.contains("<InputSampleRate>200</InputSampleRate><Factor>4</Factor><Offset>0</Offset><Delay>0.05</Delay><Correction>0.02</Correction>"));
+    assert_eq!(hhz.scale, Some(8000.0)); // 2 * 4 * 1000 * 1 * 1
+
+    // Channel LDO: responsePolynomial with 1-based <Coefficient number>
+    let ldo = sta.channels.iter().find(|c| c.code == "LDO").unwrap();
+    let ldo_xml = &data.response_blobs[ldo.response_blob_id.unwrap() as usize];
+    assert!(ldo_xml.contains("<InstrumentPolynomial>"));
+    assert!(ldo_xml.contains("<Coefficient number=\"1\">0</Coefficient>"));
+    assert!(ldo_xml.contains("<Coefficient number=\"2\">1.5</Coefficient>"));
+    assert!(ldo_xml.contains("<Coefficient number=\"3\">0.002</Coefficient>"));
+    assert!(!ldo_xml.contains("<StageGain>"));
+
+    // Channel BHZ: responseFAP -> <ResponseList>
+    let bhz = sta.channels.iter().find(|c| c.code == "BHZ").unwrap();
+    let bhz_xml = &data.response_blobs[bhz.response_blob_id.unwrap() as usize];
+    assert!(bhz_xml.contains("<ResponseList>"));
+    assert!(bhz_xml.contains("<ResponseListElement><Frequency>0.1</Frequency><Amplitude>0.9</Amplitude><Phase>5</Phase></ResponseListElement>"));
+}
+
+#[test]
+fn seed_blockettes_031_042_054_055_060_062_and_continuations() {
+    let b010 = make_seed_blockette(
+        "010",
+        "02.4081990,001,00:00:00.0000~2038,019,03:14:07.0000~2024,001~SeedCrust~TEST~",
+    );
+    let b031_sta = make_seed_blockette("031", "0001SStation comment via B031~000");
+    let b031_cha = make_seed_blockette("031", "0002CChannel comment via B031~000");
+    let b033 = make_seed_blockette("033", "001Wrong B033 Comment~");
+    let b033_inst = make_seed_blockette("033", "002Broadband Sensor~");
+    let b034_ms = make_seed_blockette("034", "001M/S~Velocity~");
+    let b034_v = make_seed_blockette("034", "002V~Volts~");
+    let b034_cnt = make_seed_blockette("034", "003COUNTS~Counts~");
+    let b034_pa = make_seed_blockette("034", "004PA~Pascals~");
+
+    // Dictionary blockettes 041-048 (including 042 polynomial)
+    let b041 = make_seed_blockette(
+        "041",
+        "0001FIR_DICT~C0030030002+2.5000000E-01+5.0000000E-01",
+    );
+    let b042 = make_seed_blockette(
+        "042",
+        "0002POLY_DICT~P004003MH+0.00000E+00+1.00000E+01+5.00000E+02+1.10000E+03+1.00000E-01002+1.00000E+00+0.00000E+00+2.50000E+00+0.00000E+00",
+    );
+    let b043 = make_seed_blockette(
+        "043",
+        "0003PAZ_DICT~A001002+1.00000E+00+1.00000E+00001+0.00000E+00+0.00000E+00+0.00000E+00+0.00000E+00001-1.00000E+00+0.00000E+00+0.00000E+00+0.00000E+00",
+    );
+    let b044 = make_seed_blockette(
+        "044",
+        "0004IIR_DICT~D0030030001+5.00000E-01+0.00000E+000000",
+    );
+    let b045 = make_seed_blockette(
+        "045",
+        "0005LIST_DICT~0010020001+1.00000E+00+2.00000E+00+0.00000E+00+0.00000E+00+0.00000E+00",
+    );
+    let b047 = make_seed_blockette(
+        "047",
+        "0006DEC_DICT~ 40.0000000000200000+0.0000E+00+0.0000E+00",
+    );
+    let b048 = make_seed_blockette("048", "0007GAIN_DICT~+2.00000E+03+1.00000E+00");
+
+    let b050 = make_seed_blockette(
+        "050",
+        "SD01 +50.000000+010.000000+0100.00001000SeedCity~0013210101995,001,00:00:00.0000~2500,365,23:59:59.0000~XX",
+    );
+    let b051 = make_seed_blockette(
+        "051",
+        "2000,001,00:00:00.0000~2500,365,23:59:59.0000~0001000000",
+    );
+
+    // Channel 1 (BHZ): uses B060 referencing 043, 048, 044, 045, 041, 047 + B059 comment
+    let b052_bhz = make_seed_blockette(
+        "052",
+        "00BHZ0000002~001002+50.000000+010.000000+0100.0000.0000.0-90.000011220.00000000.000000000001CG~2000,001,00:00:00.0000~2500,365,23:59:59.0000~N",
+    );
+    let b059 = make_seed_blockette("059", "2000,001,00:00:00.0000~~0002000000");
+    let b060_bhz = make_seed_blockette("060", "03010200030007020200040005030200010006");
+    let b058_0 = make_seed_blockette("058", "00+4.00000E+03+1.00000E+0000");
+
+    // Channel 2 (HHZ): inline 054, 055
+    let b052_hhz = make_seed_blockette(
+        "052",
+        "00HHZ0000002~001002+50.000000+010.000000+0100.0000.0000.0-90.0000112100.0000000.000000000000CG~2000,001,00:00:00.0000~~N",
+    );
+    let b054 = make_seed_blockette("054", "D010020030001+1.00000E+00+0.00000E+000000");
+    let b055 = make_seed_blockette(
+        "055",
+        "020010020001+5.00000E+00+1.20000E+00+0.00000E+00+1.50000E+01+0.00000E+00",
+    );
+
+    // Channel 3 (LDO): B060 referencing B042
+    let b052_ldo = make_seed_blockette(
+        "052",
+        "00LDO0000002~004003+50.000000+010.000000+0100.0000.0000.0000.00001121.00000000.000000000000CG~2000,001,00:00:00.0000~~N",
+    );
+    let b060_ldo = make_seed_blockette("060", "0101010002");
+
+    // Channel 4 (LDI): inline B062
+    let b052_ldi = make_seed_blockette(
+        "052",
+        "00LDI0000002~004003+50.000000+010.000000+0100.0000.0000.0000.00001121.00000000.000000000000CG~2000,001,00:00:00.0000~~N",
+    );
+    let b062 = make_seed_blockette(
+        "062",
+        "P01004003MH+0.00000E+00+5.00000E+00+0.00000E+00+1.00000E+02+5.00000E-02002+3.00000E+00+0.00000E+00+4.00000E+00+0.00000E+00",
+    );
+
+    let rec_len = 256usize;
+    let payload_cap = rec_len - 8;
+    let pack_stream = |start_seq: usize, kind: char, content: &str| -> (Vec<u8>, usize) {
+        let raw = content.as_bytes();
+        let mut out = Vec::new();
+        let mut seq = start_seq;
+        let mut offset = 0usize;
+        while offset < raw.len() {
+            let cont = if offset == 0 { ' ' } else { '*' };
+            let mut rec = vec![b' '; rec_len];
+            let hdr = format!("{seq:06}{kind}{cont}");
+            rec[..8].copy_from_slice(hdr.as_bytes());
+            let take = payload_cap.min(raw.len() - offset);
+            rec[8..8 + take].copy_from_slice(&raw[offset..offset + take]);
+            out.extend_from_slice(&rec);
+            offset += take;
+            seq += 1;
+        }
+        (out, seq)
+    };
+
+    let mut vol = Vec::new();
+    let (v_bytes, seq) = pack_stream(1, 'V', &b010);
+    vol.extend_from_slice(&v_bytes);
+    let abbr_content = format!(
+        "{b031_sta}{b031_cha}{b033}{b033_inst}{b034_ms}{b034_v}{b034_cnt}{b034_pa}{b041}{b042}{b043}{b044}{b045}{b047}{b048}"
+    );
+    let (a_bytes, seq) = pack_stream(seq, 'A', &abbr_content);
+    vol.extend_from_slice(&a_bytes);
+    let sta_content = format!(
+        "{b050}{b051}{b052_bhz}{b059}{b060_bhz}{b058_0}{b052_hhz}{b054}{b055}{b052_ldo}{b060_ldo}{b052_ldi}{b062}"
+    );
+    let (s_bytes, _) = pack_stream(seq, 'S', &sta_content);
+    // Verify multi-record '*' continuation was actually exercised.
+    assert!(s_bytes.len() > rec_len);
+    vol.extend_from_slice(&s_bytes);
+
+    let data = parse_inventory_bytes(None, &vol).unwrap();
+    let sta = &data.networks[0].stations[0];
+    assert_eq!(sta.comments.len(), 1);
+    assert_eq!(sta.comments[0].value, "Station comment via B031");
+
+    let bhz = sta.channels.iter().find(|c| c.code == "BHZ").unwrap();
+    assert_eq!(bhz.comments[0].value, "Channel comment via B031");
+    assert_eq!(bhz.sensor_description, "Broadband Sensor");
+    let bhz_xml = &data.response_blobs[bhz.response_blob_id.unwrap() as usize];
+    assert!(bhz_xml.contains("<PolesZeros>"));
+    assert!(bhz_xml.contains("<Coefficients>"));
+    assert!(bhz_xml.contains("<FIR>"));
+
+    let hhz = sta.channels.iter().find(|c| c.code == "HHZ").unwrap();
+    let hhz_xml = &data.response_blobs[hhz.response_blob_id.unwrap() as usize];
+    assert!(hhz_xml.contains("<Coefficients>"));
+    assert!(hhz_xml.contains("<ResponseList>"));
+
+    let ldo = sta.channels.iter().find(|c| c.code == "LDO").unwrap();
+    let ldo_xml = &data.response_blobs[ldo.response_blob_id.unwrap() as usize];
+    assert!(ldo_xml.contains("<InstrumentPolynomial>"));
+    assert!(ldo_xml.contains("<Coefficient number=\"1\">1</Coefficient>"));
+    assert!(ldo_xml.contains("<Coefficient number=\"2\">2.5</Coefficient>"));
+
+    let ldi = sta.channels.iter().find(|c| c.code == "LDI").unwrap();
+    let ldi_xml = &data.response_blobs[ldi.response_blob_id.unwrap() as usize];
+    assert!(ldi_xml.contains("<InstrumentPolynomial>"));
+    assert!(ldi_xml.contains("<Coefficient number=\"1\">3</Coefficient>"));
+    assert!(ldi_xml.contains("<Coefficient number=\"2\">4</Coefficient>"));
+}
+
+#[tokio::test]
+async fn stationxml_10_xsd_order_precision_empty_tags_nocoord_and_formatted_response() {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1" schemaVersion="1.0">
+  <Source>CompatTest</Source>
+  <Created>2024-06-01T00:00:00Z</Created>
+  <Network code="ST" startDate="2020-01-01T00:00:00Z">
+    <Description>CharRef &#x26; SelfClosing &#65;</Description>
+    <Station code="FULL" startDate="2020-01-01T00:00:00Z">
+      <Latitude>52.12345</Latitude>
+      <Longitude>13.98765</Longitude>
+      <Elevation>1820.345</Elevation>
+      <Site><Name>Full Station</Name></Site>
+      <Operator><Agency>AgencyFirstInInput</Agency></Operator>
+      <Equipment resourceId="eq:vault"><Type>Vault</Type></Equipment>
+      <Channel code="BHZ" locationCode="00" startDate="2020-01-01T00:00:00Z">
+        <Latitude>52.12345</Latitude>
+        <Longitude>13.98765</Longitude>
+        <Elevation>1820.345</Elevation>
+        <Depth>0.0</Depth><Azimuth>0.0</Azimuth><Dip>-90.0</Dip><SampleRate>20.0</SampleRate>
+        <Sensor resourceId="sens:1"/>
+        <DataLogger resourceId="dl:1"/>
+        <Response>
+          <InstrumentSensitivity>
+            <Value>1000</Value><Frequency>1.0</Frequency>
+            <InputUnits><Name>M/S</Name></InputUnits>
+            <OutputUnits><Name/></OutputUnits>
+          </InstrumentSensitivity>
+        </Response>
+      </Channel>
+      <Channel code="BHN" locationCode="00" startDate="2020-01-01T00:00:00Z" restrictedStatus="closed">
+        <Latitude>52.12345</Latitude><Longitude>13.98765</Longitude><Elevation>1820.345</Elevation>
+        <Depth>0.0</Depth><Azimuth>0.0</Azimuth><Dip>0.0</Dip><SampleRate>20.0</SampleRate>
+      </Channel>
+    </Station>
+    <Station code="NOCOORD" startDate="2020-01-01T00:00:00Z">
+      <Site><Name>Coordinate-less Station</Name></Site>
+      <Channel code="HHZ" locationCode="" startDate="2020-01-01T00:00:00Z">
+        <Depth>0.0</Depth><Azimuth>0.0</Azimuth><Dip>-90.0</Dip><SampleRate>100.0</SampleRate>
+      </Channel>
+    </Station>
+    <Station code="CLOSED" startDate="2020-01-01T00:00:00Z" restrictedStatus="closed">
+      <Latitude>10.0</Latitude><Longitude>10.0</Longitude><Elevation>10.0</Elevation>
+      <Site><Name>Closed Station</Name></Site>
+    </Station>
+  </Network>
+  <Network code="EMPTY"/>
+</FDSNStationXML>
+"#;
+
+    let data = parse_inventory_bytes(None, xml.as_bytes()).unwrap();
+    assert_eq!(data.networks.len(), 2);
+    let st = data.networks.iter().find(|n| n.code == "ST").unwrap();
+    assert_eq!(st.description.as_deref(), Some("CharRef & SelfClosing A"));
+    let full = st.stations.iter().find(|s| s.code == "FULL").unwrap();
+    assert!(full.has_coordinates);
+    let bhz = full.channels.iter().find(|c| c.code == "BHZ").unwrap();
+    assert_eq!(
+        bhz.sensor.as_ref().unwrap().resource_id.as_deref(),
+        Some("sens:1")
+    );
+    assert_eq!(
+        bhz.data_logger.as_ref().unwrap().resource_id.as_deref(),
+        Some("dl:1")
+    );
+    let nocoord = st.stations.iter().find(|s| s.code == "NOCOORD").unwrap();
+    assert!(!nocoord.has_coordinates);
+
+    let cache = Arc::new(StationCache::from_data(data));
+    let mut cfg = FdsnwsConfig::default();
+    cfg.inventory.coordinate_precision = 2;
+    let state = FdsnwsState::with_station_cache(cfg, cache).unwrap();
+    let app = build_router(state, ListenerContext::default());
+
+    // 1. Geo box filter skips NOCOORD instead of matching (0.0, 0.0)
+    let geo_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/fdsnws/station/1/query?minlat=-90&maxlat=90&minlon=-180&maxlon=180&format=text")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let geo_txt = read_body_string(geo_resp.into_body()).await;
+    assert!(geo_txt.contains("ST|FULL|52.12|13.99|1820.345|"));
+    assert!(!geo_txt.contains("NOCOORD"));
+
+    // 2. Radial filter skips NOCOORD even around (0, 0)
+    let rad_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/fdsnws/station/1/query?lat=0&lon=0&maxradius=180&format=text")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let rad_txt = read_body_string(rad_resp.into_body()).await;
+    assert!(!rad_txt.contains("NOCOORD"));
+
+    // 3. formatted=true indents <Response>, <Equipment> precedes <Operator>, Elevation is unrounded,
+    //    and TotalNumberStations=2 / TotalNumberChannels=1 omit hidden restricted counts
+    let xml_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/fdsnws/station/1/query?net=ST&sta=FULL&level=response&formatted=true")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body = read_body_string(xml_resp.into_body()).await;
+    assert!(body.contains("<Latitude>52.12</Latitude>"));
+    assert!(body.contains("<Longitude>13.99</Longitude>"));
+    assert!(body.contains("<Elevation>1820.345</Elevation>"));
+    assert!(body.contains("<TotalNumberStations>2</TotalNumberStations>"));
+    assert!(body.contains("<TotalNumberChannels>1</TotalNumberChannels>"));
+    let eq_pos = body.find("<Equipment resourceId=\"eq:vault\">").unwrap();
+    let op_pos = body.find("<Operator>").unwrap();
+    assert!(eq_pos < op_pos);
+    assert!(body.contains("\n        <Response>\n          <InstrumentSensitivity>"));
+
+    // 4. includerestricted=true exposes CLOSED station and BHN channel in totals
+    let rest_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/fdsnws/station/1/query?net=ST&sta=FULL&level=channel&includerestricted=true")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let rest_body = read_body_string(rest_resp.into_body()).await;
+    assert!(rest_body.contains("<TotalNumberStations>3</TotalNumberStations>"));
+    assert!(rest_body.contains("<TotalNumberChannels>2</TotalNumberChannels>"));
+}
+
+#[test]
+fn disk_cache_invalidation_corrupt_skip_symlink_and_multifile_merge() {
+    let tmp = TempDir::new().unwrap();
+    let inv_dir = tmp.path().join("etc/inventory");
+    let sub_dir = tmp.path().join("external");
+    let cache_path = tmp.path().join("var/cache/crust-fdsnws/station-cache.rkyv");
+    fs::create_dir_all(&inv_dir).unwrap();
+    fs::create_dir_all(&sub_dir).unwrap();
+
+    let net_a = r#"<?xml version="1.0" encoding="UTF-8"?>
+<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1" schemaVersion="1.2">
+  <Source>A</Source>
+  <Network code="MF" startDate="2020-01-01T00:00:00Z" restrictedStatus="open">
+    <TotalNumberStations>1</TotalNumberStations>
+    <Comment id="1"><Value>From A</Value></Comment>
+    <Station code="S1" startDate="2020-01-01T00:00:00Z" restrictedStatus="open">
+      <Latitude>10.0</Latitude><Longitude>20.0</Longitude><Elevation>50.0</Elevation>
+      <Site><Name>Station 1</Name></Site>
+    </Station>
+  </Network>
+</FDSNStationXML>"#;
+    let net_b = r#"<?xml version="1.0" encoding="UTF-8"?>
+<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1" schemaVersion="1.2">
+  <Source>B</Source>
+  <Network code="MF" startDate="2020-01-01T00:00:00Z" restrictedStatus="closed">
+    <TotalNumberStations>1</TotalNumberStations>
+    <Comment id="2"><Value>From B</Value></Comment>
+    <Station code="S2" startDate="2020-01-01T00:00:00Z" restrictedStatus="open">
+      <Latitude>11.0</Latitude><Longitude>21.0</Longitude><Elevation>60.0</Elevation>
+      <Site><Name>Station 2</Name></Site>
+    </Station>
+  </Network>
+</FDSNStationXML>"#;
+
+    let file_a = inv_dir.join("a.xml");
+    let file_b_target = sub_dir.join("b.xml");
+    let garbage = inv_dir.join("README.txt");
+    fs::write(&file_a, net_a).unwrap();
+    fs::write(&file_b_target, net_b).unwrap();
+    fs::write(&garbage, b"not an inventory file").unwrap();
+
+    // Direct parse on unrecognized file still fails with Err.
+    assert!(parse_inventory_bytes(Some(&garbage), b"not an inventory file").is_err());
+
+    // Symlink to regular file is followed; symlinked directory loop is skipped.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&file_b_target, inv_dir.join("b_link.xml")).unwrap();
+        std::os::unix::fs::symlink(&inv_dir, inv_dir.join("loop_dir")).unwrap();
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(inv_dir.join("b_link.xml"), net_b).unwrap();
+    }
+
+    let cache = StationCache::load_or_build(&inv_dir, &cache_path).unwrap();
+    let snap = cache.snapshot();
+    assert_eq!(snap.networks.len(), 1);
+    let mf = &snap.networks[0];
+    assert_eq!(mf.stations.len(), 2);
+    assert_eq!(mf.total_number_stations, Some(2));
+    assert_eq!(
+        mf.restricted_status,
+        crust_fdsnws::station::RestrictedStatus::Partial
+    );
+    assert_eq!(mf.comments.len(), 2);
+
+    // 1. Corrupt cache file triggers rebuild
+    fs::write(&cache_path, b"corrupt rkyv payload").unwrap();
+    let rebuilt = StationCache::load_or_build(&inv_dir, &cache_path).unwrap();
+    assert_eq!(rebuilt.snapshot().networks[0].stations.len(), 2);
+
+    // 2. Schema-version mismatch triggers rebuild
+    let mut old_data = (*rebuilt.snapshot()).clone();
+    old_data.schema_version = 1;
+    StationCache::save_atomic(&cache_path, &old_data).unwrap();
+    assert!(StationCache::load_from_file(&cache_path).is_err());
+    let rebuilt2 = StationCache::load_or_build(&inv_dir, &cache_path).unwrap();
+    assert_eq!(
+        rebuilt2.snapshot().schema_version,
+        crust_fdsnws::station::STATION_CACHE_SCHEMA_VERSION
+    );
+
+    // 3. Adding a file with an OLDER mtime invalidates manifest and triggers rebuild
+    let extra = inv_dir.join("c_old.xml");
+    fs::write(
+        &extra,
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1" schemaVersion="1.2">
+  <Source>C</Source>
+  <Network code="OL" startDate="2020-01-01T00:00:00Z">
+    <Station code="OLD1" startDate="2020-01-01T00:00:00Z">
+      <Latitude>1.0</Latitude><Longitude>2.0</Longitude><Elevation>3.0</Elevation>
+      <Site><Name>Old</Name></Site>
+    </Station>
+  </Network>
+</FDSNStationXML>"#,
+    )
+    .unwrap();
+    let past = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    fs::File::options()
+        .write(true)
+        .open(&extra)
+        .unwrap()
+        .set_modified(past)
+        .unwrap();
+    let rebuilt3 = StationCache::load_or_build(&inv_dir, &cache_path).unwrap();
+    assert!(rebuilt3.snapshot().networks.iter().any(|n| n.code == "OL"));
+
+    // 4. Deleting a file invalidates manifest and triggers rebuild
+    fs::remove_file(&extra).unwrap();
+    let rebuilt4 = StationCache::load_or_build(&inv_dir, &cache_path).unwrap();
+    assert!(!rebuilt4.snapshot().networks.iter().any(|n| n.code == "OL"));
+}
+
+#[tokio::test]
+async fn post_isolation_no_304_etag_variants_weak_inm_and_disabled_availability() {
+    let (app, _, _) = setup_station_app(|_| {}).await;
+
+    // 1. Multi-line POST cross-window isolation:
+    // Line 1 rejects IU/ANMO at station level (ANMO starts 1990, query is 1980..1985),
+    // Line 2 selects IU/FIJI (starts 2000, query is 2005..2006).
+    // Line 1 must NOT resurrect at channel level, and Line 2 must NOT match ANMO.
+    let post_body = "\
+        level=channel\n\
+        format=text\n\
+        IU ANMO 00 BHZ 1980-01-01T00:00:00Z 1985-01-01T00:00:00Z\n\
+        IU FIJI 00 BHZ 2005-01-01T00:00:00Z 2006-01-01T00:00:00Z\n";
+    let post_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/fdsnws/station/1/query")
+                .header(IF_NONE_MATCH, "*")
+                .header(IF_MODIFIED_SINCE, "Wed, 01 Jan 2099 00:00:00 GMT")
+                .body(Body::from(post_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    // 2. POST never returns 304 Not Modified
+    assert_eq!(post_resp.status(), StatusCode::OK);
+    let post_txt = read_body_string(post_resp.into_body()).await;
+    assert!(post_txt.contains("IU|FIJI|00|BHZ|"));
+    assert!(!post_txt.contains("IU|ANMO|"));
+
+    // 3. ETag differentiates format, level, formatted, and query selection
+    let get_etag = |uri: &str| {
+        let app = app.clone();
+        let uri = uri.to_string();
+        async move {
+            let r = app
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+            r.headers().get(ETAG).unwrap().to_str().unwrap().to_string()
+        }
+    };
+    let e_xml_sta = get_etag("/fdsnws/station/1/query?net=IU&sta=ANMO").await;
+    let e_txt_sta = get_etag("/fdsnws/station/1/query?net=IU&sta=ANMO&format=text").await;
+    let e_xml_cha = get_etag("/fdsnws/station/1/query?net=IU&sta=ANMO&level=channel").await;
+    let e_xml_fmt = get_etag("/fdsnws/station/1/query?net=IU&sta=ANMO&formatted=true").await;
+    let e_xml_fiji = get_etag("/fdsnws/station/1/query?net=IU&sta=FIJI").await;
+    assert_ne!(e_xml_sta, e_txt_sta);
+    assert_ne!(e_xml_sta, e_xml_cha);
+    assert_ne!(e_xml_sta, e_xml_fmt);
+    assert_ne!(e_xml_sta, e_xml_fiji);
+
+    // 4. Weak If-None-Match (W/"...") matches strong ETag -> 304 Not Modified
+    let weak_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/fdsnws/station/1/query?net=IU&sta=ANMO")
+                .header(IF_NONE_MATCH, format!("W/{e_xml_sta}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(weak_resp.status(), StatusCode::NOT_MODIFIED);
+
+    // 5. services.availability=false rejects includeavailability=true and matchtimeseries=true with 400
+    let (disabled_app, _, _) = setup_station_app(|cfg| {
+        cfg.services.availability = false;
+    })
+    .await;
+    for q in ["includeavailability=true", "matchtimeseries=true"] {
+        let r = disabled_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/fdsnws/station/1/query?{q}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    }
+}
+
+#[tokio::test]
+async fn station_level_scoped_updatedafter_and_parent_includeavailability() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("avail.db");
+    let archive_dir = tmp.path().join("archive");
+    fs::create_dir_all(&archive_dir).unwrap();
+
+    let sid = SourceId::from_nslc("IU", "ANMO", "00", "BHZ").unwrap();
+    let start = NsTime::parse_str("2024-03-01T00:00:00Z").unwrap();
+    let mut opts = PackOptions::new(sid, start, 20.0);
+    opts.encoding = Encoding::Int32;
+    opts.record_len = 512;
+    let samples: Vec<i32> = (0..200).collect();
+    let (recs, _) = pack_v2(&opts, SampleSlice::I32(&samples)).unwrap();
+    let mseed_bytes: Vec<u8> = recs.into_iter().flatten().collect();
+
+    let sds_dir = archive_dir.join("2024/IU/ANMO/BHZ.D");
+    fs::create_dir_all(&sds_dir).unwrap();
+    fs::write(sds_dir.join("IU.ANMO.00.BHZ.D.2024.061"), &mseed_bytes).unwrap();
+
+    let index_cfg = IndexConfig {
+        database_url: format!("sqlite://{}", db_path.display()),
+        subindex_secs: 3600,
+        sweep_interval_secs: 60,
+        watch_enabled: false,
+        read_pool_size: 4,
+    };
+    let driver_impl = SqlAvailabilityIndexDriver::connect(&index_cfg, None)
+        .await
+        .unwrap();
+    let driver: Arc<dyn AvailabilityIndexDriver> = Arc::new(driver_impl);
+    let root = ResolvedArchiveRoot {
+        root_id: 0,
+        name: "default".to_string(),
+        layout: "sds".to_string(),
+        root_path: archive_dir,
+        template: String::new(),
+    };
+    reconcile_archive_root(&driver, &root, 3600).await.unwrap();
+
+    // Build custom inventory where Network updated_ns >= Station updated_ns >= Channel updated_ns,
+    // and test station-level updatedafter with an older channel still contributing availability.
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1" schemaVersion="1.2">
+  <Source>Test</Source>
+  <Created>2024-01-01T00:00:00Z</Created>
+  <Network code="IU" startDate="1988-01-01T00:00:00Z">
+    <Station code="ANMO" startDate="1990-01-01T00:00:00Z">
+      <Latitude>34.95</Latitude><Longitude>-106.46</Longitude><Elevation>1820.0</Elevation>
+      <Site><Name>Albuquerque</Name></Site>
+      <CreationDate>2024-06-01T00:00:00Z</CreationDate>
+      <Channel code="BHZ" locationCode="00" startDate="2010-01-01T00:00:00Z">
+        <Latitude>34.95</Latitude><Longitude>-106.46</Longitude><Elevation>1820.0</Elevation>
+        <Depth>100.0</Depth><Azimuth>0.0</Azimuth><Dip>-90.0</Dip><SampleRate>20.0</SampleRate>
+      </Channel>
+    </Station>
+    <Station code="FIJI" startDate="2000-01-01T00:00:00Z">
+      <Latitude>-18.1</Latitude><Longitude>178.4</Longitude><Elevation>50.0</Elevation>
+      <Site><Name>Suva</Name></Site>
+      <CreationDate>2020-01-01T00:00:00Z</CreationDate>
+      <Channel code="BHZ" locationCode="00" startDate="2000-01-01T00:00:00Z">
+        <Latitude>-18.1</Latitude><Longitude>178.4</Longitude><Elevation>50.0</Elevation>
+        <Depth>0.0</Depth><Azimuth>0.0</Azimuth><Dip>-90.0</Dip><SampleRate>20.0</SampleRate>
+      </Channel>
+    </Station>
+  </Network>
+</FDSNStationXML>
+"#;
+    let mut data = parse_inventory_bytes(None, xml.as_bytes()).unwrap();
+    // Simulate older channel updated_ns while station/network carry newer updated_ns.
+    let old_ch_ns = NsTime::parse_str("2022-01-01T00:00:00Z")
+        .unwrap()
+        .as_nanos();
+    data.networks[0].stations[0].channels[0].updated_ns = old_ch_ns;
+    data.normalize();
+
+    let cache = Arc::new(StationCache::from_data(data));
+    let state = FdsnwsState::with_station_cache(FdsnwsConfig::default(), cache).unwrap();
+    state.set_availability_index(Some(driver));
+    let app = build_router(state, ListenerContext::default());
+
+    // 1. level=network + includeavailability=true
+    let net_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/fdsnws/station/1/query?net=IU&level=network&includeavailability=true&updatedafter=2024-05-01T00:00:00Z")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(net_resp.status(), StatusCode::OK);
+    let net_xml = read_body_string(net_resp.into_body()).await;
+    assert!(net_xml.contains("<DataAvailability><Extent start=\"2024-03-01T00:00:00Z\""));
+
+    // 2. level=station + updatedafter=2024-05-01 + includeavailability=true:
+    //    ANMO passes station updatedafter and still aggregates BHZ availability despite BHZ updated_ns=2022.
+    let sta_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/fdsnws/station/1/query?net=IU&level=station&includeavailability=true&updatedafter=2024-05-01T00:00:00Z")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sta_resp.status(), StatusCode::OK);
+    let sta_xml = read_body_string(sta_resp.into_body()).await;
+    assert!(sta_xml.contains("code=\"ANMO\""));
+    assert!(!sta_xml.contains("code=\"FIJI\""));
+    assert!(sta_xml.contains("<DataAvailability><Extent start=\"2024-03-01T00:00:00Z\""));
+
+    // 3. level=channel + updatedafter=2024-05-01: BHZ (2022) is filtered out -> 204
+    let ch_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/fdsnws/station/1/query?net=IU&level=channel&updatedafter=2024-05-01T00:00:00Z")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ch_resp.status(), StatusCode::NO_CONTENT);
+}

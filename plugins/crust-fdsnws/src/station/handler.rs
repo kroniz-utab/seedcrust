@@ -7,10 +7,11 @@ use axum::http::header::{
     CONTENT_DISPOSITION, CONTENT_TYPE, ETAG, HeaderMap, HeaderValue, IF_MODIFIED_SINCE,
     IF_NONE_MATCH, LAST_MODIFIED,
 };
-use axum::http::{Request, StatusCode};
+use axum::http::{Method, Request, StatusCode};
 use axum::response::Response;
 use crust_auth::AuthIdentity;
 use crust_mseed::{NsTime, Subseconds, TimeFormat};
+use sha2::{Digest, Sha256};
 
 use crate::auth::{authenticate_optional, is_station_accessible};
 use crate::error::{
@@ -50,6 +51,7 @@ pub async fn handle_station_query_get(
 
     let uri_str = req.uri().to_string();
     let method_str = req.method().as_str();
+    let allow_conditional = matches!(*req.method(), Method::GET | Method::HEAD);
     let identity = match authenticate_optional(
         &snap.authenticator,
         method_str,
@@ -72,6 +74,7 @@ pub async fn handle_station_query_get(
         identity.as_ref(),
         &ro,
         req.headers(),
+        allow_conditional,
         &public_base,
         &ctx,
     )
@@ -139,6 +142,7 @@ pub async fn handle_station_query_post(
         identity.as_ref(),
         &ro,
         &parts.headers,
+        false,
         &public_base,
         &ctx,
     )
@@ -158,6 +162,7 @@ async fn execute_station_query(
     identity: Option<&AuthIdentity>,
     ro: &RequestOptions,
     headers: &HeaderMap,
+    allow_conditional: bool,
     public_base: &str,
     ctx: &ErrorContext,
 ) -> Response {
@@ -166,6 +171,16 @@ async fn execute_station_query(
         return fdsn_error_response(
             StatusCode::BAD_REQUEST,
             "level=response is not supported with format=text",
+            ctx,
+        );
+    }
+
+    if !snap.config.services.availability
+        && (ro.include_availability == Some(true) || ro.match_timeseries == Some(true))
+    {
+        return fdsn_error_response(
+            StatusCode::BAD_REQUEST,
+            "includeavailability and matchtimeseries require services.availability to be enabled",
             ctx,
         );
     }
@@ -179,11 +194,7 @@ async fn execute_station_query(
     }
 
     let selections = build_selections(ro);
-    let include_restricted = ro
-        .include_restricted
-        .unwrap_or(snap.config.services.station_includerestricted_default);
-    let include_availability =
-        snap.config.services.availability && ro.include_availability.unwrap_or(false);
+    let include_availability = ro.include_availability.unwrap_or(false);
     let match_timeseries = ro.match_timeseries.unwrap_or(false);
 
     // Pre-stream SQL availability join when includeavailability=true or matchtimeseries=true.
@@ -205,18 +216,9 @@ async fn execute_station_query(
         None
     };
 
-    let (matched, stats) = filter_station_cache(
-        snap,
-        identity,
-        &cache,
-        ro,
-        &selections,
-        level,
-        include_restricted,
-        include_availability,
-        match_timeseries,
-        spans_map.as_ref(),
-    );
+    let filter_ctx =
+        StationFilterContext::new(snap, identity, ro, &selections, level, spans_map.as_ref());
+    let (matched, stats) = filter_ctx.filter(&cache);
 
     if matched.is_empty() {
         return fdsn_nodata_response(ro.nodata, "no matching stations found", ctx);
@@ -236,10 +238,20 @@ async fn execute_station_query(
 
     let last_modified_ns = stats.max_updated_ns.max(cache.built_at_ns);
     let last_modified_secs = last_modified_ns.div_euclid(1_000_000_000);
-    let etag_val = format!("\"{}-{}\"", cache.content_etag, stats.object_count);
+    let formatted = ro.formatted.unwrap_or(false);
+    let etag_val = compute_response_etag(
+        &cache.content_etag,
+        level,
+        &ro.format,
+        formatted,
+        snap.config.inventory.coordinate_precision,
+        include_availability,
+        &matched,
+    );
 
-    // Conditional requests: nodata=204|404 already took precedence above.
-    if snap.config.inventory.conditional_requests
+    // Conditional requests: GET/HEAD only, and nodata=204|404 already took precedence above.
+    if allow_conditional
+        && snap.config.inventory.conditional_requests
         && is_not_modified(headers, &etag_val, last_modified_secs)
     {
         let mut resp = Response::new(Body::empty());
@@ -399,43 +411,99 @@ struct FilterStats {
     max_updated_ns: i64,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn filter_station_cache(
-    snap: &FdsnwsRuntimeSnapshot,
-    identity: Option<&AuthIdentity>,
-    cache: &StationCacheData,
-    ro: &RequestOptions,
-    selections: &[StationSelection<'_>],
+struct StationFilterContext<'a> {
+    snap: &'a FdsnwsRuntimeSnapshot,
+    identity: Option<&'a AuthIdentity>,
+    ro: &'a RequestOptions,
+    selections: &'a [StationSelection<'a>],
     level: StationLevel,
     include_restricted: bool,
     include_availability: bool,
     match_timeseries: bool,
-    spans_map: Option<&SpansByChannel>,
-) -> (Vec<MatchedNetwork>, FilterStats) {
-    let mut matched_nets = Vec::new();
-    let mut object_count = 0usize;
-    let mut max_updated_ns = 0i64;
-    let updated_after_ns = ro.updated_after.map(NsTime::as_nanos);
+    spans_map: Option<&'a SpansByChannel>,
+    updated_after_ns: Option<i64>,
+    has_station_filters: bool,
+    has_channel_filters: bool,
+}
 
-    let has_station_filters = ro.geo.is_some()
-        || selections
-            .iter()
-            .any(|s| s.channel.is_some_and(|c| c.sta.is_some()));
-    let has_channel_filters = match_timeseries
-        || selections.iter().any(|s| {
-            s.channel
-                .is_some_and(|c| c.loc.is_some() || c.cha.is_some())
-        });
-
-    for (net_idx, net) in cache.networks.iter().enumerate() {
-        if !include_restricted && net.restricted_status.is_closed() {
-            continue;
+impl<'a> StationFilterContext<'a> {
+    fn new(
+        snap: &'a FdsnwsRuntimeSnapshot,
+        identity: Option<&'a AuthIdentity>,
+        ro: &'a RequestOptions,
+        selections: &'a [StationSelection<'a>],
+        level: StationLevel,
+        spans_map: Option<&'a SpansByChannel>,
+    ) -> Self {
+        let include_restricted = ro
+            .include_restricted
+            .unwrap_or(snap.config.services.station_includerestricted_default);
+        let include_availability = ro.include_availability.unwrap_or(false);
+        let match_timeseries = ro.match_timeseries.unwrap_or(false);
+        let has_station_filters = ro.geo.is_some()
+            || selections
+                .iter()
+                .any(|s| s.channel.is_some_and(|c| c.sta.is_some()));
+        let has_channel_filters = match_timeseries
+            || selections.iter().any(|s| {
+                s.channel
+                    .is_some_and(|c| c.loc.is_some() || c.cha.is_some())
+            });
+        Self {
+            snap,
+            identity,
+            ro,
+            selections,
+            level,
+            include_restricted,
+            include_availability,
+            match_timeseries,
+            spans_map,
+            updated_after_ns: ro.updated_after.map(NsTime::as_nanos),
+            has_station_filters,
+            has_channel_filters,
         }
-        let matching_net_sels: Vec<&StationSelection<'_>> = selections
+    }
+
+    fn filter(&self, cache: &StationCacheData) -> (Vec<MatchedNetwork>, FilterStats) {
+        let mut matched_nets = Vec::new();
+        let mut object_count = 0usize;
+        let mut max_updated_ns = 0i64;
+
+        for (net_idx, net) in cache.networks.iter().enumerate() {
+            if let Some(mnet) =
+                self.filter_network(net_idx, net, &mut max_updated_ns, &mut object_count)
+            {
+                matched_nets.push(mnet);
+            }
+        }
+
+        (
+            matched_nets,
+            FilterStats {
+                object_count,
+                max_updated_ns,
+            },
+        )
+    }
+
+    fn filter_network(
+        &self,
+        net_idx: usize,
+        net: &NetworkEntry,
+        max_updated_ns: &mut i64,
+        object_count: &mut usize,
+    ) -> Option<MatchedNetwork> {
+        if !self.include_restricted && net.restricted_status.is_closed() {
+            return None;
+        }
+
+        let matching_net_sels: Vec<&StationSelection<'_>> = self
+            .selections
             .iter()
             .filter(|sel| {
                 let net_ok = sel.channel.is_none_or(|c| c.match_net(&net.code));
-                let time_ok = level != StationLevel::Network
+                let time_ok = self.level != StationLevel::Network
                     || sel
                         .time
                         .as_ref()
@@ -444,250 +512,354 @@ fn filter_station_cache(
             })
             .collect();
         if matching_net_sels.is_empty() {
-            continue;
+            return None;
         }
 
-        // At level=network without station/channel filters, check network visibility/restriction
-        // when the network has no child stations; otherwise verify at least one child is visible.
-        if level == StationLevel::Network && !has_station_filters && !has_channel_filters {
+        // Evaluate `updatedafter` at the target level (`Network`).
+        if self.level == StationLevel::Network
+            && let Some(ua) = self.updated_after_ns
+            && net.updated_ns <= ua
+        {
+            return None;
+        }
+
+        let visible_total_stations = self.visible_total_stations(net);
+
+        if self.level == StationLevel::Network
+            && !self.has_station_filters
+            && !self.has_channel_filters
+        {
             if net.stations.is_empty() {
-                if !snap.visibility.allows(&net.code, "", &[]) {
-                    continue;
+                if !self.snap.visibility.allows(&net.code, "", &[]) {
+                    return None;
                 }
-                if !include_restricted && is_auth_restricted(snap, &net.code, "") {
-                    continue;
+                if !self.include_restricted && is_auth_restricted(self.snap, &net.code, "") {
+                    return None;
                 }
-                if include_restricted
-                    && is_auth_restricted(snap, &net.code, "")
-                    && !is_station_accessible(snap, identity, &net.code, "", &[])
+                if self.include_restricted
+                    && is_auth_restricted(self.snap, &net.code, "")
+                    && !is_station_accessible(self.snap, self.identity, &net.code, "", &[])
                 {
-                    continue;
+                    return None;
                 }
-                if let Some(ua) = updated_after_ns
-                    && net.updated_ns <= ua
-                {
-                    continue;
-                }
-                object_count += 1;
-                max_updated_ns = max_updated_ns.max(net.updated_ns);
-                matched_nets.push(MatchedNetwork {
+                *object_count += 1;
+                *max_updated_ns = (*max_updated_ns).max(net.updated_ns);
+                return Some(MatchedNetwork {
                     net_idx,
+                    visible_total_stations,
                     availability_extent: None,
                     stations: Vec::new(),
                 });
-                continue;
             }
 
             let mut any_visible_station = false;
             let mut net_extent: Option<(i64, i64)> = None;
-            let mut net_upd_ok = updated_after_ns.is_none_or(|ua| net.updated_ns > ua);
 
             for sta in &net.stations {
-                if !station_accessible(snap, identity, net, sta, include_restricted) {
+                if !self.station_accessible(net, sta) {
                     continue;
                 }
-                if let Some(ua) = updated_after_ns
-                    && sta.updated_ns > ua
-                {
-                    net_upd_ok = true;
-                }
                 any_visible_station = true;
-                max_updated_ns = max_updated_ns.max(sta.updated_ns);
-                if include_availability && let Some(map) = spans_map {
+                *max_updated_ns = (*max_updated_ns).max(sta.updated_ns);
+                if self.include_availability
+                    && let Some(map) = self.spans_map
+                {
                     for ch in &sta.channels {
-                        if !include_restricted && ch.restricted_status.is_closed() {
+                        if !self.include_restricted && ch.restricted_status.is_closed() {
                             continue;
                         }
-                        if let Some(ext) = channel_extent_from_map(map, ch, &matching_net_sels) {
-                            net_extent = merge_extent(net_extent, ext);
+                        if let Some((avail, avail_upd)) =
+                            compute_channel_availability(map, ch, &matching_net_sels)
+                        {
+                            net_extent =
+                                merge_extent(net_extent, (avail.earliest_ns, avail.latest_ns));
+                            *max_updated_ns = (*max_updated_ns).max(avail_upd);
                         }
                     }
                 }
             }
-            if !any_visible_station || !net_upd_ok {
-                continue;
+            if !any_visible_station {
+                return None;
             }
-            object_count += 1;
-            max_updated_ns = max_updated_ns.max(net.updated_ns);
-            matched_nets.push(MatchedNetwork {
+            *object_count += 1;
+            *max_updated_ns = (*max_updated_ns).max(net.updated_ns);
+            return Some(MatchedNetwork {
                 net_idx,
+                visible_total_stations,
                 availability_extent: net_extent,
                 stations: Vec::new(),
             });
-            continue;
         }
 
         let mut matched_stas = Vec::new();
         let mut net_extent: Option<(i64, i64)> = None;
 
         for (sta_idx, sta) in net.stations.iter().enumerate() {
-            if !station_accessible(snap, identity, net, sta, include_restricted) {
-                continue;
-            }
-            if let Some(geo) = &ro.geo
-                && !geo.contains(sta.latitude, sta.longitude)
-            {
-                continue;
-            }
-
-            let matching_sta_sels: Vec<&StationSelection<'_>> = selections
-                .iter()
-                .filter(|sel| {
-                    let ns_ok = sel
-                        .channel
-                        .is_none_or(|c| c.match_net(&net.code) && c.match_sta(&sta.code));
-                    let time_ok = level != StationLevel::Station
-                        || sel
-                            .time
-                            .as_ref()
-                            .is_none_or(|tf| match_optional_epoch(tf, sta.start_ns, sta.end_ns));
-                    ns_ok && time_ok
-                })
-                .collect();
-            if matching_sta_sels.is_empty() {
-                continue;
-            }
-
-            let need_channels = matches!(level, StationLevel::Channel | StationLevel::Response)
-                || has_channel_filters
-                || include_availability;
-
-            if !need_channels {
-                if let Some(ua) = updated_after_ns
-                    && sta.updated_ns <= ua
-                {
-                    continue;
-                }
-                if level == StationLevel::Station {
-                    object_count += 1;
-                }
-                max_updated_ns = max_updated_ns.max(sta.updated_ns);
-                matched_stas.push(MatchedStation {
-                    sta_idx,
-                    availability_extent: None,
-                    channels: Vec::new(),
-                });
-                continue;
-            }
-
-            let mut matched_chans = Vec::new();
-            let mut sta_extent: Option<(i64, i64)> = None;
-
-            for (chan_idx, ch) in sta.channels.iter().enumerate() {
-                if !include_restricted && ch.restricted_status.is_closed() {
-                    continue;
-                }
-                if let Some(ua) = updated_after_ns
-                    && ch.updated_ns <= ua
-                {
-                    continue;
-                }
-
-                let matching_chan_sels: Vec<&StationSelection<'_>> = selections
-                    .iter()
-                    .filter(|sel| {
-                        let nslc_ok = sel.channel.is_none_or(|c| {
-                            c.match_nslc(&net.code, &sta.code, &ch.location, &ch.code)
-                        });
-                        let time_ok =
-                            !matches!(level, StationLevel::Channel | StationLevel::Response)
-                                || sel.time.as_ref().is_none_or(|tf| {
-                                    match_optional_epoch(tf, ch.start_ns, ch.end_ns)
-                                });
-                        nslc_ok && time_ok
-                    })
-                    .collect();
-                if matching_chan_sels.is_empty() {
-                    continue;
-                }
-
-                let avail = if let Some(map) = spans_map {
-                    compute_channel_availability(map, ch, &matching_chan_sels)
-                } else {
-                    None
-                };
-                if match_timeseries && avail.is_none() {
-                    continue;
-                }
-                if let Some(a) = &avail {
-                    let ext = (a.earliest_ns, a.latest_ns);
-                    sta_extent = merge_extent(sta_extent, ext);
+            if let Some((msta, sta_ext)) = self.filter_station(
+                net,
+                sta_idx,
+                sta,
+                &matching_net_sels,
+                max_updated_ns,
+                object_count,
+            ) {
+                if let Some(ext) = sta_ext {
                     net_extent = merge_extent(net_extent, ext);
                 }
-
-                if matches!(level, StationLevel::Channel | StationLevel::Response) {
-                    object_count += 1;
-                }
-                max_updated_ns = max_updated_ns.max(ch.updated_ns);
-                matched_chans.push(MatchedChannel {
-                    chan_idx,
-                    availability: if include_availability { avail } else { None },
-                });
+                matched_stas.push(msta);
             }
-
-            if (matches!(level, StationLevel::Channel | StationLevel::Response)
-                || has_channel_filters)
-                && matched_chans.is_empty()
-            {
-                continue;
-            }
-            if level == StationLevel::Station && !has_channel_filters {
-                // If only include_availability triggered channel iteration, honor station updated_after.
-                if let Some(ua) = updated_after_ns
-                    && sta.updated_ns <= ua
-                {
-                    continue;
-                }
-            }
-
-            if level == StationLevel::Station {
-                object_count += 1;
-            }
-            max_updated_ns = max_updated_ns.max(sta.updated_ns);
-            matched_stas.push(MatchedStation {
-                sta_idx,
-                availability_extent: if include_availability {
-                    sta_extent
-                } else {
-                    None
-                },
-                channels: if matches!(level, StationLevel::Channel | StationLevel::Response) {
-                    matched_chans
-                } else {
-                    Vec::new()
-                },
-            });
         }
 
         if matched_stas.is_empty() {
-            continue;
+            return None;
         }
-        if level == StationLevel::Network {
-            object_count += 1;
+        if self.level == StationLevel::Network {
+            *object_count += 1;
         }
-        max_updated_ns = max_updated_ns.max(net.updated_ns);
-        matched_nets.push(MatchedNetwork {
+        *max_updated_ns = (*max_updated_ns).max(net.updated_ns);
+        Some(MatchedNetwork {
             net_idx,
-            availability_extent: if include_availability {
+            visible_total_stations,
+            availability_extent: if self.include_availability {
                 net_extent
             } else {
                 None
             },
-            stations: if level == StationLevel::Network {
+            stations: if self.level == StationLevel::Network {
                 Vec::new()
             } else {
                 matched_stas
             },
-        });
+        })
     }
 
-    (
-        matched_nets,
-        FilterStats {
-            object_count,
-            max_updated_ns,
-        },
-    )
+    fn filter_station(
+        &self,
+        net: &NetworkEntry,
+        sta_idx: usize,
+        sta: &StationEntry,
+        net_sels: &[&StationSelection<'_>],
+        max_updated_ns: &mut i64,
+        object_count: &mut usize,
+    ) -> Option<(MatchedStation, Option<(i64, i64)>)> {
+        if !self.station_accessible(net, sta) {
+            return None;
+        }
+        if let Some(geo) = &self.ro.geo
+            && (!sta.has_coordinates || !geo.contains(sta.latitude, sta.longitude))
+        {
+            return None;
+        }
+
+        // Build matching_sta_sels from matching_net_sels so rejected POST lines cannot resurrect.
+        let matching_sta_sels: Vec<&StationSelection<'_>> = net_sels
+            .iter()
+            .copied()
+            .filter(|sel| {
+                let sta_ok = sel.channel.is_none_or(|c| c.match_sta(&sta.code));
+                let time_ok = self.level != StationLevel::Station
+                    || sel
+                        .time
+                        .as_ref()
+                        .is_none_or(|tf| match_optional_epoch(tf, sta.start_ns, sta.end_ns));
+                sta_ok && time_ok
+            })
+            .collect();
+        if matching_sta_sels.is_empty() {
+            return None;
+        }
+
+        // Evaluate `updatedafter` at the target level (`Station`).
+        if self.level == StationLevel::Station
+            && let Some(ua) = self.updated_after_ns
+            && sta.updated_ns <= ua
+        {
+            return None;
+        }
+
+        let visible_total_channels = self.visible_total_channels(sta);
+        let need_channels = matches!(self.level, StationLevel::Channel | StationLevel::Response)
+            || self.has_channel_filters
+            || self.include_availability;
+
+        if !need_channels {
+            if self.level == StationLevel::Station {
+                *object_count += 1;
+            }
+            *max_updated_ns = (*max_updated_ns).max(sta.updated_ns);
+            return Some((
+                MatchedStation {
+                    sta_idx,
+                    visible_total_channels,
+                    availability_extent: None,
+                    channels: Vec::new(),
+                },
+                None,
+            ));
+        }
+
+        let mut matched_chans = Vec::new();
+        let mut sta_extent: Option<(i64, i64)> = None;
+
+        for (chan_idx, ch) in sta.channels.iter().enumerate() {
+            if let Some((mch, ch_ext)) = self.filter_channel(
+                chan_idx,
+                ch,
+                &matching_sta_sels,
+                max_updated_ns,
+                object_count,
+            ) {
+                if let Some(ext) = ch_ext {
+                    sta_extent = merge_extent(sta_extent, ext);
+                }
+                matched_chans.push(mch);
+            }
+        }
+
+        if (matches!(self.level, StationLevel::Channel | StationLevel::Response)
+            || self.has_channel_filters)
+            && matched_chans.is_empty()
+        {
+            return None;
+        }
+
+        if self.level == StationLevel::Station {
+            *object_count += 1;
+        }
+        *max_updated_ns = (*max_updated_ns).max(sta.updated_ns);
+        Some((
+            MatchedStation {
+                sta_idx,
+                visible_total_channels,
+                availability_extent: if self.include_availability {
+                    sta_extent
+                } else {
+                    None
+                },
+                channels: if matches!(self.level, StationLevel::Channel | StationLevel::Response) {
+                    matched_chans
+                } else {
+                    Vec::new()
+                },
+            },
+            sta_extent,
+        ))
+    }
+
+    fn filter_channel(
+        &self,
+        chan_idx: usize,
+        ch: &ChannelEntry,
+        sta_sels: &[&StationSelection<'_>],
+        max_updated_ns: &mut i64,
+        object_count: &mut usize,
+    ) -> Option<(MatchedChannel, Option<(i64, i64)>)> {
+        if !self.include_restricted && ch.restricted_status.is_closed() {
+            return None;
+        }
+        // Evaluate `updatedafter` at the target level (`Channel` / `Response`) so parent-level
+        // availability extent aggregation does not drop channels.
+        if matches!(self.level, StationLevel::Channel | StationLevel::Response)
+            && let Some(ua) = self.updated_after_ns
+            && ch.updated_ns <= ua
+        {
+            return None;
+        }
+
+        // Build matching_chan_sels from matching_sta_sels so rejected POST lines cannot resurrect.
+        let matching_chan_sels: Vec<&StationSelection<'_>> = sta_sels
+            .iter()
+            .copied()
+            .filter(|sel| {
+                let lc_ok = sel
+                    .channel
+                    .is_none_or(|c| c.match_loc(&ch.location) && c.match_cha(&ch.code));
+                let time_ok = !matches!(self.level, StationLevel::Channel | StationLevel::Response)
+                    || sel
+                        .time
+                        .as_ref()
+                        .is_none_or(|tf| match_optional_epoch(tf, ch.start_ns, ch.end_ns));
+                lc_ok && time_ok
+            })
+            .collect();
+        if matching_chan_sels.is_empty() {
+            return None;
+        }
+
+        let (avail, avail_upd_ns) = if let Some(map) = self.spans_map {
+            match compute_channel_availability(map, ch, &matching_chan_sels) {
+                Some((a, u)) => (Some(a), u),
+                None => (None, 0),
+            }
+        } else {
+            (None, 0)
+        };
+        if self.match_timeseries && avail.is_none() {
+            return None;
+        }
+        if self.include_availability && avail.is_some() {
+            *max_updated_ns = (*max_updated_ns).max(avail_upd_ns);
+        }
+
+        let ext = avail.as_ref().map(|a| (a.earliest_ns, a.latest_ns));
+        if matches!(self.level, StationLevel::Channel | StationLevel::Response) {
+            *object_count += 1;
+            *max_updated_ns = (*max_updated_ns).max(ch.updated_ns);
+        }
+        Some((
+            MatchedChannel {
+                chan_idx,
+                availability: if self.include_availability {
+                    avail
+                } else {
+                    None
+                },
+            },
+            ext,
+        ))
+    }
+
+    fn station_accessible(&self, net: &NetworkEntry, sta: &StationEntry) -> bool {
+        if !self.snap.visibility.allows(&net.code, &sta.code, &[]) {
+            return false;
+        }
+        let meta_restricted =
+            net.restricted_status.is_closed() || sta.restricted_status.is_closed();
+        let auth_restricted = is_auth_restricted(self.snap, &net.code, &sta.code);
+        if !self.include_restricted && (meta_restricted || auth_restricted) {
+            return false;
+        }
+        if auth_restricted
+            && !is_station_accessible(self.snap, self.identity, &net.code, &sta.code, &[])
+        {
+            return false;
+        }
+        true
+    }
+
+    fn visible_total_stations(&self, net: &NetworkEntry) -> u32 {
+        if net.stations.is_empty() {
+            if self.snap.visibility.allows(&net.code, "", &[]) {
+                return net.total_number_stations.unwrap_or(0);
+            }
+            return 0;
+        }
+        let count = net
+            .stations
+            .iter()
+            .filter(|sta| self.station_accessible(net, sta))
+            .count();
+        u32::try_from(count).unwrap_or(u32::MAX)
+    }
+
+    fn visible_total_channels(&self, sta: &StationEntry) -> u32 {
+        let count = sta
+            .channels
+            .iter()
+            .filter(|ch| self.include_restricted || !ch.restricted_status.is_closed())
+            .count();
+        u32::try_from(count).unwrap_or(u32::MAX)
+    }
 }
 
 fn is_auth_restricted(snap: &FdsnwsRuntimeSnapshot, network: &str, station: &str) -> bool {
@@ -695,27 +867,6 @@ fn is_auth_restricted(snap: &FdsnwsRuntimeSnapshot, network: &str, station: &str
     let under_id = format!("{network}_{station}");
     snap.authenticator.is_station_restricted(&dot_id)
         || snap.authenticator.is_station_restricted(&under_id)
-}
-
-fn station_accessible(
-    snap: &FdsnwsRuntimeSnapshot,
-    identity: Option<&AuthIdentity>,
-    net: &NetworkEntry,
-    sta: &StationEntry,
-    include_restricted: bool,
-) -> bool {
-    if !snap.visibility.allows(&net.code, &sta.code, &[]) {
-        return false;
-    }
-    let meta_restricted = net.restricted_status.is_closed() || sta.restricted_status.is_closed();
-    let auth_restricted = is_auth_restricted(snap, &net.code, &sta.code);
-    if !include_restricted && (meta_restricted || auth_restricted) {
-        return false;
-    }
-    if auth_restricted && !is_station_accessible(snap, identity, &net.code, &sta.code, &[]) {
-        return false;
-    }
-    true
 }
 
 fn match_optional_epoch(tf: &TimeFilter, start_ns: Option<i64>, end_ns: Option<i64>) -> bool {
@@ -766,19 +917,11 @@ fn span_overlaps_selection(span: &SpanRecord, sel: &StationSelection<'_>) -> boo
     ok_start && ok_end
 }
 
-fn channel_extent_from_map(
-    map: &SpansByChannel,
-    ch: &ChannelEntry,
-    sels: &[&StationSelection<'_>],
-) -> Option<(i64, i64)> {
-    compute_channel_availability(map, ch, sels).map(|a| (a.earliest_ns, a.latest_ns))
-}
-
 fn compute_channel_availability(
     map: &SpansByChannel,
     ch: &ChannelEntry,
     sels: &[&StationSelection<'_>],
-) -> Option<ChannelAvailability> {
+) -> Option<(ChannelAvailability, i64)> {
     let loc = if ch.location == "--" {
         String::new()
     } else {
@@ -803,11 +946,13 @@ fn compute_channel_availability(
     let jitter_ns = jitter_ns_for_sample_rate(ch.sample_rate);
     let mut earliest_ns = i64::MAX;
     let mut latest_ns = i64::MIN;
+    let mut max_span_ts_ns = i64::MIN;
     let mut merged: Vec<AvailabilitySpanItem> = Vec::new();
 
     for sp in overlapping {
         earliest_ns = earliest_ns.min(sp.start_ns);
         latest_ns = latest_ns.max(sp.end_ns);
+        max_span_ts_ns = max_span_ts_ns.max(sp.updated_ns).max(sp.end_ns);
         if let Some(last) = merged.last_mut() {
             let diff = sp.start_ns.saturating_sub(last.end_ns);
             if diff <= jitter_ns {
@@ -823,18 +968,91 @@ fn compute_channel_availability(
         });
     }
 
-    Some(ChannelAvailability {
-        earliest_ns,
-        latest_ns,
-        spans: merged,
-    })
+    Some((
+        ChannelAvailability {
+            earliest_ns,
+            latest_ns,
+            spans: merged,
+        },
+        max_span_ts_ns,
+    ))
+}
+
+fn hash_optional_extent(hasher: &mut Sha256, ext: Option<(i64, i64)>) {
+    match ext {
+        Some((s, e)) => {
+            hasher.update([1]);
+            hasher.update(s.to_le_bytes());
+            hasher.update(e.to_le_bytes());
+        }
+        None => hasher.update([0]),
+    }
+}
+
+fn compute_response_etag(
+    content_etag: &str,
+    level: StationLevel,
+    format: &str,
+    formatted: bool,
+    coordinate_precision: u8,
+    include_availability: bool,
+    matched: &[MatchedNetwork],
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(content_etag.as_bytes());
+    hasher.update([0, level as u8]);
+    hasher.update(format.as_bytes());
+    hasher.update([
+        0,
+        u8::from(formatted),
+        coordinate_precision,
+        u8::from(include_availability),
+    ]);
+    hasher.update((matched.len() as u64).to_le_bytes());
+    for mnet in matched {
+        hasher.update((mnet.net_idx as u64).to_le_bytes());
+        hasher.update(mnet.visible_total_stations.to_le_bytes());
+        hash_optional_extent(&mut hasher, mnet.availability_extent);
+        hasher.update((mnet.stations.len() as u64).to_le_bytes());
+        for msta in &mnet.stations {
+            hasher.update((msta.sta_idx as u64).to_le_bytes());
+            hasher.update(msta.visible_total_channels.to_le_bytes());
+            hash_optional_extent(&mut hasher, msta.availability_extent);
+            hasher.update((msta.channels.len() as u64).to_le_bytes());
+            for mch in &msta.channels {
+                hasher.update((mch.chan_idx as u64).to_le_bytes());
+                match &mch.availability {
+                    Some(av) => {
+                        hasher.update([1]);
+                        hasher.update(av.earliest_ns.to_le_bytes());
+                        hasher.update(av.latest_ns.to_le_bytes());
+                        hasher.update((av.spans.len() as u64).to_le_bytes());
+                        for sp in &av.spans {
+                            hasher.update(sp.start_ns.to_le_bytes());
+                            hasher.update(sp.end_ns.to_le_bytes());
+                            hasher.update(sp.number_segments.to_le_bytes());
+                        }
+                    }
+                    None => hasher.update([0]),
+                }
+            }
+        }
+    }
+    let digest: [u8; 32] = hasher.finalize().into();
+    format!("\"{}\"", hex::encode(&digest[..16]))
+}
+
+fn strip_weak_prefix(etag: &str) -> &str {
+    let trimmed = etag.trim();
+    trimmed.strip_prefix("W/").unwrap_or(trimmed)
 }
 
 fn is_not_modified(headers: &HeaderMap, etag_val: &str, last_modified_secs: i64) -> bool {
     if let Some(inm) = headers.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
+        let target = strip_weak_prefix(etag_val);
         for candidate in inm.split(',') {
             let trimmed = candidate.trim();
-            if trimmed == "*" || trimmed == etag_val {
+            if trimmed == "*" || strip_weak_prefix(trimmed) == target {
                 return true;
             }
         }

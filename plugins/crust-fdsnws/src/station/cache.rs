@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
+use crust_plugin_sdk::log_structured;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -15,7 +16,10 @@ use crate::error::current_utc_nstime;
 use crate::station::parser::{collect_inventory_files, parse_inventory_file};
 
 /// Binary cache schema version stored in `var/cache/crust-fdsnws/station-cache.rkyv`.
-pub const STATION_CACHE_SCHEMA_VERSION: u32 = 1;
+pub const STATION_CACHE_SCHEMA_VERSION: u32 = 2;
+
+/// Maximum permitted `station-cache.rkyv` size (512 MiB) to guard against OOM on corrupt files.
+pub const MAX_STATION_CACHE_FILE_BYTES: u64 = 512 * 1024 * 1024;
 
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -77,6 +81,15 @@ impl RestrictedStatus {
     /// Return `true` when metadata is explicitly marked `closed`.
     pub const fn is_closed(self) -> bool {
         matches!(self, Self::Closed)
+    }
+
+    /// Merge two restriction states (`Open` + `Closed` -> `Partial`).
+    pub const fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Open, Self::Open) => Self::Open,
+            (Self::Closed, Self::Closed) => Self::Closed,
+            _ => Self::Partial,
+        }
     }
 }
 
@@ -161,6 +174,7 @@ pub struct StationEntry {
     pub latitude: f64,
     pub longitude: f64,
     pub elevation: f64,
+    pub has_coordinates: bool,
     pub site_name: String,
     pub site_country: Option<String>,
     pub vault: Option<String>,
@@ -272,6 +286,8 @@ pub struct StationCacheData {
     pub built_at_ns: i64,
     pub latest_updated_ns: i64,
     pub content_etag: String,
+    /// Sorted manifest of `(rel_path, size_bytes, mtime_ns)` for source inventory invalidation.
+    pub source_manifest: Vec<(String, u64, i64)>,
     pub networks: Vec<NetworkEntry>,
     /// Tier 2: SHA-256 content-addressed deduplicated `<Response>...</Response>` XML subtrees.
     pub response_blobs: Vec<String>,
@@ -291,6 +307,7 @@ impl StationCacheData {
             built_at_ns: current_utc_nstime().as_nanos(),
             latest_updated_ns: 0,
             content_etag: "0000000000000000".to_string(),
+            source_manifest: Vec::new(),
             networks: Vec::new(),
             response_blobs: Vec::new(),
         }
@@ -327,69 +344,72 @@ impl StationCacheData {
         }
     }
 
-    /// Deterministically merge duplicate epochs and sort by `(Network, Station, Location, Channel, StartDate)`.
+    /// Deterministically merge duplicate epochs in `O(N log N)` and sort by
+    /// `(Network, Station, Location, Channel, StartDate)`, propagating `max(updated_ns)` upward.
     pub fn normalize(&mut self) {
-        let mut net_map: BTreeMap<(String, Option<i64>), NetworkEntry> = BTreeMap::new();
+        let mut net_map: BTreeMap<(String, Option<i64>), (NetworkEntry, bool)> = BTreeMap::new();
         let mut max_updated = self.latest_updated_ns;
 
         for net in self.networks.drain(..) {
             max_updated = max_updated.max(net.updated_ns);
             let key = (net.code.clone(), net.start_ns);
             match net_map.get_mut(&key) {
-                Some(existing) => {
-                    if existing.description.is_none() {
-                        existing.description = net.description;
-                    }
-                    if existing.end_ns.is_none() {
-                        existing.end_ns = net.end_ns;
-                    }
-                    if existing.source_id.is_none() {
-                        existing.source_id = net.source_id;
-                    }
-                    existing.updated_ns = existing.updated_ns.max(net.updated_ns);
-                    merge_station_entries(&mut existing.stations, net.stations);
+                Some((existing, merged)) => {
+                    *merged = true;
+                    merge_network_fields(existing, net);
                 }
                 None => {
-                    net_map.insert(key, net);
+                    net_map.insert(key, (net, false));
                 }
             }
         }
 
-        let mut networks: Vec<NetworkEntry> = net_map.into_values().collect();
-        for net in &mut networks {
+        let mut networks = Vec::with_capacity(net_map.len());
+        for (mut net, net_merged) in net_map.into_values() {
             let mut sta_map: BTreeMap<(String, Option<i64>), StationEntry> = BTreeMap::new();
             for sta in net.stations.drain(..) {
                 max_updated = max_updated.max(sta.updated_ns);
                 let key = (sta.code.clone(), sta.start_ns);
                 match sta_map.get_mut(&key) {
-                    Some(existing) => {
-                        if existing.site_name.is_empty() && !sta.site_name.is_empty() {
-                            existing.site_name = sta.site_name;
-                        }
-                        if existing.end_ns.is_none() {
-                            existing.end_ns = sta.end_ns;
-                        }
-                        existing.updated_ns = existing.updated_ns.max(sta.updated_ns);
-                        merge_channel_entries(&mut existing.channels, sta.channels);
-                    }
+                    Some(existing) => merge_station_fields(existing, sta),
                     None => {
                         sta_map.insert(key, sta);
                     }
                 }
             }
-            let mut stations: Vec<StationEntry> = sta_map.into_values().collect();
-            for sta in &mut stations {
-                sta.channels.sort_by(|a, b| {
-                    a.location
-                        .cmp(&b.location)
-                        .then_with(|| a.code.cmp(&b.code))
-                        .then_with(|| a.start_ns.cmp(&b.start_ns))
-                });
-                for ch in &sta.channels {
-                    max_updated = max_updated.max(ch.updated_ns);
+
+            let mut stations = Vec::with_capacity(sta_map.len());
+            for mut sta in sta_map.into_values() {
+                let mut chan_map: BTreeMap<(String, String, Option<i64>), ChannelEntry> =
+                    BTreeMap::new();
+                for ch in sta.channels.drain(..) {
+                    let key = (ch.location.clone(), ch.code.clone(), ch.start_ns);
+                    match chan_map.get_mut(&key) {
+                        Some(existing) => merge_channel_fields(existing, ch),
+                        None => {
+                            chan_map.insert(key, ch);
+                        }
+                    }
                 }
+                sta.channels = chan_map.into_values().collect();
+                for ch in &sta.channels {
+                    sta.updated_ns = sta.updated_ns.max(ch.updated_ns);
+                }
+                net.updated_ns = net.updated_ns.max(sta.updated_ns);
+                max_updated = max_updated.max(sta.updated_ns);
+                stations.push(sta);
             }
+
             net.stations = stations;
+            if net_merged {
+                net.total_number_stations = if net.stations.is_empty() {
+                    None
+                } else {
+                    u32::try_from(net.stations.len()).ok()
+                };
+            }
+            max_updated = max_updated.max(net.updated_ns);
+            networks.push(net);
         }
 
         self.networks = networks;
@@ -398,40 +418,122 @@ impl StationCacheData {
     }
 }
 
-fn merge_station_entries(target: &mut Vec<StationEntry>, incoming: Vec<StationEntry>) {
-    for sta in incoming {
-        if let Some(existing) = target
-            .iter_mut()
-            .find(|s| s.code == sta.code && s.start_ns == sta.start_ns)
-        {
-            if existing.site_name.is_empty() && !sta.site_name.is_empty() {
-                existing.site_name = sta.site_name;
-            }
-            if existing.end_ns.is_none() {
-                existing.end_ns = sta.end_ns;
-            }
-            existing.updated_ns = existing.updated_ns.max(sta.updated_ns);
-            merge_channel_entries(&mut existing.channels, sta.channels);
-        } else {
-            target.push(sta);
+fn extend_unique<T: PartialEq>(dst: &mut Vec<T>, incoming: Vec<T>) {
+    for item in incoming {
+        if !dst.contains(&item) {
+            dst.push(item);
         }
     }
 }
 
-fn merge_channel_entries(target: &mut Vec<ChannelEntry>, incoming: Vec<ChannelEntry>) {
-    for ch in incoming {
-        if let Some(existing) = target
-            .iter_mut()
-            .find(|c| c.location == ch.location && c.code == ch.code && c.start_ns == ch.start_ns)
-        {
-            if existing.response_blob_id.is_none() && ch.response_blob_id.is_some() {
-                existing.response_blob_id = ch.response_blob_id;
-            }
-            existing.updated_ns = existing.updated_ns.max(ch.updated_ns);
-        } else {
-            target.push(ch);
-        }
+fn merge_network_fields(existing: &mut NetworkEntry, incoming: NetworkEntry) {
+    if existing.description.is_none() {
+        existing.description = incoming.description;
     }
+    if existing.end_ns.is_none() {
+        existing.end_ns = incoming.end_ns;
+    }
+    if existing.source_id.is_none() {
+        existing.source_id = incoming.source_id;
+    }
+    if existing.alternate_code.is_none() {
+        existing.alternate_code = incoming.alternate_code;
+    }
+    if existing.historical_code.is_none() {
+        existing.historical_code = incoming.historical_code;
+    }
+    existing.updated_ns = existing.updated_ns.max(incoming.updated_ns);
+    existing.restricted_status = existing.restricted_status.merge(incoming.restricted_status);
+    extend_unique(&mut existing.identifiers, incoming.identifiers);
+    extend_unique(&mut existing.comments, incoming.comments);
+    extend_unique(&mut existing.operators, incoming.operators);
+    existing.total_number_stations = None;
+    existing.stations.extend(incoming.stations);
+}
+
+fn merge_station_fields(existing: &mut StationEntry, incoming: StationEntry) {
+    if existing.site_name.is_empty() && !incoming.site_name.is_empty() {
+        existing.site_name = incoming.site_name;
+    }
+    if existing.site_country.is_none() {
+        existing.site_country = incoming.site_country;
+    }
+    if existing.vault.is_none() {
+        existing.vault = incoming.vault;
+    }
+    if existing.geology.is_none() {
+        existing.geology = incoming.geology;
+    }
+    if existing.water_level.is_none() {
+        existing.water_level = incoming.water_level;
+    }
+    if !existing.has_coordinates && incoming.has_coordinates {
+        existing.latitude = incoming.latitude;
+        existing.longitude = incoming.longitude;
+        existing.elevation = incoming.elevation;
+        existing.has_coordinates = true;
+    }
+    if existing.end_ns.is_none() {
+        existing.end_ns = incoming.end_ns;
+    }
+    if existing.creation_ns.is_none() {
+        existing.creation_ns = incoming.creation_ns;
+    }
+    if existing.termination_ns.is_none() {
+        existing.termination_ns = incoming.termination_ns;
+    }
+    if existing.source_id.is_none() {
+        existing.source_id = incoming.source_id;
+    }
+    if existing.alternate_code.is_none() {
+        existing.alternate_code = incoming.alternate_code;
+    }
+    if existing.historical_code.is_none() {
+        existing.historical_code = incoming.historical_code;
+    }
+    existing.updated_ns = existing.updated_ns.max(incoming.updated_ns);
+    existing.restricted_status = existing.restricted_status.merge(incoming.restricted_status);
+    extend_unique(&mut existing.identifiers, incoming.identifiers);
+    extend_unique(&mut existing.comments, incoming.comments);
+    extend_unique(&mut existing.operators, incoming.operators);
+    extend_unique(&mut existing.equipment, incoming.equipment);
+    existing.channels.extend(incoming.channels);
+}
+
+fn merge_channel_fields(existing: &mut ChannelEntry, incoming: ChannelEntry) {
+    if existing.response_blob_id.is_none() && incoming.response_blob_id.is_some() {
+        existing.response_blob_id = incoming.response_blob_id;
+    }
+    if existing.scale.is_none() {
+        existing.scale = incoming.scale;
+    }
+    if existing.scale_freq.is_none() {
+        existing.scale_freq = incoming.scale_freq;
+    }
+    if existing.scale_units.is_none() {
+        existing.scale_units = incoming.scale_units;
+    }
+    if existing.sensor_description.is_empty() && !incoming.sensor_description.is_empty() {
+        existing.sensor_description = incoming.sensor_description;
+    }
+    if existing.sensor.is_none() {
+        existing.sensor = incoming.sensor;
+    }
+    if existing.pre_amplifier.is_none() {
+        existing.pre_amplifier = incoming.pre_amplifier;
+    }
+    if existing.data_logger.is_none() {
+        existing.data_logger = incoming.data_logger;
+    }
+    if existing.end_ns.is_none() {
+        existing.end_ns = incoming.end_ns;
+    }
+    existing.updated_ns = existing.updated_ns.max(incoming.updated_ns);
+    existing.restricted_status = existing.restricted_status.merge(incoming.restricted_status);
+    extend_unique(&mut existing.identifiers, incoming.identifiers);
+    extend_unique(&mut existing.comments, incoming.comments);
+    extend_unique(&mut existing.equipment, incoming.equipment);
+    extend_unique(&mut existing.types, incoming.types);
 }
 
 fn compute_content_etag(networks: &[NetworkEntry], response_blobs: &[String]) -> String {
@@ -470,6 +572,24 @@ fn compute_content_etag(networks: &[NetworkEntry], response_blobs: &[String]) ->
     hex::encode(&digest[..8])
 }
 
+fn compute_source_manifest(inventory_dir: &Path, files: &[PathBuf]) -> Vec<(String, u64, i64)> {
+    let mut manifest = Vec::with_capacity(files.len());
+    for path in files {
+        let rel = path
+            .strip_prefix(inventory_dir)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .into_owned();
+        if let Ok(meta) = fs::metadata(path) {
+            let size = meta.len();
+            let mtime_ns = meta.modified().map(system_time_to_ns).unwrap_or(0);
+            manifest.push((rel, size, mtime_ns));
+        }
+    }
+    manifest.sort_by(|a, b| a.0.cmp(&b.0));
+    manifest
+}
+
 /// Lock-free `ArcSwap`-backed runtime handle for the two-tier `rkyv` `StationCache`.
 #[derive(Debug)]
 pub struct StationCache {
@@ -504,12 +624,14 @@ impl StationCache {
     }
 
     /// Load a persisted `rkyv` cache from `cache_path`, or build from `inventory_dir` and save
-    /// atomically if missing, stale, or corrupted.
+    /// atomically if missing, stale (via `source_manifest` comparison), or corrupted.
     pub fn load_or_build(inventory_dir: &Path, cache_path: &Path) -> Result<Self, StationError> {
         if cache_path.is_file() {
             match Self::load_from_file(cache_path) {
                 Ok(data) => {
-                    if !inventory_dir_has_newer_file(inventory_dir, data.built_at_ns) {
+                    let live_files = collect_inventory_files(inventory_dir).unwrap_or_default();
+                    let live_manifest = compute_source_manifest(inventory_dir, &live_files);
+                    if data.source_manifest == live_manifest {
                         return Ok(Self {
                             data: ArcSwap::from_pointee(data),
                             inventory_dir: Some(inventory_dir.to_path_buf()),
@@ -518,7 +640,7 @@ impl StationCache {
                     }
                 }
                 Err(_) => {
-                    // Rebuild below if cache file is unreadable, corrupted, or schema-mismatched.
+                    // Rebuild below if cache file is unreadable, oversized, corrupted, or schema-mismatched.
                 }
             }
         }
@@ -536,6 +658,18 @@ impl StationCache {
 
     /// Deserialize and validate a `StationCacheData` snapshot from disk via safe `rkyv` 0.8 APIs.
     pub fn load_from_file(cache_path: &Path) -> Result<StationCacheData, StationError> {
+        let meta = fs::metadata(cache_path).map_err(|source| StationError::Io {
+            path: cache_path.to_path_buf(),
+            source,
+        })?;
+        if meta.len() > MAX_STATION_CACHE_FILE_BYTES {
+            return Err(StationError::CacheCodec(format!(
+                "station cache file '{}' size {} bytes exceeds maximum allowed {} bytes",
+                cache_path.display(),
+                meta.len(),
+                MAX_STATION_CACHE_FILE_BYTES
+            )));
+        }
         let bytes = fs::read(cache_path).map_err(|source| StationError::Io {
             path: cache_path.to_path_buf(),
             source,
@@ -597,7 +731,8 @@ impl StationCache {
         Ok(())
     }
 
-    /// Parse all inventory files under `inventory_dir` into a normalized, deduplicated two-tier cache.
+    /// Parse all recognized inventory files under `inventory_dir` into a normalized, deduplicated
+    /// two-tier cache, logging a `WARN` and skipping individual corrupt or unrecognized files.
     pub fn build_from_dir(inventory_dir: &Path) -> Result<StationCacheData, StationError> {
         let mut combined = StationCacheData::empty();
         if !inventory_dir.is_dir() {
@@ -605,11 +740,24 @@ impl StationCache {
         }
 
         let files = collect_inventory_files(inventory_dir)?;
+        let manifest = compute_source_manifest(inventory_dir, &files);
         let mut pool = ResponsePoolBuilder::new();
-        for path in files {
-            let parsed = parse_inventory_file(&path)?;
-            combined.merge_from(parsed, &mut pool);
+        for path in &files {
+            match parse_inventory_file(path) {
+                Ok(parsed) => combined.merge_from(parsed, &mut pool),
+                Err(err) => {
+                    log_structured(
+                        "WARN",
+                        "crust-fdsnws",
+                        &format!(
+                            "skipping unreadable or unrecognized inventory file '{}': {err}",
+                            path.display()
+                        ),
+                    );
+                }
+            }
         }
+        combined.source_manifest = manifest;
         combined.response_blobs = pool.into_blobs();
         combined.built_at_ns = current_utc_nstime().as_nanos();
         combined.normalize();
@@ -629,13 +777,18 @@ impl StationCache {
             Self::save_atomic(cache_path, &next)?;
         }
         let changed = self.snapshot().content_etag != next.content_etag;
-        self.data.store(Arc::new(next));
+        self.swap_normalized(next);
         Ok(changed)
     }
 
-    /// Atomically replace the active [`StationCacheData`] snapshot in memory.
+    /// Atomically replace the active [`StationCacheData`] snapshot in memory, normalizing first.
     pub fn swap(&self, mut next: StationCacheData) {
         next.normalize();
+        self.swap_normalized(next);
+    }
+
+    /// Atomically store an already-normalized [`StationCacheData`] snapshot in memory.
+    pub(crate) fn swap_normalized(&self, next: StationCacheData) {
         self.data.store(Arc::new(next));
     }
 
@@ -653,21 +806,6 @@ impl StationCache {
     pub fn cache_path(&self) -> Option<&Path> {
         self.cache_path.as_deref()
     }
-}
-
-fn inventory_dir_has_newer_file(dir: &Path, built_at_ns: i64) -> bool {
-    let Ok(files) = collect_inventory_files(dir) else {
-        return false;
-    };
-    for path in files {
-        if let Ok(meta) = fs::metadata(&path)
-            && let Ok(modified) = meta.modified()
-            && system_time_to_ns(modified) > built_at_ns
-        {
-            return true;
-        }
-    }
-    false
 }
 
 /// Convert a [`SystemTime`] into signed nanoseconds since the Unix epoch.

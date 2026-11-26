@@ -2,9 +2,9 @@ use std::io::Write;
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use crust_mseed::{NsTime, Subseconds, TimeFormat};
-use quick_xml::Writer;
+use quick_xml::escape::resolve_predefined_entity;
 use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
+use quick_xml::{Reader, Writer};
 use tokio::sync::mpsc;
 
 use crate::config::ServicesConfig;
@@ -13,7 +13,9 @@ use crate::station::cache::{
     ChannelEntry, CommentEntry, EquipmentEntry, NetworkEntry, OperatorEntry, StationCacheData,
     StationEntry,
 };
-use crate::station::parser::format_stationxml_time;
+use crate::station::parser::{
+    BaseNodeAttrsRef, format_iso_trimmed, format_stationxml_time, push_base_node_attrs,
+};
 
 /// Fixed 64 KiB streaming chunk size for O(1)-RAM `fdsnws-station` responses.
 pub const STATION_STREAM_CHUNK_BYTES: usize = 65_536;
@@ -76,6 +78,7 @@ pub struct MatchedChannel {
 #[derive(Debug, Clone)]
 pub struct MatchedStation {
     pub sta_idx: usize,
+    pub visible_total_channels: u32,
     pub availability_extent: Option<(i64, i64)>,
     pub channels: Vec<MatchedChannel>,
 }
@@ -84,6 +87,7 @@ pub struct MatchedStation {
 #[derive(Debug, Clone)]
 pub struct MatchedNetwork {
     pub net_idx: usize,
+    pub visible_total_stations: u32,
     pub availability_extent: Option<(i64, i64)>,
     pub stations: Vec<MatchedStation>,
 }
@@ -224,22 +228,6 @@ fn format_coord(val: f64, precision: u8) -> String {
     round_coord(val, precision).to_string()
 }
 
-fn format_station_text_time(ns: i64) -> String {
-    let raw = NsTime(ns)
-        .format(TimeFormat::IsoMonthDay, Subseconds::NanoNone)
-        .unwrap_or_else(|_| "1970-01-01T00:00:00".to_string());
-    if let Some((head, frac)) = raw.split_once('.') {
-        let trimmed = frac.trim_end_matches('0');
-        if trimmed.is_empty() {
-            head.to_string()
-        } else {
-            format!("{head}.{trimmed}")
-        }
-    } else {
-        raw
-    }
-}
-
 fn sanitize_text_cell(raw: &str) -> String {
     raw.replace(['|', '\r', '\n'], " ")
 }
@@ -258,14 +246,9 @@ fn stream_station_text<W: Write>(
                     continue;
                 };
                 let desc = sanitize_text_cell(net.description.as_deref().unwrap_or(""));
-                let start = net
-                    .start_ns
-                    .map(format_station_text_time)
-                    .unwrap_or_default();
-                let end = net.end_ns.map(format_station_text_time).unwrap_or_default();
-                let total = net
-                    .total_number_stations
-                    .unwrap_or_else(|| u32::try_from(net.stations.len()).unwrap_or(u32::MAX));
+                let start = net.start_ns.map(format_iso_trimmed).unwrap_or_default();
+                let end = net.end_ns.map(format_iso_trimmed).unwrap_or_default();
+                let total = mnet.visible_total_stations;
                 writeln!(w, "{}|{desc}|{start}|{end}|{total}", net.code)?;
             }
         }
@@ -281,13 +264,10 @@ fn stream_station_text<W: Write>(
                     };
                     let lat = format_coord(sta.latitude, opts.coordinate_precision);
                     let lon = format_coord(sta.longitude, opts.coordinate_precision);
-                    let elev = format_coord(sta.elevation, opts.coordinate_precision);
+                    let elev = format_coord(sta.elevation, 0);
                     let site = sanitize_text_cell(&sta.site_name);
-                    let start = sta
-                        .start_ns
-                        .map(format_station_text_time)
-                        .unwrap_or_default();
-                    let end = sta.end_ns.map(format_station_text_time).unwrap_or_default();
+                    let start = sta.start_ns.map(format_iso_trimmed).unwrap_or_default();
+                    let end = sta.end_ns.map(format_iso_trimmed).unwrap_or_default();
                     writeln!(
                         w,
                         "{}|{}|{lat}|{lon}|{elev}|{site}|{start}|{end}",
@@ -312,17 +292,14 @@ fn stream_station_text<W: Write>(
                         };
                         let lat = format_coord(ch.latitude, opts.coordinate_precision);
                         let lon = format_coord(ch.longitude, opts.coordinate_precision);
-                        let elev = format_coord(ch.elevation, opts.coordinate_precision);
+                        let elev = format_coord(ch.elevation, 0);
                         let sensor = sanitize_text_cell(&ch.sensor_description);
                         let scale = ch.scale.map(|v| v.to_string()).unwrap_or_default();
                         let scale_freq = ch.scale_freq.map(|v| v.to_string()).unwrap_or_default();
                         let scale_units =
                             sanitize_text_cell(ch.scale_units.as_deref().unwrap_or(""));
-                        let start = ch
-                            .start_ns
-                            .map(format_station_text_time)
-                            .unwrap_or_default();
-                        let end = ch.end_ns.map(format_station_text_time).unwrap_or_default();
+                        let start = ch.start_ns.map(format_iso_trimmed).unwrap_or_default();
+                        let end = ch.end_ns.map(format_iso_trimmed).unwrap_or_default();
                         writeln!(
                             w,
                             "{}|{}|{}|{}|{lat}|{lon}|{elev}|{}|{}|{}|{sensor}|{scale}|{scale_freq}|{scale_units}|{}|{start}|{end}",
@@ -394,16 +371,6 @@ fn write_network_xml<W: Write>(
     opts: &StationRenderOptions,
 ) -> std::io::Result<()> {
     let mut el = BytesStart::new("Network");
-    el.push_attribute(("code", net.code.as_str()));
-    let start_s = net.start_ns.map(format_stationxml_time);
-    let end_s = net.end_ns.map(format_stationxml_time);
-    if let Some(s) = &start_s {
-        el.push_attribute(("startDate", s.as_str()));
-    }
-    if let Some(e) = &end_s {
-        el.push_attribute(("endDate", e.as_str()));
-    }
-    el.push_attribute(("restrictedStatus", net.restricted_status.as_str()));
     let derived_sid;
     let sid = match &net.source_id {
         Some(s) if !s.is_empty() => s.as_str(),
@@ -412,13 +379,18 @@ fn write_network_xml<W: Write>(
             derived_sid.as_str()
         }
     };
-    el.push_attribute(("sourceID", sid));
-    if let Some(alt) = &net.alternate_code {
-        el.push_attribute(("alternateCode", alt.as_str()));
-    }
-    if let Some(hist) = &net.historical_code {
-        el.push_attribute(("historicalCode", hist.as_str()));
-    }
+    push_base_node_attrs(
+        &mut el,
+        &BaseNodeAttrsRef {
+            code: &net.code,
+            start_ns: net.start_ns,
+            end_ns: net.end_ns,
+            restricted_status: net.restricted_status,
+            source_id: sid,
+            alternate_code: net.alternate_code.as_deref(),
+            historical_code: net.historical_code.as_deref(),
+        },
+    );
     w.write_event(Event::Start(el))?;
 
     if let Some(desc) = &net.description {
@@ -439,10 +411,11 @@ fn write_network_xml<W: Write>(
     for op in &net.operators {
         write_operator_xml(w, op)?;
     }
-    let total_sta = net
-        .total_number_stations
-        .unwrap_or_else(|| u32::try_from(net.stations.len()).unwrap_or(u32::MAX));
-    write_xml_text_elem(w, "TotalNumberStations", &total_sta.to_string())?;
+    write_xml_text_elem(
+        w,
+        "TotalNumberStations",
+        &mnet.visible_total_stations.to_string(),
+    )?;
     let selected_sta = u32::try_from(mnet.stations.len()).unwrap_or(u32::MAX);
     if opts.level != StationLevel::Network {
         write_xml_text_elem(w, "SelectedNumberStations", &selected_sta.to_string())?;
@@ -466,16 +439,6 @@ fn write_station_xml<W: Write>(
     opts: &StationRenderOptions,
 ) -> std::io::Result<()> {
     let mut el = BytesStart::new("Station");
-    el.push_attribute(("code", sta.code.as_str()));
-    let start_s = sta.start_ns.map(format_stationxml_time);
-    let end_s = sta.end_ns.map(format_stationxml_time);
-    if let Some(s) = &start_s {
-        el.push_attribute(("startDate", s.as_str()));
-    }
-    if let Some(e) = &end_s {
-        el.push_attribute(("endDate", e.as_str()));
-    }
-    el.push_attribute(("restrictedStatus", sta.restricted_status.as_str()));
     let derived_sid;
     let sid = match &sta.source_id {
         Some(s) if !s.is_empty() => s.as_str(),
@@ -484,13 +447,18 @@ fn write_station_xml<W: Write>(
             derived_sid.as_str()
         }
     };
-    el.push_attribute(("sourceID", sid));
-    if let Some(alt) = &sta.alternate_code {
-        el.push_attribute(("alternateCode", alt.as_str()));
-    }
-    if let Some(hist) = &sta.historical_code {
-        el.push_attribute(("historicalCode", hist.as_str()));
-    }
+    push_base_node_attrs(
+        &mut el,
+        &BaseNodeAttrsRef {
+            code: &sta.code,
+            start_ns: sta.start_ns,
+            end_ns: sta.end_ns,
+            restricted_status: sta.restricted_status,
+            source_id: sid,
+            alternate_code: sta.alternate_code.as_deref(),
+            historical_code: sta.historical_code.as_deref(),
+        },
+    );
     w.write_event(Event::Start(el))?;
 
     for id in &sta.identifiers {
@@ -516,11 +484,7 @@ fn write_station_xml<W: Write>(
         "Longitude",
         &format_coord(sta.longitude, opts.coordinate_precision),
     )?;
-    write_xml_text_elem(
-        w,
-        "Elevation",
-        &format_coord(sta.elevation, opts.coordinate_precision),
-    )?;
+    write_xml_text_elem(w, "Elevation", &format_coord(sta.elevation, 0))?;
 
     w.write_event(Event::Start(BytesStart::new("Site")))?;
     write_xml_text_elem(w, "Name", &sta.site_name)?;
@@ -538,11 +502,11 @@ fn write_station_xml<W: Write>(
     if let Some(geology) = &sta.geology {
         write_xml_text_elem(w, "Geology", geology)?;
     }
-    for op in &sta.operators {
-        write_operator_xml(w, op)?;
-    }
     for eq in &sta.equipment {
         write_equipment_xml(w, "Equipment", eq)?;
+    }
+    for op in &sta.operators {
+        write_operator_xml(w, op)?;
     }
     if let Some(cr) = sta.creation_ns {
         write_xml_text_elem(w, "CreationDate", &format_stationxml_time(cr))?;
@@ -551,8 +515,11 @@ fn write_station_xml<W: Write>(
         write_xml_text_elem(w, "TerminationDate", &format_stationxml_time(term))?;
     }
 
-    let total_ch = u32::try_from(sta.channels.len()).unwrap_or(u32::MAX);
-    write_xml_text_elem(w, "TotalNumberChannels", &total_ch.to_string())?;
+    write_xml_text_elem(
+        w,
+        "TotalNumberChannels",
+        &msta.visible_total_channels.to_string(),
+    )?;
     if matches!(opts.level, StationLevel::Channel | StationLevel::Response) {
         let sel_ch = u32::try_from(msta.channels.len()).unwrap_or(u32::MAX);
         write_xml_text_elem(w, "SelectedNumberChannels", &sel_ch.to_string())?;
@@ -576,23 +543,18 @@ fn write_channel_xml<W: Write>(
     opts: &StationRenderOptions,
 ) -> std::io::Result<()> {
     let mut el = BytesStart::new("Channel");
-    el.push_attribute(("code", ch.code.as_str()));
-    let start_s = ch.start_ns.map(format_stationxml_time);
-    let end_s = ch.end_ns.map(format_stationxml_time);
-    if let Some(s) = &start_s {
-        el.push_attribute(("startDate", s.as_str()));
-    }
-    if let Some(e) = &end_s {
-        el.push_attribute(("endDate", e.as_str()));
-    }
-    el.push_attribute(("restrictedStatus", ch.restricted_status.as_str()));
-    el.push_attribute(("sourceID", ch.source_id.as_str()));
-    if let Some(alt) = &ch.alternate_code {
-        el.push_attribute(("alternateCode", alt.as_str()));
-    }
-    if let Some(hist) = &ch.historical_code {
-        el.push_attribute(("historicalCode", hist.as_str()));
-    }
+    push_base_node_attrs(
+        &mut el,
+        &BaseNodeAttrsRef {
+            code: &ch.code,
+            start_ns: ch.start_ns,
+            end_ns: ch.end_ns,
+            restricted_status: ch.restricted_status,
+            source_id: &ch.source_id,
+            alternate_code: ch.alternate_code.as_deref(),
+            historical_code: ch.historical_code.as_deref(),
+        },
+    );
     el.push_attribute(("locationCode", ch.location.as_str()));
     w.write_event(Event::Start(el))?;
 
@@ -618,11 +580,7 @@ fn write_channel_xml<W: Write>(
         "Longitude",
         &format_coord(ch.longitude, opts.coordinate_precision),
     )?;
-    write_xml_text_elem(
-        w,
-        "Elevation",
-        &format_coord(ch.elevation, opts.coordinate_precision),
-    )?;
+    write_xml_text_elem(w, "Elevation", &format_coord(ch.elevation, 0))?;
     write_xml_text_elem(w, "Depth", &ch.depth.to_string())?;
     write_xml_text_elem(w, "Azimuth", &ch.azimuth.to_string())?;
     write_xml_text_elem(w, "Dip", &ch.dip.to_string())?;
@@ -671,14 +629,76 @@ fn write_channel_xml<W: Write>(
         && let Some(blob_id) = ch.response_blob_id
         && let Some(resp_xml) = cache.response_blobs.get(blob_id as usize)
     {
-        // Flush writer buffer and stream Tier 2 <Response> verbatim with zero extra DOM allocation.
         if opts.formatted {
-            w.get_mut().write_all(b"\n        ")?;
+            write_formatted_response_xml(w, resp_xml)?;
+        } else {
+            // Stream Tier 2 <Response> verbatim with zero extra allocation when compact.
+            w.get_mut().write_all(resp_xml.as_bytes())?;
         }
-        w.get_mut().write_all(resp_xml.as_bytes())?;
     }
 
     w.write_event(Event::End(BytesEnd::new("Channel")))?;
+    Ok(())
+}
+
+/// Stream a compact Tier 2 `<Response>` XML blob through the active indented `Writer` in O(1)
+/// memory so `formatted=true` produces cleanly indented StationXML.
+fn write_formatted_response_xml<W: Write>(
+    w: &mut Writer<W>,
+    resp_xml: &str,
+) -> std::io::Result<()> {
+    let mut reader = Reader::from_str(resp_xml);
+    let mut text_buf = String::new();
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                flush_formatted_text(w, &mut text_buf)?;
+                w.write_event(Event::Start(e.into_owned()))?;
+            }
+            Ok(Event::Empty(e)) => {
+                flush_formatted_text(w, &mut text_buf)?;
+                w.write_event(Event::Empty(e.into_owned()))?;
+            }
+            Ok(Event::End(e)) => {
+                flush_formatted_text(w, &mut text_buf)?;
+                w.write_event(Event::End(e.into_owned()))?;
+            }
+            Ok(Event::Text(e)) => {
+                text_buf.push_str(&e.xml10_content());
+            }
+            Ok(Event::CData(e)) => {
+                text_buf.push_str(&e.xml10_content());
+            }
+            Ok(Event::GeneralRef(e)) => {
+                if let Ok(Some(ch)) = e.resolve_char_ref() {
+                    text_buf.push(ch);
+                } else {
+                    let name = e.xml10_content();
+                    if let Some(resolved) = resolve_predefined_entity(&name) {
+                        text_buf.push_str(resolved);
+                    }
+                }
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(err) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("failed to stream formatted <Response>: {err}"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn flush_formatted_text<W: Write>(w: &mut Writer<W>, text_buf: &mut String) -> std::io::Result<()> {
+    let trimmed = text_buf.trim();
+    if !trimmed.is_empty() {
+        w.write_event(Event::Text(BytesText::new(trimmed)))?;
+    }
+    text_buf.clear();
     Ok(())
 }
 

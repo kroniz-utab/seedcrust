@@ -15,6 +15,12 @@ const WATCH_CHANNEL_CAPACITY: usize = 256;
 const WATCH_DEBOUNCE_MS: u64 = 200;
 const WATCH_MAX_COALESCE_MS: u64 = 1000;
 
+struct WatcherState {
+    watcher: Option<RecommendedWatcher>,
+    pending_upgrade: bool,
+    watched_ancestor: Option<PathBuf>,
+}
+
 /// Spawn the non-blocking background `StationCache` watcher handling:
 /// 1. Debounced `notify` recursive directory watches over `[inventory].inventory_dir` (with fixed
 ///    max coalesce deadline so continuous edits never starve cache rebuilds),
@@ -34,7 +40,7 @@ pub fn spawn_station_cache_watcher(
 
         let (mut event_tx, mut event_rx) = mpsc::channel::<()>(WATCH_CHANNEL_CAPACITY);
         let overflow_flag = Arc::new(AtomicBool::new(false));
-        let (mut watcher, mut pending_upgrade) = if watch_enabled {
+        let mut watch_state = if watch_enabled {
             setup_watcher_async(
                 inv_dir.clone(),
                 event_tx.clone(),
@@ -43,7 +49,11 @@ pub fn spawn_station_cache_watcher(
             )
             .await
         } else {
-            (None, false)
+            WatcherState {
+                watcher: None,
+                pending_upgrade: false,
+                watched_ancestor: None,
+            }
         };
 
         let mut first_pending_at: Option<Instant> = None;
@@ -73,9 +83,10 @@ pub fn spawn_station_cache_watcher(
                     first_pending_at = None;
                     flush_deadline = None;
                     overflow_flag.store(false, Ordering::Release);
-                    if pending_upgrade && watcher.is_some() {
-                        pending_upgrade = upgrade_watch_async(
-                            &mut watcher,
+                    if watch_state.pending_upgrade && watch_state.watcher.is_some() {
+                        watch_state.pending_upgrade = upgrade_watch_async(
+                            &mut watch_state.watcher,
+                            &mut watch_state.watched_ancestor,
                             &inv_dir,
                             &plugin_name,
                         ).await;
@@ -99,8 +110,8 @@ pub fn spawn_station_cache_watcher(
                     let (tx, rx) = mpsc::channel::<()>(WATCH_CHANNEL_CAPACITY);
                     event_tx = tx;
                     event_rx = rx;
-                    drop(watcher);
-                    let (new_watcher, new_pending) = if watch_enabled {
+                    drop(watch_state.watcher.take());
+                    watch_state = if watch_enabled {
                         setup_watcher_async(
                             inv_dir.clone(),
                             event_tx.clone(),
@@ -109,10 +120,12 @@ pub fn spawn_station_cache_watcher(
                         )
                         .await
                     } else {
-                        (None, false)
+                        WatcherState {
+                            watcher: None,
+                            pending_upgrade: false,
+                            watched_ancestor: None,
+                        }
                     };
-                    watcher = new_watcher;
-                    pending_upgrade = new_pending;
 
                     rebuild_cache_blocking(&cache, &inv_dir, &cache_path, &plugin_name).await;
                 }
@@ -121,20 +134,21 @@ pub fn spawn_station_cache_watcher(
                         arm_flush_deadline(&mut first_pending_at, &mut flush_deadline);
                     }
                 }
-                _ = upgrade_interval.tick(), if pending_upgrade && watcher.is_some() => {
-                    pending_upgrade = upgrade_watch_async(
-                        &mut watcher,
+                _ = upgrade_interval.tick(), if watch_state.pending_upgrade && watch_state.watcher.is_some() => {
+                    watch_state.pending_upgrade = upgrade_watch_async(
+                        &mut watch_state.watcher,
+                        &mut watch_state.watched_ancestor,
                         &inv_dir,
                         &plugin_name,
                     ).await;
-                    if !pending_upgrade {
+                    if !watch_state.pending_upgrade {
                         rebuild_cache_blocking(&cache, &inv_dir, &cache_path, &plugin_name).await;
                     }
                 }
             }
         }
 
-        drop(watcher);
+        drop(watch_state.watcher);
     })
 }
 
@@ -203,7 +217,7 @@ async fn rebuild_cache_blocking(
         }
         let (nets, stas, chans) = next.counts();
         let blobs = next.response_blobs.len();
-        cache_arc.swap(next);
+        cache_arc.swap_normalized(next);
         Ok::<_, crate::station::cache::StationError>((nets, stas, chans, blobs))
     })
     .await;
@@ -240,19 +254,23 @@ async fn setup_watcher_async(
     tx: mpsc::Sender<()>,
     overflow_flag: Arc<AtomicBool>,
     plugin_name: String,
-) -> (Option<RecommendedWatcher>, bool) {
+) -> WatcherState {
     tokio::task::spawn_blocking(move || setup_watcher(&inv_dir, tx, overflow_flag, &plugin_name))
         .await
-        .unwrap_or((None, false))
+        .unwrap_or(WatcherState {
+            watcher: None,
+            pending_upgrade: false,
+            watched_ancestor: None,
+        })
 }
 
-fn watch_nearest_ancestor(watcher: &mut RecommendedWatcher, path: &Path) {
+fn watch_nearest_ancestor(watcher: &mut RecommendedWatcher, path: &Path) -> Option<PathBuf> {
     for ancestor in path.ancestors().skip(1) {
-        if ancestor.is_dir() {
-            let _ = watcher.watch(ancestor, RecursiveMode::NonRecursive);
-            break;
+        if ancestor.is_dir() && watcher.watch(ancestor, RecursiveMode::NonRecursive).is_ok() {
+            return Some(ancestor.to_path_buf());
         }
     }
+    None
 }
 
 fn setup_watcher(
@@ -260,10 +278,11 @@ fn setup_watcher(
     tx: mpsc::Sender<()>,
     overflow_flag: Arc<AtomicBool>,
     plugin_name: &str,
-) -> (Option<RecommendedWatcher>, bool) {
+) -> WatcherState {
     let mut watcher = match notify::recommended_watcher(move |res: notify::Result<Event>| {
         let Ok(event) = res else {
             overflow_flag.store(true, Ordering::Release);
+            let _ = tx.try_send(());
             return;
         };
         if matches!(
@@ -288,7 +307,11 @@ fn setup_watcher(
                 plugin_name,
                 &format!("failed to initialize inventory filesystem watcher: {err}"),
             );
-            return (None, false);
+            return WatcherState {
+                watcher: None,
+                pending_upgrade: false,
+                watched_ancestor: None,
+            };
         }
     };
 
@@ -302,30 +325,49 @@ fn setup_watcher(
                     inv_dir.display()
                 ),
             );
-            return (Some(watcher), true);
+            return WatcherState {
+                watcher: Some(watcher),
+                pending_upgrade: true,
+                watched_ancestor: None,
+            };
         }
-        (Some(watcher), false)
+        WatcherState {
+            watcher: Some(watcher),
+            pending_upgrade: false,
+            watched_ancestor: None,
+        }
     } else {
-        watch_nearest_ancestor(&mut watcher, inv_dir);
-        (Some(watcher), true)
+        let ancestor = watch_nearest_ancestor(&mut watcher, inv_dir);
+        WatcherState {
+            watcher: Some(watcher),
+            pending_upgrade: true,
+            watched_ancestor: ancestor,
+        }
     }
 }
 
 async fn upgrade_watch_async(
     watcher: &mut Option<RecommendedWatcher>,
+    watched_ancestor: &mut Option<PathBuf>,
     inv_dir: &Path,
     plugin_name: &str,
 ) -> bool {
     let Some(mut w) = watcher.take() else {
         return false;
     };
+    let mut anc_owned = watched_ancestor.take();
     let dir_owned = inv_dir.to_path_buf();
     let pname = plugin_name.to_string();
 
     let res = tokio::task::spawn_blocking(move || {
         let still_pending = if dir_owned.is_dir() {
             match w.watch(&dir_owned, RecursiveMode::Recursive) {
-                Ok(()) => false,
+                Ok(()) => {
+                    if let Some(anc) = anc_owned.take() {
+                        let _ = w.unwatch(&anc);
+                    }
+                    false
+                }
                 Err(err) => {
                     log_structured(
                         "WARN",
@@ -339,16 +381,19 @@ async fn upgrade_watch_async(
                 }
             }
         } else {
-            watch_nearest_ancestor(&mut w, &dir_owned);
+            if anc_owned.is_none() {
+                anc_owned = watch_nearest_ancestor(&mut w, &dir_owned);
+            }
             true
         };
-        (w, still_pending)
+        (w, anc_owned, still_pending)
     })
     .await;
 
     match res {
-        Ok((w, still_pending)) => {
+        Ok((w, anc, still_pending)) => {
             *watcher = Some(w);
+            *watched_ancestor = anc;
             still_pending
         }
         Err(_) => true,
