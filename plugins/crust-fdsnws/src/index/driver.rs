@@ -278,6 +278,12 @@ pub trait AvailabilityIndexDriver: Send + Sync + fmt::Debug {
         present_rel_paths: &HashSet<String>,
     ) -> BoxFuture<'_, Result<u64, IndexError>>;
 
+    /// Delete any indexed files belonging to orphaned `root_id` values not in `active_root_ids`.
+    fn delete_roots_not_in(
+        &self,
+        active_root_ids: &HashSet<i64>,
+    ) -> BoxFuture<'_, Result<u64, IndexError>>;
+
     /// Query matching `spans` rows ordered by `(network, station, location, channel, start_ns, end_ns)`.
     fn query_spans(&self, query: &SpanQuery) -> BoxFuture<'_, Result<Vec<SpanRecord>, IndexError>>;
 

@@ -189,12 +189,14 @@ pub fn is_station_accessible(
     }
     let dot_id = format!("{network}.{station}");
     let under_id = format!("{network}_{station}");
+    let restricted = snap.authenticator.is_station_restricted(&dot_id)
+        || snap.authenticator.is_station_restricted(&under_id);
+    if !restricted {
+        return true;
+    }
     match identity {
         Some(id) => id.allows_station(&dot_id) || id.allows_station(&under_id),
-        None => {
-            !snap.authenticator.is_station_restricted(&dot_id)
-                && !snap.authenticator.is_station_restricted(&under_id)
-        }
+        None => false,
     }
 }
 
@@ -303,4 +305,68 @@ fn digest_challenge_response(
         resp.headers_mut().insert(WWW_AUTHENTICATE, val);
     }
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::FdsnwsConfig;
+    use crate::runtime::FdsnwsState;
+
+    #[test]
+    fn is_station_accessible_keeps_open_stations_visible_to_restricted_only_identities() {
+        let mut cfg = FdsnwsConfig::default();
+        cfg.auth.restricted_stations = vec!["XX.*".to_string()];
+        let state = FdsnwsState::new(cfg).unwrap();
+        let snap = state.snapshot();
+
+        let priv1_only = AuthIdentity::new("priv1-user", vec!["XX.PRIV1".to_string()]);
+
+        // Public OPEN station is accessible to both anonymous and restricted-only identities.
+        assert!(is_station_accessible(&snap, None, "IU", "ANMO", &[]));
+        assert!(is_station_accessible(
+            &snap,
+            Some(&priv1_only),
+            "IU",
+            "ANMO",
+            &[]
+        ));
+
+        // Restricted stations require matching identity allow_stations.
+        assert!(!is_station_accessible(&snap, None, "XX", "PRIV1", &[]));
+        assert!(is_station_accessible(
+            &snap,
+            Some(&priv1_only),
+            "XX",
+            "PRIV1",
+            &[]
+        ));
+        assert!(!is_station_accessible(
+            &snap,
+            Some(&priv1_only),
+            "XX",
+            "PRIV2",
+            &[]
+        ));
+
+        // Scope/visibility always takes precedence over identity allow_stations.
+        state.update_visibility(|vis| {
+            vis.set_scope(&["net:XX".to_string()]).unwrap();
+        });
+        let scoped_snap = state.snapshot();
+        assert!(!is_station_accessible(
+            &scoped_snap,
+            Some(&priv1_only),
+            "IU",
+            "ANMO",
+            &[]
+        ));
+        assert!(is_station_accessible(
+            &scoped_snap,
+            Some(&priv1_only),
+            "XX",
+            "PRIV1",
+            &[]
+        ));
+    }
 }

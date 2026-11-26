@@ -362,20 +362,29 @@ impl AvailabilityIndexDriver for SqlAvailabilityIndexDriver {
     ) -> BoxFuture<'_, Result<u64, IndexError>> {
         let present = present_rel_paths.clone();
         Box::pin(async move {
-            let existing = self.list_files_for_root(root_id).await?;
-            let stale_ids: Vec<i64> = existing
-                .into_iter()
-                .filter(|f| !present.contains(&f.rel_path))
-                .map(|f| f.file_id)
-                .collect();
-            if stale_ids.is_empty() {
-                return Ok(0);
+            match &self.backend {
+                SqlBackend::Sqlite { writer, .. } => {
+                    sqlite_delete_files_not_in(writer, root_id, &present).await
+                }
+                SqlBackend::Postgres(pool) => pg_delete_files_not_in(pool, root_id, &present).await,
+                SqlBackend::Mysql(pool) => mysql_delete_files_not_in(pool, root_id, &present).await,
             }
-            let deleted = stale_ids.len() as u64;
-            for file_id in stale_ids {
-                self.delete_file(file_id).await?;
+        })
+    }
+
+    fn delete_roots_not_in(
+        &self,
+        active_root_ids: &HashSet<i64>,
+    ) -> BoxFuture<'_, Result<u64, IndexError>> {
+        let active = active_root_ids.clone();
+        Box::pin(async move {
+            match &self.backend {
+                SqlBackend::Sqlite { writer, .. } => {
+                    sqlite_delete_roots_not_in(writer, &active).await
+                }
+                SqlBackend::Postgres(pool) => pg_delete_roots_not_in(pool, &active).await,
+                SqlBackend::Mysql(pool) => mysql_delete_roots_not_in(pool, &active).await,
             }
-            Ok(deleted)
         })
     }
 
@@ -419,6 +428,237 @@ impl AvailabilityIndexDriver for SqlAvailabilityIndexDriver {
             Ok(())
         })
     }
+}
+
+const DELETE_CHUNK_SIZE: usize = 500;
+
+fn build_qmark_placeholders(count: usize) -> String {
+    let mut out = String::with_capacity(count.saturating_mul(3));
+    for i in 0..count {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push('?');
+    }
+    out
+}
+
+async fn sqlite_delete_files_not_in(
+    pool: &SqlitePool,
+    root_id: i64,
+    present: &HashSet<String>,
+) -> Result<u64, IndexError> {
+    let mut tx = pool.begin().await?;
+    let rows = sqlx::query("SELECT file_id, rel_path FROM archive_files WHERE root_id = ?")
+        .bind(root_id)
+        .fetch_all(&mut *tx)
+        .await?;
+
+    let mut stale_ids = Vec::new();
+    for row in rows {
+        let file_id: i64 = row.try_get("file_id")?;
+        let rel_path: String = row.try_get("rel_path")?;
+        if !present.contains(&rel_path) {
+            stale_ids.push(file_id);
+        }
+    }
+
+    let mut deleted = 0u64;
+    for chunk in stale_ids.chunks(DELETE_CHUNK_SIZE) {
+        let placeholders = build_qmark_placeholders(chunk.len());
+        let sql = format!("DELETE FROM archive_files WHERE file_id IN ({placeholders})");
+        let mut q = sqlx::query(&sql);
+        for &id in chunk {
+            q = q.bind(id);
+        }
+        deleted += q.execute(&mut *tx).await?.rows_affected();
+    }
+
+    tx.commit().await?;
+    Ok(deleted)
+}
+
+async fn sqlite_delete_roots_not_in(
+    pool: &SqlitePool,
+    active_root_ids: &HashSet<i64>,
+) -> Result<u64, IndexError> {
+    let mut tx = pool.begin().await?;
+    if active_root_ids.is_empty() {
+        let res = sqlx::query("DELETE FROM archive_files")
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        return Ok(res.rows_affected());
+    }
+
+    let rows = sqlx::query("SELECT DISTINCT root_id FROM archive_files")
+        .fetch_all(&mut *tx)
+        .await?;
+    let mut stale_roots = Vec::new();
+    for row in rows {
+        let root_id: i64 = row.try_get("root_id")?;
+        if !active_root_ids.contains(&root_id) {
+            stale_roots.push(root_id);
+        }
+    }
+
+    let mut deleted = 0u64;
+    for chunk in stale_roots.chunks(DELETE_CHUNK_SIZE) {
+        let placeholders = build_qmark_placeholders(chunk.len());
+        let sql = format!("DELETE FROM archive_files WHERE root_id IN ({placeholders})");
+        let mut q = sqlx::query(&sql);
+        for &id in chunk {
+            q = q.bind(id);
+        }
+        deleted += q.execute(&mut *tx).await?.rows_affected();
+    }
+
+    tx.commit().await?;
+    Ok(deleted)
+}
+
+async fn pg_delete_files_not_in(
+    pool: &PgPool,
+    root_id: i64,
+    present: &HashSet<String>,
+) -> Result<u64, IndexError> {
+    let mut tx = pool.begin().await?;
+    let rows = sqlx::query("SELECT file_id, rel_path FROM archive_files WHERE root_id = $1")
+        .bind(root_id)
+        .fetch_all(&mut *tx)
+        .await?;
+
+    let mut stale_ids = Vec::new();
+    for row in rows {
+        let file_id: i64 = row.try_get("file_id")?;
+        let rel_path: String = row.try_get("rel_path")?;
+        if !present.contains(&rel_path) {
+            stale_ids.push(file_id);
+        }
+    }
+
+    let mut deleted = 0u64;
+    for chunk in stale_ids.chunks(DELETE_CHUNK_SIZE) {
+        let res = sqlx::query("DELETE FROM archive_files WHERE file_id = ANY($1)")
+            .bind(chunk)
+            .execute(&mut *tx)
+            .await?;
+        deleted += res.rows_affected();
+    }
+
+    tx.commit().await?;
+    Ok(deleted)
+}
+
+async fn pg_delete_roots_not_in(
+    pool: &PgPool,
+    active_root_ids: &HashSet<i64>,
+) -> Result<u64, IndexError> {
+    let mut tx = pool.begin().await?;
+    if active_root_ids.is_empty() {
+        let res = sqlx::query("DELETE FROM archive_files")
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        return Ok(res.rows_affected());
+    }
+
+    let rows = sqlx::query("SELECT DISTINCT root_id FROM archive_files")
+        .fetch_all(&mut *tx)
+        .await?;
+    let mut stale_roots = Vec::new();
+    for row in rows {
+        let root_id: i64 = row.try_get("root_id")?;
+        if !active_root_ids.contains(&root_id) {
+            stale_roots.push(root_id);
+        }
+    }
+
+    let mut deleted = 0u64;
+    for chunk in stale_roots.chunks(DELETE_CHUNK_SIZE) {
+        let res = sqlx::query("DELETE FROM archive_files WHERE root_id = ANY($1)")
+            .bind(chunk)
+            .execute(&mut *tx)
+            .await?;
+        deleted += res.rows_affected();
+    }
+
+    tx.commit().await?;
+    Ok(deleted)
+}
+
+async fn mysql_delete_files_not_in(
+    pool: &MySqlPool,
+    root_id: i64,
+    present: &HashSet<String>,
+) -> Result<u64, IndexError> {
+    let mut tx = pool.begin().await?;
+    let rows = sqlx::query("SELECT file_id, rel_path FROM archive_files WHERE root_id = ?")
+        .bind(root_id)
+        .fetch_all(&mut *tx)
+        .await?;
+
+    let mut stale_ids = Vec::new();
+    for row in rows {
+        let file_id: i64 = row.try_get("file_id")?;
+        let rel_path: String = row.try_get("rel_path")?;
+        if !present.contains(&rel_path) {
+            stale_ids.push(file_id);
+        }
+    }
+
+    let mut deleted = 0u64;
+    for chunk in stale_ids.chunks(DELETE_CHUNK_SIZE) {
+        let placeholders = build_qmark_placeholders(chunk.len());
+        let sql = format!("DELETE FROM archive_files WHERE file_id IN ({placeholders})");
+        let mut q = sqlx::query(&sql);
+        for &id in chunk {
+            q = q.bind(id);
+        }
+        deleted += q.execute(&mut *tx).await?.rows_affected();
+    }
+
+    tx.commit().await?;
+    Ok(deleted)
+}
+
+async fn mysql_delete_roots_not_in(
+    pool: &MySqlPool,
+    active_root_ids: &HashSet<i64>,
+) -> Result<u64, IndexError> {
+    let mut tx = pool.begin().await?;
+    if active_root_ids.is_empty() {
+        let res = sqlx::query("DELETE FROM archive_files")
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        return Ok(res.rows_affected());
+    }
+
+    let rows = sqlx::query("SELECT DISTINCT root_id FROM archive_files")
+        .fetch_all(&mut *tx)
+        .await?;
+    let mut stale_roots = Vec::new();
+    for row in rows {
+        let root_id: i64 = row.try_get("root_id")?;
+        if !active_root_ids.contains(&root_id) {
+            stale_roots.push(root_id);
+        }
+    }
+
+    let mut deleted = 0u64;
+    for chunk in stale_roots.chunks(DELETE_CHUNK_SIZE) {
+        let placeholders = build_qmark_placeholders(chunk.len());
+        let sql = format!("DELETE FROM archive_files WHERE root_id IN ({placeholders})");
+        let mut q = sqlx::query(&sql);
+        for &id in chunk {
+            q = q.bind(id);
+        }
+        deleted += q.execute(&mut *tx).await?.rows_affected();
+    }
+
+    tx.commit().await?;
+    Ok(deleted)
 }
 
 // ---------------------------------------------------------------------------
@@ -1079,11 +1319,6 @@ async fn pg_replace_file_index(
     let file_id: i64 = sqlx::query_scalar(
         "INSERT INTO archive_files (root_id, rel_path, size_bytes, mtime_ns, inode, scanned_ns)
          VALUES ($1, $2, $3, $4, $5, $6)
-         ON CONFLICT (root_id, rel_path) DO UPDATE
-             SET size_bytes = EXCLUDED.size_bytes,
-                 mtime_ns = EXCLUDED.mtime_ns,
-                 inode = EXCLUDED.inode,
-                 scanned_ns = EXCLUDED.scanned_ns
          RETURNING file_id",
     )
     .bind(file.root_id)
@@ -1411,12 +1646,7 @@ async fn mysql_replace_file_index(
 
     let file_res = sqlx::query(
         "INSERT INTO archive_files (root_id, rel_path, size_bytes, mtime_ns, inode, scanned_ns)
-         VALUES (?, ?, ?, ?, ?, ?)
-         ON DUPLICATE KEY UPDATE
-             size_bytes = VALUES(size_bytes),
-             mtime_ns = VALUES(mtime_ns),
-             inode = VALUES(inode),
-             scanned_ns = VALUES(scanned_ns)",
+         VALUES (?, ?, ?, ?, ?, ?)",
     )
     .bind(file.root_id)
     .bind(&file.rel_path)

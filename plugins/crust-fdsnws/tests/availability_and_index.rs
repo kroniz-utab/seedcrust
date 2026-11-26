@@ -1167,16 +1167,28 @@ async fn includerestricted_auth_and_scope_filter_intersection() {
     cfg.auth.digest_nonce_secret = "avail-nonce-secret-key-0123456789abcd".to_string();
     cfg.auth.digest_algorithm = DigestAlgorithm::Sha256;
     cfg.auth.jwt_hs256_secret = jwt_secret.to_string();
-    cfg.auth.users = vec![UserPassEntry {
-        username: "alice".to_string(),
-        password_hash: format_digest_ha1_entry(
-            DigestAlgorithm::Sha256,
-            "alice",
-            "fdsnws",
-            "alice-secret",
-        ),
-        allow_stations: vec!["IU.*".to_string(), "XX.PRIV1".to_string()],
-    }];
+    cfg.auth.users = vec![
+        UserPassEntry {
+            username: "alice".to_string(),
+            password_hash: format_digest_ha1_entry(
+                DigestAlgorithm::Sha256,
+                "alice",
+                "fdsnws",
+                "alice-secret",
+            ),
+            allow_stations: vec!["IU.*".to_string(), "XX.PRIV1".to_string()],
+        },
+        UserPassEntry {
+            username: "priv1_only".to_string(),
+            password_hash: format_digest_ha1_entry(
+                DigestAlgorithm::Sha256,
+                "priv1_only",
+                "fdsnws",
+                "priv1-secret",
+            ),
+            allow_stations: vec!["XX.PRIV1".to_string()],
+        },
+    ];
 
     let state = FdsnwsState::with_availability_index(cfg, driver).unwrap();
     let app = build_router(Arc::clone(&state), ListenerContext::default());
@@ -1203,8 +1215,46 @@ async fn includerestricted_auth_and_scope_filter_intersection() {
         assert_eq!(stations, vec!["ANMO"], "anonymous {uri}");
     }
 
-    // 2. Digest auth on /extentauth includes authorized XX.PRIV1 (RESTRICTED) and IU.ANMO (OPEN), excludes unauthorized XX.PRIV2.
-    let ext_uri = "/fdsnws/availability/1/extentauth?format=json";
+    // 1b. Authenticated callers WITHOUT includerestricted=true do NOT receive restricted channels
+    // when availability_includerestricted_default=false.
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let jwt = sign_hs256_jwt(jwt_secret, "alice@example.org", &["*.*"], now_secs + 600);
+    for uri in [
+        "/fdsnws/availability/1/query?format=json",
+        "/fdsnws/availability/1/queryauth?format=json",
+        "/fdsnws/availability/1/extentauth?format=json",
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header(AUTHORIZATION, format!("Bearer {jwt}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "default restricted {uri}");
+        let doc: Value = serde_json::from_str(&read_body_string(resp.into_body()).await).unwrap();
+        let stations: Vec<&str> = doc["datasources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["station"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            stations,
+            vec!["ANMO"],
+            "authenticated without includerestricted=true must omit restricted on {uri}"
+        );
+    }
+
+    // 2. Digest auth on /extentauth with includerestricted=true includes authorized XX.PRIV1 (RESTRICTED) and IU.ANMO (OPEN), excludes unauthorized XX.PRIV2.
+    let ext_uri = "/fdsnws/availability/1/extentauth?includerestricted=true&format=json";
     let challenge = app
         .clone()
         .oneshot(Request::builder().uri(ext_uri).body(Body::empty()).unwrap())
@@ -1241,12 +1291,37 @@ async fn includerestricted_auth_and_scope_filter_intersection() {
     assert_eq!(ds[1]["station"], "PRIV1");
     assert_eq!(ds[1]["restriction"], "RESTRICTED");
 
-    // 3. Explicit includerestricted=false on /queryauth excludes XX.PRIV1 even for authorized caller.
-    let now_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+    // 2b. Authenticated caller whose allow_stations lists ONLY a restricted station (XX.PRIV1)
+    // retains access to public OPEN stations (IU.ANMO).
+    let priv1_jwt = sign_hs256_jwt(
+        jwt_secret,
+        "priv1@example.org",
+        &["XX.PRIV1"],
+        now_secs + 600,
+    );
+    let priv1_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/fdsnws/availability/1/extentauth?includerestricted=true&format=json")
+                .header(AUTHORIZATION, format!("Bearer {priv1_jwt}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(priv1_resp.status(), StatusCode::OK);
+    let priv1_doc: Value =
+        serde_json::from_str(&read_body_string(priv1_resp.into_body()).await).unwrap();
+    let priv1_stas: Vec<&str> = priv1_doc["datasources"]
+        .as_array()
         .unwrap()
-        .as_secs();
-    let jwt = sign_hs256_jwt(jwt_secret, "alice@example.org", &["*.*"], now_secs + 600);
+        .iter()
+        .map(|d| d["station"].as_str().unwrap())
+        .collect();
+    assert_eq!(priv1_stas, vec!["ANMO", "PRIV1"]);
+
+    // 3. Explicit includerestricted=false on /queryauth excludes XX.PRIV1 even for authorized caller.
     let excl_resp = app
         .clone()
         .oneshot(
@@ -1278,7 +1353,7 @@ async fn includerestricted_auth_and_scope_filter_intersection() {
     let scoped_resp = app
         .oneshot(
             Request::builder()
-                .uri("/fdsnws/availability/1/queryauth?format=json")
+                .uri("/fdsnws/availability/1/queryauth?includerestricted=true&format=json")
                 .header(AUTHORIZATION, format!("Bearer {jwt}"))
                 .body(Body::empty())
                 .unwrap(),
@@ -1295,4 +1370,545 @@ async fn includerestricted_auth_and_scope_filter_intersection() {
         .map(|d| d["station"].as_str().unwrap())
         .collect();
     assert_eq!(scoped_stas, BTreeSet::from(["PRIV1"]));
+}
+
+#[tokio::test]
+async fn point_in_time_query_extent_request_truncation_and_validation_without_index() {
+    let tmp = TempDir::new().unwrap();
+    let archive_dir = tmp.path().join("archive");
+    fs::create_dir_all(&archive_dir).unwrap();
+
+    // Span [2024-04-01T00:00:00Z, 2024-04-01T00:00:10Z)
+    write_sds_file(
+        &archive_dir,
+        "IU",
+        "ANMO",
+        "00",
+        "BHZ",
+        "2024",
+        "092",
+        &make_mseed_v2_records(
+            "IU",
+            "ANMO",
+            "00",
+            "BHZ",
+            'D',
+            "2024-04-01T00:00:00Z",
+            10.0,
+            100,
+        ),
+    );
+
+    let driver: Arc<dyn AvailabilityIndexDriver> = Arc::new(
+        SqlAvailabilityIndexDriver::connect_in_memory()
+            .await
+            .unwrap(),
+    );
+    let roots = vec![ResolvedArchiveRoot {
+        root_id: 0,
+        name: "default".to_string(),
+        layout: "sds".to_string(),
+        root_path: archive_dir,
+        template: String::new(),
+    }];
+    reconcile_all_archives(&driver, &roots, 3600).await.unwrap();
+
+    let state = FdsnwsState::with_availability_index(FdsnwsConfig::default(), driver).unwrap();
+    let app = build_router(state, ListenerContext::default());
+
+    // 1. Interior point-in-time query (starttime == endtime) returns matching point span instead of 204.
+    let pt_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/fdsnws/availability/1/query?net=IU&starttime=2024-04-01T00:00:05Z&endtime=2024-04-01T00:00:05Z&format=json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pt_resp.status(), StatusCode::OK);
+    let pt_doc: Value = serde_json::from_str(&read_body_string(pt_resp.into_body()).await).unwrap();
+    let pt_spans = pt_doc["datasources"][0]["timespans"].as_array().unwrap();
+    assert_eq!(pt_spans.len(), 1);
+    assert_eq!(pt_spans[0][0], "2024-04-01T00:00:05.000000Z");
+    assert_eq!(pt_spans[0][1], "2024-04-01T00:00:05.000000Z");
+
+    // 2. Non-zero window touching only exclusive endpoint returns 204.
+    let edge_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/fdsnws/availability/1/query?net=IU&starttime=2024-04-01T00:00:10Z&endtime=2024-04-01T00:00:20Z&format=json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(edge_resp.status(), StatusCode::NO_CONTENT);
+
+    // 3. /extent with format=request truncates output to requested [starttime, endtime].
+    let ext_req = app
+        .oneshot(
+            Request::builder()
+                .uri("/fdsnws/availability/1/extent?net=IU&starttime=2024-04-01T00:00:02Z&endtime=2024-04-01T00:00:07Z&format=request")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ext_req.status(), StatusCode::OK);
+    let ext_req_body = read_body_string(ext_req.into_body()).await;
+    assert_eq!(
+        ext_req_body.trim(),
+        "IU ANMO 00 BHZ 2024-04-01T00:00:02.000000Z 2024-04-01T00:00:07.000000Z"
+    );
+
+    // 4. starttime > endtime returns 400 Bad Request even when availability_index is None (GET & POST).
+    let no_idx_state = FdsnwsState::new(FdsnwsConfig::default()).unwrap();
+    let no_idx_app = build_router(no_idx_state, ListenerContext::default());
+    let bad_get = no_idx_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/fdsnws/availability/1/query?starttime=2024-04-01T00:00:10Z&endtime=2024-04-01T00:00:00Z")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_get.status(), StatusCode::BAD_REQUEST);
+
+    let bad_post = no_idx_app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/fdsnws/availability/1/extent")
+                .body(Body::from(
+                    "IU ANMO 00 BHZ 2024-04-01T00:00:10Z 2024-04-01T00:00:00Z\n",
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_post.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn scanner_timeindex_overlap_sample_rate_split_and_partial_flush() {
+    use crust_fdsnws::index::{SingleFileOutcome, index_single_file};
+
+    let tmp = TempDir::new().unwrap();
+    let archive_dir = tmp.path().join("archive");
+    fs::create_dir_all(&archive_dir).unwrap();
+
+    let driver: Arc<dyn AvailabilityIndexDriver> = Arc::new(
+        SqlAvailabilityIndexDriver::connect_in_memory()
+            .await
+            .unwrap(),
+    );
+    let root = ResolvedArchiveRoot {
+        root_id: 0,
+        name: "default".to_string(),
+        layout: "sds".to_string(),
+        root_path: archive_dir.clone(),
+        template: String::new(),
+    };
+
+    // 1. Overlapping records in full scan where rec2.start_ns >= rec1.start_ns but rec2.start_ns < rec1.end_ns
+    // must invalidate timeindex_blob to None.
+    let mut ovlp_full = make_mseed_v2_records(
+        "IU",
+        "OVL1",
+        "00",
+        "LHZ",
+        'D',
+        "2024-05-01T00:00:00Z",
+        1.0,
+        120,
+    );
+    ovlp_full.extend_from_slice(&make_mseed_v2_records(
+        "IU",
+        "OVL1",
+        "00",
+        "LHZ",
+        'D',
+        "2024-05-01T00:01:00Z",
+        1.0,
+        120,
+    ));
+    let f_ovlp = write_sds_file(
+        &archive_dir,
+        "IU",
+        "OVL1",
+        "00",
+        "LHZ",
+        "2024",
+        "122",
+        &ovlp_full,
+    );
+    reconcile_archive_root(&driver, &root, 60).await.unwrap();
+    let secs = driver.query_sections(&SpanQuery::default()).await.unwrap();
+    let ovl1_sec = secs.iter().find(|s| s.section.station == "OVL1").unwrap();
+    assert!(
+        ovl1_sec.section.timeindex_blob.is_none(),
+        "overlapping records in full scan must invalidate timeindex_blob"
+    );
+
+    // 2. Append with overlapping record on same inode also clears timeindex_blob to None.
+    let part_initial = make_mseed_v2_records(
+        "IU",
+        "OVL2",
+        "00",
+        "LHZ",
+        'D',
+        "2024-05-01T00:00:00Z",
+        1.0,
+        120,
+    );
+    let f_ovl2 = write_sds_file(
+        &archive_dir,
+        "IU",
+        "OVL2",
+        "00",
+        "LHZ",
+        "2024",
+        "122",
+        &part_initial,
+    );
+    reconcile_archive_root(&driver, &root, 60).await.unwrap();
+    let secs_before = driver.query_sections(&SpanQuery::default()).await.unwrap();
+    let ovl2_before = secs_before
+        .iter()
+        .find(|s| s.section.station == "OVL2")
+        .unwrap();
+    assert!(ovl2_before.section.timeindex_blob.is_some());
+
+    let part_overlap_append = make_mseed_v2_records(
+        "IU",
+        "OVL2",
+        "00",
+        "LHZ",
+        'D',
+        "2024-05-01T00:01:00Z",
+        1.0,
+        120,
+    );
+    {
+        let mut f = OpenOptions::new().append(true).open(&f_ovl2).unwrap();
+        f.write_all(&part_overlap_append).unwrap();
+    }
+    let rep_ovl2 = reconcile_archive_root(&driver, &root, 60).await.unwrap();
+    assert_eq!(rep_ovl2.files_appended, 1);
+    let secs_after = driver.query_sections(&SpanQuery::default()).await.unwrap();
+    let ovl2_after = secs_after
+        .iter()
+        .find(|s| s.section.station == "OVL2")
+        .unwrap();
+    assert!(
+        ovl2_after.section.timeindex_blob.is_none(),
+        "overlapping append must clear timeindex_blob"
+    );
+    fs::remove_file(&f_ovlp).unwrap();
+    fs::remove_file(&f_ovl2).unwrap();
+
+    // 3. Sample-rate change splits sections (both in full scan and on append).
+    let sr_1hz = make_mseed_v2_records(
+        "IU",
+        "RATE",
+        "00",
+        "BHZ",
+        'D',
+        "2024-05-01T00:00:00Z",
+        1.0,
+        10,
+    );
+    let f_rate = write_sds_file(
+        &archive_dir,
+        "IU",
+        "RATE",
+        "00",
+        "BHZ",
+        "2024",
+        "122",
+        &sr_1hz,
+    );
+    reconcile_archive_root(&driver, &root, 60).await.unwrap();
+    let sr_10hz = make_mseed_v2_records(
+        "IU",
+        "RATE",
+        "00",
+        "BHZ",
+        'D',
+        "2024-05-01T00:00:10Z",
+        10.0,
+        100,
+    );
+    {
+        let mut f = OpenOptions::new().append(true).open(&f_rate).unwrap();
+        f.write_all(&sr_10hz).unwrap();
+    }
+    let rep_rate = reconcile_archive_root(&driver, &root, 60).await.unwrap();
+    assert_eq!(rep_rate.files_appended, 1);
+    let rate_secs: Vec<_> = driver
+        .query_sections(&SpanQuery::default())
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|s| s.section.station == "RATE")
+        .collect();
+    assert_eq!(rate_secs.len(), 2);
+    assert!((rate_secs[0].section.sample_rate - 1.0).abs() < 1e-6);
+    assert!((rate_secs[1].section.sample_rate - 10.0).abs() < 1e-6);
+    fs::remove_file(&f_rate).unwrap();
+
+    // 4. Incomplete trailing record mid-flush on same-inode append returns Unchanged without full reindex,
+    // and completing the record flush takes the Appended fast path.
+    let rec1 = make_mseed_v2_records(
+        "IU",
+        "PART",
+        "00",
+        "LHZ",
+        'D',
+        "2024-05-01T00:00:00Z",
+        1.0,
+        10,
+    );
+    let f_part = write_sds_file(
+        &archive_dir,
+        "IU",
+        "PART",
+        "00",
+        "LHZ",
+        "2024",
+        "122",
+        &rec1,
+    );
+    assert_eq!(
+        index_single_file(&driver, &root, &f_part, 60)
+            .await
+            .unwrap(),
+        SingleFileOutcome::IndexedFull
+    );
+    let rec2 = make_mseed_v2_records(
+        "IU",
+        "PART",
+        "00",
+        "LHZ",
+        'D',
+        "2024-05-01T00:00:10Z",
+        1.0,
+        10,
+    );
+    let split = rec2.len() / 2;
+    {
+        let mut f = OpenOptions::new().append(true).open(&f_part).unwrap();
+        f.write_all(&rec2[..split]).unwrap();
+    }
+    assert_eq!(
+        index_single_file(&driver, &root, &f_part, 60)
+            .await
+            .unwrap(),
+        SingleFileOutcome::Unchanged
+    );
+    {
+        let mut f = OpenOptions::new().append(true).open(&f_part).unwrap();
+        f.write_all(&rec2[split..]).unwrap();
+    }
+    assert_eq!(
+        index_single_file(&driver, &root, &f_part, 60)
+            .await
+            .unwrap(),
+        SingleFileOutcome::Appended
+    );
+}
+
+#[tokio::test]
+async fn stable_root_ids_orphan_pruning_deleted_dir_and_late_root_watch_upgrade() {
+    let tmp = TempDir::new().unwrap();
+    let root_a = tmp.path().join("arch_a");
+    let root_b = tmp.path().join("arch_b");
+    fs::create_dir_all(&root_a).unwrap();
+    fs::create_dir_all(&root_b).unwrap();
+
+    write_sds_file(
+        &root_a,
+        "IU",
+        "AAAA",
+        "00",
+        "LHZ",
+        "2024",
+        "001",
+        &make_mseed_v2_records(
+            "IU",
+            "AAAA",
+            "00",
+            "LHZ",
+            'D',
+            "2024-01-01T00:00:00Z",
+            1.0,
+            10,
+        ),
+    );
+    write_sds_file(
+        &root_b,
+        "IU",
+        "BBBB",
+        "00",
+        "LHZ",
+        "2024",
+        "001",
+        &make_mseed_v2_records(
+            "IU",
+            "BBBB",
+            "00",
+            "LHZ",
+            'D',
+            "2024-01-01T00:00:00Z",
+            1.0,
+            10,
+        ),
+    );
+
+    let cfg_a = ArchiveConfig {
+        name: "a".to_string(),
+        layout: "sds".to_string(),
+        path: root_a.to_string_lossy().into_owned(),
+        template: String::new(),
+    };
+    let cfg_b = ArchiveConfig {
+        name: "b".to_string(),
+        layout: "sds".to_string(),
+        path: root_b.to_string_lossy().into_owned(),
+        template: String::new(),
+    };
+
+    let roots_ab = ResolvedArchiveRoot::from_configs(&[cfg_a, cfg_b.clone()], None);
+    let roots_b_only = ResolvedArchiveRoot::from_configs(&[cfg_b], None);
+    assert_eq!(
+        roots_ab[1].root_id, roots_b_only[0].root_id,
+        "root_id must remain stable when earlier archive entries are removed"
+    );
+
+    let driver: Arc<dyn AvailabilityIndexDriver> = Arc::new(
+        SqlAvailabilityIndexDriver::connect_in_memory()
+            .await
+            .unwrap(),
+    );
+    reconcile_all_archives(&driver, &roots_ab, 3600)
+        .await
+        .unwrap();
+    assert_eq!(
+        driver
+            .query_spans(&SpanQuery::default())
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Reconciling with only root_b prunes orphaned root_a rows automatically.
+    reconcile_all_archives(&driver, &roots_b_only, 3600)
+        .await
+        .unwrap();
+    let spans_after = driver.query_spans(&SpanQuery::default()).await.unwrap();
+    assert_eq!(spans_after.len(), 1);
+    assert_eq!(spans_after[0].station, "BBBB");
+
+    // Background watcher: start with non-existent root_c, create root_c later, write file, then delete subdir.
+    let root_c = tmp.path().join("arch_c");
+    let cfg = FdsnwsConfig {
+        archives: vec![ArchiveConfig {
+            name: "c".to_string(),
+            layout: "sds".to_string(),
+            path: root_c.to_string_lossy().into_owned(),
+            template: String::new(),
+        }],
+        index: IndexConfig {
+            database_url: "sqlite::memory:".to_string(),
+            subindex_secs: 3600,
+            sweep_interval_secs: 3600, // rely on notify watcher, not periodic sweep
+            watch_enabled: true,
+            read_pool_size: 1,
+        },
+        ..Default::default()
+    };
+    let w_driver: Arc<dyn AvailabilityIndexDriver> = Arc::new(
+        SqlAvailabilityIndexDriver::connect_in_memory()
+            .await
+            .unwrap(),
+    );
+    let state = FdsnwsState::with_availability_index(cfg, Arc::clone(&w_driver)).unwrap();
+    let (_reload_tx, reload_rx) = watch::channel(0u64);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let handle = spawn_availability_indexer(
+        "crust-fdsnws".to_string(),
+        None,
+        state,
+        Arc::clone(&w_driver),
+        reload_rx,
+        shutdown_rx,
+    );
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    fs::create_dir_all(&root_c).unwrap();
+    tokio::time::sleep(Duration::from_millis(350)).await;
+
+    write_sds_file(
+        &root_c,
+        "IU",
+        "LATE",
+        "00",
+        "LHZ",
+        "2024",
+        "001",
+        &make_mseed_v2_records(
+            "IU",
+            "LATE",
+            "00",
+            "LHZ",
+            'D',
+            "2024-01-01T00:00:00Z",
+            1.0,
+            10,
+        ),
+    );
+    let mut seen_late = false;
+    for _ in 0..40 {
+        if w_driver
+            .query_spans(&SpanQuery::default())
+            .await
+            .unwrap()
+            .iter()
+            .any(|s| s.station == "LATE")
+        {
+            seen_late = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(seen_late, "watcher did not upgrade non-existent root watch");
+
+    // Delete entire station directory -> watcher reconciles and prunes indexed files.
+    fs::remove_dir_all(root_c.join("2024/IU/LATE")).unwrap();
+    let mut pruned = false;
+    for _ in 0..40 {
+        if w_driver
+            .query_spans(&SpanQuery::default())
+            .await
+            .unwrap()
+            .is_empty()
+        {
+            pruned = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(pruned, "watcher did not prune deleted directory");
+
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(3), handle)
+        .await
+        .unwrap()
+        .unwrap();
 }

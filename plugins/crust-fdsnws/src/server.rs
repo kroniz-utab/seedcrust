@@ -27,7 +27,7 @@ use tokio_rustls::server::TlsStream;
 use tower_http::compression::{CompressionLayer, DefaultPredicate, Predicate};
 
 use crate::auth::{authenticate_optional, authenticate_required, exchange_eida_auth_token};
-use crate::availability::execute_availability_request;
+use crate::availability::{execute_availability_request, validate_availability_options};
 use crate::config::FdsnwsConfig;
 use crate::error::{
     ErrorContext, fdsn_error_response, fdsn_nodata_response, sanitize_empty_status_headers,
@@ -1042,6 +1042,9 @@ async fn availability_get(
         Ok(ro) => ro,
         Err(err) => return fdsn_error_response(err.status_code(), &err.to_string(), &ctx),
     };
+    if let Err(msg) = validate_availability_options(&ro) {
+        return fdsn_error_response(StatusCode::BAD_REQUEST, &msg, &ctx);
+    }
     let Some(driver) = snap.availability_index.as_ref() else {
         return fdsn_nodata_response(
             ro.nodata,
@@ -1116,6 +1119,9 @@ async fn availability_post(
             Ok(ro) => ro,
             Err(err) => return fdsn_error_response(err.status_code(), &err.to_string(), &ctx),
         };
+    if let Err(msg) = validate_availability_options(&ro) {
+        return fdsn_error_response(StatusCode::BAD_REQUEST, &msg, &ctx);
+    }
     let Some(driver) = snap.availability_index.as_ref() else {
         return fdsn_nodata_response(
             ro.nodata,

@@ -16,6 +16,11 @@ use crate::index::{
 use crate::request::{ChannelFilter, RequestOptions, ServiceKind};
 use crate::runtime::FdsnwsRuntimeSnapshot;
 
+/// Validate availability selection semantics (`starttime <= endtime`) independently of index state.
+pub fn validate_availability_options(ro: &RequestOptions) -> Result<(), String> {
+    build_selections(ro).map(|_| ())
+}
+
 /// Execute a validated `fdsnws-availability` `/query`, `/queryauth`, `/extent`, or `/extentauth`
 /// request against `driver` and serialize into `text`, `geocsv`, `json`, or `request`.
 pub async fn execute_availability_request(
@@ -42,9 +47,9 @@ pub async fn execute_availability_request(
         }
     };
 
-    let include_restricted = ro.include_restricted.unwrap_or_else(|| {
-        identity.is_some() || snap.config.services.availability_includerestricted_default
-    });
+    let include_restricted = ro
+        .include_restricted
+        .unwrap_or(snap.config.services.availability_includerestricted_default);
 
     // Filter spans by CrustComP ScopeFilter, [auth] restricted rules, and includerestricted.
     let mut visible_spans: Vec<(SpanRecord, bool)> = Vec::with_capacity(raw_spans.len());
@@ -65,7 +70,13 @@ pub async fn execute_availability_request(
     let is_extent = ro.service == ServiceKind::AvailabilityExtent;
 
     let mut rows = if is_extent {
-        compute_extent_rows(&visible_spans, &selections, merge_quality, merge_samplerate)
+        let extent_rows =
+            compute_extent_rows(&visible_spans, &selections, merge_quality, merge_samplerate);
+        if ro.format == "request" {
+            truncate_extent_rows_for_request(extent_rows, &selections)
+        } else {
+            extent_rows
+        }
     } else {
         compute_query_rows(
             &visible_spans,
@@ -320,7 +331,7 @@ fn compute_query_rows(
                         merge_samplerate || sample_rates_equal(span.sample_rate, cur.sample_rate);
                     let gap_threshold = merge_gaps_ns.map_or(jitter_ns, |mg| mg.max(jitter_ns));
                     let gap_ok = diff_ns <= gap_threshold;
-                    let overlap_ok = (-diff_ns) <= jitter_ns || merge_overlap;
+                    let overlap_ok = diff_ns.saturating_neg() <= jitter_ns || merge_overlap;
 
                     if quality_ok && rate_ok && gap_ok && overlap_ok {
                         if span.end_ns > cur.latest_ns {
@@ -353,24 +364,10 @@ fn compute_query_rows(
             }
 
             // Truncate each returned interval to requested [starttime, endtime] on /query*.
-            for mut row in merged {
-                let original_nonzero = row.latest_ns > row.earliest_ns;
-                if let Some(req_start) = sel.start_ns
-                    && req_start > row.earliest_ns
-                {
-                    row.earliest_ns = req_start;
+            for row in merged {
+                if let Some(clamped) = clamp_row_to_selection(&row, sel) {
+                    rows.push(clamped);
                 }
-                if let Some(req_end) = sel.end_ns
-                    && req_end < row.latest_ns
-                {
-                    row.latest_ns = req_end;
-                }
-                if row.earliest_ns > row.latest_ns
-                    || (original_nonzero && row.earliest_ns == row.latest_ns)
-                {
-                    continue;
-                }
-                rows.push(row);
             }
         }
     }
@@ -454,7 +451,7 @@ fn compute_extent_rows(
             let mut merged_seg = false;
             for seg_end in active_end_ns.iter_mut().rev() {
                 let diff = span.start_ns.saturating_sub(*seg_end);
-                if diff <= jitter_ns && (-diff) <= jitter_ns {
+                if diff <= jitter_ns && diff.saturating_neg() <= jitter_ns {
                     *seg_end = (*seg_end).max(span.end_ns);
                     merged_seg = true;
                     break;
@@ -558,14 +555,16 @@ fn sort_rows(rows: &mut [AvailabilityRow], order_by: &str) {
         "latestupdate" => {
             rows.sort_by(|a, b| {
                 a.updated_ns
-                    .cmp(&b.updated_ns)
+                    .div_euclid(1_000_000_000)
+                    .cmp(&b.updated_ns.div_euclid(1_000_000_000))
                     .then_with(|| cmp_nslc_tiebreak(a, b))
             });
         }
         "latestupdate_desc" => {
             rows.sort_by(|a, b| {
                 b.updated_ns
-                    .cmp(&a.updated_ns)
+                    .div_euclid(1_000_000_000)
+                    .cmp(&a.updated_ns.div_euclid(1_000_000_000))
                     .then_with(|| cmp_nslc_tiebreak(a, b))
             });
         }
@@ -573,6 +572,58 @@ fn sort_rows(rows: &mut [AvailabilityRow], order_by: &str) {
             rows.sort_by(cmp_nslc_tiebreak);
         }
     }
+}
+
+fn clamp_row_to_selection(row: &AvailabilityRow, sel: &Selection) -> Option<AvailabilityRow> {
+    let mut out = row.clone();
+    let original_nonzero = out.latest_ns > out.earliest_ns;
+    if let Some(req_start) = sel.start_ns
+        && req_start > out.earliest_ns
+    {
+        out.earliest_ns = req_start;
+    }
+    if let Some(req_end) = sel.end_ns
+        && req_end < out.latest_ns
+    {
+        out.latest_ns = req_end;
+    }
+    let query_nonzero = sel.start_ns != sel.end_ns;
+    if out.earliest_ns > out.latest_ns
+        || (query_nonzero && original_nonzero && out.earliest_ns == out.latest_ns)
+    {
+        return None;
+    }
+    Some(out)
+}
+
+fn truncate_extent_rows_for_request(
+    rows: Vec<AvailabilityRow>,
+    selections: &[Selection],
+) -> Vec<AvailabilityRow> {
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        if selections.len() == 1 {
+            if let Some(clamped) = clamp_row_to_selection(&row, &selections[0]) {
+                out.push(clamped);
+            }
+            continue;
+        }
+        for sel in selections {
+            let ch_ok = match &sel.channel {
+                Some(cf) => cf.match_nslc(&row.network, &row.station, &row.location, &row.channel),
+                None => true,
+            };
+            if !ch_ok
+                || !interval_overlaps(row.earliest_ns, row.latest_ns, sel.start_ns, sel.end_ns)
+            {
+                continue;
+            }
+            if let Some(clamped) = clamp_row_to_selection(&row, sel) {
+                out.push(clamped);
+            }
+        }
+    }
+    out
 }
 
 struct FormatOptions {
@@ -904,4 +955,42 @@ fn format_json(rows: &[AvailabilityRow], opts: &FormatOptions) -> String {
     });
     serde_json::to_string(&doc)
         .unwrap_or_else(|_| "{\"version\":1.0,\"datasources\":[]}".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_row(sta: &str, updated_ns: i64) -> AvailabilityRow {
+        AvailabilityRow {
+            network: "IU".to_string(),
+            station: sta.to_string(),
+            location: "00".to_string(),
+            channel: "BHZ".to_string(),
+            quality: "D".to_string(),
+            sample_rate: 20.0,
+            earliest_ns: 1_700_000_000_000_000_000,
+            latest_ns: 1_700_000_100_000_000_000,
+            updated_ns,
+            timespan_count: 1,
+            restricted: false,
+        }
+    }
+
+    #[test]
+    fn sort_rows_latestupdate_uses_epoch_seconds_for_nslc_tiebreak() {
+        // Both rows fall within epoch second 1_700_000_000, differing only in sub-second nanoseconds.
+        let mut rows = vec![
+            sample_row("ZZZ", 1_700_000_000_100_000_000),
+            sample_row("AAA", 1_700_000_000_900_000_000),
+        ];
+
+        sort_rows(&mut rows, "latestupdate");
+        assert_eq!(rows[0].station, "AAA");
+        assert_eq!(rows[1].station, "ZZZ");
+
+        sort_rows(&mut rows, "latestupdate_desc");
+        assert_eq!(rows[0].station, "AAA");
+        assert_eq!(rows[1].station, "ZZZ");
+    }
 }

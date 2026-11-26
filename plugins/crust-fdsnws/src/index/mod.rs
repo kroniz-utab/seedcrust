@@ -14,7 +14,8 @@ pub use driver::{
 };
 pub use scanner::{
     ResolvedArchiveRoot, ScanReport, SingleFileOutcome, index_single_file,
-    jitter_ns_for_sample_rate, reconcile_all_archives, reconcile_archive_root, sample_rates_equal,
+    jitter_ns_for_sample_rate, reconcile_all_archives, reconcile_all_archives_with_shutdown,
+    reconcile_archive_root, reconcile_archive_root_with_shutdown, sample_rates_equal,
 };
 pub use sql::{DatabaseTarget, SqlAvailabilityIndexDriver};
 pub use watcher::spawn_availability_indexer;

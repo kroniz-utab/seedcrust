@@ -7,15 +7,19 @@ use std::time::Duration;
 use crust_plugin_sdk::log_structured;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
 
 use crate::index::driver::AvailabilityIndexDriver;
 use crate::index::scanner::{
-    ResolvedArchiveRoot, index_single_file, reconcile_all_archives, reconcile_archive_root,
+    ResolvedArchiveRoot, index_single_file, reconcile_all_archives_with_shutdown,
+    reconcile_archive_root_with_shutdown, should_skip_rel_path,
 };
 use crate::runtime::SharedState;
 
 const WATCH_CHANNEL_CAPACITY: usize = 1024;
 const WATCH_DEBOUNCE_MS: u64 = 200;
+const WATCH_MAX_COALESCE_MS: u64 = 1000;
+const WATCH_MAX_BATCH_SIZE: usize = 512;
 
 /// Spawn the non-blocking background archive indexer task combining:
 /// 1. Immediate startup reconciliation (never blocks HTTP/TLS socket bind),
@@ -36,7 +40,14 @@ pub fn spawn_availability_indexer(
 
         // 1. Non-blocking startup reconciliation
         if !*shutdown_rx.borrow() {
-            match reconcile_all_archives(&driver, &roots, subindex_secs).await {
+            match reconcile_all_archives_with_shutdown(
+                &driver,
+                &roots,
+                subindex_secs,
+                Some(&shutdown_rx),
+            )
+            .await
+            {
                 Ok(rep) => {
                     log_structured(
                         "INFO",
@@ -64,18 +75,21 @@ pub fn spawn_availability_indexer(
 
         let (mut event_tx, mut event_rx) = mpsc::channel::<PathBuf>(WATCH_CHANNEL_CAPACITY);
         let overflow_flag = Arc::new(AtomicBool::new(false));
-        let mut watcher = if watch_enabled {
-            setup_watcher(
-                &roots,
+        let (mut watcher, mut pending_root_watches) = if watch_enabled {
+            setup_watcher_async(
+                roots.clone(),
                 event_tx.clone(),
                 Arc::clone(&overflow_flag),
-                &plugin_name,
+                plugin_name.clone(),
             )
+            .await
         } else {
-            None
+            (None, HashSet::new())
         };
 
         let mut pending_paths: HashSet<PathBuf> = HashSet::new();
+        let mut first_pending_at: Option<Instant> = None;
+        let mut flush_deadline: Option<Instant> = None;
         let mut sweep_interval = make_sweep_interval(sweep_secs);
 
         loop {
@@ -83,38 +97,11 @@ pub fn spawn_availability_indexer(
                 break;
             }
 
-            if !pending_paths.is_empty() || overflow_flag.load(Ordering::Acquire) {
-                tokio::select! {
-                    biased;
-                    res = shutdown_rx.changed() => {
-                        if res.is_err() || *shutdown_rx.borrow() {
-                            break;
-                        }
-                    }
-                    maybe_path = event_rx.recv() => {
-                        if let Some(p) = maybe_path {
-                            pending_paths.insert(p);
-                            continue;
-                        }
-                    }
-                    _ = tokio::time::sleep(Duration::from_millis(WATCH_DEBOUNCE_MS)) => {
-                        let overflowed = overflow_flag.swap(false, Ordering::AcqRel);
-                        let batch: Vec<PathBuf> = pending_paths.drain().collect();
-                        if overflowed {
-                            if let Err(err) = reconcile_all_archives(&driver, &roots, subindex_secs).await {
-                                log_structured(
-                                    "WARN",
-                                    &plugin_name,
-                                    &format!("availability overflow reconciliation failed: {err}"),
-                                );
-                            }
-                        } else {
-                            process_changed_paths(&driver, &roots, &batch, subindex_secs, &plugin_name).await;
-                        }
-                    }
-                }
-                continue;
+            if overflow_flag.load(Ordering::Acquire) && flush_deadline.is_none() {
+                arm_flush_deadline(&mut first_pending_at, &mut flush_deadline, false);
             }
+
+            let sleep_target = flush_deadline.unwrap_or_else(Instant::now);
 
             tokio::select! {
                 biased;
@@ -122,6 +109,22 @@ pub fn spawn_availability_indexer(
                     if res.is_err() || *shutdown_rx.borrow() {
                         break;
                     }
+                }
+                _ = tokio::time::sleep_until(sleep_target), if flush_deadline.is_some() => {
+                    first_pending_at = None;
+                    flush_deadline = None;
+                    flush_pending_events(
+                        &driver,
+                        &roots,
+                        &mut pending_paths,
+                        &overflow_flag,
+                        &mut watcher,
+                        &mut pending_root_watches,
+                        subindex_secs,
+                        &plugin_name,
+                        &shutdown_rx,
+                    )
+                    .await;
                 }
                 res = reload_rx.changed() => {
                     if res.is_err() {
@@ -135,30 +138,87 @@ pub fn spawn_availability_indexer(
                     watch_enabled = new_watch;
                     sweep_interval = make_sweep_interval(sweep_secs);
 
+                    pending_paths.clear();
+                    first_pending_at = None;
+                    flush_deadline = None;
+                    overflow_flag.store(false, Ordering::Release);
+
                     let (tx, rx) = mpsc::channel::<PathBuf>(WATCH_CHANNEL_CAPACITY);
                     event_tx = tx;
                     event_rx = rx;
-                    watcher = if watch_enabled {
-                        setup_watcher(&roots, event_tx.clone(), Arc::clone(&overflow_flag), &plugin_name)
+                    drop(watcher);
+                    let (new_watcher, new_pending_watches) = if watch_enabled {
+                        setup_watcher_async(
+                            roots.clone(),
+                            event_tx.clone(),
+                            Arc::clone(&overflow_flag),
+                            plugin_name.clone(),
+                        )
+                        .await
                     } else {
-                        None
+                        (None, HashSet::new())
                     };
-                    if let Err(err) = reconcile_all_archives(&driver, &roots, subindex_secs).await {
+                    watcher = new_watcher;
+                    pending_root_watches = new_pending_watches;
+
+                    if let Err(err) = reconcile_all_archives_with_shutdown(
+                        &driver,
+                        &roots,
+                        subindex_secs,
+                        Some(&shutdown_rx),
+                    )
+                    .await
+                    {
                         log_structured(
                             "WARN",
                             &plugin_name,
                             &format!("availability reload reconciliation failed: {err}"),
                         );
                     }
+                    let _ = driver.checkpoint().await;
                 }
                 maybe_path = event_rx.recv() => {
                     if let Some(p) = maybe_path {
                         pending_paths.insert(p);
+                        let force_now = pending_paths.len() >= WATCH_MAX_BATCH_SIZE;
+                        arm_flush_deadline(&mut first_pending_at, &mut flush_deadline, force_now);
+                        if force_now {
+                            first_pending_at = None;
+                            flush_deadline = None;
+                            flush_pending_events(
+                                &driver,
+                                &roots,
+                                &mut pending_paths,
+                                &overflow_flag,
+                                &mut watcher,
+                                &mut pending_root_watches,
+                                subindex_secs,
+                                &plugin_name,
+                                &shutdown_rx,
+                            )
+                            .await;
+                        }
                     }
                 }
                 _ = sweep_interval.tick() => {
+                    if !pending_root_watches.is_empty() && watcher.is_some() {
+                        let _ = upgrade_pending_watches_async(
+                            &mut watcher,
+                            &roots,
+                            &mut pending_root_watches,
+                            &plugin_name,
+                        )
+                        .await;
+                    }
                     if sweep_secs > 0 {
-                        if let Err(err) = reconcile_all_archives(&driver, &roots, subindex_secs).await {
+                        if let Err(err) = reconcile_all_archives_with_shutdown(
+                            &driver,
+                            &roots,
+                            subindex_secs,
+                            Some(&shutdown_rx),
+                        )
+                        .await
+                        {
                             log_structured(
                                 "WARN",
                                 &plugin_name,
@@ -174,6 +234,71 @@ pub fn spawn_availability_indexer(
         drop(watcher);
         let _ = driver.checkpoint().await;
     })
+}
+
+fn arm_flush_deadline(
+    first_pending_at: &mut Option<Instant>,
+    flush_deadline: &mut Option<Instant>,
+    force_now: bool,
+) {
+    let now = Instant::now();
+    let first = *first_pending_at.get_or_insert(now);
+    if force_now {
+        *flush_deadline = Some(now);
+        return;
+    }
+    let max_deadline = first + Duration::from_millis(WATCH_MAX_COALESCE_MS);
+    let next_debounce = now + Duration::from_millis(WATCH_DEBOUNCE_MS);
+    *flush_deadline = Some(next_debounce.min(max_deadline));
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn flush_pending_events(
+    driver: &Arc<dyn AvailabilityIndexDriver>,
+    roots: &[ResolvedArchiveRoot],
+    pending_paths: &mut HashSet<PathBuf>,
+    overflow_flag: &AtomicBool,
+    watcher: &mut Option<RecommendedWatcher>,
+    pending_root_watches: &mut HashSet<i64>,
+    subindex_secs: u64,
+    plugin_name: &str,
+    shutdown_rx: &watch::Receiver<bool>,
+) {
+    let overflowed = overflow_flag.swap(false, Ordering::AcqRel);
+    let batch: Vec<PathBuf> = pending_paths.drain().collect();
+
+    let upgraded_roots = if !pending_root_watches.is_empty() && watcher.is_some() {
+        upgrade_pending_watches_async(watcher, roots, pending_root_watches, plugin_name).await
+    } else {
+        HashSet::new()
+    };
+
+    if overflowed {
+        if let Err(err) =
+            reconcile_all_archives_with_shutdown(driver, roots, subindex_secs, Some(shutdown_rx))
+                .await
+        {
+            log_structured(
+                "WARN",
+                plugin_name,
+                &format!("availability overflow reconciliation failed: {err}"),
+            );
+        }
+        return;
+    }
+
+    process_changed_paths(
+        driver,
+        roots,
+        &batch,
+        upgraded_roots,
+        watcher,
+        pending_root_watches,
+        subindex_secs,
+        plugin_name,
+        shutdown_rx,
+    )
+    .await;
 }
 
 fn read_index_settings(
@@ -194,9 +319,29 @@ fn make_sweep_interval(sweep_secs: u64) -> tokio::time::Interval {
     } else {
         Duration::from_secs(sweep_secs)
     };
-    let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + dur, dur);
+    let mut interval = tokio::time::interval_at(Instant::now() + dur, dur);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     interval
+}
+
+async fn setup_watcher_async(
+    roots: Vec<ResolvedArchiveRoot>,
+    tx: mpsc::Sender<PathBuf>,
+    overflow_flag: Arc<AtomicBool>,
+    plugin_name: String,
+) -> (Option<RecommendedWatcher>, HashSet<i64>) {
+    tokio::task::spawn_blocking(move || setup_watcher(&roots, tx, overflow_flag, &plugin_name))
+        .await
+        .unwrap_or_else(|_| (None, HashSet::new()))
+}
+
+fn watch_nearest_ancestor(watcher: &mut RecommendedWatcher, path: &Path) {
+    for ancestor in path.ancestors().skip(1) {
+        if ancestor.is_dir() {
+            let _ = watcher.watch(ancestor, RecursiveMode::NonRecursive);
+            break;
+        }
+    }
 }
 
 fn setup_watcher(
@@ -204,7 +349,7 @@ fn setup_watcher(
     tx: mpsc::Sender<PathBuf>,
     overflow_flag: Arc<AtomicBool>,
     plugin_name: &str,
-) -> Option<RecommendedWatcher> {
+) -> (Option<RecommendedWatcher>, HashSet<i64>) {
     let mut watcher = match notify::recommended_watcher(move |res: notify::Result<Event>| {
         let Ok(event) = res else {
             overflow_flag.store(true, Ordering::Release);
@@ -228,12 +373,13 @@ fn setup_watcher(
                 plugin_name,
                 &format!("failed to initialize availability filesystem watcher: {err}"),
             );
-            return None;
+            return (None, HashSet::new());
         }
     };
 
+    let mut pending_root_watches = HashSet::new();
     for root in roots {
-        if root.root_path.exists() {
+        if root.root_path.is_dir() {
             if let Err(err) = watcher.watch(&root.root_path, RecursiveMode::Recursive) {
                 log_structured(
                     "WARN",
@@ -244,45 +390,185 @@ fn setup_watcher(
                     ),
                 );
             }
-        } else if let Some(parent) = root.root_path.parent()
-            && parent.exists()
-        {
-            let _ = watcher.watch(parent, RecursiveMode::NonRecursive);
+        } else {
+            watch_nearest_ancestor(&mut watcher, &root.root_path);
+            pending_root_watches.insert(root.root_id);
         }
     }
 
-    Some(watcher)
+    (Some(watcher), pending_root_watches)
 }
 
+async fn upgrade_pending_watches_async(
+    watcher: &mut Option<RecommendedWatcher>,
+    roots: &[ResolvedArchiveRoot],
+    pending_root_watches: &mut HashSet<i64>,
+    plugin_name: &str,
+) -> HashSet<i64> {
+    let Some(mut w) = watcher.take() else {
+        return HashSet::new();
+    };
+    let roots_owned = roots.to_vec();
+    let mut pending_owned = std::mem::take(pending_root_watches);
+    let plugin_owned = plugin_name.to_string();
+
+    let res = tokio::task::spawn_blocking(move || {
+        let mut upgraded = HashSet::new();
+        for root in &roots_owned {
+            if !pending_owned.contains(&root.root_id) {
+                continue;
+            }
+            if root.root_path.is_dir() {
+                match w.watch(&root.root_path, RecursiveMode::Recursive) {
+                    Ok(()) => {
+                        pending_owned.remove(&root.root_id);
+                        upgraded.insert(root.root_id);
+                    }
+                    Err(err) => {
+                        log_structured(
+                            "WARN",
+                            &plugin_owned,
+                            &format!(
+                                "failed to upgrade watch for archive root '{}': {err}",
+                                root.root_path.display()
+                            ),
+                        );
+                    }
+                }
+            } else {
+                // Ensure the nearest existing intermediate ancestor is watched in case subdirs were created.
+                watch_nearest_ancestor(&mut w, &root.root_path);
+            }
+        }
+        (w, pending_owned, upgraded)
+    })
+    .await;
+
+    match res {
+        Ok((w, remaining, upgraded)) => {
+            *watcher = Some(w);
+            *pending_root_watches = remaining;
+            upgraded
+        }
+        Err(_) => HashSet::new(),
+    }
+}
+
+async fn watch_deleted_root_ancestor_async(
+    watcher: &mut Option<RecommendedWatcher>,
+    root_path: PathBuf,
+) {
+    let Some(mut w) = watcher.take() else {
+        return;
+    };
+    let res = tokio::task::spawn_blocking(move || {
+        watch_nearest_ancestor(&mut w, &root_path);
+        w
+    })
+    .await;
+    if let Ok(w) = res {
+        *watcher = Some(w);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn process_changed_paths(
     driver: &Arc<dyn AvailabilityIndexDriver>,
     roots: &[ResolvedArchiveRoot],
     paths: &[PathBuf],
+    mut roots_needing_full_sweep: HashSet<i64>,
+    watcher: &mut Option<RecommendedWatcher>,
+    pending_root_watches: &mut HashSet<i64>,
     subindex_secs: u64,
     plugin_name: &str,
+    shutdown_rx: &watch::Receiver<bool>,
 ) {
-    let mut roots_needing_full_sweep: HashSet<i64> = HashSet::new();
-
     for path in paths {
+        if *shutdown_rx.borrow() {
+            return;
+        }
         let Some(root) = roots.iter().find(|r| path.starts_with(&r.root_path)) else {
             continue;
         };
-        if path.is_dir() {
+
+        if path == &root.root_path {
             roots_needing_full_sweep.insert(root.root_id);
+            if !tokio::fs::metadata(path).await.is_ok_and(|m| m.is_dir()) {
+                pending_root_watches.insert(root.root_id);
+                watch_deleted_root_ancestor_async(watcher, root.root_path.clone()).await;
+            }
             continue;
         }
-        if let Err(err) = index_single_file(driver, root, path, subindex_secs).await {
-            log_structured(
-                "WARN",
-                plugin_name,
-                &format!("incremental index error for '{}': {err}", path.display()),
-            );
+
+        match tokio::fs::metadata(path).await {
+            Ok(meta) if meta.is_dir() => {
+                roots_needing_full_sweep.insert(root.root_id);
+            }
+            Ok(_) => {
+                if let Err(err) = index_single_file(driver, root, path, subindex_secs).await {
+                    log_structured(
+                        "WARN",
+                        plugin_name,
+                        &format!("incremental index error for '{}': {err}", path.display()),
+                    );
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let Ok(rel) = path.strip_prefix(&root.root_path) else {
+                    continue;
+                };
+                let rel_path = rel.to_string_lossy().replace('\\', "/");
+                if rel_path.is_empty() {
+                    roots_needing_full_sweep.insert(root.root_id);
+                    continue;
+                }
+                if should_skip_rel_path(&rel_path) {
+                    continue;
+                }
+                match driver.get_file_state(root.root_id, &rel_path).await {
+                    Ok(Some(prev)) => {
+                        if let Err(del_err) = driver.delete_file(prev.file.file_id).await {
+                            log_structured(
+                                "WARN",
+                                plugin_name,
+                                &format!(
+                                    "failed to delete removed file '{}': {del_err}",
+                                    path.display()
+                                ),
+                            );
+                        }
+                    }
+                    Ok(None) => {
+                        // Missing path may be a deleted subdirectory whose child files are still indexed.
+                        roots_needing_full_sweep.insert(root.root_id);
+                    }
+                    Err(q_err) => {
+                        log_structured(
+                            "WARN",
+                            plugin_name,
+                            &format!("index lookup failed for '{}': {q_err}", path.display()),
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                log_structured(
+                    "WARN",
+                    plugin_name,
+                    &format!("metadata error for '{}': {err}", path.display()),
+                );
+            }
         }
     }
 
     for root_id in roots_needing_full_sweep {
+        if *shutdown_rx.borrow() {
+            return;
+        }
         if let Some(root) = roots.iter().find(|r| r.root_id == root_id)
-            && let Err(err) = reconcile_archive_root(driver, root, subindex_secs).await
+            && let Err(err) =
+                reconcile_archive_root_with_shutdown(driver, root, subindex_secs, Some(shutdown_rx))
+                    .await
         {
             log_structured(
                 "WARN",
