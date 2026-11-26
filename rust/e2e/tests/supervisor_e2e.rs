@@ -25,9 +25,9 @@ use seedcrust::shm::{IngestPipeline, ShmEgress};
 use seedcrust_e2e::{
     ACQUISITION_PLUGINS as PLUGINS, ALL_PLUGINS, SupervisorGuard, alloc_free_port,
     build_temp_marketplace, collect_files_recursive, ensure_test_prerequisites, find_crustcomp_bin,
-    http_get, make_ms2, make_ms3, read_proc_vmrss_kib, run_crustcomp, sha256_password_hash,
-    short_temp_dir, stationxml_payload, status_json, wait_plugins_healthy, wait_until,
-    wait_until_with_logs, workspace_root, write_fifo_record,
+    http_get, init_supervisor_node, make_ms2, make_ms3, read_proc_vmrss_kib, run_crustcomp,
+    sha256_password_hash, short_temp_dir, stationxml_payload, status_json, wait_plugins_healthy,
+    wait_until, wait_until_with_logs, workspace_root, write_fifo_record,
 };
 use serde_json::Value;
 use tempfile::TempDir;
@@ -89,7 +89,7 @@ fn marketplace_toml_validates_with_crust_marketplace() {
 
 #[test]
 fn colocated_acquisition_node_supervisor_e2e() {
-    let Some((crustcomp, ws)) = ensure_test_prerequisites(&ALL_PLUGINS) else {
+    let Some((crustcomp, ws)) = ensure_test_prerequisites(&PLUGINS) else {
         return;
     };
 
@@ -97,55 +97,32 @@ fn colocated_acquisition_node_supervisor_e2e() {
     let mkt_dir = tmp.path().join("mkt");
     let root = tmp.path().join("root");
     let standalone_root = tmp.path().join("solo");
-    build_temp_marketplace(&crustcomp, &ws, &mkt_dir, false).expect("build temp marketplace");
+    build_temp_marketplace(&crustcomp, &ws, &mkt_dir, &PLUGINS, false)
+        .expect("build temp marketplace");
 
     // Verify standalone compatibility gate for each plugin individually without --force.
     for name in PLUGINS {
-        let solo = standalone_root.join(name);
-        run_crustcomp(&crustcomp, &solo, &["init"]).expect("init solo");
-        run_crustcomp(
+        let target = format!("{name}@seedcrust");
+        init_supervisor_node(
             &crustcomp,
-            &solo,
-            &[
-                "marketplace",
-                "add",
-                "seedcrust",
-                &mkt_dir.to_string_lossy(),
-            ],
+            &standalone_root.join(name),
+            &mkt_dir,
+            &[],
+            &[&[target.as_str()]],
         )
-        .expect("add mkt solo");
-        run_crustcomp(
-            &crustcomp,
-            &solo,
-            &["plugin", "install", &format!("{name}@seedcrust")],
-        )
-        .expect("install solo");
+        .expect("init solo node");
     }
 
     // Co-located acquisition node setup: init -> inventory sync -> bundle install.
-    run_crustcomp(&crustcomp, &root, &["init"]).expect("init");
-    let inv_dir = root.join("etc/inventory");
-    fs::create_dir_all(&inv_dir).expect("create inventory dir");
-    fs::write(inv_dir.join("stations.xml"), stationxml_payload(false)).expect("write stations.xml");
-    run_crustcomp(&crustcomp, &root, &["inventory", "sync"]).expect("inv sync");
-
-    run_crustcomp(
+    let inv_xml = stationxml_payload(false);
+    init_supervisor_node(
         &crustcomp,
         &root,
-        &[
-            "marketplace",
-            "add",
-            "seedcrust",
-            &mkt_dir.to_string_lossy(),
-        ],
+        &mkt_dir,
+        &[("stations.xml", &inv_xml)],
+        &[&["--bundle", "acquisition@seedcrust"]],
     )
-    .expect("add mkt");
-    run_crustcomp(
-        &crustcomp,
-        &root,
-        &["plugin", "install", "--bundle", "acquisition@seedcrust"],
-    )
-    .expect("install acquisition bundle");
+    .expect("init colocated node");
 
     let sl_port = alloc_free_port().expect("sl port");
     let http_port = alloc_free_port().expect("http port");
@@ -327,7 +304,11 @@ group = "acq"
     .expect("wait watcher");
 
     // Verify live reload --json after updating inventory.
-    fs::write(inv_dir.join("stations.xml"), stationxml_payload(true)).expect("update stations.xml");
+    fs::write(
+        root.join("etc/inventory/stations.xml"),
+        stationxml_payload(true),
+    )
+    .expect("update stations.xml");
     run_crustcomp(&crustcomp, &root, &["inventory", "sync"]).expect("inv sync reload");
     let reload_out = run_crustcomp(&crustcomp, &root, &["reload", "--json"]).expect("reload");
     let reload_json: Value = serde_json::from_slice(&reload_out.stdout).expect("parse reload json");
@@ -471,7 +452,7 @@ group = "acq"
 
 #[test]
 fn distributed_processing_only_node_e2e() {
-    let Some((crustcomp, ws)) = ensure_test_prerequisites(&ALL_PLUGINS) else {
+    let Some((crustcomp, ws)) = ensure_test_prerequisites(&PLUGINS) else {
         return;
     };
 
@@ -479,7 +460,8 @@ fn distributed_processing_only_node_e2e() {
     let mkt_dir = tmp.path().join("mkt");
     let acq_root = tmp.path().join("acq");
     let proc_root = tmp.path().join("proc");
-    build_temp_marketplace(&crustcomp, &ws, &mkt_dir, false).expect("build temp marketplace");
+    build_temp_marketplace(&crustcomp, &ws, &mkt_dir, &PLUGINS, false)
+        .expect("build temp marketplace");
 
     // Generate self-signed TLS certificate for acquisition node `localhost`.
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).expect("rcgen");
@@ -493,31 +475,15 @@ fn distributed_processing_only_node_e2e() {
     fs::write(&key_path, key_pem.as_bytes()).expect("write key");
 
     // Node 1: Acquisition node running seedcrust with TLS + USERPASS auth.
-    run_crustcomp(&crustcomp, &acq_root, &["init"]).expect("init acq");
-    fs::create_dir_all(acq_root.join("etc/inventory")).expect("acq inventory dir");
-    fs::write(
-        acq_root.join("etc/inventory/stations.xml"),
-        stationxml_payload(false),
-    )
-    .expect("write acq stations.xml");
-    run_crustcomp(&crustcomp, &acq_root, &["inventory", "sync"]).expect("inv sync acq");
-    run_crustcomp(
+    let inv_xml = stationxml_payload(false);
+    init_supervisor_node(
         &crustcomp,
         &acq_root,
-        &[
-            "marketplace",
-            "add",
-            "seedcrust",
-            &mkt_dir.to_string_lossy(),
-        ],
+        &mkt_dir,
+        &[("stations.xml", &inv_xml)],
+        &[&["seedcrust@seedcrust"]],
     )
-    .expect("add mkt acq");
-    run_crustcomp(
-        &crustcomp,
-        &acq_root,
-        &["plugin", "install", "seedcrust@seedcrust"],
-    )
-    .expect("install seedcrust");
+    .expect("init acq node");
 
     let acq_tcp_port = alloc_free_port().expect("acq tcp port");
     let acq_tls_port = alloc_free_port().expect("acq tls port");
@@ -584,37 +550,15 @@ reopen_on_eof = true
     .expect("write fifo");
 
     // Node 2: Processing-only node WITHOUT seedcrust installed!
-    run_crustcomp(&crustcomp, &proc_root, &["init"]).expect("init proc");
-    fs::create_dir_all(proc_root.join("etc/inventory")).expect("proc inventory dir");
-    fs::write(
-        proc_root.join("etc/inventory/stations.xml"),
-        stationxml_payload(false),
-    )
-    .expect("write proc stations.xml");
-    run_crustcomp(&crustcomp, &proc_root, &["inventory", "sync"]).expect("inv sync proc");
-    run_crustcomp(
+    let proc_inv_xml = stationxml_payload(false);
+    init_supervisor_node(
         &crustcomp,
         &proc_root,
-        &[
-            "marketplace",
-            "add",
-            "seedcrust",
-            &mkt_dir.to_string_lossy(),
-        ],
+        &mkt_dir,
+        &[("stations.xml", &proc_inv_xml)],
+        &[&["crustarc@seedcrust"], &["crust-watcher@seedcrust"]],
     )
-    .expect("add mkt proc");
-    run_crustcomp(
-        &crustcomp,
-        &proc_root,
-        &["plugin", "install", "crustarc@seedcrust"],
-    )
-    .expect("install crustarc");
-    run_crustcomp(
-        &crustcomp,
-        &proc_root,
-        &["plugin", "install", "crust-watcher@seedcrust"],
-    )
-    .expect("install crust-watcher");
+    .expect("init proc node");
 
     // Assert seedcrust is NOT installed on Node 2.
     let list_out = run_crustcomp(&crustcomp, &proc_root, &["plugin", "list"]).expect("plugin list");
@@ -1112,7 +1056,7 @@ fn benchmark_ringbuffer_shm_and_rss() {
         println!("BENCH_RSS: crustcomp not found");
         return;
     };
-    let release_missing = ALL_PLUGINS
+    let release_missing = PLUGINS
         .iter()
         .any(|p| !ws.join("target/release").join(p).is_file());
     if release_missing {
@@ -1121,34 +1065,19 @@ fn benchmark_ringbuffer_shm_and_rss() {
     }
 
     let mkt_dir = tmp.path().join("mkt");
-    build_temp_marketplace(&crustcomp, &ws, &mkt_dir, true).expect("build temp marketplace");
+    build_temp_marketplace(&crustcomp, &ws, &mkt_dir, &PLUGINS, true)
+        .expect("build temp marketplace");
 
     let root = tmp.path().join("root");
-    run_crustcomp(&crustcomp, &root, &["init"]).expect("init");
-    fs::create_dir_all(root.join("etc/inventory")).expect("inv dir");
-    fs::write(
-        root.join("etc/inventory/stations.xml"),
-        stationxml_payload(false),
-    )
-    .expect("stations.xml");
-    run_crustcomp(&crustcomp, &root, &["inventory", "sync"]).expect("inv sync");
-    run_crustcomp(
+    let inv_xml = stationxml_payload(false);
+    init_supervisor_node(
         &crustcomp,
         &root,
-        &[
-            "marketplace",
-            "add",
-            "seedcrust",
-            &mkt_dir.to_string_lossy(),
-        ],
+        &mkt_dir,
+        &[("stations.xml", &inv_xml)],
+        &[&["--bundle", "acquisition@seedcrust"]],
     )
-    .expect("add mkt");
-    run_crustcomp(
-        &crustcomp,
-        &root,
-        &["plugin", "install", "--bundle", "acquisition@seedcrust"],
-    )
-    .expect("install acquisition");
+    .expect("init bench node");
 
     let sl_port = alloc_free_port().expect("sl port");
     let http_port = alloc_free_port().expect("http port");

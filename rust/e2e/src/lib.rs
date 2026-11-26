@@ -163,12 +163,25 @@ impl Drop for SupervisorGuard {
     }
 }
 
-/// Package all SeedCrust plugins into `mkt_dir/dist/` and write a complete `marketplace.toml`
-/// containing `acquisition`, `webservices`, and `full` Bundles.
+fn format_toml_string(val: &str) -> String {
+    toml::Value::String(val.to_string()).to_string()
+}
+
+fn format_toml_string_array(items: &[String]) -> String {
+    items
+        .iter()
+        .map(|s| format_toml_string(s))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Package the requested `plugins` into `mkt_dir/dist/` and write a `marketplace.toml`
+/// emitting only `[bundles]` whose member plugins are all present in `plugins`.
 pub fn build_temp_marketplace(
     crustcomp: &Path,
     ws: &Path,
     mkt_dir: &Path,
+    plugins: &[&str],
     prefer_release: bool,
 ) -> Result<(), String> {
     let dist_dir = mkt_dir.join("dist");
@@ -176,7 +189,7 @@ pub fn build_temp_marketplace(
         .map_err(|e| format!("create temp dist {}: {e}", dist_dir.display()))?;
 
     let mut plugins_toml = String::new();
-    for name in ALL_PLUGINS {
+    for name in plugins {
         let plugin_dir = ws.join("plugins").join(name);
         let bin = find_plugin_bin(ws, name, prefer_release)
             .ok_or_else(|| format!("missing compiled plugin binary for {name}"))?;
@@ -204,23 +217,74 @@ pub fn build_temp_marketplace(
             .map_err(|e| format!("read archive {}: {e}", archive_abs.display()))?;
         let sha = sha256_hex(&bytes);
         let desc = manifest.description.as_deref().unwrap_or("");
-        let deps = manifest
-            .dependencies
-            .iter()
-            .map(|d| format!("\"{d}\""))
-            .collect::<Vec<_>>()
-            .join(", ");
+        let deps = format_toml_string_array(&manifest.dependencies);
         plugins_toml.push_str(&format!(
-            "\n[[plugins]]\nname = \"{name}\"\nversion = \"{}\"\ndescription = \"{desc}\"\narchive = \"{archive_rel}\"\nsha256 = \"{sha}\"\ncrustcomp_api = \"{}\"\nipc_proto = \"{}\"\nos = \"{}\"\narch = \"{}\"\ndependencies = [{deps}]\n",
-            manifest.version, manifest.crustcomp_api, manifest.ipc_proto, manifest.os, manifest.arch
+            "\n[[plugins]]\nname = {}\nversion = {}\ndescription = {}\narchive = {}\nsha256 = {}\ncrustcomp_api = {}\nipc_proto = {}\nos = {}\narch = {}\ndependencies = [{deps}]\n",
+            format_toml_string(name),
+            format_toml_string(&manifest.version),
+            format_toml_string(desc),
+            format_toml_string(&archive_rel),
+            format_toml_string(&sha),
+            format_toml_string(&manifest.crustcomp_api),
+            format_toml_string(&manifest.ipc_proto),
+            format_toml_string(&manifest.os),
+            format_toml_string(&manifest.arch),
         ));
     }
 
+    let mut bundles_toml = String::from("\n[bundles]\n");
+    if ACQUISITION_PLUGINS.iter().all(|p| plugins.contains(p)) {
+        bundles_toml.push_str("acquisition = [\"seedcrust\", \"crustarc\", \"crust-watcher\"]\n");
+    }
+    if WEBSERVICES_PLUGINS.iter().all(|p| plugins.contains(p)) {
+        bundles_toml.push_str("webservices = [\"crust-fdsnws\"]\n");
+    }
+    if ALL_PLUGINS.iter().all(|p| plugins.contains(p)) {
+        bundles_toml.push_str(
+            "full = [\"seedcrust\", \"crustarc\", \"crust-watcher\", \"crust-fdsnws\"]\n",
+        );
+    }
+
     let catalog = format!(
-        "[marketplace]\nname = \"seedcrust\"\ndescription = \"SeedCrust test marketplace\"\n{plugins_toml}\n[bundles]\nacquisition = [\"seedcrust\", \"crustarc\", \"crust-watcher\"]\nwebservices = [\"crust-fdsnws\"]\nfull = [\"seedcrust\", \"crustarc\", \"crust-watcher\", \"crust-fdsnws\"]\n"
+        "[marketplace]\nname = \"seedcrust\"\ndescription = \"SeedCrust test marketplace\"\n{plugins_toml}{bundles_toml}"
     );
     let mkt_toml = mkt_dir.join("marketplace.toml");
     fs::write(&mkt_toml, catalog).map_err(|e| format!("write {}: {e}", mkt_toml.display()))
+}
+
+/// Initialize a `$CRUSTCOMP_ROOT`, write `etc/inventory/*` files (running `inventory sync` when
+/// non-empty), register `mkt_dir` as the `seedcrust` Marketplace, and install requested targets.
+pub fn init_supervisor_node(
+    crustcomp: &Path,
+    root: &Path,
+    mkt_dir: &Path,
+    inventory_files: &[(&str, &str)],
+    install_targets: &[&[&str]],
+) -> Result<(), String> {
+    run_crustcomp(crustcomp, root, &["init"])?;
+    if !inventory_files.is_empty() {
+        let inv_dir = root.join("etc/inventory");
+        fs::create_dir_all(&inv_dir)
+            .map_err(|e| format!("create inventory dir {}: {e}", inv_dir.display()))?;
+        for (filename, content) in inventory_files {
+            let path = inv_dir.join(filename);
+            fs::write(&path, content)
+                .map_err(|e| format!("write inventory {}: {e}", path.display()))?;
+        }
+        run_crustcomp(crustcomp, root, &["inventory", "sync"])?;
+    }
+    let mkt_str = mkt_dir.to_string_lossy().into_owned();
+    run_crustcomp(
+        crustcomp,
+        root,
+        &["marketplace", "add", "seedcrust", &mkt_str],
+    )?;
+    for args in install_targets {
+        let mut cmd = vec!["plugin", "install"];
+        cmd.extend_from_slice(args);
+        run_crustcomp(crustcomp, root, &cmd)?;
+    }
+    Ok(())
 }
 
 /// Build a synthetic StationXML 1.0 payload containing `IU.ANMO`, `XX.TEST`, and optionally `ZZ.EXTRA`.
@@ -350,6 +414,22 @@ pub fn write_fifo_record(fifo_path: &Path, bytes: &[u8]) -> Result<(), String> {
     }
 }
 
+/// Collect the contents of `var/log/*` across `log_dirs` for timeout diagnostics.
+pub fn collect_supervisor_logs(log_dirs: &[&Path]) -> String {
+    let mut logs = String::new();
+    for root in log_dirs {
+        let log_dir = root.join("var/log");
+        if let Ok(entries) = fs::read_dir(&log_dir) {
+            for entry in entries.flatten() {
+                if let Ok(text) = fs::read_to_string(entry.path()) {
+                    logs.push_str(&format!("\n=== {} ===\n{text}", entry.path().display()));
+                }
+            }
+        }
+    }
+    logs
+}
+
 /// Poll `cond` until it returns `true` or `timeout` expires, attaching `var/log/*` contents on timeout.
 pub fn wait_until_with_logs<F: FnMut() -> bool>(
     timeout: Duration,
@@ -364,17 +444,7 @@ pub fn wait_until_with_logs<F: FnMut() -> bool>(
         }
         thread::sleep(Duration::from_millis(100));
     }
-    let mut logs = String::new();
-    for root in log_dirs {
-        let log_dir = root.join("var/log");
-        if let Ok(entries) = fs::read_dir(&log_dir) {
-            for entry in entries.flatten() {
-                if let Ok(text) = fs::read_to_string(entry.path()) {
-                    logs.push_str(&format!("\n=== {} ===\n{text}", entry.path().display()));
-                }
-            }
-        }
-    }
+    let logs = collect_supervisor_logs(log_dirs);
     Err(format!(
         "timed out after {timeout:?} waiting for: {desc}{logs}"
     ))
@@ -502,36 +572,77 @@ pub fn read_proc_vmrss_kib(pid: u64) -> Result<u64, String> {
         .map_err(|e| format!("parse VmRSS KiB '{kib_str}': {e}"))
 }
 
-/// Locate the optional read-only `SeisComP/main@v7` `apps/fdsnws/test/data` directory if present.
-pub fn find_seiscomp_fdsnws_test_data(ws: &Path) -> Option<PathBuf> {
-    if let Some(explicit) = std::env::var_os("SEISCOMP_FDSNWS_TEST_DATA") {
-        let p = PathBuf::from(explicit);
-        if p.join("results").is_dir() && p.join("sds").is_dir() {
-            return Some(p);
-        }
-    }
-    let candidates = [
-        ws.join("reference/seiscomp-main/apps/fdsnws/test/data"),
-        PathBuf::from(
-            "/home/utabdev/seis-project/seedcrust/reference/seiscomp-main/apps/fdsnws/test/data",
-        ),
-    ];
-    for cand in candidates {
-        if cand.join("results").is_dir() && cand.join("sds").is_dir() {
-            return Some(cand);
-        }
-    }
-    if let Some(parent) = ws.parent()
-        && let Ok(entries) = fs::read_dir(parent)
+fn is_valid_fdsnws_test_data(dir: &Path) -> bool {
+    dir.join("results").is_dir() && dir.join("sds").is_dir()
+}
+
+/// Deterministically locate the read-only `SeisComP/main@v7` `apps/fdsnws/test/data` directory.
+///
+/// - If `SEISCOMP_FDSNWS_TEST_DATA` is explicitly set and non-empty, validates it and fails fast
+///   on missing/invalid layout instead of falling through.
+/// - Otherwise checks `ws/reference/...`, `<git-common-dir>/../reference/...`, and registered git
+///   worktrees of the same repository via `git worktree list --porcelain`.
+pub fn find_seiscomp_fdsnws_test_data(ws: &Path) -> Result<Option<PathBuf>, String> {
+    if let Some(explicit) = std::env::var_os("SEISCOMP_FDSNWS_TEST_DATA")
+        && !explicit.is_empty()
     {
-        for entry in entries.flatten() {
-            let cand = entry
-                .path()
-                .join("reference/seiscomp-main/apps/fdsnws/test/data");
-            if cand.join("results").is_dir() && cand.join("sds").is_dir() {
-                return Some(cand);
+        let p = PathBuf::from(explicit);
+        if is_valid_fdsnws_test_data(&p) {
+            return Ok(Some(p));
+        }
+        return Err(format!(
+            "SEISCOMP_FDSNWS_TEST_DATA='{}' is missing expected 'results' and 'sds' directories",
+            p.display()
+        ));
+    }
+
+    let rel_suffix = "reference/seiscomp-main/apps/fdsnws/test/data";
+    let direct = ws.join(rel_suffix);
+    if is_valid_fdsnws_test_data(&direct) {
+        return Ok(Some(direct));
+    }
+
+    if let Ok(out) = Command::new("git")
+        .arg("-C")
+        .arg(ws)
+        .args(["rev-parse", "--git-common-dir"])
+        .output()
+        && out.status.success()
+    {
+        let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !raw.is_empty() {
+            let common = Path::new(&raw);
+            let abs_common = if common.is_absolute() {
+                common.to_path_buf()
+            } else {
+                ws.join(common)
+            };
+            if let Some(repo_root) = abs_common.parent() {
+                let cand = repo_root.join(rel_suffix);
+                if is_valid_fdsnws_test_data(&cand) {
+                    return Ok(Some(cand));
+                }
             }
         }
     }
-    None
+
+    if let Ok(out) = Command::new("git")
+        .arg("-C")
+        .arg(ws)
+        .args(["worktree", "list", "--porcelain"])
+        .output()
+        && out.status.success()
+    {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        for line in stdout.lines() {
+            if let Some(wt_raw) = line.strip_prefix("worktree ") {
+                let cand = Path::new(wt_raw.trim()).join(rel_suffix);
+                if is_valid_fdsnws_test_data(&cand) {
+                    return Ok(Some(cand));
+                }
+            }
+        }
+    }
+
+    Ok(None)
 }

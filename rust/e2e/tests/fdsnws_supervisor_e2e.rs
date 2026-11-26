@@ -8,23 +8,24 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crust_auth::{DigestAlgorithm, DigestQop, compute_digest_ha1, compute_digest_response};
+use crust_marketplace::PluginManifest;
 use crust_mseed::{
-    Encoding, NsTime, PackOptions, SampleSlice, SourceId, Subseconds, TimeFormat,
+    DecodedSamples, Encoding, NsTime, PackOptions, SampleSlice, SourceId, Subseconds, TimeFormat,
     detect_record_len, pack_v2, parse_record,
 };
 use quick_xml::Reader;
 use quick_xml::events::Event;
-use reqwest::Client;
 use reqwest::header::{
     AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_TYPE, IF_MODIFIED_SINCE, IF_NONE_MATCH,
     LAST_MODIFIED, WWW_AUTHENTICATE,
 };
+use reqwest::{Certificate, Client};
 use seedcrust_e2e::{
     ALL_PLUGINS, SupervisorGuard, WEBSERVICES_PLUGINS, alloc_free_port, build_temp_marketplace,
     collect_files_recursive, ensure_test_prerequisites, find_crustcomp_bin,
-    find_seiscomp_fdsnws_test_data, make_ms2_at, read_proc_vmrss_kib, run_cmd, run_crustcomp,
-    short_temp_dir, stationxml_payload, status_json, wait_plugins_healthy, wait_until_with_logs,
-    workspace_root, write_fifo_record,
+    find_seiscomp_fdsnws_test_data, init_supervisor_node, make_ms2_at, read_proc_vmrss_kib,
+    run_cmd, run_crustcomp, short_temp_dir, stationxml_payload, status_json, wait_plugins_healthy,
+    wait_until_with_logs, workspace_root, write_fifo_record,
 };
 use serde_json::Value;
 
@@ -130,19 +131,33 @@ fn assert_zero_cdn_html(html: &str) {
     );
 }
 
-fn parse_mseed_stream_records(mut bytes: &[u8]) -> Vec<(String, i64, u32, u8)> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedMseedRecord {
+    source_id: String,
+    start_ns: i64,
+    sample_count: u32,
+    format_version: u8,
+    i32_samples: Option<Vec<i32>>,
+}
+
+fn parse_mseed_stream_records(mut bytes: &[u8]) -> Vec<ParsedMseedRecord> {
     let mut out = Vec::new();
     while !bytes.is_empty() {
         let (_ver, len) = detect_record_len(bytes).expect("detect_record_len");
         assert!(bytes.len() >= len, "truncated miniSEED record");
         let rec_bytes = &bytes[..len];
         let parsed = parse_record(rec_bytes).expect("parse_record");
-        out.push((
-            parsed.header.source_id.as_urn(),
-            parsed.header.start_time.as_nanos(),
-            parsed.header.sample_count,
-            parsed.header.format_version,
-        ));
+        let i32_samples = match parsed.decode_samples().expect("decode_samples") {
+            DecodedSamples::I32(v) => Some(v),
+            _ => None,
+        };
+        out.push(ParsedMseedRecord {
+            source_id: parsed.header.source_id.as_urn(),
+            start_ns: parsed.header.start_time.as_nanos(),
+            sample_count: parsed.header.sample_count,
+            format_version: parsed.header.format_version,
+            i32_samples,
+        });
         bytes = &bytes[len..];
     }
     out
@@ -183,6 +198,35 @@ fn build_digest_header(
         "Digest username=\"{username}\", realm=\"{realm}\", nonce=\"{nonce}\", uri=\"{uri}\", qop=auth, nc={nc}, cnonce=\"{cnonce}\", response=\"{resp}\", algorithm={}",
         alg.as_rfc_str()
     )
+}
+
+async fn get_with_digest_auth(
+    client: &Client,
+    base_url: &str,
+    uri: &str,
+    username: &str,
+    password: &str,
+) -> reqwest::Response {
+    let unauth = client
+        .get(format!("{base_url}{uri}"))
+        .send()
+        .await
+        .expect("unauthenticated request");
+    assert_eq!(unauth.status(), 401, "expected 401 for {uri}");
+    let challenge = unauth
+        .headers()
+        .get(WWW_AUTHENTICATE)
+        .expect("WWW-Authenticate")
+        .to_str()
+        .expect("header str")
+        .to_string();
+    let auth_hdr = build_digest_header(&challenge, username, password, "GET", uri);
+    client
+        .get(format!("{base_url}{uri}"))
+        .header(AUTHORIZATION, auth_hdr)
+        .send()
+        .await
+        .expect("authenticated request")
 }
 
 fn sample_quakeml_v7_style() -> &'static str {
@@ -338,38 +382,25 @@ fn build_v7_stationxml_payload() -> &'static str {
 
 #[test]
 fn webservices_bundle_standalone_lifecycle_reload_and_scope_e2e() {
-    let Some((crustcomp, ws)) = ensure_test_prerequisites(&ALL_PLUGINS) else {
+    let Some((crustcomp, ws)) = ensure_test_prerequisites(&WEBSERVICES_PLUGINS) else {
         return;
     };
 
     let tmp = short_temp_dir("sc-ws-").expect("tempdir");
     let mkt_dir = tmp.path().join("mkt");
     let root = tmp.path().join("root");
-    build_temp_marketplace(&crustcomp, &ws, &mkt_dir, false).expect("build temp marketplace");
+    build_temp_marketplace(&crustcomp, &ws, &mkt_dir, &WEBSERVICES_PLUGINS, false)
+        .expect("build temp marketplace");
 
-    run_crustcomp(&crustcomp, &root, &["init"]).expect("init");
-    let inv_dir = root.join("etc/inventory");
-    fs::create_dir_all(&inv_dir).expect("inv dir");
-    fs::write(inv_dir.join("stations.xml"), stationxml_payload(false)).expect("stations.xml");
-    run_crustcomp(&crustcomp, &root, &["inventory", "sync"]).expect("inv sync");
-
-    run_crustcomp(
+    let initial_inv = stationxml_payload(false);
+    init_supervisor_node(
         &crustcomp,
         &root,
-        &[
-            "marketplace",
-            "add",
-            "seedcrust",
-            &mkt_dir.to_string_lossy(),
-        ],
+        &mkt_dir,
+        &[("stations.xml", &initial_inv)],
+        &[&["--bundle", "webservices@seedcrust"]],
     )
-    .expect("marketplace add");
-    run_crustcomp(
-        &crustcomp,
-        &root,
-        &["plugin", "install", "--bundle", "webservices@seedcrust"],
-    )
-    .expect("install webservices bundle");
+    .expect("init webservices node");
 
     // Confirm standalone installation without acquisition plugins.
     let list_out = run_crustcomp(&crustcomp, &root, &["plugin", "list"]).expect("plugin list");
@@ -402,8 +433,23 @@ fn webservices_bundle_standalone_lifecycle_reload_and_scope_e2e() {
     fs::create_dir_all(&quakeml_dir).expect("mkdir quakeml");
     fs::write(quakeml_dir.join("catalog.xml"), sample_quakeml_v7_style()).expect("write quakeml");
 
+    // Generate ephemeral TLS cert/key so both [http] and [tls] listeners are exercised.
+    let cert =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_string(), "127.0.0.1".to_string()])
+            .expect("rcgen tls cert");
+    let cert_pem = cert.cert.pem();
+    let key_pem = cert.key_pair.serialize_pem();
+    let tls_dir = tmp.path().join("tls");
+    fs::create_dir_all(&tls_dir).expect("mkdir tls");
+    let cert_path = tls_dir.join("server.crt");
+    let key_path = tls_dir.join("server.key");
+    fs::write(&cert_path, cert_pem.as_bytes()).expect("write cert");
+    fs::write(&key_path, key_pem.as_bytes()).expect("write key");
+
     let http_port = alloc_free_port().expect("http port");
+    let tls_port = alloc_free_port().expect("tls port");
     let base_url = format!("http://127.0.0.1:{http_port}");
+    let tls_base_url = format!("https://127.0.0.1:{tls_port}");
     let write_fdsnws_cfg = |prometheus_enabled: bool| {
         fs::write(
             root.join("etc/plugins/crust-fdsnws.toml"),
@@ -411,6 +457,12 @@ fn webservices_bundle_standalone_lifecycle_reload_and_scope_e2e() {
                 r#"[http]
 enabled = true
 bind = "127.0.0.1:{http_port}"
+
+[tls]
+enabled = true
+bind = "127.0.0.1:{tls_port}"
+cert_path = "{}"
+key_path = "{}"
 
 [realtime]
 enabled = false
@@ -425,7 +477,9 @@ watch_enabled = true
 
 [metrics]
 prometheus_enabled = {prometheus_enabled}
-"#
+"#,
+                cert_path.display(),
+                key_path.display()
             ),
         )
         .expect("write crust-fdsnws.toml");
@@ -448,166 +502,27 @@ prometheus_enabled = {prometheus_enabled}
         .timeout(Duration::from_secs(5))
         .build()
         .expect("reqwest client");
+    let tls_cert = Certificate::from_pem(cert_pem.as_bytes()).expect("parse cert pem");
+    let tls_client = Client::builder()
+        .add_root_certificate(tls_cert)
+        .timeout(Duration::from_secs(5))
+        .build()
+        .expect("reqwest tls client");
 
-    rt.block_on(async {
-        // Health, OpenAPI, UI, and disabled /metrics
-        let health: Value = client
-            .get(format!("{base_url}/healthz"))
-            .send()
-            .await
-            .expect("healthz")
-            .json()
-            .await
-            .expect("healthz json");
-        assert_eq!(health["status"].as_str(), Some("ok"));
-        assert_eq!(health["plugin"].as_str(), Some("crust-fdsnws"));
-        assert_eq!(health["services"]["dataselect"].as_bool(), Some(true));
-        assert_eq!(health["services"]["station"].as_bool(), Some(true));
-        assert_eq!(health["services"]["event"].as_bool(), Some(true));
-        assert_eq!(health["services"]["availability"].as_bool(), Some(true));
+    rt.block_on(verify_standalone_initial_endpoints(
+        &client,
+        &tls_client,
+        &base_url,
+        &tls_base_url,
+        &root,
+    ));
 
-        let metrics_off = client
-            .get(format!("{base_url}/metrics"))
-            .send()
-            .await
-            .expect("metrics off");
-        assert_eq!(metrics_off.status(), 404);
-
-        let openapi: Value = client
-            .get(format!("{base_url}/openapi.json"))
-            .send()
-            .await
-            .expect("openapi")
-            .json()
-            .await
-            .expect("openapi json");
-        assert!(openapi["paths"]["/fdsnws/dataselect/1/query"].is_object());
-        assert!(openapi["paths"]["/fdsnws/station/1/query"].is_object());
-        assert!(openapi["paths"]["/fdsnws/event/1/query"].is_object());
-        assert!(openapi["paths"]["/fdsnws/availability/1/query"].is_object());
-
-        for ui_path in [
-            "/",
-            "/fdsnws/dataselect/1/builder",
-            "/fdsnws/station/1/builder",
-            "/fdsnws/event/1/builder",
-            "/fdsnws/availability/1/builder",
-        ] {
-            let resp = client
-                .get(format!("{base_url}{ui_path}"))
-                .send()
-                .await
-                .expect("ui get");
-            assert_eq!(resp.status(), 200, "UI path {ui_path}");
-            let html = resp.text().await.expect("ui html");
-            assert_zero_cdn_html(&html);
-        }
-
-        // Versions and ObsPy-hardened WADLs for all 4 services
-        for (svc, expected_ver) in [
-            ("dataselect", "1.1.0"),
-            ("station", "1.1.0"),
-            ("event", "1.2.0"),
-            ("availability", "1.0.0"),
-        ] {
-            let ver = client
-                .get(format!("{base_url}/fdsnws/{svc}/1/version"))
-                .send()
-                .await
-                .expect("version")
-                .text()
-                .await
-                .expect("version text");
-            assert_eq!(ver.trim(), expected_ver);
-
-            let wadl = client
-                .get(format!("{base_url}/fdsnws/{svc}/1/application.wadl"))
-                .send()
-                .await
-                .expect("wadl")
-                .text()
-                .await
-                .expect("wadl text");
-            validate_obspy_wadl(&wadl);
-        }
-
-        // Station query
-        let sta_txt = client
-            .get(format!(
-                "{base_url}/fdsnws/station/1/query?format=text&level=station"
-            ))
-            .send()
-            .await
-            .expect("station text")
-            .text()
-            .await
-            .expect("station text body");
-        assert!(sta_txt.contains("IU|ANMO|"));
-        assert!(sta_txt.contains("XX|TEST|"));
-
-        // Event query (wait for background QuakeML ingest)
-        let ev_deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let resp = client
-                .get(format!("{base_url}/fdsnws/event/1/query?format=text"))
-                .send()
-                .await
-                .expect("event text");
-            if resp.status() == 200 {
-                let body = resp.text().await.expect("event body");
-                if body.contains("gfz2021meng") && body.contains("rs2019qsodmc") {
-                    break;
-                }
-            }
-            assert!(
-                Instant::now() < ev_deadline,
-                "timed out waiting for event ingestion"
-            );
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-
-        // Availability query (wait for background AvailabilityIndexDriver)
-        let av_deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let resp = client
-                .get(format!("{base_url}/fdsnws/availability/1/query"))
-                .send()
-                .await
-                .expect("availability query");
-            if resp.status() == 200 {
-                let body = resp.text().await.expect("availability body");
-                if body.contains("IU")
-                    && body.contains("ANMO")
-                    && body.contains("XX")
-                    && body.contains("TEST")
-                {
-                    break;
-                }
-            }
-            assert!(
-                Instant::now() < av_deadline,
-                "timed out waiting for availability index"
-            );
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-
-        // Dataselect query
-        let ds_resp = client
-            .get(format!(
-                "{base_url}/fdsnws/dataselect/1/query?net=IU&sta=ANMO&cha=BHZ"
-            ))
-            .send()
-            .await
-            .expect("dataselect get");
-        assert_eq!(ds_resp.status(), 200);
-        let ds_bytes = ds_resp.bytes().await.expect("ds bytes");
-        let parsed = parse_mseed_stream_records(&ds_bytes);
-        assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0].0, "FDSN:IU_ANMO_00_B_H_Z");
-    });
-
-    // Live reload: update inventory (add ZZ.EXTRA) + enable Prometheus /metrics
-    fs::write(inv_dir.join("stations.xml"), stationxml_payload(true)).expect("update stations.xml");
+    // Live reload: update inventory (add ZZ.EXTRA) + enable Prometheus /metrics.
+    fs::write(
+        root.join("etc/inventory/stations.xml"),
+        stationxml_payload(true),
+    )
+    .expect("update stations.xml");
     run_crustcomp(&crustcomp, &root, &["inventory", "sync"]).expect("inv sync reload");
     write_fdsnws_cfg(true);
     let reload_out = run_crustcomp(&crustcomp, &root, &["reload", "--json"]).expect("reload");
@@ -617,102 +532,312 @@ prometheus_enabled = {prometheus_enabled}
     assert_eq!(reloaded[0]["ok"].as_bool(), Some(true));
     assert_eq!(reloaded[0]["inventory"]["stations"].as_u64(), Some(3));
 
-    rt.block_on(async {
-        let m_resp = client
-            .get(format!("{base_url}/metrics"))
-            .send()
-            .await
-            .expect("metrics on");
-        assert_eq!(m_resp.status(), 200);
-        let m_body = m_resp.text().await.expect("metrics text");
-        assert!(m_body.contains("crust_fdsnws_requests_total"));
-
-        let inv_deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let body = client
-                .get(format!(
-                    "{base_url}/fdsnws/station/1/query?format=text&level=station"
-                ))
-                .send()
-                .await
-                .expect("station reload")
-                .text()
-                .await
-                .expect("station reload body");
-            if body.contains("ZZ|EXTRA|") {
-                break;
-            }
-            assert!(
-                Instant::now() < inv_deadline,
-                "timed out waiting for StationCache live reload ZZ.EXTRA"
-            );
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-
-        // Apply SetScope `net:IU` and verify enforcement across station, availability, and dataselect
-        run_crustcomp(
-            &crustcomp,
-            &root,
-            &["plugin", "set-scope", "crust-fdsnws", "net:IU"],
-        )
-        .expect("set-scope");
-
-        let vis_out = run_crustcomp(
-            &crustcomp,
-            &root,
-            &["plugin", "visible-stations", "crust-fdsnws", "--json"],
-        )
-        .expect("visible-stations");
-        let vis_json: Value = serde_json::from_slice(&vis_out.stdout).expect("vis json");
-        assert_eq!(vis_json["visible_stations"], serde_json::json!(["IU.ANMO"]));
-
-        let sta_iu = client
-            .get(format!(
-                "{base_url}/fdsnws/station/1/query?format=text&sta=ANMO"
-            ))
-            .send()
-            .await
-            .expect("sta iu");
-        assert_eq!(sta_iu.status(), 200);
-        let sta_xx = client
-            .get(format!(
-                "{base_url}/fdsnws/station/1/query?format=text&sta=TEST"
-            ))
-            .send()
-            .await
-            .expect("sta xx");
-        assert_eq!(sta_xx.status(), 204);
-
-        let av_xx = client
-            .get(format!("{base_url}/fdsnws/availability/1/query?sta=TEST"))
-            .send()
-            .await
-            .expect("av xx");
-        assert_eq!(av_xx.status(), 204);
-
-        let ds_xx = client
-            .get(format!("{base_url}/fdsnws/dataselect/1/query?sta=TEST"))
-            .send()
-            .await
-            .expect("ds xx");
-        assert_eq!(ds_xx.status(), 204);
-
-        // Clear scope -> XX.TEST visible again
-        run_crustcomp(&crustcomp, &root, &["plugin", "set-scope", "crust-fdsnws"])
-            .expect("clear scope");
-        let sta_xx_restored = client
-            .get(format!(
-                "{base_url}/fdsnws/station/1/query?format=text&sta=TEST"
-            ))
-            .send()
-            .await
-            .expect("sta xx restored");
-        assert_eq!(sta_xx_restored.status(), 200);
-    });
+    rt.block_on(verify_standalone_reload_and_scope(
+        &client, &crustcomp, &root, &base_url,
+    ));
 
     run_crustcomp(&crustcomp, &root, &["stop"]).expect("stop");
     let stopped = status_json(&crustcomp, &root).expect("status stopped");
     assert_eq!(stopped["daemon_running"].as_bool(), Some(false));
+}
+
+async fn verify_standalone_initial_endpoints(
+    client: &Client,
+    tls_client: &Client,
+    base_url: &str,
+    tls_base_url: &str,
+    root: &Path,
+) {
+    // Health, OpenAPI, UI, and disabled /metrics
+    let health_resp = client
+        .get(format!("{base_url}/healthz"))
+        .send()
+        .await
+        .expect("healthz");
+    assert_eq!(health_resp.status(), 200);
+    assert!(
+        health_resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.contains("application/json"))
+    );
+    let health: Value = health_resp.json().await.expect("healthz json");
+    assert_eq!(health["status"].as_str(), Some("ok"));
+    assert_eq!(health["plugin"].as_str(), Some("crust-fdsnws"));
+    assert_eq!(health["services"]["dataselect"].as_bool(), Some(true));
+    assert_eq!(health["services"]["station"].as_bool(), Some(true));
+    assert_eq!(health["services"]["event"].as_bool(), Some(true));
+    assert_eq!(health["services"]["availability"].as_bool(), Some(true));
+
+    let metrics_off = client
+        .get(format!("{base_url}/metrics"))
+        .send()
+        .await
+        .expect("metrics off");
+    assert_eq!(metrics_off.status(), 404);
+
+    let openapi_resp = client
+        .get(format!("{base_url}/openapi.json"))
+        .send()
+        .await
+        .expect("openapi");
+    assert_eq!(openapi_resp.status(), 200);
+    assert!(
+        openapi_resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.contains("application/json"))
+    );
+    let openapi: Value = openapi_resp.json().await.expect("openapi json");
+    assert!(openapi["paths"]["/fdsnws/dataselect/1/query"].is_object());
+    assert!(openapi["paths"]["/fdsnws/station/1/query"].is_object());
+    assert!(openapi["paths"]["/fdsnws/event/1/query"].is_object());
+    assert!(openapi["paths"]["/fdsnws/availability/1/query"].is_object());
+
+    for ui_path in [
+        "/",
+        "/fdsnws/dataselect/1/builder",
+        "/fdsnws/station/1/builder",
+        "/fdsnws/event/1/builder",
+        "/fdsnws/availability/1/builder",
+    ] {
+        let resp = client
+            .get(format!("{base_url}{ui_path}"))
+            .send()
+            .await
+            .expect("ui get");
+        assert_eq!(resp.status(), 200, "UI path {ui_path}");
+        assert!(
+            resp.headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|ct| ct.contains("text/html")),
+            "UI path {ui_path} missing text/html"
+        );
+        let html = resp.text().await.expect("ui html");
+        assert_zero_cdn_html(&html);
+    }
+
+    // Versions and ObsPy-hardened WADLs over HTTP and TLS
+    for (svc, expected_ver) in [
+        ("dataselect", "1.1.0"),
+        ("station", "1.1.0"),
+        ("event", "1.2.0"),
+        ("availability", "1.0.0"),
+    ] {
+        let ver_resp = client
+            .get(format!("{base_url}/fdsnws/{svc}/1/version"))
+            .send()
+            .await
+            .expect("version");
+        assert_eq!(ver_resp.status(), 200);
+        assert!(
+            ver_resp
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|ct| ct.contains("text/plain"))
+        );
+        let ver = ver_resp.text().await.expect("version text");
+        assert_eq!(ver.trim(), expected_ver);
+
+        let wadl_resp = client
+            .get(format!("{base_url}/fdsnws/{svc}/1/application.wadl"))
+            .send()
+            .await
+            .expect("wadl");
+        assert_eq!(wadl_resp.status(), 200);
+        assert!(
+            wadl_resp
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|ct| ct.contains("application/xml"))
+        );
+        let wadl = wadl_resp.text().await.expect("wadl text");
+        assert!(
+            wadl.contains("<resources base=\"http://"),
+            "expected http:// base in WADL: {wadl}"
+        );
+        validate_obspy_wadl(&wadl);
+    }
+
+    let tls_wadl_resp = tls_client
+        .get(format!("{tls_base_url}/fdsnws/station/1/application.wadl"))
+        .send()
+        .await
+        .expect("tls wadl");
+    assert_eq!(tls_wadl_resp.status(), 200);
+    let tls_wadl = tls_wadl_resp.text().await.expect("tls wadl text");
+    assert!(
+        tls_wadl.contains("<resources base=\"https://"),
+        "expected https:// base in TLS WADL: {tls_wadl}"
+    );
+    validate_obspy_wadl(&tls_wadl);
+
+    // Station query
+    let sta_resp = client
+        .get(format!(
+            "{base_url}/fdsnws/station/1/query?format=text&level=station"
+        ))
+        .send()
+        .await
+        .expect("station text");
+    assert_eq!(sta_resp.status(), 200);
+    let sta_txt = sta_resp.text().await.expect("station text body");
+    assert!(sta_txt.contains("IU|ANMO|"));
+    assert!(sta_txt.contains("XX|TEST|"));
+
+    // Wait for background QuakeML and SDS availability indexing.
+    wait_urls_ready_async(
+        client,
+        &[
+            &format!("{base_url}/fdsnws/event/1/query?format=text"),
+            &format!("{base_url}/fdsnws/availability/1/query"),
+        ],
+        Duration::from_secs(10),
+        root,
+        "standalone event and availability ingestion",
+    )
+    .await;
+
+    let ev_body = client
+        .get(format!("{base_url}/fdsnws/event/1/query?format=text"))
+        .send()
+        .await
+        .expect("event text")
+        .text()
+        .await
+        .expect("event text body");
+    assert!(ev_body.contains("gfz2021meng") && ev_body.contains("rs2019qsodmc"));
+
+    let av_body = client
+        .get(format!("{base_url}/fdsnws/availability/1/query"))
+        .send()
+        .await
+        .expect("availability body")
+        .text()
+        .await
+        .expect("availability text");
+    assert!(
+        av_body.contains("IU")
+            && av_body.contains("ANMO")
+            && av_body.contains("XX")
+            && av_body.contains("TEST")
+    );
+
+    // Dataselect query
+    let ds_resp = client
+        .get(format!(
+            "{base_url}/fdsnws/dataselect/1/query?net=IU&sta=ANMO&cha=BHZ"
+        ))
+        .send()
+        .await
+        .expect("dataselect get");
+    assert_eq!(ds_resp.status(), 200);
+    let ds_bytes = ds_resp.bytes().await.expect("ds bytes");
+    let parsed = parse_mseed_stream_records(&ds_bytes);
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].source_id, "FDSN:IU_ANMO_00_B_H_Z");
+}
+
+async fn verify_standalone_reload_and_scope(
+    client: &Client,
+    crustcomp: &Path,
+    root: &Path,
+    base_url: &str,
+) {
+    let m_resp = client
+        .get(format!("{base_url}/metrics"))
+        .send()
+        .await
+        .expect("metrics on");
+    assert_eq!(m_resp.status(), 200);
+    let m_body = m_resp.text().await.expect("metrics text");
+    assert!(m_body.contains("crust_fdsnws_requests_total"));
+
+    let inv_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let body = client
+            .get(format!(
+                "{base_url}/fdsnws/station/1/query?format=text&level=station"
+            ))
+            .send()
+            .await
+            .expect("station reload")
+            .text()
+            .await
+            .expect("station reload body");
+        if body.contains("ZZ|EXTRA|") {
+            break;
+        }
+        assert!(
+            Instant::now() < inv_deadline,
+            "timed out waiting for StationCache live reload ZZ.EXTRA"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Apply SetScope `net:IU` and verify enforcement across station, availability, and dataselect.
+    run_crustcomp(
+        crustcomp,
+        root,
+        &["plugin", "set-scope", "crust-fdsnws", "net:IU"],
+    )
+    .expect("set-scope");
+
+    let vis_out = run_crustcomp(
+        crustcomp,
+        root,
+        &["plugin", "visible-stations", "crust-fdsnws", "--json"],
+    )
+    .expect("visible-stations");
+    let vis_json: Value = serde_json::from_slice(&vis_out.stdout).expect("vis json");
+    assert_eq!(vis_json["visible_stations"], serde_json::json!(["IU.ANMO"]));
+
+    let sta_iu = client
+        .get(format!(
+            "{base_url}/fdsnws/station/1/query?format=text&sta=ANMO"
+        ))
+        .send()
+        .await
+        .expect("sta iu");
+    assert_eq!(sta_iu.status(), 200);
+    let sta_xx = client
+        .get(format!(
+            "{base_url}/fdsnws/station/1/query?format=text&sta=TEST"
+        ))
+        .send()
+        .await
+        .expect("sta xx");
+    assert_eq!(sta_xx.status(), 204);
+
+    let av_xx = client
+        .get(format!("{base_url}/fdsnws/availability/1/query?sta=TEST"))
+        .send()
+        .await
+        .expect("av xx");
+    assert_eq!(av_xx.status(), 204);
+
+    let ds_xx = client
+        .get(format!("{base_url}/fdsnws/dataselect/1/query?sta=TEST"))
+        .send()
+        .await
+        .expect("ds xx");
+    assert_eq!(ds_xx.status(), 204);
+
+    // Clear scope -> XX.TEST visible again.
+    run_crustcomp(crustcomp, root, &["plugin", "set-scope", "crust-fdsnws"]).expect("clear scope");
+    let sta_xx_restored = client
+        .get(format!(
+            "{base_url}/fdsnws/station/1/query?format=text&sta=TEST"
+        ))
+        .send()
+        .await
+        .expect("sta xx restored");
+    assert_eq!(sta_xx_restored.status(), 200);
 }
 
 #[test]
@@ -724,31 +849,18 @@ fn full_bundle_colocated_stitching_and_availability_e2e() {
     let tmp = short_temp_dir("sc-full-").expect("tempdir");
     let mkt_dir = tmp.path().join("mkt");
     let root = tmp.path().join("root");
-    build_temp_marketplace(&crustcomp, &ws, &mkt_dir, false).expect("build temp marketplace");
+    build_temp_marketplace(&crustcomp, &ws, &mkt_dir, &ALL_PLUGINS, false)
+        .expect("build temp marketplace");
 
-    run_crustcomp(&crustcomp, &root, &["init"]).expect("init");
-    let inv_dir = root.join("etc/inventory");
-    fs::create_dir_all(&inv_dir).expect("inv dir");
-    fs::write(inv_dir.join("stations.xml"), stationxml_payload(false)).expect("stations.xml");
-    run_crustcomp(&crustcomp, &root, &["inventory", "sync"]).expect("inv sync");
-
-    run_crustcomp(
+    let full_inv = stationxml_payload(false);
+    init_supervisor_node(
         &crustcomp,
         &root,
-        &[
-            "marketplace",
-            "add",
-            "seedcrust",
-            &mkt_dir.to_string_lossy(),
-        ],
+        &mkt_dir,
+        &[("stations.xml", &full_inv)],
+        &[&["--bundle", "full@seedcrust"]],
     )
-    .expect("marketplace add");
-    run_crustcomp(
-        &crustcomp,
-        &root,
-        &["plugin", "install", "--bundle", "full@seedcrust"],
-    )
-    .expect("install full bundle");
+    .expect("init full node");
 
     let sl_port = alloc_free_port().expect("sl port");
     let watcher_port = alloc_free_port().expect("watcher port");
@@ -963,8 +1075,11 @@ realtime_gap_secs = 0
         run_crustcomp(&crustcomp, &root, &["stop", "crustarc"]).expect("stop crustarc");
         thread::sleep(Duration::from_millis(200));
 
-        // Re-inject overlapping rec2 + new hot tail rec3 via seedcrust FIFO.
-        write_fifo_record(&fifo_path, &rec2).expect("fifo r2 overlap");
+        // Re-inject overlapping t2 with distinct sentinel samples alongside new hot tail rec3.
+        let rec2_hot =
+            make_ms2_at("IU", "ANMO", "00", "BHZ", t2, 100.0, &[901, 902, 903, 904])
+                .expect("r2 hot sentinel");
+        write_fifo_record(&fifo_path, &rec2_hot).expect("fifo r2 overlap");
         write_fifo_record(&fifo_path, &rec3).expect("fifo r3 hot");
 
         let stitch_deadline = Instant::now() + Duration::from_secs(10);
@@ -990,7 +1105,7 @@ realtime_gap_secs = 0
             tokio::time::sleep(Duration::from_millis(100)).await;
         };
 
-        let start_times: Vec<i64> = records.iter().map(|r| r.1).collect();
+        let start_times: Vec<i64> = records.iter().map(|r| r.start_ns).collect();
         let unique_times: BTreeSet<i64> = start_times.iter().copied().collect();
         assert_eq!(
             start_times.len(),
@@ -999,6 +1114,19 @@ realtime_gap_secs = 0
         );
         assert_eq!(unique_times.len(), 3);
         assert_eq!(start_times, vec![t1.as_nanos(), t2.as_nanos(), t3.as_nanos()]);
+        assert_eq!(
+            records[0].i32_samples.as_deref(),
+            Some(&[101, 102, 103, 104][..])
+        );
+        assert_eq!(
+            records[1].i32_samples.as_deref(),
+            Some(&[201, 202, 203, 204][..]),
+            "archival t2 record must take precedence over overlapping HotWaveformCache sentinel"
+        );
+        assert_eq!(
+            records[2].i32_samples.as_deref(),
+            Some(&[301, 302, 303, 304][..])
+        );
     });
 
     run_crustcomp(&crustcomp, &root, &["stop"]).expect("stop all");
@@ -1013,35 +1141,17 @@ fn seiscomp_v7_golden_contract_supervisor_e2e() {
     let tmp = short_temp_dir("sc-v7-").expect("tempdir");
     let mkt_dir = tmp.path().join("mkt");
     let root = tmp.path().join("root");
-    build_temp_marketplace(&crustcomp, &ws, &mkt_dir, false).expect("build temp marketplace");
+    build_temp_marketplace(&crustcomp, &ws, &mkt_dir, &WEBSERVICES_PLUGINS, false)
+        .expect("build temp marketplace");
 
-    run_crustcomp(&crustcomp, &root, &["init"]).expect("init");
-    let inv_dir = root.join("etc/inventory");
-    fs::create_dir_all(&inv_dir).expect("inv dir");
-    fs::write(
-        inv_dir.join("v7_stations.xml"),
-        build_v7_stationxml_payload(),
-    )
-    .expect("write inv");
-    run_crustcomp(&crustcomp, &root, &["inventory", "sync"]).expect("inv sync");
-
-    run_crustcomp(
+    init_supervisor_node(
         &crustcomp,
         &root,
-        &[
-            "marketplace",
-            "add",
-            "seedcrust",
-            &mkt_dir.to_string_lossy(),
-        ],
+        &mkt_dir,
+        &[("v7_stations.xml", build_v7_stationxml_payload())],
+        &[&["--bundle", "webservices@seedcrust"]],
     )
-    .expect("marketplace add");
-    run_crustcomp(
-        &crustcomp,
-        &root,
-        &["plugin", "install", "--bundle", "webservices@seedcrust"],
-    )
-    .expect("install webservices");
+    .expect("init v7 node");
 
     // Create SDS fixtures mirroring SeisComP/main@v7 test-dataselect / test-availability:
     // - AM.R187C.00.EHZ (open, 100 Hz)
@@ -1146,333 +1256,467 @@ restricted_stations = ["AM.R0F05"]
         .expect("client");
 
     rt.block_on(async {
-        // Wait for background index + event ingest
         wait_urls_ready_async(
             &client,
-            &format!("{base_url}/fdsnws/availability/1/extent"),
-            &format!("{base_url}/fdsnws/event/1/query?format=text"),
+            &[
+                &format!("{base_url}/fdsnws/availability/1/extent?sta=R187C&cha=HDF"),
+                &format!("{base_url}/fdsnws/availability/1/extent?sta=R187C&cha=EHZ"),
+                &format!("{base_url}/fdsnws/event/1/query?format=text"),
+            ],
             Duration::from_secs(10),
             &root,
             "v7 availability and event ingestion",
         )
         .await;
 
-        // 1. test-static.py parity
-        for path in [
-            "/",
-            "/fdsnws/event/1/",
-            "/fdsnws/event/1/builder",
-            "/fdsnws/event/1/catalogs",
-            "/fdsnws/event/1/contributors",
-            "/fdsnws/station/1/",
-            "/fdsnws/station/1/builder",
-            "/fdsnws/dataselect/1/",
-            "/fdsnws/dataselect/1/builder",
-            "/fdsnws/availability/1/",
-            "/fdsnws/availability/1/builder",
-            "/fdsnws/ext/availability/1/version",
-        ] {
-            let r = client.get(format!("{base_url}{path}")).send().await.expect("static get");
-            assert_eq!(r.status(), 200, "static path {path}");
-        }
-
-        // 2. test-availability.py parity (formats: text, geocsv, json, request; merges; auth)
-        for q in [
-            "extent",
-            "extent?merge=samplerate",
-            "extent?merge=quality",
-            "extent?merge=quality,samplerate",
-            "extent?network=AM&channel=HDF&orderby=timespancount_desc",
-            "extent?orderby=latestupdate_desc&format=request",
-            "query?net=AM",
-            "query?net=AM&mergegaps=10.0",
-            "query?net=AM&mergegaps=10.0&merge=overlap,samplerate,quality",
-            "query?net=AM&format=geocsv&show=latestupdate",
-            "query?net=AM&format=json&show=latestupdate",
-            "query?net=AM&format=request",
-        ] {
-            let r = client
-                .get(format!("{base_url}/fdsnws/availability/1/{q}"))
-                .send()
-                .await
-                .expect("av get");
-            assert_eq!(r.status(), 200, "availability {q}");
-            let body = r.text().await.expect("av body");
-            assert!(!body.contains("R0F05"), "unauthenticated query leaked restricted R0F05: {q}");
-        }
-
-        // Authenticated /extentauth & /queryauth for restricted AM.R0F05
-        let extentauth_uri = "/fdsnws/availability/1/extentauth?station=R0F05&includerestricted=true&format=geocsv";
-        let unauth_av = client
-            .get(format!("{base_url}{extentauth_uri}"))
-            .send()
-            .await
-            .expect("extentauth 401");
-        assert_eq!(unauth_av.status(), 401);
-        let challenge = unauth_av
-            .headers()
-            .get(WWW_AUTHENTICATE)
-            .expect("WWW-Authenticate")
-            .to_str()
-            .expect("header str")
-            .to_string();
-        let auth_hdr = build_digest_header(&challenge, "sysop", &digest_pass, "GET", extentauth_uri);
-        let auth_av = client
-            .get(format!("{base_url}{extentauth_uri}"))
-            .header(AUTHORIZATION, auth_hdr)
-            .send()
-            .await
-            .expect("extentauth 200");
-        assert_eq!(auth_av.status(), 200);
-        let auth_av_body = auth_av.text().await.expect("extentauth body");
-        assert!(auth_av_body.contains("AM|R0F05|00|SHZ|"));
-        assert!(auth_av_body.contains("RESTRICTED"));
-
-        // 3. test-dataselect.py + HTTP error compliance (403, 400, 413, 414, 204 zero-header hygiene)
-        let ds_403 = client
-            .get(format!("{base_url}/fdsnws/dataselect/1/query?station=R0F05"))
-            .send()
-            .await
-            .expect("ds 403");
-        assert_eq!(ds_403.status(), 403);
-
-        let ds_200 = client
-            .get(format!(
-                "{base_url}/fdsnws/dataselect/1/query?net=AM&sta=R187C&loc=00&cha=EHZ&starttime=2019-08-02T18:00:30&endtime=2019-08-02T18:00:40"
-            ))
-            .send()
-            .await
-            .expect("ds 200");
-        assert_eq!(ds_200.status(), 200);
-        assert_eq!(
-            ds_200.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
-            Some("application/vnd.fdsn.mseed")
-        );
-        let ds_bytes = ds_200.bytes().await.expect("ds bytes");
-        assert_eq!(parse_mseed_stream_records(&ds_bytes).len(), 1);
-
-        let ds_auth_uri = "/fdsnws/dataselect/1/queryauth?network=AM&station=R0F05&starttime=2019-08-02T12:00:00";
-        let ds_401 = client.get(format!("{base_url}{ds_auth_uri}")).send().await.expect("ds 401");
-        assert_eq!(ds_401.status(), 401);
-        let ds_chal = ds_401
-            .headers()
-            .get(WWW_AUTHENTICATE)
-            .expect("ds www-auth")
-            .to_str()
-            .expect("hdr")
-            .to_string();
-        let ds_hdr = build_digest_header(&ds_chal, "sysop", &digest_pass, "GET", ds_auth_uri);
-        let ds_auth_200 = client
-            .get(format!("{base_url}{ds_auth_uri}"))
-            .header(AUTHORIZATION, ds_hdr)
-            .send()
-            .await
-            .expect("ds queryauth 200");
-        assert_eq!(ds_auth_200.status(), 200);
-        let ds_auth_recs = parse_mseed_stream_records(&ds_auth_200.bytes().await.expect("bytes"));
-        assert_eq!(ds_auth_recs[0].0, "FDSN:AM_R0F05_00_S_H_Z");
-
-        // 204 zero-header hygiene + 404 nodata + 414 URI too long + 400 malformed
-        let ds_204 = client
-            .get(format!("{base_url}/fdsnws/dataselect/1/query?station=NONE"))
-            .send()
-            .await
-            .expect("ds 204");
-        assert_eq!(ds_204.status(), 204);
-        assert!(ds_204.headers().get(CONTENT_TYPE).is_none());
-        assert!(ds_204.headers().get(CONTENT_DISPOSITION).is_none());
-
-        let ds_404 = client
-            .get(format!("{base_url}/fdsnws/dataselect/1/query?station=NONE&nodata=404"))
-            .send()
-            .await
-            .expect("ds 404");
-        assert_eq!(ds_404.status(), 404);
-
-        let long_station = "A".repeat(2050);
-        let ds_414 = client
-            .get(format!("{base_url}/fdsnws/dataselect/1/query?station={long_station}"))
-            .send()
-            .await
-            .expect("ds 414");
-        assert_eq!(ds_414.status(), 414);
-
-        let ds_400 = client
-            .get(format!("{base_url}/fdsnws/dataselect/1/query?starttime=not-a-date"))
-            .send()
-            .await
-            .expect("ds 400");
-        assert_eq!(ds_400.status(), 400);
-
-        // Reload to allow_miniseed3 = true and verify miniSEED3 output
-        write_cfg(0, true);
-        run_crustcomp(&crustcomp, &root, &["reload", "--json"]).expect("reload mseed3");
-        let ds_ms3 = client
-            .get(format!(
-                "{base_url}/fdsnws/dataselect/1/query?net=AM&sta=R187C&cha=EHZ&format=miniseed3"
-            ))
-            .send()
-            .await
-            .expect("ds ms3");
-        assert_eq!(ds_ms3.status(), 200);
-        assert_eq!(
-            ds_ms3.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
-            Some("application/vnd.fdsn.mseed3")
-        );
-        let ms3_recs = parse_mseed_stream_records(&ds_ms3.bytes().await.expect("ms3 bytes"));
-        assert_eq!(ms3_recs[0].3, 3);
-
-        // 4. test-event.py parity (updatedafter, antimeridian, radial, maxdepth=0 -> 204, POST -> 405)
-        let ev_text = client
-            .get(format!(
-                "{base_url}/fdsnws/event/1/query?format=text&minlon=150&maxlon=-150"
-            ))
-            .send()
-            .await
-            .expect("ev dateline")
-            .text()
-            .await
-            .expect("ev dateline body");
-        assert!(ev_text.contains("gfz2021meng"));
-        assert!(ev_text.contains("rs2019qsodmc"));
-        assert!(!ev_text.contains("rs2019qtevor"));
-
-        let ev_radial = client
-            .get(format!(
-                "{base_url}/fdsnws/event/1/query?format=text&lat=-7.916882046&lon=159.24310297&maxradius=0.001"
-            ))
-            .send()
-            .await
-            .expect("ev radial")
-            .text()
-            .await
-            .expect("ev radial body");
-        assert!(ev_radial.contains("rs2019qsodmc"));
-
-        let ev_204 = client
-            .get(format!("{base_url}/fdsnws/event/1/query?format=text&maxdepth=0"))
-            .send()
-            .await
-            .expect("ev 204");
-        assert_eq!(ev_204.status(), 204);
-        assert!(ev_204.headers().get(CONTENT_TYPE).is_none());
-
-        let ev_405 = client
-            .post(format!("{base_url}/fdsnws/event/1/query"))
-            .body("format=text\n")
-            .send()
-            .await
-            .expect("ev 405");
-        assert_eq!(ev_405.status(), 405);
-
-        // 5. test-station.py + test-station-conditional.py + test-station-precision.py parity
-        let sta_open = client
-            .get(format!(
-                "{base_url}/fdsnws/station/1/query?format=text&includerestricted=false"
-            ))
-            .send()
-            .await
-            .expect("sta open")
-            .text()
-            .await
-            .expect("sta open body");
-        assert!(!sta_open.contains("R0F05"));
-        assert!(sta_open.contains("AM|R187C|"));
-        assert!(sta_open.contains("DK|OVD|"));
-
-        // Conditional requests: 200 with Last-Modified, 304 on future If-Modified-Since, 204 on non-matching FOO
-        let sta_cond_200 = client
-            .get(format!(
-                "{base_url}/fdsnws/station/1/query?level=station&format=text&net=AM&sta=R187C"
-            ))
-            .header(IF_MODIFIED_SINCE, "Thu, 01 Jan 1970 00:00:00 GMT")
-            .send()
-            .await
-            .expect("cond 200");
-        assert_eq!(sta_cond_200.status(), 200);
-        assert!(sta_cond_200.headers().get(LAST_MODIFIED).is_some());
-        let etag = sta_cond_200
-            .headers()
-            .get("etag")
-            .expect("etag")
-            .to_str()
-            .expect("etag str")
-            .to_string();
-
-        let sta_cond_304 = client
-            .get(format!(
-                "{base_url}/fdsnws/station/1/query?level=station&format=text&net=AM&sta=R187C"
-            ))
-            .header(IF_NONE_MATCH, etag)
-            .send()
-            .await
-            .expect("cond 304");
-        assert_eq!(sta_cond_304.status(), 304);
-        assert!(sta_cond_304.headers().get(CONTENT_TYPE).is_none());
-
-        let sta_cond_204 = client
-            .get(format!(
-                "{base_url}/fdsnws/station/1/query?level=station&format=text&net=FOO"
-            ))
-            .header(IF_MODIFIED_SINCE, "Wed, 01 Jan 2099 00:00:00 GMT")
-            .send()
-            .await
-            .expect("cond 204");
-        assert_eq!(sta_cond_204.status(), 204);
-
-        // Reload with coordinate_precision = 2 (test-station-precision.py)
-        write_cfg(2, true);
-        run_crustcomp(&crustcomp, &root, &["reload", "--json"]).expect("reload prec 2");
-        let sta_prec = client
-            .get(format!(
-                "{base_url}/fdsnws/station/1/query?format=text&level=channel&net=AM&sta=R187C&cha=EHZ"
-            ))
-            .send()
-            .await
-            .expect("sta prec")
-            .text()
-            .await
-            .expect("sta prec body");
-        assert!(sta_prec.contains("|52.33|12.99|"), "expected 2-decimal coords, got {sta_prec}");
+        verify_v7_static(&client, &base_url).await;
+        verify_v7_availability(&client, &base_url, &digest_pass).await;
+        verify_v7_dataselect(
+            &client,
+            &base_url,
+            &digest_pass,
+            &crustcomp,
+            &root,
+            &write_cfg,
+        )
+        .await;
+        verify_v7_event(&client, &base_url).await;
+        verify_v7_station_and_conditional(&client, &base_url, &crustcomp, &root, &write_cfg).await;
     });
 
     run_crustcomp(&crustcomp, &root, &["stop"]).expect("stop v7");
 
-    // Optional direct read-only replay against reference/seiscomp-main/apps/fdsnws/test/data if present on disk
-    if let Some(ref_data) = find_seiscomp_fdsnws_test_data(&ws) {
-        replay_against_reference_v7_data(&crustcomp, &mkt_dir, &ref_data);
+    // Optional direct read-only replay against reference/seiscomp-main/apps/fdsnws/test/data.
+    match find_seiscomp_fdsnws_test_data(&ws).expect("SEISCOMP_FDSNWS_TEST_DATA lookup failed") {
+        Some(ref_data) => replay_against_reference_v7_data(&crustcomp, &mkt_dir, &ref_data),
+        None => eprintln!(
+            "SKIP reference/seiscomp-main/apps/fdsnws/test/data replay: test data not found in workspace, git worktrees, or SEISCOMP_FDSNWS_TEST_DATA"
+        ),
     }
+}
+
+async fn verify_v7_static(client: &Client, base_url: &str) {
+    for (path, expected_ct) in [
+        ("/", "text/html"),
+        ("/fdsnws/event/1/", "text/html"),
+        ("/fdsnws/event/1/builder", "text/html"),
+        ("/fdsnws/event/1/catalogs", "application/xml"),
+        ("/fdsnws/event/1/contributors", "application/xml"),
+        ("/fdsnws/station/1/", "text/html"),
+        ("/fdsnws/station/1/builder", "text/html"),
+        ("/fdsnws/dataselect/1/", "text/html"),
+        ("/fdsnws/dataselect/1/builder", "text/html"),
+        ("/fdsnws/availability/1/", "text/html"),
+        ("/fdsnws/availability/1/builder", "text/html"),
+        ("/fdsnws/ext/availability/1/version", "text/plain"),
+    ] {
+        let r = client
+            .get(format!("{base_url}{path}"))
+            .send()
+            .await
+            .expect("static get");
+        assert_eq!(r.status(), 200, "static path {path}");
+        let ct = r
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            ct.contains(expected_ct),
+            "static path {path}: expected Content-Type containing '{expected_ct}', got '{ct}'"
+        );
+    }
+}
+
+async fn verify_v7_availability(client: &Client, base_url: &str, digest_pass: &str) {
+    for (q, expected_ct) in [
+        ("extent", "text/plain"),
+        ("extent?merge=samplerate", "text/plain"),
+        ("extent?merge=quality", "text/plain"),
+        ("extent?merge=quality,samplerate", "text/plain"),
+        (
+            "extent?network=AM&channel=HDF&orderby=timespancount_desc",
+            "text/plain",
+        ),
+        (
+            "extent?orderby=latestupdate_desc&format=request",
+            "text/plain",
+        ),
+        ("query?net=AM", "text/plain"),
+        ("query?net=AM&mergegaps=10.0", "text/plain"),
+        (
+            "query?net=AM&mergegaps=10.0&merge=overlap,samplerate,quality",
+            "text/plain",
+        ),
+        ("query?net=AM&show=latestupdate&limit=1", "text/plain"),
+        ("query?net=AM&format=geocsv&show=latestupdate", "text/csv"),
+        (
+            "query?net=AM&format=json&show=latestupdate",
+            "application/json",
+        ),
+        ("query?net=AM&format=request", "text/plain"),
+    ] {
+        let r = client
+            .get(format!("{base_url}/fdsnws/availability/1/{q}"))
+            .send()
+            .await
+            .expect("av get");
+        assert_eq!(r.status(), 200, "availability {q}");
+        let ct = r
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        assert!(
+            ct.contains(expected_ct),
+            "availability {q}: expected Content-Type containing '{expected_ct}', got '{ct}'"
+        );
+        let body = r.text().await.expect("av body");
+        assert!(
+            !body.contains("R0F05"),
+            "unauthenticated query leaked restricted R0F05: {q}"
+        );
+        if q.contains("format=geocsv") {
+            assert!(body.contains("#dataset: GeoCSV 2.0"));
+        } else if q.contains("format=json") {
+            let parsed: Value = serde_json::from_str(&body).expect("availability json");
+            assert!(parsed["datasources"].is_array());
+            assert!(parsed.get("version").is_some());
+        } else if q.contains("limit=1") {
+            let data_lines: Vec<&str> = body.lines().filter(|l| !l.starts_with('#')).collect();
+            assert_eq!(data_lines.len(), 1, "limit=1 returned {body}");
+        }
+    }
+
+    let extentauth_uri =
+        "/fdsnws/availability/1/extentauth?station=R0F05&includerestricted=true&format=geocsv";
+    let auth_av =
+        get_with_digest_auth(client, base_url, extentauth_uri, "sysop", digest_pass).await;
+    assert_eq!(auth_av.status(), 200);
+    let auth_av_body = auth_av.text().await.expect("extentauth body");
+    assert!(auth_av_body.contains("AM|R0F05|00|SHZ|"));
+    assert!(auth_av_body.contains("RESTRICTED"));
+}
+
+async fn verify_v7_dataselect(
+    client: &Client,
+    base_url: &str,
+    digest_pass: &str,
+    crustcomp: &Path,
+    root: &Path,
+    write_cfg: &dyn Fn(u8, bool),
+) {
+    let ds_403 = client
+        .get(format!(
+            "{base_url}/fdsnws/dataselect/1/query?station=R0F05"
+        ))
+        .send()
+        .await
+        .expect("ds 403");
+    assert_eq!(ds_403.status(), 403);
+
+    let ds_200 = client
+        .get(format!(
+            "{base_url}/fdsnws/dataselect/1/query?net=AM&sta=R187C&loc=00&cha=EHZ&starttime=2019-08-02T18:00:30&endtime=2019-08-02T18:00:40"
+        ))
+        .send()
+        .await
+        .expect("ds 200");
+    assert_eq!(ds_200.status(), 200);
+    assert_eq!(
+        ds_200
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/vnd.fdsn.mseed")
+    );
+    let ds_bytes = ds_200.bytes().await.expect("ds bytes");
+    assert_eq!(parse_mseed_stream_records(&ds_bytes).len(), 1);
+
+    let ds_auth_uri =
+        "/fdsnws/dataselect/1/queryauth?network=AM&station=R0F05&starttime=2019-08-02T12:00:00";
+    let ds_auth_200 =
+        get_with_digest_auth(client, base_url, ds_auth_uri, "sysop", digest_pass).await;
+    assert_eq!(ds_auth_200.status(), 200);
+    let ds_auth_recs = parse_mseed_stream_records(&ds_auth_200.bytes().await.expect("bytes"));
+    assert_eq!(ds_auth_recs[0].source_id, "FDSN:AM_R0F05_00_S_H_Z");
+
+    // 204 zero-header hygiene + 404 nodata + 414 URI too long + 400 malformed
+    let ds_204 = client
+        .get(format!("{base_url}/fdsnws/dataselect/1/query?station=NONE"))
+        .send()
+        .await
+        .expect("ds 204");
+    assert_eq!(ds_204.status(), 204);
+    assert!(ds_204.headers().get(CONTENT_TYPE).is_none());
+    assert!(ds_204.headers().get(CONTENT_DISPOSITION).is_none());
+
+    let ds_404 = client
+        .get(format!(
+            "{base_url}/fdsnws/dataselect/1/query?station=NONE&nodata=404"
+        ))
+        .send()
+        .await
+        .expect("ds 404");
+    assert_eq!(ds_404.status(), 404);
+
+    let long_station = "A".repeat(2050);
+    let ds_414 = client
+        .get(format!(
+            "{base_url}/fdsnws/dataselect/1/query?station={long_station}"
+        ))
+        .send()
+        .await
+        .expect("ds 414");
+    assert_eq!(ds_414.status(), 414);
+
+    let ds_400 = client
+        .get(format!(
+            "{base_url}/fdsnws/dataselect/1/query?starttime=not-a-date"
+        ))
+        .send()
+        .await
+        .expect("ds 400");
+    assert_eq!(ds_400.status(), 400);
+
+    // Reload to allow_miniseed3 = true and verify miniSEED3 output.
+    write_cfg(0, true);
+    run_crustcomp(crustcomp, root, &["reload", "--json"]).expect("reload mseed3");
+    let ds_ms3 = client
+        .get(format!(
+            "{base_url}/fdsnws/dataselect/1/query?net=AM&sta=R187C&cha=EHZ&format=miniseed3"
+        ))
+        .send()
+        .await
+        .expect("ds ms3");
+    assert_eq!(ds_ms3.status(), 200);
+    assert_eq!(
+        ds_ms3
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/vnd.fdsn.mseed3")
+    );
+    let ms3_recs = parse_mseed_stream_records(&ds_ms3.bytes().await.expect("ms3 bytes"));
+    assert_eq!(ms3_recs[0].format_version, 3);
+}
+
+async fn verify_v7_event(client: &Client, base_url: &str) {
+    let ev_text = client
+        .get(format!(
+            "{base_url}/fdsnws/event/1/query?format=text&minlon=150&maxlon=-150"
+        ))
+        .send()
+        .await
+        .expect("ev dateline")
+        .text()
+        .await
+        .expect("ev dateline body");
+    assert!(ev_text.contains("gfz2021meng"));
+    assert!(ev_text.contains("rs2019qsodmc"));
+    assert!(!ev_text.contains("rs2019qtevor"));
+
+    let ev_radial = client
+        .get(format!(
+            "{base_url}/fdsnws/event/1/query?format=text&lat=-7.916882046&lon=159.24310297&maxradius=0.001"
+        ))
+        .send()
+        .await
+        .expect("ev radial")
+        .text()
+        .await
+        .expect("ev radial body");
+    assert!(ev_radial.contains("rs2019qsodmc"));
+
+    let ev_updated_hi = client
+        .get(format!(
+            "{base_url}/fdsnws/event/1/query?format=text&updatedafter=2021-06-01T00:00:00"
+        ))
+        .send()
+        .await
+        .expect("ev updatedafter high")
+        .text()
+        .await
+        .expect("ev updatedafter high body");
+    assert!(ev_updated_hi.contains("gfz2021meng"));
+    assert!(!ev_updated_hi.contains("gfz2021jtmw"));
+
+    let ev_by_id = client
+        .get(format!(
+            "{base_url}/fdsnws/event/1/query?eventid=smi:org.gfz-potsdam.de/geofon/gfz2021meng"
+        ))
+        .send()
+        .await
+        .expect("ev id xml");
+    assert_eq!(ev_by_id.status(), 200);
+    assert!(
+        ev_by_id
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.contains("application/xml"))
+    );
+    let ev_xml = ev_by_id.text().await.expect("ev xml");
+    assert!(ev_xml.contains("quakeml") && ev_xml.contains("gfz2021meng"));
+
+    let ev_400_mutex = client
+        .get(format!(
+            "{base_url}/fdsnws/event/1/query?eventid=smi:org.gfz-potsdam.de/geofon/gfz2021meng&minmag=3"
+        ))
+        .send()
+        .await
+        .expect("ev 400 mutex");
+    assert_eq!(ev_400_mutex.status(), 400);
+
+    let ev_204 = client
+        .get(format!(
+            "{base_url}/fdsnws/event/1/query?format=text&maxdepth=0"
+        ))
+        .send()
+        .await
+        .expect("ev 204");
+    assert_eq!(ev_204.status(), 204);
+    assert!(ev_204.headers().get(CONTENT_TYPE).is_none());
+
+    let ev_405 = client
+        .post(format!("{base_url}/fdsnws/event/1/query"))
+        .body("format=text\n")
+        .send()
+        .await
+        .expect("ev 405");
+    assert_eq!(ev_405.status(), 405);
+}
+
+async fn verify_v7_station_and_conditional(
+    client: &Client,
+    base_url: &str,
+    crustcomp: &Path,
+    root: &Path,
+    write_cfg: &dyn Fn(u8, bool),
+) {
+    let sta_open = client
+        .get(format!(
+            "{base_url}/fdsnws/station/1/query?format=text&includerestricted=false"
+        ))
+        .send()
+        .await
+        .expect("sta open")
+        .text()
+        .await
+        .expect("sta open body");
+    assert!(!sta_open.contains("R0F05"));
+    assert!(sta_open.contains("AM|R187C|"));
+    assert!(sta_open.contains("DK|OVD|"));
+
+    // Conditional requests: 200 with Last-Modified, 304 on future If-Modified-Since (text & xml)
+    // and If-None-Match, 204 on non-matching FOO.
+    let sta_cond_200 = client
+        .get(format!(
+            "{base_url}/fdsnws/station/1/query?level=station&format=text&net=AM&sta=R187C"
+        ))
+        .header(IF_MODIFIED_SINCE, "Thu, 01 Jan 1970 00:00:00 GMT")
+        .send()
+        .await
+        .expect("cond 200");
+    assert_eq!(sta_cond_200.status(), 200);
+    assert!(sta_cond_200.headers().get(LAST_MODIFIED).is_some());
+    let etag = sta_cond_200
+        .headers()
+        .get("etag")
+        .expect("etag")
+        .to_str()
+        .expect("etag str")
+        .to_string();
+
+    let sta_cond_etag_304 = client
+        .get(format!(
+            "{base_url}/fdsnws/station/1/query?level=station&format=text&net=AM&sta=R187C"
+        ))
+        .header(IF_NONE_MATCH, etag)
+        .send()
+        .await
+        .expect("cond etag 304");
+    assert_eq!(sta_cond_etag_304.status(), 304);
+    assert!(sta_cond_etag_304.headers().get(CONTENT_TYPE).is_none());
+
+    for fmt in ["text", "xml"] {
+        let sta_ims_304 = client
+            .get(format!(
+                "{base_url}/fdsnws/station/1/query?level=station&format={fmt}&net=AM&sta=R187C"
+            ))
+            .header(IF_MODIFIED_SINCE, "Wed, 01 Jan 2099 00:00:00 GMT")
+            .send()
+            .await
+            .expect("cond ims 304");
+        assert_eq!(sta_ims_304.status(), 304, "expected 304 for format={fmt}");
+        assert!(sta_ims_304.headers().get(CONTENT_TYPE).is_none());
+    }
+
+    let sta_cond_204 = client
+        .get(format!(
+            "{base_url}/fdsnws/station/1/query?level=station&format=text&net=FOO"
+        ))
+        .header(IF_MODIFIED_SINCE, "Wed, 01 Jan 2099 00:00:00 GMT")
+        .send()
+        .await
+        .expect("cond 204");
+    assert_eq!(sta_cond_204.status(), 204);
+
+    // Reload with coordinate_precision = 2 (test-station-precision.py).
+    write_cfg(2, true);
+    run_crustcomp(crustcomp, root, &["reload", "--json"]).expect("reload prec 2");
+    let sta_prec = client
+        .get(format!(
+            "{base_url}/fdsnws/station/1/query?format=text&level=channel&net=AM&sta=R187C&cha=EHZ"
+        ))
+        .send()
+        .await
+        .expect("sta prec")
+        .text()
+        .await
+        .expect("sta prec body");
+    assert!(
+        sta_prec.contains("|52.33|12.99|"),
+        "expected 2-decimal coords, got {sta_prec}"
+    );
+}
+
+fn channel_tuples_from_station_text(body: &str) -> Vec<(String, String, String, String)> {
+    let mut rows: Vec<(String, String, String, String)> = body
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+        .map(|line| {
+            let cols: Vec<&str> = line.split('|').collect();
+            assert!(
+                cols.len() >= 4,
+                "unexpected station text row '{line}' in:\n{body}"
+            );
+            (
+                cols[0].to_string(),
+                cols[1].to_string(),
+                cols[2].to_string(),
+                cols[3].to_string(),
+            )
+        })
+        .collect();
+    rows.sort();
+    rows
 }
 
 fn replay_against_reference_v7_data(crustcomp: &Path, mkt_dir: &Path, ref_data: &Path) {
     let tmp = short_temp_dir("sc-refv7-").expect("tempdir");
     let root = tmp.path().join("root");
-    run_crustcomp(crustcomp, &root, &["init"]).expect("init");
-    let inv_dir = root.join("etc/inventory");
-    fs::create_dir_all(&inv_dir).expect("inv dir");
-    fs::copy(
-        ref_data.join("results/station-4.txt"),
-        inv_dir.join("station-4.xml"),
-    )
-    .expect("copy readonly fixture");
-    run_crustcomp(crustcomp, &root, &["inventory", "sync"]).expect("inv sync");
-    run_crustcomp(
+    let station4_xml =
+        fs::read_to_string(ref_data.join("results/station-4.txt")).expect("read station-4.txt");
+    init_supervisor_node(
         crustcomp,
         &root,
-        &[
-            "marketplace",
-            "add",
-            "seedcrust",
-            &mkt_dir.to_string_lossy(),
-        ],
+        mkt_dir,
+        &[("station-4.xml", &station4_xml)],
+        &[&["--bundle", "webservices@seedcrust"]],
     )
-    .expect("marketplace add");
-    run_crustcomp(
-        crustcomp,
-        &root,
-        &["plugin", "install", "--bundle", "webservices@seedcrust"],
-    )
-    .expect("install webservices");
+    .expect("init ref v7 node");
 
     let quakeml_dir = root.join("var/data/crust-fdsnws/quakeml");
     fs::create_dir_all(&quakeml_dir).expect("mkdir quakeml");
@@ -1482,12 +1726,31 @@ fn replay_against_reference_v7_data(crustcomp: &Path, mkt_dir: &Path, ref_data: 
     )
     .expect("copy event-6.txt");
 
+    let htdigest_path = root.join("etc/fdsnws.htdigest");
+    let digest_pass = format!("{}-refv7", "sysop");
+    let ha1_hex = compute_digest_ha1(DigestAlgorithm::Sha256, "sysop", "fdsnws", &digest_pass);
+    fs::write(&htdigest_path, format!("sysop:fdsnws:{ha1_hex}\n")).expect("write htdigest");
+
     let http_port = alloc_free_port().expect("http port");
     let base_url = format!("http://127.0.0.1:{http_port}");
-    fs::write(
-        root.join("etc/plugins/crust-fdsnws.toml"),
-        format!(
-            r#"[http]
+    let write_ref_cfg = |enable_auth_restriction: bool| {
+        let auth_section = if enable_auth_restriction {
+            format!(
+                r#"[auth]
+htdigest_path = "{}"
+digest_realm = "fdsnws"
+digest_algorithm = "SHA-256"
+restricted_stations = ["AM.R0F05"]
+"#,
+                htdigest_path.display()
+            )
+        } else {
+            String::new()
+        };
+        fs::write(
+            root.join("etc/plugins/crust-fdsnws.toml"),
+            format!(
+                r#"[http]
 enabled = true
 bind = "127.0.0.1:{http_port}"
 
@@ -1496,21 +1759,31 @@ name = "ref"
 layout = "sds"
 path = "{}"
 
+[services]
+station_includerestricted_default = true
+availability_includerestricted_default = false
+
 [realtime]
 enabled = false
 
 [index]
-sweep_interval_secs = 2
+sweep_interval_secs = 1
 watch_enabled = false
 
+[inventory]
+conditional_requests = true
+
 [events]
-sweep_interval_secs = 2
+sweep_interval_secs = 1
 watch_enabled = false
-"#,
-            ref_data.join("sds").display()
-        ),
-    )
-    .expect("write cfg");
+
+{auth_section}"#,
+                ref_data.join("sds").display()
+            ),
+        )
+        .expect("write cfg");
+    };
+    write_ref_cfg(false);
 
     run_crustcomp(crustcomp, &root, &["enable", "crust-fdsnws"]).expect("enable");
     let _guard = SupervisorGuard {
@@ -1532,92 +1805,282 @@ watch_enabled = false
     rt.block_on(async {
         wait_urls_ready_async(
             &client,
-            &format!("{base_url}/fdsnws/availability/1/extent?sta=R187C&cha=EHZ"),
-            &format!("{base_url}/fdsnws/event/1/query?format=text"),
+            &[
+                &format!("{base_url}/fdsnws/availability/1/extent?sta=R187C&cha=EHZ"),
+                &format!("{base_url}/fdsnws/availability/1/extent?sta=R187C&cha=HDF"),
+                &format!("{base_url}/fdsnws/event/1/query?format=text"),
+            ],
             Duration::from_secs(10),
             &root,
             "ref v7 availability + event readiness",
         )
         .await;
 
-        let ext_txt = client
-            .get(format!("{base_url}/fdsnws/availability/1/extent"))
-            .send()
-            .await
-            .expect("ext")
-            .text()
-            .await
-            .expect("ext txt");
-        assert!(
-            ext_txt.contains("R187C"),
-            "availability extent missing R187C: {ext_txt}"
-        );
+        verify_ref_v7_station_post_and_conditional(&client, &base_url, ref_data).await;
+    });
 
-        let ds_resp = client
-            .get(format!(
-                "{base_url}/fdsnws/dataselect/1/query?net=AM&sta=R187C&loc=00&cha=EHZ&starttime=2019-08-02T18:00:30&endtime=2019-08-02T18:00:40"
-            ))
-            .send()
-            .await
-            .expect("ref ds");
-        assert_eq!(
-            ds_resp.status(),
-            200,
-            "ref dataselect failed; availability extent was:\n{ext_txt}"
-        );
-        let got_recs = parse_mseed_stream_records(&ds_resp.bytes().await.expect("ds bytes"));
-        let expected_raw = fs::read(ref_data.join("results/dataselect-3.mseed")).expect("ref mseed");
-        let exp_recs = parse_mseed_stream_records(&expected_raw);
-        assert_eq!(got_recs.len(), exp_recs.len());
-        assert_eq!(got_recs[0].0, exp_recs[0].0);
+    // Enable [auth] restricted_stations for dataselect/availability auth replay, then reload live.
+    write_ref_cfg(true);
+    run_crustcomp(crustcomp, &root, &["reload", "--json"]).expect("reload ref auth");
 
-        let ds2_resp = client
-            .get(format!("{base_url}/fdsnws/dataselect/1/query?channel=EHZ"))
-            .send()
-            .await
-            .expect("ref ds2");
-        assert_eq!(ds2_resp.status(), 200);
-        let got2_recs = parse_mseed_stream_records(&ds2_resp.bytes().await.expect("ds2 bytes"));
-        let exp2_raw = fs::read(ref_data.join("results/dataselect-2.mseed")).expect("ref ds2 mseed");
-        let exp2_recs = parse_mseed_stream_records(&exp2_raw);
-        assert_eq!(got2_recs.len(), exp2_recs.len());
-
-        let post7 = fs::read_to_string(ref_data.join("post/station-7.txt")).expect("post 7");
-        let post7_resp = client
-            .post(format!("{base_url}/fdsnws/station/1/query"))
-            .body(post7)
-            .send()
-            .await
-            .expect("post 7");
-        assert_eq!(post7_resp.status(), 204);
-
-        let ev_resp = client
-            .get(format!("{base_url}/fdsnws/event/1/query?format=text&minmag=3&mindepth=20&minlon=150"))
-            .send()
-            .await
-            .expect("ref ev");
-        assert_eq!(ev_resp.status(), 200);
-        let ev_body = ev_resp.text().await.expect("ev body");
-        assert!(ev_body.contains("gfz2021meng"));
-        assert!(ev_body.contains("rs2019qsodmc"));
+    rt.block_on(async {
+        verify_ref_v7_dataselect_and_availability(&client, &base_url, ref_data, &digest_pass).await;
+        verify_ref_v7_events(&client, &base_url, ref_data).await;
     });
 
     run_crustcomp(crustcomp, &root, &["stop"]).expect("stop ref");
 }
 
+async fn verify_ref_v7_station_post_and_conditional(
+    client: &Client,
+    base_url: &str,
+    ref_data: &Path,
+) {
+    let post7 = fs::read_to_string(ref_data.join("post/station-7.txt")).expect("post 7");
+    let post7_resp = client
+        .post(format!("{base_url}/fdsnws/station/1/query"))
+        .body(post7)
+        .send()
+        .await
+        .expect("post 7");
+    assert_eq!(post7_resp.status(), 200);
+    let post7_body = post7_resp.text().await.expect("post 7 body");
+    let exp7 = fs::read_to_string(ref_data.join("results/station-7.txt")).expect("res 7");
+    assert_eq!(
+        channel_tuples_from_station_text(&post7_body),
+        channel_tuples_from_station_text(&exp7),
+        "post/station-7.txt mismatch"
+    );
+
+    let post8 = fs::read_to_string(ref_data.join("post/station-8.txt")).expect("post 8");
+    let post8_resp = client
+        .post(format!("{base_url}/fdsnws/station/1/query"))
+        .body(post8)
+        .send()
+        .await
+        .expect("post 8");
+    assert_eq!(post8_resp.status(), 200);
+    let post8_body = post8_resp.text().await.expect("post 8 body");
+    let exp8 = fs::read_to_string(ref_data.join("results/station-8.txt")).expect("res 8");
+    assert_eq!(
+        channel_tuples_from_station_text(&post8_body),
+        channel_tuples_from_station_text(&exp8),
+        "post/station-8.txt mismatch"
+    );
+
+    for fmt in ["text", "xml"] {
+        let ims_304 = client
+            .get(format!(
+                "{base_url}/fdsnws/station/1/query?level=station&format={fmt}&net=AM&sta=R187C"
+            ))
+            .header(IF_MODIFIED_SINCE, "Wed, 01 Jan 2099 00:00:00 GMT")
+            .send()
+            .await
+            .expect("ref ims 304");
+        assert_eq!(ims_304.status(), 304, "ref conditional {fmt}");
+    }
+    let foo_204 = client
+        .get(format!(
+            "{base_url}/fdsnws/station/1/query?level=station&format=text&net=FOO"
+        ))
+        .header(IF_MODIFIED_SINCE, "Wed, 01 Jan 2099 00:00:00 GMT")
+        .send()
+        .await
+        .expect("ref foo 204");
+    assert_eq!(foo_204.status(), 204);
+}
+
+async fn verify_ref_v7_dataselect_and_availability(
+    client: &Client,
+    base_url: &str,
+    ref_data: &Path,
+    digest_pass: &str,
+) {
+    let sig = |recs: &[ParsedMseedRecord]| -> Vec<(String, i64, u32)> {
+        recs.iter()
+            .map(|r| (r.source_id.clone(), r.start_ns, r.sample_count))
+            .collect()
+    };
+
+    for (uri, golden_file) in [
+        (
+            "/fdsnws/dataselect/1/query?channel=EHZ",
+            "results/dataselect-2.mseed",
+        ),
+        (
+            "/fdsnws/dataselect/1/query?net=AM&sta=R187C&loc=00&cha=EHZ&starttime=2019-08-02T18:00:30&endtime=2019-08-02T18:00:40",
+            "results/dataselect-3.mseed",
+        ),
+    ] {
+        let resp = client
+            .get(format!("{base_url}{uri}"))
+            .send()
+            .await
+            .expect("ref ds");
+        assert_eq!(resp.status(), 200, "ref ds {uri}");
+        let got = parse_mseed_stream_records(&resp.bytes().await.expect("ds bytes"));
+        let exp =
+            parse_mseed_stream_records(&fs::read(ref_data.join(golden_file)).expect("golden"));
+        assert_eq!(sig(&got), sig(&exp), "dataselect golden mismatch for {uri}");
+    }
+
+    let auth_ds = get_with_digest_auth(
+        client,
+        base_url,
+        "/fdsnws/dataselect/1/queryauth?network=AM&station=R0F05&starttime=2019-08-02T12:00:00",
+        "sysop",
+        digest_pass,
+    )
+    .await;
+    assert_eq!(auth_ds.status(), 200);
+    let got_auth = parse_mseed_stream_records(&auth_ds.bytes().await.expect("auth ds bytes"));
+    let exp_auth = parse_mseed_stream_records(
+        &fs::read(ref_data.join("results/dataselect-4.mseed")).expect("dataselect-4"),
+    );
+    assert_eq!(sig(&got_auth), sig(&exp_auth), "dataselect-4 mismatch");
+
+    // Availability checks against reference SDS
+    let av_csv = client
+        .get(format!(
+            "{base_url}/fdsnws/availability/1/query?net=AM&format=geocsv&show=latestupdate"
+        ))
+        .send()
+        .await
+        .expect("ref av geocsv");
+    assert_eq!(av_csv.status(), 200);
+    let av_csv_txt = av_csv.text().await.expect("av csv txt");
+    assert!(
+        av_csv_txt.contains("AM|R187C|00|HDF|D|100.0|2019-08-02T17:59:58.364000Z|"),
+        "unexpected ref av geocsv:\n{av_csv_txt}"
+    );
+    assert!(
+        av_csv_txt.contains("AM|R187C|00|EHZ|D|100.0|2019-08-02T17:59:59.354000Z|"),
+        "unexpected ref av geocsv:\n{av_csv_txt}"
+    );
+
+    let av_req = client
+        .get(format!(
+            "{base_url}/fdsnws/availability/1/query?net=AM&format=request"
+        ))
+        .send()
+        .await
+        .expect("ref av req")
+        .text()
+        .await
+        .expect("ref av req body");
+    assert!(av_req.contains("AM R187C 00 HDF 2019-08-02T17:59:58.364000Z"));
+    assert!(av_req.contains("AM R187C 00 EHZ 2019-08-02T17:59:59.354000Z"));
+
+    let av_json: Value = client
+        .get(format!(
+            "{base_url}/fdsnws/availability/1/query?net=AM&format=json&show=latestupdate"
+        ))
+        .send()
+        .await
+        .expect("ref av json")
+        .json()
+        .await
+        .expect("ref av json parse");
+    assert!(
+        !av_json["datasources"]
+            .as_array()
+            .expect("datasources")
+            .is_empty()
+    );
+
+    let auth_av = get_with_digest_auth(
+        client,
+        base_url,
+        "/fdsnws/availability/1/extentauth?station=R0F05&orderby=latestupdate_desc&includerestricted=true&format=geocsv",
+        "sysop",
+        digest_pass,
+    )
+    .await;
+    assert_eq!(auth_av.status(), 200);
+    let auth_av_body = auth_av.text().await.expect("auth av body");
+    assert!(
+        auth_av_body.contains("AM|R0F05|00|SHZ|D|50.0|2019-08-02T17:59:58."),
+        "unexpected auth extent geocsv:\n{auth_av_body}"
+    );
+    assert!(
+        auth_av_body.contains("|1|RESTRICTED"),
+        "expected RESTRICTED row in auth extent geocsv:\n{auth_av_body}"
+    );
+}
+
+async fn verify_ref_v7_events(client: &Client, base_url: &str, ref_data: &Path) {
+    let event_ids_from_text = |txt: &str| -> BTreeSet<String> {
+        txt.lines()
+            .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+            .filter_map(|l| {
+                l.split('|')
+                    .next()
+                    .map(|id| id.rsplit('/').next().unwrap_or(id).to_string())
+            })
+            .collect()
+    };
+
+    // In QuakeML `results/event-6.txt`, `gfz2021jtmw`'s latest creationTime is
+    // `2021-05-19T19:15:35.241457Z`; verify strict `updated_ns > updatedafter` semantics.
+    for (qs, golden) in [
+        (
+            "updatedafter=2021-05-19T19:15:35.241457",
+            "results/event-updatedafter-2.txt",
+        ),
+        (
+            "updatedafter=2021-05-19T19:15:35.241456",
+            "results/event-updatedafter-3.txt",
+        ),
+    ] {
+        let body = client
+            .get(format!("{base_url}/fdsnws/event/1/query?format=text&{qs}"))
+            .send()
+            .await
+            .expect("ref ev updatedafter")
+            .text()
+            .await
+            .expect("ref ev body");
+        let exp = fs::read_to_string(ref_data.join(golden)).expect("golden ev");
+        assert_eq!(
+            event_ids_from_text(&body),
+            event_ids_from_text(&exp),
+            "event golden mismatch for {qs}"
+        );
+    }
+
+    let ev_resp = client
+        .get(format!(
+            "{base_url}/fdsnws/event/1/query?format=text&minmag=3&mindepth=20&minlon=150"
+        ))
+        .send()
+        .await
+        .expect("ref ev");
+    assert_eq!(ev_resp.status(), 200);
+    let ev_body = ev_resp.text().await.expect("ev body");
+    assert!(ev_body.contains("gfz2021meng"));
+    assert!(ev_body.contains("rs2019qsodmc"));
+}
+
 async fn wait_urls_ready_async(
     client: &Client,
-    url1: &str,
-    url2: &str,
+    urls: &[&str],
     timeout: Duration,
     log_root: &Path,
     desc: &str,
 ) {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        let r1 = client.get(url1).send().await;
-        let r2 = client.get(url2).send().await;
-        if matches!((r1, r2), (Ok(a), Ok(b)) if a.status() == 200 && b.status() == 200) {
+        let mut all_ok = true;
+        for url in urls {
+            match client.get(*url).send().await {
+                Ok(resp) if resp.status() == 200 => {}
+                _ => {
+                    all_ok = false;
+                    break;
+                }
+            }
+        }
+        if all_ok {
             return;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1655,7 +2118,11 @@ fn benchmark_fdsnws_footprint_and_throughput() {
         let strip_bin = PathBuf::from("strip");
         run_cmd(&strip_bin, &[&dst.to_string_lossy()]).expect("strip bin");
         let stripped_bytes = fs::metadata(&dst).expect("stat stripped").len();
-        let archive_path = ws.join(format!("dist/{name}-0.1.2.tar.zst"));
+        let manifest_path = ws.join("plugins").join(name).join("plugin.toml");
+        let manifest_raw = fs::read_to_string(&manifest_path).expect("read plugin.toml");
+        let manifest = PluginManifest::from_toml_str(&manifest_path, &manifest_raw)
+            .expect("parse plugin.toml");
+        let archive_path = ws.join(format!("dist/{name}-{}.tar.zst", manifest.version));
         let archive_bytes = fs::metadata(&archive_path).map(|m| m.len()).unwrap_or(0);
         println!(
             "BENCH_SIZE: {name} stripped={stripped_bytes} bytes dist_archive={archive_bytes} bytes"
@@ -1664,31 +2131,19 @@ fn benchmark_fdsnws_footprint_and_throughput() {
 
     // 2. Measure idle VmRSS across all 4 release plugins under crustcompd (full Bundle).
     let mkt_dir = tmp.path().join("mkt");
-    build_temp_marketplace(&crustcomp, &ws, &mkt_dir, true).expect("build release mkt");
+    build_temp_marketplace(&crustcomp, &ws, &mkt_dir, &ALL_PLUGINS, true)
+        .expect("build release mkt");
 
     let root = tmp.path().join("root");
-    run_crustcomp(&crustcomp, &root, &["init"]).expect("init");
-    let inv_dir = root.join("etc/inventory");
-    fs::create_dir_all(&inv_dir).expect("inv dir");
-    fs::write(inv_dir.join("stations.xml"), stationxml_payload(false)).expect("stations.xml");
-    run_crustcomp(&crustcomp, &root, &["inventory", "sync"]).expect("inv sync");
-    run_crustcomp(
+    let bench_inv = stationxml_payload(false);
+    init_supervisor_node(
         &crustcomp,
         &root,
-        &[
-            "marketplace",
-            "add",
-            "seedcrust",
-            &mkt_dir.to_string_lossy(),
-        ],
+        &mkt_dir,
+        &[("stations.xml", &bench_inv)],
+        &[&["--bundle", "full@seedcrust"]],
     )
-    .expect("mkt add");
-    run_crustcomp(
-        &crustcomp,
-        &root,
-        &["plugin", "install", "--bundle", "full@seedcrust"],
-    )
-    .expect("install full");
+    .expect("init bench full");
 
     // Populate 10 x 512 B SDS records for dataselect/availability query benchmarking.
     let archive_root = root.join("var/data/archive");
@@ -1793,8 +2248,7 @@ watch_enabled = true
     rt.block_on(async {
         wait_urls_ready_async(
             &client,
-            &format!("{base_url}/fdsnws/availability/1/extent"),
-            &format!("{base_url}/fdsnws/availability/1/extent"),
+            &[&format!("{base_url}/fdsnws/availability/1/extent")],
             Duration::from_secs(10),
             &root,
             "benchmark availability index ready",

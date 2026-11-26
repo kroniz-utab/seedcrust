@@ -1,6 +1,6 @@
 # SeedCrust Marketplace Implementation Map
 
-**Goal:** Build the **SeedCrust Marketplace** (`kroniz-utab/seedcrust`), an Apache-2.0, 100% pure-Rust, Linux `x86_64` multi-plugin CrustComP Marketplace providing real-time seismic waveform acquisition (`seedcrust`), archiving (`crustarc`), and JSON latency monitoring (`crust-watcher`), backed by three reusable pure-Rust library crates (`crust-mseed`, `crust-slink-proto`, `crust-recordstream`).
+**Goal:** Build the **SeedCrust Marketplace** (`kroniz-utab/seedcrust`), an Apache-2.0, 100% pure-Rust, Linux `x86_64` multi-plugin CrustComP Marketplace providing real-time seismic waveform acquisition (`seedcrust`), archiving (`crustarc`), JSON latency monitoring (`crust-watcher`), and FDSN Web Services (`crust-fdsnws`), backed by four reusable pure-Rust library crates (`crust-mseed`, `crust-slink-proto`, `crust-recordstream`, `crust-auth`).
 
 ## Reference Oracles (Strictly Read-Only)
 
@@ -66,16 +66,16 @@ Measured on `--release` binaries under `crustcompd` (`full` Bundle) via `cargo t
 
 | Binary | Stripped Size (bytes) | Idle `VmRSS` (KiB) | Notes |
 | :--- | :---: | :---: | :--- |
-| `seedcrust` | `7591728` | `7648` | `dist/seedcrust-0.1.2.tar.zst` = `3120979` bytes |
-| `crustarc` | `5369152` | `5540` | `dist/crustarc-0.1.2.tar.zst` = `2143899` bytes |
-| `crust-watcher` | `6560536` | `6840` | `dist/crust-watcher-0.1.2.tar.zst` = `2694114` bytes |
-| `crust-fdsnws` | `18049456` | `15736` | `dist/crust-fdsnws-0.1.2.tar.zst` = `7249191` bytes (SQLite WAL + `StationCache` + `axum` HTTP/TLS) |
+| `seedcrust` | `7591728` | `7840` | `dist/seedcrust-0.1.2.tar.zst` = `3120979` bytes |
+| `crustarc` | `5369152` | `5528` | `dist/crustarc-0.1.2.tar.zst` = `2143899` bytes |
+| `crust-watcher` | `6560536` | `7036` | `dist/crust-watcher-0.1.2.tar.zst` = `2694114` bytes |
+| `crust-fdsnws` | `18049456` | `15716` | `dist/crust-fdsnws-0.1.2.tar.zst` = `7249191` bytes (SQLite WAL + `StationCache` + `axum` HTTP/TLS) |
 
 - **Concurrent `crust-fdsnws` HTTP query throughput (`--release`, 400 requests across 8 workers):**
-  - `fdsnws-station` (`format=text&level=channel`): `227.1 req/sec` (`1.76095194s` elapsed)
-  - `fdsnws-availability` (`query?net=IU&sta=ANMO`): `4051.4 req/sec` (`98.732148ms` elapsed)
-  - `fdsnws-dataselect` (`query?net=IU&sta=ANMO&cha=BHZ`, 10 x 512 B SDS records): `187.5 req/sec` (`2.133309833s` elapsed)
-- **Sustained `RingBuffer` + `shm://` ingestion throughput (`v0.1.2` `--release`):** `151669.4 records/sec` (50,000 records in `329.664354ms`); wrap-around (>=2x): `158061.4 records/sec` (100,000 records in `632.665336ms`).
+  - `fdsnws-station` (`format=text&level=channel`): `215.9 req/sec` (`1.853092276s` elapsed)
+  - `fdsnws-availability` (`query?net=IU&sta=ANMO`): `5454.2 req/sec` (`73.338146ms` elapsed)
+  - `fdsnws-dataselect` (`query?net=IU&sta=ANMO&cha=BHZ`, 10 x 512 B SDS records): `186.4 req/sec` (`2.145545346s` elapsed)
+- **Sustained `RingBuffer` + `shm://` ingestion throughput (`v0.1.2` `--release`):** `187227.5 records/sec` (50,000 records in `267.054857ms`); wrap-around (>=2x): `214743.8 records/sec` (100,000 records in `465.671167ms`).
 
 ## Explicitly Out of Scope (v0.1)
 

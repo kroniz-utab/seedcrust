@@ -156,4 +156,46 @@ import os
 os.replace(tmp_path, out_path)
 PY
 
+python3 - "$ROOT_DIR" "$ROOT_DIR/marketplace.toml" "${PLUGINS[@]}" <<'PY'
+import hashlib, os, sys, tomllib
+
+root_dir, mkt_path, *expected_plugins = sys.argv[1:]
+with open(mkt_path, "rb") as f:
+    catalog = tomllib.load(f)
+
+plugins_by_name = {p["name"]: p for p in catalog.get("plugins", [])}
+assert set(plugins_by_name.keys()) == set(expected_plugins), (
+    f"plugin mismatch: {sorted(plugins_by_name.keys())} != {sorted(expected_plugins)}"
+)
+
+for name in expected_plugins:
+    entry = plugins_by_name[name]
+    manifest_path = os.path.join(root_dir, "plugins", name, "plugin.toml")
+    with open(manifest_path, "rb") as f:
+        manifest = tomllib.load(f)
+    assert entry["version"] == manifest["version"], (
+        f"version mismatch for {name}: {entry['version']} != {manifest['version']}"
+    )
+    archive_path = os.path.join(root_dir, entry["archive"])
+    assert os.path.isfile(archive_path), f"missing archive: {archive_path}"
+    with open(archive_path, "rb") as af:
+        digest = hashlib.sha256(af.read()).hexdigest()
+    assert entry["sha256"] == digest, (
+        f"sha256 mismatch for {name}: {entry['sha256']} != {digest}"
+    )
+
+bundles = catalog.get("bundles", {})
+expected_bundles = {
+    "acquisition": ["seedcrust", "crustarc", "crust-watcher"],
+    "webservices": ["crust-fdsnws"],
+    "full": ["seedcrust", "crustarc", "crust-watcher", "crust-fdsnws"],
+}
+for bname, members in expected_bundles.items():
+    assert bundles.get(bname) == members, (
+        f"bundle '{bname}' mismatch: {bundles.get(bname)} != {members}"
+    )
+
+print("Verified marketplace.toml: 4 plugins, 3 bundles, all archives and SHA-256 digests valid.")
+PY
+
 echo "Updated $ROOT_DIR/marketplace.toml"
