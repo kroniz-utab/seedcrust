@@ -53,3 +53,17 @@ Dated record of engineering governance, CI/PR, and architecture decisions for `s
   - `crustarc` (`dist/crustarc-0.1.0.tar.zst`): `sha256 = "d4657946f6d68986a9b2a69a3b7a899466db37f839c6ae1953087d59a03f2f01"` (`d465794...`)
   - `crust-watcher` (`dist/crust-watcher-0.1.0.tar.zst`): `sha256 = "24ab0a3a08cb62082d592f80ef05c58cb4decdb0d8819d2b708e0be508d5a557"` (`24ab0a3...`)
 - **Post-packaging verification:** `supervisor_e2e` passed against the rebuilt `dist/*.tar.zst` packages.
+
+---
+
+## 2026-11-26
+
+### 11. Worktree Isolation & Post-Fix Benchmark Reanalysis (`fix/IO-disk-improvement`, 2026-11-26)
+- **Context:** On 2026-11-26, analysis of the 12 post-fix `crustcomp-bench@9dea782` campaigns and `/home/utabdev/seis-project/reports/crustcomp-seedcrust-report-en.docx` revealed persistent `5.7x–11.3x` disk Write I/O amplification (`61.8–143.6 MiB` vs SeisComP `8.5–14.6 MiB`) and 5 `FAIL_INTEGRITY` stress trials out of 144 (`200`, `6700`, `5800`, `11400`, `200` archived records — all halted on `state_interval = 100` multiples).
+- **Decisions (2026-11-26, branch `fix/IO-disk-improvement` off `seedcrust@1fbdecf` in isolated worktree `/home/utabdev/.t3/worktrees/seedcrust/fix-IO-disk-improvement`):**
+  1. **Wire `CrustRoot::shm_dir()` / `ensure_shm_dir()` (`crustcomp@edc0549`) across all 3 plugins (`seedcrust`, `crustarc`, `crust-watcher`):** Eliminate `17–68 MiB` of disk-backed `var/run/seedcrust-waveforms.shm` writebacks and the `128m` VM writeback cliff while preserving deprecation-logged fallback if a legacy `var/run/seedcrust-waveforms.shm` file is explicitly present.
+  2. **Introduce `SyncMode::Periodic` (default), `Strict`, and `Buffered` in `crustarc`:** Decouple `state_interval` buffer flushing (`flush_buffers()` to OS page cache with zero `fdatasync`) from `sync_interval_secs` / `idle_flush_secs` / shutdown `sync_data()` + `state_file` persistence. Preserves the 2026-11-25 strict state-after-sync durability guarantee (`crustarc.state` never advances ahead of synced archive writes) even when benchmark/user configs specify `state_interval = 100`.
+  3. **3-phase `sync_file_range(SYNC_FILE_RANGE_WRITE)` flush in `crustarc`:** Dispatch Linux page writeback across all dirty FDs and archive targets in parallel prior to sequential `sync_data()` calls, cutting 120-FD sync latency from `1.124s` to `0.100s` (and `13.511s` -> `0.066s` on `state_interval = 100` vs `Periodic`) on the host `MidasForce SSD`.
+  4. **Wire `ShmRingReader::with_overrun_headroom` (`crustcomp@71d6f56`) in `crust-recordstream`:** Auto-configure `(slot_count / 4).min(256)` headroom on rings `>= 16` slots (`0` on smaller rings unless `shm_overrun_headroom` is explicitly set) and prune stale `lookahead` entries after backfill completion.
+  5. **Scope `RingBuffer::graceful_shutdown()` range and skip no-op Linux `msync(MS_ASYNC)` periodic `ring.write()` lock task.**
+- **Companion benchmark note:** Re-running full Docker `crustcomp-shm` campaigns in `/home/utabdev/seis-project/crustcomp-bench` requires clearing the explicit `shm_path = "var/run/seedcrust-waveforms.shm"` in `bench/build/configs.py` and adjusting `bench/runner/orchestrator.py:292` readiness checks for `/dev/shm`.

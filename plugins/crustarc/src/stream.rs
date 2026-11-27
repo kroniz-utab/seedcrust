@@ -10,7 +10,7 @@ use tokio::time::{Instant as TokioInstant, MissedTickBehavior};
 use tracing::{info, warn};
 
 use crate::archive::ArchiveSet;
-use crate::config::ArchiverRunConfig;
+use crate::config::{ArchiverRunConfig, SyncMode};
 use crate::error::CrustArcError;
 
 /// Wall-clock tick cadence for idle-FD eviction, idle tail flush, and bounded crash-sync intervals.
@@ -259,12 +259,21 @@ pub async fn run_archiver(
                     && now.saturating_duration_since(last_checkpoint_at)
                         >= Duration::from_secs(config.sync_interval_secs);
                 if idle_due || sync_due {
-                    if let Err(err) = flush_and_save_state(
-                        &mut archives,
-                        &stream,
-                        config.state_file.as_deref(),
-                        config.state_format,
-                    ) {
+                    let res = match config.sync_mode {
+                        SyncMode::Periodic | SyncMode::Strict => flush_and_save_state(
+                            &mut archives,
+                            &stream,
+                            config.state_file.as_deref(),
+                            config.state_format,
+                        ),
+                        SyncMode::Buffered => flush_buffered_and_save_state(
+                            &mut archives,
+                            &stream,
+                            config.state_file.as_deref(),
+                            config.state_format,
+                        ),
+                    };
+                    if let Err(err) = res {
                         loop_err = Some(err);
                         break;
                     }
@@ -326,18 +335,57 @@ pub async fn run_archiver(
                         if config.state_file.is_some() && config.state_interval > 0 {
                             interval_packets += 1;
                             if interval_packets >= config.state_interval {
-                                if let Err(err) = flush_and_save_state(
-                                    &mut archives,
-                                    &stream,
-                                    config.state_file.as_deref(),
-                                    config.state_format,
-                                ) {
-                                    loop_err = Some(err);
-                                    break;
-                                }
                                 interval_packets = 0;
-                                has_uncheckpointed_data = false;
-                                last_checkpoint_at = TokioInstant::now();
+                                match config.sync_mode {
+                                    SyncMode::Strict => {
+                                        if let Err(err) = flush_and_save_state(
+                                            &mut archives,
+                                            &stream,
+                                            config.state_file.as_deref(),
+                                            config.state_format,
+                                        ) {
+                                            loop_err = Some(err);
+                                            break;
+                                        }
+                                        has_uncheckpointed_data = false;
+                                        last_checkpoint_at = TokioInstant::now();
+                                    }
+                                    SyncMode::Buffered => {
+                                        if let Err(err) = flush_buffered_and_save_state(
+                                            &mut archives,
+                                            &stream,
+                                            config.state_file.as_deref(),
+                                            config.state_format,
+                                        ) {
+                                            loop_err = Some(err);
+                                            break;
+                                        }
+                                        has_uncheckpointed_data = false;
+                                        last_checkpoint_at = TokioInstant::now();
+                                    }
+                                    SyncMode::Periodic => {
+                                        let now = TokioInstant::now();
+                                        let sync_due = config.sync_interval_secs == 0
+                                            || now.saturating_duration_since(last_checkpoint_at)
+                                                >= Duration::from_secs(config.sync_interval_secs);
+                                        if sync_due {
+                                            if let Err(err) = flush_and_save_state(
+                                                &mut archives,
+                                                &stream,
+                                                config.state_file.as_deref(),
+                                                config.state_format,
+                                            ) {
+                                                loop_err = Some(err);
+                                                break;
+                                            }
+                                            has_uncheckpointed_data = false;
+                                            last_checkpoint_at = now;
+                                        } else if let Err(err) = archives.flush_buffers() {
+                                            loop_err = Some(err);
+                                            break;
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -410,7 +458,7 @@ async fn connect_with_state(config: &ArchiverRunConfig) -> Result<RecordStream, 
 }
 
 /// Strictly ordered durability flush:
-/// 1. Write & `sync_data` all buffered archive records to disk.
+/// 1. Write & 3-phase `sync_data` all buffered archive records to disk.
 /// 2. Atomically persist State File (`.tmp` -> `write` -> `flush` -> `fsync` -> `rename`).
 pub fn flush_and_save_state(
     archives: &mut ArchiveSet,
@@ -419,6 +467,19 @@ pub fn flush_and_save_state(
     state_format: StateFileFormat,
 ) -> Result<(), CrustArcError> {
     archives.flush_all(true)?;
+    if let Some(path) = state_file {
+        stream.save_state(path, state_format)?;
+    }
+    Ok(())
+}
+
+fn flush_buffered_and_save_state(
+    archives: &mut ArchiveSet,
+    stream: &RecordStream,
+    state_file: Option<&Path>,
+    state_format: StateFileFormat,
+) -> Result<(), CrustArcError> {
+    archives.flush_buffers()?;
     if let Some(path) = state_file {
         stream.save_state(path, state_format)?;
     }

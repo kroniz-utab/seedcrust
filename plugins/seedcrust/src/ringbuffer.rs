@@ -504,12 +504,21 @@ impl RingBuffer {
         Ok(())
     }
 
-    /// Persist clean-shutdown header (`FLAG_CLEAN`) and synchronously flush `ring.bin`.
+    /// Persist clean-shutdown header (`FLAG_CLEAN`) and synchronously flush written `ring.bin` range.
     pub fn graceful_shutdown(&mut self) -> Result<(), RingError> {
-        self.mmap.flush().map_err(|source| RingError::Io {
-            path: self.path.clone(),
-            source,
-        })?;
+        if self.write_pos > 0 {
+            let flush_len = if self.write_pos >= self.data_capacity as u64 {
+                self.data_capacity
+            } else {
+                self.write_pos as usize
+            };
+            self.mmap
+                .flush_range(RING_HEADER_SIZE, flush_len)
+                .map_err(|source| RingError::Io {
+                    path: self.path.clone(),
+                    source,
+                })?;
+        }
         self.write_header_sync(FLAG_CLEAN)?;
         self.last_flushed_write_pos = self.write_pos;
         self.header_dirty = false;

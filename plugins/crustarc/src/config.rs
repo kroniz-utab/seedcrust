@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crust_config::{CrustRoot, ResolvedConfig, StationId};
+use crust_ipc::resolve_shm_uri;
 use crust_plugin_sdk::PluginContext;
 use crust_recordstream::{
     BackoffPolicy, RecordStreamConfig, SeedLinkEndpoint, StateFileFormat, StreamEndpoint,
@@ -11,6 +12,7 @@ use crust_recordstream::{
 };
 use crust_slink_proto::{AuthCredentials, StreamConfig};
 use serde::Deserialize;
+use tracing::warn;
 
 use crate::archive::{
     ArchiveLayout, ArchiveTarget, DEFAULT_BUFFER_BLOCKS, DEFAULT_IDLE_TIMEOUT_SECS,
@@ -28,6 +30,36 @@ pub const DEFAULT_STATE_INTERVAL: u64 = 2000;
 pub const DEFAULT_SYNC_INTERVAL_SECS: u64 = 10;
 /// Default wall-clock quiet period in seconds before flushing tail buffers and saving state (`0` disables).
 pub const DEFAULT_IDLE_FLUSH_SECS: u64 = 2;
+
+/// Archive write-sync durability mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SyncMode {
+    /// Flush RAM buffers to OS page cache on `state_interval`; run 3-phase `fdatasync` + atomic
+    /// State File checkpoint on `sync_interval_secs`, `idle_flush_secs`, reload, and shutdown.
+    /// Preserves strict power-loss ordering (`state_file` never advances ahead of synced archive FDs)
+    /// while eliminating sub-block `fdatasync` write amplification even when `state_interval` is small.
+    #[default]
+    Periodic,
+    /// Run 3-phase `fdatasync` + atomic State File checkpoint on every `state_interval` trigger
+    /// as well as wall-clock timers and shutdown.
+    Strict,
+    /// `slarchive` parity: flush RAM buffers to OS page cache + save State File without per-FD
+    /// `fdatasync` during streaming; sync cleanly on reload and shutdown.
+    Buffered,
+}
+
+impl SyncMode {
+    pub fn parse(raw: &str) -> Result<Self, CrustArcError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "periodic" => Ok(Self::Periodic),
+            "strict" => Ok(Self::Strict),
+            "buffered" => Ok(Self::Buffered),
+            other => Err(CrustArcError::Config(format!(
+                "unknown sync_mode '{other}' (expected 'periodic', 'strict', or 'buffered')"
+            ))),
+        }
+    }
+}
 
 /// Signature verification mode (`-Cs`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -71,6 +103,7 @@ pub struct CrustArcTomlConfig {
     pub state_file: Option<String>,
     pub state_format: String,
     pub state_interval: u64,
+    pub sync_mode: String,
     pub sync_interval_secs: u64,
     pub idle_flush_secs: u64,
     pub buffer_blocks: usize,
@@ -92,7 +125,7 @@ impl Default for CrustArcTomlConfig {
     fn default() -> Self {
         Self {
             source: "auto".to_string(),
-            shm_path: "var/run/seedcrust-waveforms.shm".to_string(),
+            shm_path: String::new(),
             seedlink_url: "slink://127.0.0.1:18000".to_string(),
             auth: None,
             tls_ca_file: None,
@@ -101,6 +134,7 @@ impl Default for CrustArcTomlConfig {
             state_file: Some("var/data/crustarc/crustarc.state".to_string()),
             state_format: "v2".to_string(),
             state_interval: DEFAULT_STATE_INTERVAL,
+            sync_mode: "periodic".to_string(),
             sync_interval_secs: DEFAULT_SYNC_INTERVAL_SECS,
             idle_flush_secs: DEFAULT_IDLE_FLUSH_SECS,
             buffer_blocks: DEFAULT_BUFFER_BLOCKS,
@@ -134,6 +168,7 @@ pub struct ArchiverRunConfig {
     pub state_file: Option<PathBuf>,
     pub state_format: StateFileFormat,
     pub state_interval: u64,
+    pub sync_mode: SyncMode,
     pub sync_interval_secs: u64,
     pub idle_flush_secs: u64,
     pub verbose: u8,
@@ -168,7 +203,7 @@ impl ArchiverRunConfig {
         let auth = cfg.auth.as_deref().map(parse_auth_string).transpose()?;
 
         let seedlink_endpoint = parse_seedlink_endpoint(&cfg.seedlink_url, auth, tls_options)?;
-        let shm_path = resolve_rel(root, &cfg.shm_path);
+        let shm_path = resolve_shm_path(root, &cfg.shm_path)?;
 
         let endpoint = match cfg.source.trim().to_ascii_lowercase().as_str() {
             "auto" => StreamEndpoint::Auto {
@@ -179,15 +214,10 @@ impl ArchiverRunConfig {
                 path: shm_path,
                 backfill: Some(Box::new(seedlink_endpoint)),
             },
-            _ if cfg.source.starts_with("shm://") => {
-                let StreamEndpoint::Shm { path, .. } = parse_stream_uri(&cfg.source)? else {
-                    return Err(CrustArcError::Config("invalid shm:// source".into()));
-                };
-                StreamEndpoint::Shm {
-                    path: resolve_rel(root, &path.to_string_lossy()),
-                    backfill: Some(Box::new(seedlink_endpoint)),
-                }
-            }
+            _ if cfg.source.starts_with("shm://") => StreamEndpoint::Shm {
+                path: resolve_shm_source_uri(root, &cfg.source)?,
+                backfill: Some(Box::new(seedlink_endpoint)),
+            },
             "slink" | "slinks" => StreamEndpoint::SeedLink(seedlink_endpoint),
             _ => {
                 let mut ep = parse_stream_uri(&cfg.source)?;
@@ -232,6 +262,7 @@ impl ArchiverRunConfig {
             .filter(|s| !s.trim().is_empty())
             .map(|p| resolve_rel(root, p));
         let state_format = parse_state_format(&cfg.state_format)?;
+        let sync_mode = SyncMode::parse(&cfg.sync_mode)?;
 
         let mut station_tags = BTreeMap::new();
         if let Some(inv) = ctx.inventory() {
@@ -256,6 +287,7 @@ impl ArchiverRunConfig {
             state_file,
             state_format,
             state_interval: cfg.state_interval,
+            sync_mode,
             sync_interval_secs: cfg.sync_interval_secs,
             idle_flush_secs: cfg.idle_flush_secs,
             verbose: 0,
@@ -516,4 +548,48 @@ fn resolve_rel(root: &CrustRoot, path: &str) -> PathBuf {
     } else {
         root.path().join(p)
     }
+}
+
+fn resolve_shm_source_uri(root: &CrustRoot, uri: &str) -> Result<PathBuf, CrustArcError> {
+    let trimmed = uri.trim();
+    let shm_dir = root.shm_dir();
+    if let Ok(resolved) = resolve_shm_uri(trimmed, &shm_dir) {
+        return Ok(resolved);
+    }
+    let StreamEndpoint::Shm { path, .. } = parse_stream_uri(trimmed)? else {
+        return Err(CrustArcError::Config("invalid shm:// source".into()));
+    };
+    resolve_shm_path(root, &path.to_string_lossy())
+}
+
+/// Resolve `shm_path` using `CrustRoot::shm_dir()` for empty/logical names and `resolve_shm_uri`
+/// for `shm://` URIs, with deprecation fallback for legacy `var/run/seedcrust-waveforms.shm`.
+pub fn resolve_shm_path(root: &CrustRoot, raw: &str) -> Result<PathBuf, CrustArcError> {
+    let trimmed = raw.trim();
+    let shm_dir = root.shm_dir();
+    if trimmed.is_empty() {
+        return Ok(shm_dir.join("seedcrust-waveforms.shm"));
+    }
+    if trimmed.starts_with("shm://") {
+        return resolve_shm_uri(trimmed, &shm_dir)
+            .map_err(|e| CrustArcError::Config(format!("invalid shm_path '{trimmed}': {e}")));
+    }
+    if trimmed != "." && trimmed != ".." && !trimmed.contains('/') && !trimmed.contains('\\') {
+        return resolve_shm_uri(&format!("shm://{trimmed}"), &shm_dir)
+            .map_err(|e| CrustArcError::Config(format!("invalid shm_path '{trimmed}': {e}")));
+    }
+    if trimmed == "var/run/seedcrust-waveforms.shm" {
+        let legacy = resolve_rel(root, trimmed);
+        let tmpfs = shm_dir.join("seedcrust-waveforms.shm");
+        if !legacy.exists() && tmpfs.exists() {
+            warn!(
+                legacy = %legacy.display(),
+                resolved = %tmpfs.display(),
+                "legacy var/run/seedcrust-waveforms.shm not found; using CrustRoot::shm_dir() tmpfs ring (set shm_path = \"\" to silence)"
+            );
+            return Ok(tmpfs);
+        }
+        return Ok(legacy);
+    }
+    Ok(resolve_rel(root, trimmed))
 }
