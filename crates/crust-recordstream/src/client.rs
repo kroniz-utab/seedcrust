@@ -67,6 +67,9 @@ pub struct RecordStreamConfig {
     pub keepalive_interval: Option<Duration>,
     pub backoff: BackoffPolicy,
     pub shm_poll_interval: Duration,
+    /// Optional explicit overrun recovery headroom in SHM slots (`None` = auto-compute for
+    /// rings with >= 16 slots as `(slot_count / 4).min(256)`).
+    pub shm_overrun_headroom: Option<u32>,
 }
 
 impl RecordStreamConfig {
@@ -84,6 +87,7 @@ impl RecordStreamConfig {
             keepalive_interval: None,
             backoff: BackoffPolicy::default(),
             shm_poll_interval: Duration::from_millis(5),
+            shm_overrun_headroom: None,
         }
     }
 }
@@ -278,7 +282,7 @@ impl RecordStream {
         match &config.endpoint {
             StreamEndpoint::Shm { path, backfill } => {
                 let filter = ShmStreamFilter::from_configs(&config.streams)?;
-                let reader = ShmRingReader::open(path)?;
+                let reader = open_shm_reader(path, config.shm_overrun_headroom)?;
                 let backoff_policy = config.backoff;
                 Ok(Self {
                     transport: TransportState::Shm(Box::new(ShmTransportState {
@@ -298,7 +302,7 @@ impl RecordStream {
             }
             StreamEndpoint::Auto { shm_path, remote } => {
                 if shm_path.exists()
-                    && let Ok(reader) = ShmRingReader::open(shm_path)
+                    && let Ok(reader) = open_shm_reader(shm_path, config.shm_overrun_headroom)
                 {
                     let filter = ShmStreamFilter::from_configs(&config.streams)?;
                     let backoff_policy = config.backoff;
@@ -898,8 +902,10 @@ impl RecordStream {
 
         match pkt_res {
             Ok(RawPacket::End) => {
+                let last_seq = self.last_seq;
                 if let TransportState::Shm(shm) = &mut self.transport {
                     let (recovered, duration_ms) = shm.backfill.finish_episode();
+                    clear_stale_lookahead(shm, last_seq);
                     info!(
                         recovered,
                         duration_ms,
@@ -963,6 +969,7 @@ impl RecordStream {
                     {
                         conn.recv_buf.drain(..3);
                         let (recovered, duration_ms) = shm.backfill.finish_episode();
+                        clear_stale_lookahead(shm, self.last_seq);
                         info!(
                             recovered,
                             duration_ms,
@@ -1613,6 +1620,30 @@ async fn read_next_seedlink_packet(
             )));
         }
         conn.recv_buf.extend_from_slice(&tmp[..n]);
+    }
+}
+
+fn open_shm_reader(
+    path: &Path,
+    configured_headroom: Option<u32>,
+) -> Result<ShmRingReader, RecordStreamError> {
+    let reader = ShmRingReader::open(path)?;
+    let headroom = configured_headroom.unwrap_or_else(|| {
+        let slots = reader.slot_count();
+        if slots >= 16 {
+            (slots / 4).min(256)
+        } else {
+            0
+        }
+    });
+    Ok(reader.with_overrun_headroom(headroom))
+}
+
+fn clear_stale_lookahead(shm: &mut ShmTransportState, last_seq: Option<u64>) {
+    if let (Some(last), Some(env)) = (last_seq, shm.lookahead.as_ref())
+        && env.sequence <= last
+    {
+        shm.lookahead = None;
     }
 }
 

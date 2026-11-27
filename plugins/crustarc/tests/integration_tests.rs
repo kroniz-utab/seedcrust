@@ -26,7 +26,7 @@ use tokio::sync::{Notify, mpsc};
 use tokio_rustls::TlsAcceptor;
 
 use crustarc::archive::{ArchiveLayout, ArchiveTarget, OverlapFilterConfig};
-use crustarc::config::ArchiverRunConfig;
+use crustarc::config::{ArchiverRunConfig, SyncMode};
 use crustarc::stream::{DaemonControlEvent, run_archiver};
 
 fn build_ms2(net: &str, sta: &str, seq_tag: i32, hour: u8, min: u8, sec: u8) -> Vec<u8> {
@@ -225,6 +225,7 @@ async fn legacy_statefile_migration_and_flush_before_rename_durability() {
         state_file: Some(state_path.clone()),
         state_format: StateFileFormat::V2,
         state_interval: 2,
+        sync_mode: SyncMode::default(),
         sync_interval_secs: 10,
         idle_flush_secs: 2,
         verbose: 0,
@@ -315,6 +316,7 @@ async fn shm_overrun_gap_triggers_seedlink_backfill_into_sds_archive() {
         state_file: Some(state_path.clone()),
         state_format: StateFileFormat::V2,
         state_interval: 5,
+        sync_mode: SyncMode::default(),
         sync_interval_secs: 10,
         idle_flush_secs: 2,
         verbose: 0,

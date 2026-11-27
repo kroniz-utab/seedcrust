@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, RwLock};
+#[cfg(not(target_os = "linux"))]
 use std::time::Duration;
 
 use crust_config::CrustRoot;
@@ -68,7 +69,7 @@ impl SeedcrustService {
         ));
 
         let shm_egress = if cfg.shm.enabled {
-            let shm_path = cfg.shm_path(root);
+            let shm_path = cfg.ensure_shm_path(root)?;
             let egress =
                 ShmEgress::create(&shm_path, cfg.shm.slot_count, cfg.shm.slot_data_capacity)
                     .map_err(|e| format!("failed to initialize shm:// egress: {e}"))?;
@@ -144,37 +145,44 @@ impl SeedcrustService {
                 .map_err(|e| e.to_string())?,
         ));
 
-        // Periodic non-blocking ringbuffer dirty-range flush task.
-        let flush_ms = cfg.ringbuffer.flush_interval_ms.max(100);
-        let ring_flush = Arc::clone(&ring);
-        let mut flush_sd = shutdown_rx;
-        tasks.push(tokio::spawn(async move {
-            let interval = Duration::from_millis(flush_ms);
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = flush_sd.changed() => {
-                        if *flush_sd.borrow() {
-                            break;
+        // On non-Linux targets, keep periodic msync(MS_ASYNC) flush ticks. On Linux >= 2.6.19,
+        // msync(MS_ASYNC) is a kernel no-op, so avoid acquiring exclusive `ring.write()` every
+        // second and let the kernel VM handle dirty-page writeback until `graceful_shutdown()`.
+        #[cfg(not(target_os = "linux"))]
+        {
+            let flush_ms = cfg.ringbuffer.flush_interval_ms.max(100);
+            let ring_flush = Arc::clone(&ring);
+            let mut flush_sd = shutdown_rx;
+            tasks.push(tokio::spawn(async move {
+                let interval = Duration::from_millis(flush_ms);
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = flush_sd.changed() => {
+                            if *flush_sd.borrow() {
+                                break;
+                            }
                         }
-                    }
-                    _ = tokio::time::sleep(interval) => {
-                        let needs_flush = ring_flush
-                            .read()
-                            .map(|g| g.has_pending_flush())
-                            .unwrap_or(false);
-                        if !needs_flush {
-                            continue;
-                        }
-                        if let Ok(mut guard) = ring_flush.write()
-                            && let Err(err) = guard.flush()
-                        {
-                            log_structured("WARN", "seedcrust", &format!("ringbuffer flush error: {err}"));
+                        _ = tokio::time::sleep(interval) => {
+                            let needs_flush = ring_flush
+                                .read()
+                                .map(|g| g.has_pending_flush())
+                                .unwrap_or(false);
+                            if !needs_flush {
+                                continue;
+                            }
+                            if let Ok(mut guard) = ring_flush.write()
+                                && let Err(err) = guard.flush()
+                            {
+                                log_structured("WARN", "seedcrust", &format!("ringbuffer flush error: {err}"));
+                            }
                         }
                     }
                 }
-            }
-        }));
+            }));
+        }
+        #[cfg(target_os = "linux")]
+        drop(shutdown_rx);
 
         Ok(Self {
             tcp_addr,

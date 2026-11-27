@@ -9,8 +9,8 @@ level = "info"
 # - "slink" / "slinks": connect directly to seedlink_url
 source = "auto"
 
-# Local shared-memory ringbuffer path (relative paths resolve under $CRUSTCOMP_ROOT)
-shm_path = "var/run/seedcrust-waveforms.shm"
+# Local shared-memory ringbuffer path (empty resolves via CrustRoot::shm_dir() on tmpfs)
+shm_path = ""
 
 # SeedLink server URL (used directly or as OverrunGap backfill endpoint for shm://)
 seedlink_url = "slink://127.0.0.1:18000"
@@ -27,6 +27,12 @@ seedlink_url = "slink://127.0.0.1:18000"
 state_file = "var/data/crustarc/crustarc.state"
 state_format = "v2"
 state_interval = 2000
+
+# Flush/sync durability mode:
+# - "periodic": flush RAM buffers on state_interval; 3-phase sync + state_file on sync_interval_secs/idle_flush_secs/shutdown
+# - "strict": 3-phase sync + state_file on every state_interval trigger
+# - "buffered": slarchive parity (flush to OS page cache; sync on reload/shutdown)
+sync_mode = "periodic"
 
 # Wall-clock durability & quiet-period tail flush timers in seconds (0 disables)
 sync_interval_secs = 10

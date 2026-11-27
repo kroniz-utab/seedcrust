@@ -13,9 +13,9 @@ use crate::archive::{
 };
 use crate::config::{
     ArchiverRunConfig, DEFAULT_IDLE_FLUSH_SECS, DEFAULT_NETWORK_TIMEOUT_SECS,
-    DEFAULT_RECONNECT_DELAY_SECS, DEFAULT_SYNC_INTERVAL_SECS, SignatureMode, build_tls_options,
-    parse_auth_string, parse_slarchive_host_port, parse_state_format, parse_stream_list_file,
-    parse_stream_list_str, split_selectors,
+    DEFAULT_RECONNECT_DELAY_SECS, DEFAULT_SYNC_INTERVAL_SECS, SignatureMode, SyncMode,
+    build_tls_options, parse_auth_string, parse_slarchive_host_port, parse_state_format,
+    parse_stream_list_file, parse_stream_list_str, split_selectors,
 };
 use crate::error::CrustArcError;
 
@@ -116,6 +116,7 @@ fn parse_standalone_args(args: &[String]) -> Result<CliMode, CrustArcError> {
     let mut tls_server_name: Option<String> = None;
     let mut backfill_uri: Option<String> = None;
     let mut sig_mode = SignatureMode::Ignore;
+    let mut sync_mode = SyncMode::default();
 
     let mut i = 0usize;
     while i < args.len() {
@@ -219,6 +220,9 @@ fn parse_standalone_args(args: &[String]) -> Result<CliMode, CrustArcError> {
             });
         } else if arg == "--state-format" {
             state_format = parse_state_format(next_val(args, i, "--state-format")?)?;
+            i += 2;
+        } else if arg == "--sync-mode" {
+            sync_mode = SyncMode::parse(next_val(args, i, "--sync-mode")?)?;
             i += 2;
         } else if arg == "--host" {
             host_flag = Some(next_val(args, i, "--host")?.to_string());
@@ -375,6 +379,7 @@ fn parse_standalone_args(args: &[String]) -> Result<CliMode, CrustArcError> {
         state_file,
         state_format,
         state_interval,
+        sync_mode,
         sync_interval_secs: DEFAULT_SYNC_INTERVAL_SECS,
         idle_flush_secs: DEFAULT_IDLE_FLUSH_SECS,
         verbose,
@@ -467,6 +472,7 @@ pub fn usage_text() -> &'static str {
         " -k interval         send keepalive packets this often (seconds)\n",
         " -x sfile[:int]      save/restore stream state information to this file\n",
         " --state-format fmt  state file write format: v2 (default) or legacy\n",
+        " --sync-mode mode    write durability mode: periodic (default), strict, or buffered\n",
         " -i timeout          idle stream entries might be closed (seconds), default 300\n",
         " -d                  configure the connection in dial-up mode\n",
         " -b                  configure the connection in batch mode\n",
