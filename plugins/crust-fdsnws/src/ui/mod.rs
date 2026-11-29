@@ -1,4 +1,6 @@
 pub mod render;
+mod scripts;
+mod styles;
 
 use axum::body::Body;
 use axum::extract::State;

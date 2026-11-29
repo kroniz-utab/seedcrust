@@ -966,6 +966,90 @@ fn assert_zero_cdn(html: &str) {
     assert!(!lower.contains("unpkg.com"), "CDN ref found");
 }
 
+fn assert_ui_a11y_and_hygiene(html: &str, page_label: &str) {
+    assert_zero_cdn(html);
+    assert!(
+        !html.contains('\u{2014}'),
+        "{page_label}: em dash found in rendered UI HTML"
+    );
+    assert!(
+        html.contains("href=\"#main-content\""),
+        "{page_label}: missing skip-to-main-content link"
+    );
+    assert!(
+        html.contains("<main id=\"main-content\" tabindex=\"-1\">"),
+        "{page_label}: missing main landmark target"
+    );
+    assert!(
+        html.contains("<footer class=\"site-footer\">"),
+        "{page_label}: missing footer landmark"
+    );
+    assert!(
+        html.contains("aria-label=\"Breadcrumb\"") && html.contains("aria-current=\"page\""),
+        "{page_label}: missing accessible breadcrumb landmark"
+    );
+    assert!(
+        html.contains("id=\"theme-toggle\"") && html.contains("aria-pressed="),
+        "{page_label}: missing accessible theme toggle"
+    );
+    assert!(
+        html.contains("prefers-reduced-motion: reduce"),
+        "{page_label}: missing reduced-motion stylesheet guard"
+    );
+
+    // Every <label> tag must either declare `for=` or wrap a control cleanly via `class="check-row"`.
+    for (idx, chunk) in html.split("<label").skip(1).enumerate() {
+        let open_end = chunk
+            .find('>')
+            .unwrap_or_else(|| panic!("{page_label}: malformed <label> #{idx}"));
+        let attrs = &chunk[..open_end];
+        assert!(
+            attrs.contains("for=") || attrs.contains("class=\"check-row\""),
+            "{page_label}: unassociated bare <label{attrs}> found"
+        );
+    }
+}
+
+#[test]
+fn embedded_ui_enforces_a11y_landmarks_labels_states_and_hierarchy() {
+    let cfg = FdsnwsConfig::default();
+    let base = "https://fdsn.example.org";
+
+    let root_html = render_root_index_html(&cfg, base);
+    assert_ui_a11y_and_hygiene(&root_html, "root index");
+    assert!(root_html.contains("class=\"svc-lead\""));
+    assert!(root_html.contains("class=\"compat-bar\""));
+
+    // All services disabled shows explicit honest empty state instead of blank grid.
+    let mut none_cfg = FdsnwsConfig::default();
+    none_cfg.services.dataselect = false;
+    none_cfg.services.station = false;
+    none_cfg.services.event = false;
+    none_cfg.services.availability = false;
+    let empty_root = render_root_index_html(&none_cfg, base);
+    assert_ui_a11y_and_hygiene(&empty_root, "empty root index");
+    assert!(empty_root.contains("class=\"empty-state\""));
+    assert!(!empty_root.contains("class=\"svc-lead\""));
+    assert!(!empty_root.contains("class=\"compat-bar\""));
+
+    for svc in [
+        UiService::Dataselect,
+        UiService::Station,
+        UiService::Event,
+        UiService::Availability,
+        UiService::ExtAvailability,
+    ] {
+        let overview_html = render_service_index_html(svc, &cfg, base);
+        assert_ui_a11y_and_hygiene(&overview_html, &format!("overview {}", svc.slug()));
+        assert!(overview_html.contains("<th scope=\"row\">"));
+
+        let builder_html = render_service_builder_html(svc, &cfg, base);
+        assert_ui_a11y_and_hygiene(&builder_html, &format!("builder {}", svc.slug()));
+        assert!(builder_html.contains("id=\"response-inspector\""));
+        assert!(builder_html.contains("No response fetched yet."));
+    }
+}
+
 #[tokio::test]
 async fn event_limits_disabled_service_and_xml_hide_flags() {
     let driver = Arc::new(SqlEventDriver::connect("sqlite::memory:").await.unwrap());
