@@ -1,12 +1,16 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::collections::HashSet;
 use std::fs;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::http::header::{ALLOW, CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_TYPE, HOST};
+use axum::http::header::{
+    ALLOW, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_TYPE, ETAG, HOST,
+    IF_NONE_MATCH,
+};
 use axum::http::{Method, Request, StatusCode};
 use crust_config::{CrustRoot, init_root};
 use crust_fdsnws::config::{EventsConfig, FdsnwsConfig, ServicesConfig};
@@ -966,6 +970,83 @@ fn assert_zero_cdn(html: &str) {
     assert!(!lower.contains("unpkg.com"), "CDN ref found");
 }
 
+fn extract_tag_segments<'a>(html: &'a str, tag: &str) -> (String, Vec<&'a str>) {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let mut stripped = String::with_capacity(html.len());
+    let mut blocks = Vec::new();
+    let mut cursor = 0;
+
+    while let Some(rel_start) = html[cursor..].find(&open) {
+        let start = cursor + rel_start;
+        stripped.push_str(&html[cursor..start]);
+        let content_start = start + open.len();
+        if let Some(rel_end) = html[content_start..].find(&close) {
+            let content_end = content_start + rel_end;
+            blocks.push(&html[content_start..content_end]);
+            cursor = content_end + close.len();
+        } else {
+            cursor = content_start;
+            break;
+        }
+    }
+    stripped.push_str(&html[cursor..]);
+    (stripped, blocks)
+}
+
+fn parse_quoted_attrs(tag_body: &str) -> Vec<(&str, &str)> {
+    let bytes = tag_body.as_bytes();
+    let mut attrs = Vec::new();
+    let mut i = 0;
+
+    // Skip tag name before scanning attributes.
+    while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'/' {
+        i += 1;
+    }
+
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
+            i += 1;
+        }
+        let name = &tag_body[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let quote = bytes[i];
+                i += 1;
+                let val_start = i;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += 1;
+                }
+                attrs.push((name, &tag_body[val_start..i]));
+                if i < bytes.len() {
+                    i += 1;
+                }
+            } else {
+                let val_start = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                attrs.push((name, &tag_body[val_start..i]));
+            }
+        }
+    }
+    attrs
+}
+
 fn assert_ui_a11y_and_hygiene(html: &str, page_label: &str) {
     assert_zero_cdn(html);
     assert!(
@@ -992,13 +1073,98 @@ fn assert_ui_a11y_and_hygiene(html: &str, page_label: &str) {
         html.contains("id=\"theme-toggle\"") && html.contains("aria-pressed="),
         "{page_label}: missing accessible theme toggle"
     );
+
+    let (without_styles, style_blocks) = extract_tag_segments(html, "style");
+    let (markup_only, _) = extract_tag_segments(&without_styles, "script");
+    assert_eq!(
+        style_blocks.len(),
+        1,
+        "{page_label}: expected 1 inline style block"
+    );
+    let css = style_blocks[0];
     assert!(
-        html.contains("prefers-reduced-motion: reduce"),
+        css.contains("prefers-reduced-motion: reduce"),
         "{page_label}: missing reduced-motion stylesheet guard"
     );
+    assert!(
+        css.contains("display: flex;")
+            && css.contains("flex-direction: column;")
+            && css.contains("min-height: 100vh;"),
+        "{page_label}: body must be a flex column container for sticky footer"
+    );
+    for dead_css in [
+        ".svc-card .links",
+        ".svc-lead-actions .links",
+        ".hint",
+        "nth-child(4):last-child",
+        ".empty-state h2",
+        "pre.output.state-info",
+        ".preview-meta:empty",
+        ".mobile-jump-bar button",
+        "notice.is-warn",
+    ] {
+        assert!(
+            !css.contains(dead_css),
+            "{page_label}: dead CSS selector/rule still present: {dead_css}"
+        );
+    }
+
+    // Parse opening tags to verify unique IDs, label/ARIA targets, and single live region.
+    let mut ids = HashSet::new();
+    let mut refs: Vec<(&str, &str)> = Vec::new();
+    for raw_tag in markup_only.split('<').skip(1) {
+        if raw_tag.starts_with('/') || raw_tag.starts_with('!') {
+            continue;
+        }
+        let Some(end) = raw_tag.find('>') else {
+            continue;
+        };
+        let tag_body = &raw_tag[..end];
+        let attrs = parse_quoted_attrs(tag_body);
+        let mut tag_id = None;
+        let mut has_aria_live = false;
+        let mut has_role_status = false;
+
+        for (name, val) in &attrs {
+            match *name {
+                "id" => {
+                    assert!(
+                        ids.insert(*val),
+                        "{page_label}: duplicate id attribute '{val}'"
+                    );
+                    tag_id = Some(*val);
+                }
+                "for" => refs.push(("for", *val)),
+                "aria-labelledby" | "aria-describedby" => {
+                    for token in val.split_whitespace() {
+                        refs.push((*name, token));
+                    }
+                }
+                "aria-live" => has_aria_live = true,
+                "role" if *val == "status" => has_role_status = true,
+                _ => {}
+            }
+        }
+
+        if let Some(id_val) = tag_id
+            && matches!(id_val, "lookup-status" | "preview-meta" | "eventid-notice")
+        {
+            assert!(
+                !has_aria_live && !has_role_status,
+                "{page_label}: #{id_val} must not duplicate live-region announcements"
+            );
+        }
+    }
+
+    for (attr, target) in refs {
+        assert!(
+            ids.contains(target),
+            "{page_label}: {attr}=\"{target}\" points to missing id"
+        );
+    }
 
     // Every <label> tag must either declare `for=` or wrap a control cleanly via `class="check-row"`.
-    for (idx, chunk) in html.split("<label").skip(1).enumerate() {
+    for (idx, chunk) in markup_only.split("<label").skip(1).enumerate() {
         let open_end = chunk
             .find('>')
             .unwrap_or_else(|| panic!("{page_label}: malformed <label> #{idx}"));
@@ -1006,6 +1172,18 @@ fn assert_ui_a11y_and_hygiene(html: &str, page_label: &str) {
         assert!(
             attrs.contains("for=") || attrs.contains("class=\"check-row\""),
             "{page_label}: unassociated bare <label{attrs}> found"
+        );
+    }
+
+    if let Some(form_start) = markup_only.find("<form id=\"builder-form\"") {
+        let form_end = markup_only[form_start..]
+            .find("</form>")
+            .map(|rel| form_start + rel)
+            .unwrap_or(markup_only.len());
+        let form_html = &markup_only[form_start..form_end];
+        assert!(
+            form_html.contains("type=\"submit\""),
+            "{page_label}: #builder-form must include a submit button for Enter submission"
         );
     }
 }
@@ -1048,6 +1226,718 @@ fn embedded_ui_enforces_a11y_landmarks_labels_states_and_hierarchy() {
         assert!(builder_html.contains("id=\"response-inspector\""));
         assert!(builder_html.contains("No response fetched yet."));
     }
+}
+
+#[tokio::test]
+async fn embedded_ui_emits_etag_cache_control_and_returns_304_on_if_none_match() {
+    let mut cfg = FdsnwsConfig::default();
+    cfg.http.public_base_url = "https://fdsn.example.org".to_string();
+    let state = FdsnwsState::new(cfg.clone()).unwrap();
+    let app = build_router(state.clone(), ListenerContext::default());
+
+    for path in ["/", "/fdsnws/dataselect/1/", "/fdsnws/dataselect/1/builder"] {
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "expected 200 on {path}");
+        assert_eq!(
+            resp.headers().get(CACHE_CONTROL).unwrap(),
+            "no-cache",
+            "expected Cache-Control: no-cache on {path}"
+        );
+        let etag = resp
+            .headers()
+            .get(ETAG)
+            .expect("ETag header missing")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let body = read_body_string(resp.into_body()).await;
+        assert_ui_a11y_and_hygiene(&body, &format!("http {path}"));
+
+        for inm in [etag.as_str(), &format!("W/{etag}")] {
+            let hit = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(path)
+                        .header(IF_NONE_MATCH, inm)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                hit.status(),
+                StatusCode::NOT_MODIFIED,
+                "expected 304 for {path} with {inm}"
+            );
+            assert_eq!(hit.headers().get(ETAG).unwrap().to_str().unwrap(), etag);
+            assert_eq!(hit.headers().get(CACHE_CONTROL).unwrap(), "no-cache");
+            assert!(hit.headers().get(CONTENT_TYPE).is_none());
+            assert!(hit.headers().get(CONTENT_DISPOSITION).is_none());
+            assert!(hit.headers().get(CONTENT_ENCODING).is_none());
+            assert!(read_body_bytes(hit.into_body()).await.is_empty());
+        }
+    }
+
+    // Live config changes visible in rendered UI must invalidate the old ETag.
+    let root_first = app
+        .clone()
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let old_etag = root_first
+        .headers()
+        .get(ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    let mut updated_cfg = cfg;
+    updated_cfg.services.source = "UpdatedSource".to_string();
+    updated_cfg.services.allow_miniseed3 = true;
+    state.update_config(updated_cfg).unwrap();
+
+    let after_reload = app
+        .oneshot(
+            Request::builder()
+                .uri("/")
+                .header(IF_NONE_MATCH, old_etag.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_reload.status(), StatusCode::OK);
+    let new_etag = after_reload
+        .headers()
+        .get(ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(new_etag, old_etag);
+}
+
+#[tokio::test]
+async fn embedded_ui_builder_javascript_behavior() {
+    let mut cfg = FdsnwsConfig::default();
+    cfg.http.public_base_url = "https://fdsn.example.org".to_string();
+    cfg.services.allow_miniseed3 = true;
+    cfg.services.event_geojson = true;
+    let state = FdsnwsState::new(cfg).unwrap();
+    let app = build_router(state, ListenerContext::default());
+
+    let fetch_page = |path: &'static str| {
+        let router = app.clone();
+        async move {
+            let resp = router
+                .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            read_body_string(resp.into_body()).await
+        }
+    };
+
+    let ds_html = fetch_page("/fdsnws/dataselect/1/builder").await;
+    let ev_html = fetch_page("/fdsnws/event/1/builder").await;
+    let av_html = fetch_page("/fdsnws/availability/1/builder").await;
+
+    let (_, ds_scripts) = extract_tag_segments(&ds_html, "script");
+    assert_eq!(ds_scripts.len(), 3);
+    let (_, ev_scripts) = extract_tag_segments(&ev_html, "script");
+    assert_eq!(ev_scripts.len(), 3);
+    let (_, av_scripts) = extract_tag_segments(&av_html, "script");
+    assert_eq!(av_scripts.len(), 3);
+
+    let dir = TempDir::new().unwrap();
+    let payload_path = dir.path().join("pages.json");
+    let harness_path = dir.path().join("verify_builder_js.mjs");
+
+    let payload = serde_json::json!({
+        "dataselect": { "html": ds_html, "scripts": ds_scripts },
+        "event": { "html": ev_html, "scripts": ev_scripts },
+        "availability": { "html": av_html, "scripts": av_scripts },
+    });
+    fs::write(&payload_path, serde_json::to_string(&payload).unwrap()).unwrap();
+
+    let harness_js = r##"
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import vm from "node:vm";
+
+const pages = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+
+function decodeEntities(raw) {
+  return raw
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&");
+}
+
+function parseAttrs(raw) {
+  const attrs = new Map();
+  const re = /([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+  let m;
+  while ((m = re.exec(raw)) !== null) {
+    const k = m[1].toLowerCase();
+    const v = m[2] !== undefined ? m[2] : m[3] !== undefined ? m[3] : m[4] !== undefined ? m[4] : "";
+    attrs.set(k, decodeEntities(v));
+  }
+  return attrs;
+}
+
+class MockClassList {
+  constructor(el) { this.el = el; }
+  _list() {
+    const raw = this.el.attrs.get("class") || "";
+    return raw ? raw.trim().split(/\s+/) : [];
+  }
+  _save(arr) { this.el.attrs.set("class", arr.join(" ")); }
+  contains(c) { return this._list().includes(c); }
+  add(...cs) {
+    const arr = this._list();
+    for (const c of cs) if (!arr.includes(c)) arr.push(c);
+    this._save(arr);
+  }
+  remove(...cs) { this._save(this._list().filter((x) => !cs.includes(x))); }
+  toggle(c, force) {
+    const has = this.contains(c);
+    const want = force === undefined ? !has : Boolean(force);
+    if (want) this.add(c); else this.remove(c);
+    return want;
+  }
+}
+
+class MockElement {
+  constructor(tag, attrs = new Map()) {
+    this.nodeType = 1;
+    this.tagName = tag.toUpperCase();
+    this.attrs = attrs;
+    this.childNodes = [];
+    this.parentNode = null;
+    this.listeners = new Map();
+    this.classList = new MockClassList(this);
+    this.disabled = attrs.has("disabled");
+    this.checked = attrs.has("checked");
+    this._initialChecked = this.checked;
+    this.value = attrs.has("value") ? attrs.get("value") : "";
+    this._initialValue = this.value;
+    this.type = (attrs.get("type") || (tag === "select" ? "select-one" : "")).toLowerCase();
+    this.validity = { badInput: false };
+    this.style = {};
+    this._doc = null;
+  }
+  get firstChild() { return this.childNodes[0] || null; }
+  appendChild(node) {
+    if (node.parentNode) node.parentNode.removeChild(node);
+    node.parentNode = this;
+    if (this._doc && node.nodeType === 1) node._assignDoc(this._doc);
+    this.childNodes.push(node);
+    return node;
+  }
+  removeChild(node) {
+    const idx = this.childNodes.indexOf(node);
+    if (idx >= 0) {
+      this.childNodes.splice(idx, 1);
+      node.parentNode = null;
+    }
+    return node;
+  }
+  _assignDoc(doc) {
+    this._doc = doc;
+    for (const ch of this.childNodes) if (ch.nodeType === 1) ch._assignDoc(doc);
+  }
+  getAttribute(k) {
+    const lk = k.toLowerCase();
+    return this.attrs.has(lk) ? this.attrs.get(lk) : null;
+  }
+  setAttribute(k, v) {
+    const lk = k.toLowerCase();
+    const sv = String(v);
+    this.attrs.set(lk, sv);
+    if (lk === "disabled") this.disabled = true;
+    if (lk === "value") this.value = sv;
+  }
+  removeAttribute(k) {
+    const lk = k.toLowerCase();
+    this.attrs.delete(lk);
+    if (lk === "disabled") this.disabled = false;
+  }
+  get textContent() {
+    return this.childNodes.map((n) => (n.nodeType === 3 ? n.textContent : n.textContent)).join("");
+  }
+  set textContent(v) {
+    this.childNodes = v ? [{ nodeType: 3, textContent: String(v), parentNode: this }] : [];
+  }
+  matches(sel) {
+    if (sel.startsWith(".")) return this.classList.contains(sel.slice(1));
+    const attrM = sel.match(/^([a-z0-9_-]*)\[([^\]=]+)(?:="([^"]*)")?\](:checked)?$/i);
+    if (attrM) {
+      const [, tag, attr, val, checkedPseudo] = attrM;
+      if (tag && this.tagName !== tag.toUpperCase()) return false;
+      const got = this.getAttribute(attr);
+      if (got === null) return false;
+      if (val !== undefined && got !== val) return false;
+      if (checkedPseudo && !this.checked) return false;
+      return true;
+    }
+    return false;
+  }
+  closest(sel) {
+    let cur = this;
+    while (cur && cur.nodeType === 1) {
+      if (cur.matches(sel)) return cur;
+      cur = cur.parentNode;
+    }
+    return null;
+  }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = (node) => {
+      for (const ch of node.childNodes) {
+        if (ch.nodeType === 1) {
+          if (ch.matches(sel)) out.push(ch);
+          walk(ch);
+        }
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+  addEventListener(type, fn) {
+    if (!this.listeners.has(type)) this.listeners.set(type, []);
+    this.listeners.get(type).push(fn);
+  }
+  dispatchEvent(evt) {
+    if (!evt.target) evt.target = this;
+    if (evt.type === "submit" && this.tagName === "FORM") {
+      // Simulate real HTML implicit submission guard: multi-input forms require an enabled submit button.
+      const submitBtns = this.querySelectorAll('button[type="submit"]');
+      const hasActiveSubmit = submitBtns.some((b) => !b.disabled && !b.attrs.has("hidden"));
+      assert.ok(hasActiveSubmit, "HTML form missing active submit button for Enter submission");
+    }
+    const fns = this.listeners.get(evt.type) || [];
+    for (const fn of fns) fn(evt);
+    if (evt.bubbles && this.parentNode && this.parentNode.nodeType === 1) {
+      this.parentNode.dispatchEvent(evt);
+    }
+  }
+  focus() { if (this._doc) this._doc.activeElement = this; }
+  click() { this.dispatchEvent({ type: "click", target: this, bubbles: true }); }
+  reset() {
+    const walk = (node) => {
+      for (const ch of node.childNodes) {
+        if (ch.nodeType === 1) {
+          if (ch.tagName === "INPUT" || ch.tagName === "SELECT") {
+            ch.value = ch._initialValue;
+            ch.checked = ch._initialChecked;
+          }
+          walk(ch);
+        }
+      }
+    };
+    walk(this);
+  }
+}
+
+function buildDom(html) {
+  const voidTags = new Set(["meta", "link", "input", "br", "hr", "wbr", "img"]);
+  const docEl = new MockElement("html");
+  const body = new MockElement("body");
+  docEl.appendChild(body);
+  const stack = [body];
+  let i = 0;
+  while (i < html.length) {
+    const lt = html.indexOf("<", i);
+    if (lt < 0) break;
+    if (lt > i) {
+      const txt = html.slice(i, lt);
+      if (txt.trim()) {
+        stack[stack.length - 1].childNodes.push({
+          nodeType: 3,
+          textContent: decodeEntities(txt),
+          parentNode: stack[stack.length - 1],
+        });
+      }
+    }
+    const gt = html.indexOf(">", lt);
+    if (gt < 0) break;
+    const raw = html.slice(lt + 1, gt).trim();
+    i = gt + 1;
+    if (!raw || raw.startsWith("!")) continue;
+    if (raw.startsWith("/")) {
+      const closeTag = raw.slice(1).trim().toLowerCase();
+      while (stack.length > 1 && stack[stack.length - 1].tagName.toLowerCase() !== closeTag) {
+        stack.pop();
+      }
+      if (stack.length > 1) stack.pop();
+      continue;
+    }
+    const selfClose = raw.endsWith("/");
+    const clean = selfClose ? raw.slice(0, -1).trim() : raw;
+    const sp = clean.search(/\s/);
+    const tag = (sp < 0 ? clean : clean.slice(0, sp)).toLowerCase();
+    const attrStr = sp < 0 ? "" : clean.slice(sp + 1);
+    if (tag === "script" || tag === "style") {
+      const endTag = html.indexOf(`</${tag}>`, i);
+      if (endTag >= 0) i = endTag + tag.length + 3;
+      continue;
+    }
+    if (tag === "html" || tag === "head" || tag === "body") continue;
+    const el = new MockElement(tag, parseAttrs(attrStr));
+    stack[stack.length - 1].appendChild(el);
+    if (!selfClose && !voidTags.has(tag)) {
+      stack.push(el);
+      if (tag === "select") el._isSelect = true;
+    }
+  }
+  const initSelects = (node) => {
+    for (const ch of node.childNodes) {
+      if (ch.nodeType === 1) {
+        if (ch.tagName === "SELECT") {
+          const opts = ch.childNodes.filter((n) => n.nodeType === 1 && n.tagName === "OPTION");
+          const chosen = opts.find((o) => o.attrs.has("selected")) || opts[0];
+          ch.value = chosen ? chosen.value : "";
+          ch._initialValue = ch.value;
+        } else {
+          initSelects(ch);
+        }
+      }
+    }
+  };
+  initSelects(body);
+
+  const doc = {
+    documentElement: docEl,
+    body,
+    activeElement: null,
+    createElement(tag) {
+      const el = new MockElement(tag);
+      el._doc = doc;
+      return el;
+    },
+    createTextNode(text) { return { nodeType: 3, textContent: String(text), parentNode: null }; },
+    getElementById(id) {
+      let found = null;
+      const walk = (n) => {
+        if (found) return;
+        for (const ch of n.childNodes) {
+          if (ch.nodeType === 1) {
+            if (ch.getAttribute("id") === id) { found = ch; return; }
+            walk(ch);
+          }
+        }
+      };
+      walk(docEl);
+      return found;
+    },
+  };
+  docEl._assignDoc(doc);
+  return doc;
+}
+
+function mountPage(page, pathname, fetchImpl) {
+  const document = buildDom(page.html);
+  const windowListeners = new Map();
+  const createdBlobs = [];
+  const revokedUrls = [];
+  let blobSeq = 0;
+
+  const FakeURL = {
+    createObjectURL(blob) {
+      blobSeq += 1;
+      const u = `blob:test/${blobSeq}`;
+      createdBlobs.push({ url: u, size: blob.size, type: blob.type });
+      return u;
+    },
+    revokeObjectURL(u) { revokedUrls.push(u); },
+  };
+
+  const windowObj = {
+    location: { pathname },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    requestAnimationFrame: (cb) => cb(),
+    setTimeout,
+    addEventListener(type, fn) {
+      if (!windowListeners.has(type)) windowListeners.set(type, []);
+      windowListeners.get(type).push(fn);
+    },
+    dispatchWindowEvent(type) {
+      for (const fn of windowListeners.get(type) || []) fn({ type });
+    },
+  };
+
+  const sandbox = {
+    window: windowObj,
+    document,
+    localStorage: { getItem: () => null, setItem() {} },
+    navigator: {},
+    URL: FakeURL,
+    Blob,
+    TextDecoder,
+    AbortController,
+    fetch: fetchImpl,
+    setTimeout,
+    clearTimeout,
+    Promise,
+    Number,
+    String,
+    Date,
+    encodeURIComponent,
+    decodeURIComponent,
+    isNaN,
+    isFinite,
+    Uint8Array,
+  };
+  sandbox.window.window = windowObj;
+  const ctx = vm.createContext(sandbox);
+  for (const script of page.scripts) {
+    vm.runInContext(script, ctx);
+  }
+  return { document, windowObj, createdBlobs, revokedUrls };
+}
+
+function makeChunkedStream(chunks, onCancel) {
+  let idx = 0;
+  return new ReadableStream({
+    pull(controller) {
+      if (idx < chunks.length) {
+        controller.enqueue(chunks[idx]);
+        idx += 1;
+      } else {
+        controller.close();
+      }
+    },
+    cancel(reason) {
+      if (onCancel) onCancel(idx, reason);
+    },
+  });
+}
+
+async function flush() {
+  for (let i = 0; i < 12; i += 1) {
+    await new Promise((r) => setTimeout(r, 0));
+  }
+}
+
+// Verify subpath same-origin fetch, Enter submit, truncated error links, and waveform download filenames.
+{
+  const fetchCalls = [];
+  let mode = "error-long";
+  let cancelCount = 0;
+
+  const env = mountPage(pages.dataselect, "/crust/fdsnws/dataselect/1/builder", async (url, opts) => {
+    fetchCalls.push({ url, opts });
+    if (url.includes("/fdsnws/event/1/query")) {
+      return {
+        ok: true,
+        status: 200,
+        statusText: "OK",
+        headers: new Headers({ "content-type": "text/plain; charset=utf-8" }),
+        async text() {
+          return "#EventID|Time\nsmi:org.example/ev/1|2024-06-01T12:00:00.123456Z\n";
+        },
+      };
+    }
+    if (mode === "error-long") {
+      const longErr = "E".repeat(70000);
+      return {
+        ok: false,
+        status: 400,
+        statusText: "Bad Request",
+        headers: new Headers({ "content-type": "text/plain; charset=utf-8" }),
+        body: makeChunkedStream([new TextEncoder().encode(longErr)]),
+      };
+    }
+    if (mode === "text-stream-cancel") {
+      const chunks = Array.from({ length: 12 }, () => new TextEncoder().encode("X".repeat(10000)));
+      return {
+        ok: true,
+        status: 200,
+        statusText: "OK",
+        headers: new Headers({ "content-type": "text/plain; charset=utf-8" }),
+        body: makeChunkedStream(chunks, (readIdx) => {
+          cancelCount += 1;
+          assert.ok(readIdx < chunks.length, `expected early stream cancel, read ${readIdx}/${chunks.length}`);
+        }),
+      };
+    }
+    if (mode === "mseed3") {
+      return {
+        ok: true,
+        status: 200,
+        statusText: "OK",
+        headers: new Headers({ "content-type": "application/vnd.fdsn.mseed3" }),
+        body: makeChunkedStream([new Uint8Array([1, 2, 3, 4])]),
+      };
+    }
+    if (mode === "mseed2-cd") {
+      return {
+        ok: true,
+        status: 200,
+        statusText: "OK",
+        headers: new Headers({
+          "content-type": "application/vnd.fdsn.mseed",
+          "content-disposition": 'attachment; filename="../../safe-name.mseed"',
+        }),
+        body: makeChunkedStream([new Uint8Array([5, 6, 7])]),
+      };
+    }
+    if (mode === "oversized-binary") {
+      return {
+        ok: true,
+        status: 200,
+        statusText: "OK",
+        headers: new Headers({
+          "content-type": "application/vnd.fdsn.mseed3",
+          "content-length": String(20 * 1024 * 1024),
+        }),
+        body: makeChunkedStream([new Uint8Array([9])], () => { cancelCount += 1; }),
+      };
+    }
+    throw new Error(`unexpected mode: ${mode}`);
+  });
+
+  const { document, windowObj, createdBlobs, revokedUrls } = env;
+  const form = document.getElementById("builder-form");
+  const builtUrl = document.getElementById("built-url");
+  const openBtn = document.getElementById("open-url-btn");
+  const netInput = document.getElementById("f-net");
+  const evLookupInput = document.getElementById("lookup-event-id");
+  const actions = document.getElementById("preview-actions");
+  const trunc = document.getElementById("preview-truncation-notice");
+
+  netInput.value = "IU";
+  form.dispatchEvent({ type: "input", target: netInput, bubbles: true });
+  assert.equal(builtUrl.textContent, "https://fdsn.example.org/fdsnws/dataselect/1/query?network=IU");
+  assert.equal(openBtn.getAttribute("href"), "https://fdsn.example.org/fdsnws/dataselect/1/query?network=IU");
+
+  // Enter while focused on lookup input triggers Event Lookup once on same-origin subpath.
+  evLookupInput.value = "smi:org.example/ev/1";
+  evLookupInput.focus();
+  let prevented = false;
+  form.dispatchEvent({ type: "submit", preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  await flush();
+  assert.equal(fetchCalls.length, 1);
+  assert.ok(fetchCalls[0].url.startsWith("/crust/fdsnws/event/1/query?eventid="));
+
+  // Enter while focused on network input triggers Fetch Preview once on same-origin subpath.
+  netInput.focus();
+  form.dispatchEvent({ type: "submit", preventDefault() {} });
+  await flush();
+  assert.equal(fetchCalls.length, 2);
+  assert.ok(fetchCalls[1].url.startsWith("/crust/fdsnws/dataselect/1/query?"));
+  assert.equal(trunc.classList.contains("hidden"), false);
+  const errButtons = actions.childNodes.map((n) => n.textContent);
+  assert.ok(errButtons.includes("Retry Request"), "missing Retry Request on truncated error");
+  assert.ok(errButtons.includes("Open Full Response"), "missing Open Full Response on truncated error");
+  const fullLink = actions.childNodes.find((n) => n.textContent === "Open Full Response");
+  assert.ok(fullLink.getAttribute("href").startsWith("https://fdsn.example.org/fdsnws/dataselect/1/query?"));
+
+  mode = "text-stream-cancel";
+  document.getElementById("fetch-url-btn").click();
+  await flush();
+  assert.equal(cancelCount, 1);
+  assert.ok(trunc.textContent.includes("stream stopped early"));
+
+  mode = "mseed3";
+  document.getElementById("fetch-url-btn").click();
+  await flush();
+  let dl = actions.childNodes.find((n) => n.textContent === "Download miniSEED");
+  assert.equal(dl.getAttribute("download"), "fdsnws-waveform.mseed3");
+  assert.equal(createdBlobs.length, 1);
+
+  mode = "mseed2-cd";
+  document.getElementById("fetch-url-btn").click();
+  await flush();
+  dl = actions.childNodes.find((n) => n.textContent === "Download miniSEED");
+  assert.equal(dl.getAttribute("download"), "safe-name.mseed");
+  assert.equal(revokedUrls.length, 1);
+
+  windowObj.dispatchWindowEvent("pagehide");
+  assert.equal(revokedUrls.length, 2);
+
+  // Oversized binary (> 16 MiB) skips Blob buffering and links directly to public display URL.
+  mode = "oversized-binary";
+  document.getElementById("fetch-url-btn").click();
+  await flush();
+  dl = actions.childNodes.find((n) => n.textContent === "Download miniSEED");
+  assert.equal(createdBlobs.length, 2);
+  assert.ok(dl.getAttribute("href").startsWith("https://fdsn.example.org/fdsnws/dataselect/1/query?"));
+  assert.equal(dl.getAttribute("download"), "fdsnws-waveform.mseed3");
+}
+
+// Verify Event builder mutual exclusion toggles #eventid-notice and [data-event-filter].
+{
+  const { document } = mountPage(pages.event, "/fdsnws/event/1/builder", async () => ({
+    ok: true, status: 204, statusText: "No Content", headers: new Headers(),
+  }));
+  const form = document.getElementById("builder-form");
+  const evInput = document.getElementById("f-eventid");
+  const notice = document.getElementById("eventid-notice");
+  const minMag = document.getElementById("f-minmag");
+
+  assert.equal(notice.classList.contains("hidden"), true);
+  assert.equal(minMag.disabled, false);
+
+  evInput.value = "smi:org.example/event/1";
+  minMag.value = "5.0";
+  form.dispatchEvent({ type: "input", target: evInput, bubbles: true });
+  assert.equal(notice.classList.contains("hidden"), false);
+  assert.equal(minMag.disabled, true);
+  assert.equal(
+    document.getElementById("built-url").textContent,
+    "https://fdsn.example.org/fdsnws/event/1/query?eventid=smi%3Aorg.example%2Fevent%2F1"
+  );
+
+  evInput.value = "";
+  form.dispatchEvent({ type: "input", target: evInput, bubbles: true });
+  assert.equal(notice.classList.contains("hidden"), true);
+  assert.equal(minMag.disabled, false);
+}
+
+// Verify Availability builder endpoint toggling hides query-only fields on extent.
+{
+  const { document } = mountPage(pages.availability, "/fdsnws/availability/1/builder", async () => ({
+    ok: true, status: 204, statusText: "No Content", headers: new Headers(),
+  }));
+  const form = document.getElementById("builder-form");
+  const radios = form.querySelectorAll('input[name="endpoint-mode"]');
+  const overlapWrap = document.getElementById("merge-overlap-wrap");
+
+  assert.equal(overlapWrap.classList.contains("hidden"), false);
+  for (const r of radios) r.checked = r.value === "extent";
+  form.dispatchEvent({ type: "change", target: radios[2], bubbles: true });
+  assert.equal(overlapWrap.classList.contains("hidden"), true);
+  assert.equal(
+    document.getElementById("built-url").textContent,
+    "https://fdsn.example.org/fdsnws/availability/1/extent"
+  );
+}
+"##;
+    fs::write(&harness_path, harness_js).unwrap();
+
+    let output = Command::new("node")
+        .arg(&harness_path)
+        .arg(&payload_path)
+        .output()
+        .expect("execute node JS behavior suite");
+    assert!(
+        output.status.success(),
+        "node JS behavior harness failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[tokio::test]

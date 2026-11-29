@@ -120,6 +120,7 @@ pub(super) const BUILDER_JS: &str = r#"
   var statusEl = document.getElementById("lookup-status");
 
   var PREVIEW_MAX_CHARS = 65536;
+  var BINARY_PREVIEW_MAX_BYTES = 16 * 1024 * 1024;
   var STATE_CLASSES = [
     "state-empty",
     "state-loading",
@@ -147,18 +148,6 @@ pub(super) const BUILDER_JS: &str = r#"
     if (typeof window.__crustAnnounce === "function") {
       window.__crustAnnounce(msg);
     }
-  }
-
-  function closestEl(el, selector) {
-    if (!el) return null;
-    if (el.closest) return el.closest(selector);
-    var cls = selector.charAt(0) === "." ? selector.slice(1) : "";
-    var cur = el;
-    while (cur && cur.nodeType === 1) {
-      if (cls && cur.classList && cur.classList.contains(cls)) return cur;
-      cur = cur.parentNode;
-    }
-    return null;
   }
 
   function clearNode(el) {
@@ -217,15 +206,172 @@ pub(super) const BUILDER_JS: &str = r#"
     return (bytes / 1048576).toFixed(2) + " MB (" + bytes + " bytes)";
   }
 
-  function utf8ByteLength(str) {
-    if (!str) return 0;
-    if (typeof TextEncoder !== "undefined") {
-      return new TextEncoder().encode(str).length;
+  function parseContentLength(resp) {
+    if (!resp || !resp.headers || typeof resp.headers.get !== "function") return null;
+    var raw = resp.headers.get("content-length");
+    if (raw === null || raw === undefined) return null;
+    var trimmed = String(raw).trim();
+    if (!/^\d+$/.test(trimmed)) return null;
+    var parsed = Number(trimmed);
+    return isFinite(parsed) && parsed >= 0 ? parsed : null;
+  }
+
+  function safeCancelStream(target) {
+    if (!target || typeof target.cancel !== "function") return;
+    try {
+      var p = target.cancel();
+      if (p && typeof p.then === "function") {
+        p.then(null, function() {});
+      }
+    } catch (_) {}
+  }
+
+  function decodeBytesFallback(chunk) {
+    // Loop per byte instead of Function.apply to avoid call-stack limits on large chunks.
+    var view = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
+    var out = "";
+    for (var i = 0; i < view.length; i++) {
+      out += String.fromCharCode(view[i]);
     }
-    if (typeof Blob !== "undefined") {
-      return new Blob([str]).size;
+    return out;
+  }
+
+  function readBoundedText(resp, maxChars) {
+    var contentLength = parseContentLength(resp);
+    if (resp.body && typeof resp.body.getReader === "function") {
+      var reader = resp.body.getReader();
+      var decoder = typeof TextDecoder !== "undefined" ? new TextDecoder("utf-8") : null;
+      var acc = "";
+      var bytesRead = 0;
+
+      // Cancel stream once the character budget is exceeded to avoid buffering huge payloads.
+      function pump() {
+        return reader.read().then(function(step) {
+          if (step.done) {
+            if (decoder) acc += decoder.decode();
+            return {
+              text: acc.slice(0, maxChars),
+              truncated: acc.length > maxChars,
+              bytesRead: bytesRead,
+              totalChars: acc.length,
+              contentLength: contentLength
+            };
+          }
+          var chunk = step.value;
+          if (chunk) {
+            bytesRead += chunk.byteLength;
+            acc += decoder ? decoder.decode(chunk, { stream: true }) : decodeBytesFallback(chunk);
+          }
+          if (acc.length > maxChars) {
+            safeCancelStream(reader);
+            return {
+              text: acc.slice(0, maxChars),
+              truncated: true,
+              bytesRead: bytesRead,
+              totalChars: null,
+              contentLength: contentLength
+            };
+          }
+          return pump();
+        });
+      }
+
+      return pump().then(null, function(err) {
+        safeCancelStream(reader);
+        throw err;
+      });
     }
-    return str.length;
+
+    return resp.text().then(function(txt) {
+      return {
+        text: txt.slice(0, maxChars),
+        truncated: txt.length > maxChars,
+        bytesRead: contentLength !== null ? contentLength : txt.length,
+        totalChars: txt.length,
+        contentLength: contentLength
+      };
+    });
+  }
+
+  function readBoundedBinary(resp, maxBytes) {
+    var contentLength = parseContentLength(resp);
+    if (contentLength !== null && contentLength > maxBytes) {
+      safeCancelStream(resp.body);
+      return Promise.resolve({ oversized: true, bytes: contentLength, chunks: null });
+    }
+
+    if (resp.body && typeof resp.body.getReader === "function") {
+      var reader = resp.body.getReader();
+      var chunks = [];
+      var total = 0;
+
+      function pump() {
+        return reader.read().then(function(step) {
+          if (step.done) {
+            return { oversized: false, bytes: total, chunks: chunks };
+          }
+          var chunk = step.value;
+          if (chunk && chunk.byteLength > 0) {
+            if (total + chunk.byteLength > maxBytes) {
+              chunks.length = 0;
+              safeCancelStream(reader);
+              return {
+                oversized: true,
+                bytes: contentLength !== null ? contentLength : total + chunk.byteLength,
+                chunks: null
+              };
+            }
+            chunks.push(chunk);
+            total += chunk.byteLength;
+          }
+          return pump();
+        });
+      }
+
+      return pump().then(null, function(err) {
+        chunks.length = 0;
+        safeCancelStream(reader);
+        throw err;
+      });
+    }
+
+    return resp.arrayBuffer().then(function(buf) {
+      if (buf.byteLength > maxBytes) {
+        return { oversized: true, bytes: buf.byteLength, chunks: null };
+      }
+      return { oversized: false, bytes: buf.byteLength, chunks: [buf] };
+    });
+  }
+
+  function sanitizeDispositionFilename(raw) {
+    if (!raw) return "";
+    var base = raw.split(/[\/\\]/).pop().trim();
+    if (!base || base === "." || base === "..") return "";
+    return base;
+  }
+
+  function resolveDownloadFilename(resp, ctLower) {
+    var cd = resp && resp.headers && typeof resp.headers.get === "function"
+      ? resp.headers.get("content-disposition")
+      : null;
+    if (cd) {
+      var extMatch = cd.match(/(?:^|[;\s])filename\*\s*=\s*utf-8'[^']*'([^;\r\n]+)/i);
+      if (extMatch && extMatch[1]) {
+        var extVal = extMatch[1].trim().replace(/^"(.*)"$/, "$1");
+        try { extVal = decodeURIComponent(extVal); } catch (_) {}
+        var extBase = sanitizeDispositionFilename(extVal);
+        if (extBase) return extBase;
+      }
+      var plainMatch = cd.match(/(?:^|[;\s])filename\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^;\r\n]+))/i);
+      if (plainMatch) {
+        var plainVal = plainMatch[1] !== undefined
+          ? plainMatch[1].replace(/\\(.)/g, "$1")
+          : plainMatch[2];
+        var plainBase = sanitizeDispositionFilename(plainVal);
+        if (plainBase) return plainBase;
+      }
+    }
+    return ctLower.indexOf("mseed3") !== -1 ? "fdsnws-waveform.mseed3" : "fdsnws-waveform.mseed";
   }
 
   function countLines(str) {
@@ -252,12 +398,19 @@ pub(super) const BUILDER_JS: &str = r#"
     badge.textContent = "Truncated";
     truncationNotice.appendChild(badge);
     var msgSpan = document.createElement("span");
-    msgSpan.textContent =
-      "Preview truncated to " +
-      shownChars.toLocaleString() +
-      " of " +
-      totalChars.toLocaleString() +
-      " characters. Use Open Full Response to inspect the complete payload.";
+    if (totalChars !== null && totalChars !== undefined) {
+      msgSpan.textContent =
+        "Preview truncated to " +
+        shownChars.toLocaleString() +
+        " of " +
+        totalChars.toLocaleString() +
+        " characters. Use Open Full Response to inspect the complete payload.";
+    } else {
+      msgSpan.textContent =
+        "Preview truncated at " +
+        shownChars.toLocaleString() +
+        " characters (stream stopped early to protect browser memory). Use Open Full Response to inspect the complete payload.";
+    }
     truncationNotice.appendChild(msgSpan);
     truncationNotice.classList.remove("hidden");
   }
@@ -309,6 +462,55 @@ pub(super) const BUILDER_JS: &str = r#"
     previewActions.appendChild(retryBtn);
   }
 
+  function appendOpenFullLink(url) {
+    if (!previewActions) return;
+    var fullLink = document.createElement("a");
+    fullLink.className = "btn";
+    fullLink.setAttribute("href", url);
+    fullLink.setAttribute("target", "_blank");
+    fullLink.setAttribute("rel", "noopener noreferrer");
+    fullLink.textContent = "Open Full Response";
+    previewActions.appendChild(fullLink);
+  }
+
+  function cancelFetchState() {
+    fetchSeq += 1;
+    abortActiveFetch();
+    revokeBlobUrl();
+    restoreFetchBtn();
+    clearNode(previewActions);
+    hideTruncationNotice();
+  }
+
+  function finishFetch(seq) {
+    if (seq !== fetchSeq) return false;
+    activeFetchController = null;
+    restoreFetchBtn();
+    clearNode(previewActions);
+    return true;
+  }
+
+  function appendCancelButton() {
+    if (!previewActions) return;
+    var cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.id = "cancel-fetch-btn";
+    cancelBtn.className = "btn";
+    cancelBtn.textContent = "Cancel Request";
+    cancelBtn.addEventListener("click", function() {
+      cancelFetchState();
+      setPreviewMeta("state-empty", "Cancelled", "neutral", "Request cancelled by user.");
+      setPreviewOutput(
+        "state-empty",
+        "No active preview. Request was cancelled before completion.",
+        false
+      );
+      if (fetchBtn && fetchBtn.focus) fetchBtn.focus();
+      announce("Request cancelled.");
+    });
+    previewActions.appendChild(cancelBtn);
+  }
+
   function activeEndpoint() {
     var radios = root.querySelectorAll('input[name="endpoint-mode"]');
     for (var i = 0; i < radios.length; i++) {
@@ -353,9 +555,9 @@ pub(super) const BUILDER_JS: &str = r#"
       } else {
         el.removeAttribute("aria-disabled");
       }
-      var fieldWrap = closestEl(el, ".field");
+      var fieldWrap = el.closest(".field");
       if (fieldWrap) fieldWrap.classList.toggle("is-locked", hasEv);
-      var checkWrap = closestEl(el, ".check-row");
+      var checkWrap = el.closest(".check-row");
       if (checkWrap) checkWrap.classList.toggle("is-locked", hasEv);
     }
     var notice = document.getElementById("eventid-notice");
@@ -379,7 +581,7 @@ pub(super) const BUILDER_JS: &str = r#"
     for (var i = 0; i < inputs.length; i++) {
       var el = inputs[i];
       if (el.disabled) continue;
-      if (closestEl(el, ".hidden")) continue;
+      if (el.closest(".hidden")) continue;
 
       var name = el.getAttribute("data-param");
       var defVal = el.getAttribute("data-default");
@@ -422,20 +624,46 @@ pub(super) const BUILDER_JS: &str = r#"
     return params;
   }
 
-  function buildUrl() {
+  function resolveLocalBase() {
+    // Strip the service prefix from the current pathname so fetch stays same-origin.
+    if (
+      typeof window !== "undefined" &&
+      window.location &&
+      typeof window.location.pathname === "string" &&
+      servicePrefix
+    ) {
+      var idx = window.location.pathname.indexOf(servicePrefix);
+      if (idx >= 0) return window.location.pathname.slice(0, idx);
+    }
+    return baseUrl;
+  }
+
+  function buildEndpointAndQuery() {
     syncAvailabilityVisibility();
     syncGeoVisibility();
     syncEventIdMutualExclusion();
 
     var endpoint = activeEndpoint();
-    var path = baseUrl + servicePrefix + "/" + endpoint;
     var pairs = collectParams();
-    if (pairs.length === 0) return path;
+    var qs = pairs.length === 0
+      ? ""
+      : pairs.map(function(p) {
+          return encodeURIComponent(p[0]) + "=" + encodeURIComponent(p[1]);
+        }).join("&");
+    return { endpoint: endpoint, qs: qs };
+  }
 
-    var qs = pairs.map(function(p) {
-      return encodeURIComponent(p[0]) + "=" + encodeURIComponent(p[1]);
-    }).join("&");
-    return path + "?" + qs;
+  function formatServiceUrl(base, parts) {
+    var path = base + servicePrefix + "/" + parts.endpoint;
+    return parts.qs ? path + "?" + parts.qs : path;
+  }
+
+  function buildUrl() {
+    return formatServiceUrl(baseUrl, buildEndpointAndQuery());
+  }
+
+  function buildFetchUrl() {
+    return formatServiceUrl(resolveLocalBase(), buildEndpointAndQuery());
   }
 
   function renderBreakableUrl(el, url) {
@@ -522,8 +750,166 @@ pub(super) const BUILDER_JS: &str = r#"
     );
   }
 
+  function handleNoContentResponse(seq, ct) {
+    if (!finishFetch(seq)) return;
+    hideTruncationNotice();
+    setPreviewMeta("state-info", "HTTP 204", "info", "No Content | Content-Type: " + ct);
+    setPreviewOutput(
+      "state-empty",
+      "HTTP 204 No Content: query succeeded with no matching data (empty body). Adjust filters or select nodata=404 for a 404 status.",
+      false
+    );
+    announce("Query succeeded with HTTP 204 No Content.");
+  }
+
+  function handleErrorResponse(seq, resp, ct, displayUrl) {
+    return readBoundedText(resp, PREVIEW_MAX_CHARS).then(function(res) {
+      if (!finishFetch(seq)) return;
+      appendRetryButton();
+      var errStatusDesc = (resp.statusText ? resp.statusText + " | " : "") + "Content-Type: " + ct;
+      setPreviewMeta("state-error", "HTTP " + resp.status, "err", errStatusDesc);
+      if (res.text && res.text.length > 0) {
+        if (res.truncated) {
+          showTruncationNotice(PREVIEW_MAX_CHARS, res.totalChars);
+          appendOpenFullLink(displayUrl);
+        } else {
+          hideTruncationNotice();
+        }
+        setPreviewOutput("state-error", res.text, false);
+      } else {
+        hideTruncationNotice();
+        setPreviewOutput(
+          "state-error",
+          "HTTP " + resp.status + " error response with empty body.",
+          false
+        );
+      }
+      announce("Request failed with HTTP " + resp.status + ".");
+    });
+  }
+
+  function handleBinaryResponse(seq, resp, ct, ctLower, displayUrl) {
+    return readBoundedBinary(resp, BINARY_PREVIEW_MAX_BYTES).then(function(res) {
+      if (!finishFetch(seq)) return;
+      hideTruncationNotice();
+
+      var filename = resolveDownloadFilename(resp, ctLower);
+      var sizeText = formatBytes(res.bytes);
+
+      if (res.oversized) {
+        if (previewActions) {
+          var directLink = document.createElement("a");
+          directLink.className = "btn primary";
+          directLink.setAttribute("href", displayUrl);
+          directLink.setAttribute("download", filename);
+          directLink.setAttribute("target", "_blank");
+          directLink.setAttribute("rel", "noopener noreferrer");
+          directLink.textContent = "Download miniSEED";
+          previewActions.appendChild(directLink);
+        }
+
+        setPreviewMeta(
+          "state-success",
+          "HTTP " + resp.status,
+          "ok",
+          sizeText + " (preview skipped) | Content-Type: " + ct
+        );
+        setPreviewOutput(
+          "state-success",
+          "Binary waveform payload exceeds the 16 MB preview limit (" +
+            sizeText +
+            "). Preview buffering was skipped above 16 MB to protect browser memory. Use Download miniSEED or Open URL to save the payload.",
+          false
+        );
+        announce("Binary waveform payload preview skipped above 16 MB. Use Download miniSEED or Open URL.");
+        return;
+      }
+
+      if (
+        previewActions &&
+        typeof Blob !== "undefined" &&
+        typeof URL !== "undefined" &&
+        URL.createObjectURL
+      ) {
+        var blob = new Blob(res.chunks, { type: ct === "(none)" ? "application/octet-stream" : ct });
+        activeBlobUrl = URL.createObjectURL(blob);
+        var dlLink = document.createElement("a");
+        dlLink.className = "btn primary";
+        dlLink.setAttribute("href", activeBlobUrl);
+        dlLink.setAttribute("download", filename);
+        dlLink.textContent = "Download miniSEED";
+        previewActions.appendChild(dlLink);
+      }
+
+      setPreviewMeta(
+        "state-success",
+        "HTTP " + resp.status,
+        "ok",
+        sizeText + " | Content-Type: " + ct
+      );
+      setPreviewOutput(
+        "state-success",
+        "Binary waveform payload received (" +
+          sizeText +
+          "). Binary miniSEED data cannot be displayed as text. Use Download miniSEED or Open URL to save the payload.",
+        false
+      );
+      announce("Binary waveform payload received: " + sizeText + ".");
+    });
+  }
+
+  function handleTextResponse(seq, resp, ct, displayUrl) {
+    return readBoundedText(resp, PREVIEW_MAX_CHARS).then(function(res) {
+      if (!finishFetch(seq)) return;
+
+      var lineCount = countLines(res.text);
+      var lineLabel = res.truncated
+        ? lineCount + "+ lines"
+        : (lineCount === 1 ? "1 line" : lineCount + " lines");
+      var byteTotal = res.contentLength !== null ? res.contentLength : res.bytesRead;
+      var sizeUnknown = res.truncated && res.totalChars === null && res.contentLength === null;
+      var sizeText = sizeUnknown ? formatBytes(byteTotal) + "+" : formatBytes(byteTotal);
+      var okStatusDesc = (resp.statusText ? resp.statusText + " | " : "") +
+        lineLabel +
+        " | " +
+        sizeText +
+        " | Content-Type: " +
+        ct;
+
+      setPreviewMeta("state-success", "HTTP " + resp.status, "ok", okStatusDesc);
+
+      if (res.truncated) {
+        showTruncationNotice(PREVIEW_MAX_CHARS, res.totalChars);
+        appendOpenFullLink(displayUrl);
+      } else {
+        hideTruncationNotice();
+      }
+
+      setPreviewOutput("state-success", res.text, false);
+      announce("Response loaded: HTTP " + resp.status + ", " + lineLabel + ", " + sizeText + ".");
+    });
+  }
+
+  function handleFetchFailure(seq, err) {
+    if (err && err.name === "AbortError") return;
+    if (!finishFetch(seq)) return;
+    hideTruncationNotice();
+    appendRetryButton();
+    var detail = err && err.message ? err.message : String(err || "Unknown network error");
+    setPreviewMeta("state-error", "Error", "err", "Network or request failure");
+    setPreviewOutput(
+      "state-error",
+      "Request failed: " +
+        detail +
+        ". Verify that the service is reachable and retry the request.",
+      false
+    );
+    announce("Request failed: " + detail);
+  }
+
   function runFetch() {
-    var url = buildUrl();
+    var displayUrl = buildUrl();
+    var fetchUrl = buildFetchUrl();
     fetchSeq += 1;
     var seq = fetchSeq;
 
@@ -538,185 +924,33 @@ pub(super) const BUILDER_JS: &str = r#"
 
     hideTruncationNotice();
     clearNode(previewActions);
-
-    if (previewActions) {
-      var cancelBtn = document.createElement("button");
-      cancelBtn.type = "button";
-      cancelBtn.id = "cancel-fetch-btn";
-      cancelBtn.className = "btn";
-      cancelBtn.textContent = "Cancel Request";
-      cancelBtn.addEventListener("click", function() {
-        fetchSeq += 1;
-        abortActiveFetch();
-        revokeBlobUrl();
-        restoreFetchBtn();
-        clearNode(previewActions);
-        hideTruncationNotice();
-        setPreviewMeta("state-empty", "Cancelled", "neutral", "Request cancelled by user.");
-        setPreviewOutput(
-          "state-empty",
-          "No active preview. Request was cancelled before completion.",
-          false
-        );
-        if (fetchBtn && fetchBtn.focus) fetchBtn.focus();
-        announce("Request cancelled.");
-      });
-      previewActions.appendChild(cancelBtn);
-    }
+    appendCancelButton();
 
     setPreviewMeta("state-loading", "Loading", "neutral", "Request in progress...");
-    setPreviewOutput("state-loading", "Fetching response from " + url + "...", true);
+    setPreviewOutput("state-loading", "Fetching response from " + displayUrl + "...", true);
 
     var controller = typeof AbortController !== "undefined" ? new AbortController() : null;
     activeFetchController = controller;
 
-    var fetchPromise = controller ? fetch(url, { signal: controller.signal }) : fetch(url);
+    var fetchPromise = controller ? fetch(fetchUrl, { signal: controller.signal }) : fetch(fetchUrl);
     fetchPromise.then(function(resp) {
       if (seq !== fetchSeq) return null;
       var ct = resp.headers.get("content-type") || "(none)";
       var ctLower = ct.toLowerCase();
 
       if (resp.status === 204) {
-        activeFetchController = null;
-        restoreFetchBtn();
-        clearNode(previewActions);
-        hideTruncationNotice();
-        setPreviewMeta("state-info", "HTTP 204", "info", "No Content | Content-Type: " + ct);
-        setPreviewOutput(
-          "state-empty",
-          "HTTP 204 No Content: query succeeded with no matching data (empty body). Adjust filters or select nodata=404 for a 404 status.",
-          false
-        );
-        announce("Query succeeded with HTTP 204 No Content.");
+        handleNoContentResponse(seq, ct);
         return null;
       }
-
       if (!resp.ok) {
-        return resp.text().then(function(txt) {
-          if (seq !== fetchSeq) return;
-          activeFetchController = null;
-          restoreFetchBtn();
-          clearNode(previewActions);
-          appendRetryButton();
-          var errStatusDesc = (resp.statusText ? resp.statusText + " | " : "") + "Content-Type: " + ct;
-          setPreviewMeta("state-error", "HTTP " + resp.status, "err", errStatusDesc);
-          if (txt && txt.length > 0) {
-            if (txt.length > PREVIEW_MAX_CHARS) {
-              showTruncationNotice(PREVIEW_MAX_CHARS, txt.length);
-            } else {
-              hideTruncationNotice();
-            }
-            setPreviewOutput("state-error", txt.slice(0, PREVIEW_MAX_CHARS), false);
-          } else {
-            hideTruncationNotice();
-            setPreviewOutput(
-              "state-error",
-              "HTTP " + resp.status + " error response with empty body.",
-              false
-            );
-          }
-          announce("Request failed with HTTP " + resp.status + ".");
-        });
+        return handleErrorResponse(seq, resp, ct, displayUrl);
       }
-
       if (ctLower.indexOf("mseed") !== -1 || ctLower.indexOf("octet-stream") !== -1) {
-        return resp.arrayBuffer().then(function(buf) {
-          if (seq !== fetchSeq) return;
-          activeFetchController = null;
-          restoreFetchBtn();
-          clearNode(previewActions);
-          hideTruncationNotice();
-
-          var byteLen = buf.byteLength;
-          var sizeText = formatBytes(byteLen);
-          if (
-            previewActions &&
-            typeof Blob !== "undefined" &&
-            typeof URL !== "undefined" &&
-            URL.createObjectURL
-          ) {
-            var blob = new Blob([buf], { type: ct === "(none)" ? "application/octet-stream" : ct });
-            activeBlobUrl = URL.createObjectURL(blob);
-            var dlLink = document.createElement("a");
-            dlLink.className = "btn primary";
-            dlLink.setAttribute("href", activeBlobUrl);
-            dlLink.setAttribute("download", "fdsnws-waveform.mseed");
-            dlLink.textContent = "Download miniSEED";
-            previewActions.appendChild(dlLink);
-          }
-
-          setPreviewMeta(
-            "state-success",
-            "HTTP " + resp.status,
-            "ok",
-            sizeText + " | Content-Type: " + ct
-          );
-          setPreviewOutput(
-            "state-success",
-            "Binary waveform payload received (" +
-              sizeText +
-              "). Binary miniSEED data cannot be displayed as text. Use Download miniSEED or Open URL to save the payload.",
-            false
-          );
-          announce("Binary waveform payload received: " + sizeText + ".");
-        });
+        return handleBinaryResponse(seq, resp, ct, ctLower, displayUrl);
       }
-
-      return resp.text().then(function(txt) {
-        if (seq !== fetchSeq) return;
-        activeFetchController = null;
-        restoreFetchBtn();
-        clearNode(previewActions);
-
-        var lineCount = countLines(txt);
-        var byteLen = utf8ByteLength(txt);
-        var sizeText = formatBytes(byteLen);
-        var lineLabel = lineCount === 1 ? "1 line" : lineCount + " lines";
-        var okStatusDesc = (resp.statusText ? resp.statusText + " | " : "") +
-          lineLabel +
-          " | " +
-          sizeText +
-          " | Content-Type: " +
-          ct;
-
-        setPreviewMeta("state-success", "HTTP " + resp.status, "ok", okStatusDesc);
-
-        if (txt.length > PREVIEW_MAX_CHARS) {
-          showTruncationNotice(PREVIEW_MAX_CHARS, txt.length);
-          if (previewActions) {
-            var fullLink = document.createElement("a");
-            fullLink.className = "btn";
-            fullLink.setAttribute("href", url);
-            fullLink.setAttribute("target", "_blank");
-            fullLink.setAttribute("rel", "noopener noreferrer");
-            fullLink.textContent = "Open Full Response";
-            previewActions.appendChild(fullLink);
-          }
-        } else {
-          hideTruncationNotice();
-        }
-
-        setPreviewOutput("state-success", txt.slice(0, PREVIEW_MAX_CHARS), false);
-        announce("Response loaded: HTTP " + resp.status + ", " + lineLabel + ", " + sizeText + ".");
-      });
+      return handleTextResponse(seq, resp, ct, displayUrl);
     }).then(null, function(err) {
-      if (err && err.name === "AbortError") return;
-      if (seq !== fetchSeq) return;
-      activeFetchController = null;
-      restoreFetchBtn();
-      clearNode(previewActions);
-      hideTruncationNotice();
-      appendRetryButton();
-      var detail = err && err.message ? err.message : String(err || "Unknown network error");
-      setPreviewMeta("state-error", "Error", "err", "Network or request failure");
-      setPreviewOutput(
-        "state-error",
-        "Request failed: " +
-          detail +
-          ". Verify that the service is reachable and retry the request.",
-        false
-      );
-      announce("Request failed: " + detail);
+      handleFetchFailure(seq, err);
     });
   }
 
@@ -734,6 +968,15 @@ pub(super) const BUILDER_JS: &str = r#"
     for (var i = 0; i < fields.length; i++) {
       if (fields[i]) fields[i].removeAttribute("aria-invalid");
     }
+  }
+
+  function failLookupValidation(fieldEl, msg) {
+    if (fieldEl) {
+      fieldEl.setAttribute("aria-invalid", "true");
+      if (fieldEl.focus) fieldEl.focus();
+    }
+    setLookupStatus("is-error", msg);
+    announce(msg);
   }
 
   function parseMinutesField(el, defaultVal) {
@@ -779,10 +1022,7 @@ pub(super) const BUILDER_JS: &str = r#"
 
   if (resetBtn) {
     resetBtn.addEventListener("click", function() {
-      fetchSeq += 1;
-      abortActiveFetch();
-      revokeBlobUrl();
-      restoreFetchBtn();
+      cancelFetchState();
 
       lookupSeq += 1;
       abortActiveLookup();
@@ -791,8 +1031,6 @@ pub(super) const BUILDER_JS: &str = r#"
       if (builderForm) builderForm.reset();
       clearLookupInvalid();
       setLookupStatus("", "");
-      clearNode(previewActions);
-      hideTruncationNotice();
 
       updateUrl();
       resetPreviewToEmpty();
@@ -818,34 +1056,19 @@ pub(super) const BUILDER_JS: &str = r#"
 
       var evId = evIdEl ? evIdEl.value.trim() : "";
       if (!evId) {
-        if (evIdEl) {
-          evIdEl.setAttribute("aria-invalid", "true");
-          if (evIdEl.focus) evIdEl.focus();
-        }
-        setLookupStatus("is-error", "Enter an event ID first.");
-        announce("Enter an event ID first.");
+        failLookupValidation(evIdEl, "Enter an event ID first.");
         return;
       }
 
       var minsBefore = parseMinutesField(beforeEl, 2);
       if (isNaN(minsBefore)) {
-        if (beforeEl) {
-          beforeEl.setAttribute("aria-invalid", "true");
-          if (beforeEl.focus) beforeEl.focus();
-        }
-        setLookupStatus("is-error", "Minutes before origin must be a non-negative number.");
-        announce("Minutes before origin must be a non-negative number.");
+        failLookupValidation(beforeEl, "Minutes before origin must be a non-negative number.");
         return;
       }
 
       var minsAfter = parseMinutesField(afterEl, 10);
       if (isNaN(minsAfter)) {
-        if (afterEl) {
-          afterEl.setAttribute("aria-invalid", "true");
-          if (afterEl.focus) afterEl.focus();
-        }
-        setLookupStatus("is-error", "Minutes after origin must be a non-negative number.");
-        announce("Minutes after origin must be a non-negative number.");
+        failLookupValidation(afterEl, "Minutes after origin must be a non-negative number.");
         return;
       }
 
@@ -858,7 +1081,7 @@ pub(super) const BUILDER_JS: &str = r#"
       lookupBtn.textContent = "Looking up...";
       setLookupStatus("is-loading", "Looking up event origin time...");
 
-      var lookupUrl = baseUrl + "/fdsnws/event/1/query?eventid=" + encodeURIComponent(evId) + "&format=text&nodata=404";
+      var lookupUrl = resolveLocalBase() + "/fdsnws/event/1/query?eventid=" + encodeURIComponent(evId) + "&format=text&nodata=404";
       var controller = typeof AbortController !== "undefined" ? new AbortController() : null;
       activeLookupController = controller;
 
@@ -908,11 +1131,15 @@ pub(super) const BUILDER_JS: &str = r#"
         active &&
         (active === evIdEl || active === beforeEl || active === afterEl)
       ) {
-        lookupBtn.click();
-      } else if (fetchBtn) {
-        fetchBtn.click();
+        if (!lookupBtn.disabled) lookupBtn.click();
+      } else if (fetchBtn && !fetchBtn.disabled) {
+        runFetch();
       }
     });
+  }
+
+  if (typeof window !== "undefined" && window.addEventListener) {
+    window.addEventListener("pagehide", revokeBlobUrl);
   }
 
   if (responseInspector) {

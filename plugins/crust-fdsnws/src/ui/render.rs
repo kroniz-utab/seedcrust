@@ -531,7 +531,7 @@ pub fn render_service_builder_html(
            </div>\n\
            <div class=\"lookup-bar\">\n\
              <button type=\"button\" class=\"btn\" id=\"event-lookup-btn\">Fill Start/End from Event</button>\n\
-             <div id=\"lookup-status\" class=\"status-msg\" role=\"status\" aria-live=\"polite\" aria-atomic=\"true\"></div>\n\
+             <div id=\"lookup-status\" class=\"status-msg\"></div>\n\
            </div>\n\
          </fieldset>\n"
     } else {
@@ -565,6 +565,7 @@ pub fn render_service_builder_html(
            </div>\n\
            <h2 id=\"params-heading\" class=\"sr-only\">Query Parameters</h2>\n\
            <form id=\"builder-form\" aria-labelledby=\"params-heading\">\n\
+             <button type=\"submit\" class=\"sr-only\" tabindex=\"-1\" aria-hidden=\"true\">Submit query</button>\n\
              {event_lookup_html}\n\
              {form_fields}\n\
              <div class=\"mobile-jump-bar\"><a class=\"btn\" href=\"#url-bar\">Back to Live Request URL</a></div>\n\
@@ -574,7 +575,7 @@ pub fn render_service_builder_html(
                <h2 id=\"preview-heading\" class=\"panel-heading\">Response Inspector</h2>\n\
                <div id=\"preview-actions\" class=\"links\"></div>\n\
              </div>\n\
-             <div id=\"preview-meta\" class=\"preview-meta state-empty\" role=\"status\" aria-live=\"polite\" aria-atomic=\"true\"><span class=\"status-badge neutral\">Idle</span><span>Ready to send request.</span></div>\n\
+             <div id=\"preview-meta\" class=\"preview-meta state-empty\"><span class=\"status-badge neutral\">Idle</span><span>Ready to send request.</span></div>\n\
              <div id=\"preview-truncation-notice\" class=\"notice is-info hidden\" role=\"status\"></div>\n\
              <pre id=\"preview-output\" class=\"output state-empty\" tabindex=\"0\" role=\"region\" aria-label=\"Response body\" aria-busy=\"false\">No response fetched yet. Adjust query parameters above, then select Fetch Preview to inspect the live response.</pre>\n\
            </section>\n\
@@ -598,13 +599,45 @@ pub fn render_service_builder_html(
     )
 }
 
-fn render_group_field(group_id: &str, label: &str, span_all: bool, inner_html: &str) -> String {
-    let span_class = if span_all { " field--span-all" } else { "" };
+fn render_group_field(group_id: &str, label: &str, extra_class: &str, inner_html: &str) -> String {
+    let extra_class = extra_class.trim();
+    let extra = if extra_class.is_empty() {
+        String::new()
+    } else {
+        format!(" {extra_class}")
+    };
     format!(
-        "<div class=\"field{span_class}\" role=\"group\" aria-labelledby=\"{group_id}\">\n\
+        "<div class=\"field{extra}\" role=\"group\" aria-labelledby=\"{group_id}\">\n\
            <span id=\"{group_id}\" class=\"field-group-label\">{label}</span>\n\
            {inner_html}\n\
          </div>\n"
+    )
+}
+
+fn render_nodata_field() -> &'static str {
+    "<div class=\"field\">\n\
+       <label for=\"f-nodata\">nodata</label>\n\
+       <select id=\"f-nodata\" data-param=\"nodata\" data-default=\"204\">\n\
+         <option value=\"204\" selected>204 No Content</option>\n\
+         <option value=\"404\">404 Not Found</option>\n\
+       </select>\n\
+     </div>\n"
+}
+
+fn render_includerestricted_group(default_enabled: bool, label_text: &str) -> String {
+    let (default_val, checked_attr) = if default_enabled {
+        ("true", " checked")
+    } else {
+        ("false", "")
+    };
+    let escaped_label = escape_html(label_text);
+    render_group_field(
+        "grp-includerestricted",
+        "includerestricted",
+        "",
+        &format!(
+            "<label class=\"check-row\"><input type=\"checkbox\" data-param=\"includerestricted\" data-default=\"{default_val}\" value=\"true\"{checked_attr}><span>{escaped_label}</span></label>"
+        ),
     )
 }
 
@@ -700,15 +733,16 @@ fn render_dataselect_fields(cfg: &FdsnwsConfig) -> String {
     let auth_group = render_group_field(
         "grp-auth-endpoint",
         "Authentication Endpoint",
-        false,
+        "",
         "<label for=\"use-auth-endpoint\" class=\"check-row\"><input id=\"use-auth-endpoint\" type=\"checkbox\"><span>Use <code>queryauth</code> (restricted streams)</span></label>",
     );
     let longestonly_group = render_group_field(
         "grp-longestonly",
         "longestonly",
-        false,
+        "",
         "<label class=\"check-row\"><input type=\"checkbox\" data-param=\"longestonly\" data-default=\"false\" value=\"true\"><span>Longest continuous segment only</span></label>",
     );
+    let nodata_field = render_nodata_field();
     format!(
         "<fieldset>\n\
            <legend>Endpoint &amp; Output</legend>\n\
@@ -736,13 +770,7 @@ fn render_dataselect_fields(cfg: &FdsnwsConfig) -> String {
                  {mseed3_opt}\n\
                </select>\n\
              </div>\n\
-             <div class=\"field\">\n\
-               <label for=\"f-nodata\">nodata</label>\n\
-               <select id=\"f-nodata\" data-param=\"nodata\" data-default=\"204\">\n\
-                 <option value=\"204\" selected>204 No Content</option>\n\
-                 <option value=\"404\">404 Not Found</option>\n\
-               </select>\n\
-             </div>\n\
+             {nodata_field}\
            </div>\n\
          </fieldset>\n\
          {}\n\
@@ -753,35 +781,21 @@ fn render_dataselect_fields(cfg: &FdsnwsConfig) -> String {
 }
 
 fn render_station_fields(cfg: &FdsnwsConfig) -> String {
-    let restricted_default = if cfg.services.station_includerestricted_default {
-        "true"
-    } else {
-        "false"
-    };
-    let restricted_checked = if cfg.services.station_includerestricted_default {
-        " checked"
-    } else {
-        ""
-    };
-    let restricted_group = render_group_field(
-        "grp-includerestricted",
-        "includerestricted",
-        false,
-        &format!(
-            "<label class=\"check-row\"><input type=\"checkbox\" data-param=\"includerestricted\" data-default=\"{restricted_default}\" value=\"true\"{restricted_checked}><span>Include restricted metadata</span></label>"
-        ),
+    let restricted_group = render_includerestricted_group(
+        cfg.services.station_includerestricted_default,
+        "Include restricted metadata",
     );
     let avail_fields = if cfg.services.availability {
         let includeavail = render_group_field(
             "grp-includeavailability",
             "includeavailability",
-            false,
+            "",
             "<label class=\"check-row\"><input type=\"checkbox\" data-param=\"includeavailability\" data-default=\"false\" value=\"true\"><span>Include DataAvailability</span></label>",
         );
         let matchts = render_group_field(
             "grp-matchtimeseries",
             "matchtimeseries",
-            false,
+            "",
             "<label class=\"check-row\"><input type=\"checkbox\" data-param=\"matchtimeseries\" data-default=\"false\" value=\"true\"><span>Match timeseries extent</span></label>",
         );
         format!("{includeavail}{matchts}")
@@ -791,9 +805,10 @@ fn render_station_fields(cfg: &FdsnwsConfig) -> String {
     let formatted_group = render_group_field(
         "grp-formatted",
         "formatted",
-        false,
+        "",
         "<label class=\"check-row\"><input type=\"checkbox\" data-param=\"formatted\" data-default=\"false\" value=\"true\"><span>Pretty-print XML</span></label>",
     );
+    let nodata_field = render_nodata_field();
 
     format!(
         "<fieldset>\n\
@@ -818,13 +833,7 @@ fn render_station_fields(cfg: &FdsnwsConfig) -> String {
                </select>\n\
              </div>\n\
              {formatted_group}\
-             <div class=\"field\">\n\
-               <label for=\"f-nodata\">nodata</label>\n\
-               <select id=\"f-nodata\" data-param=\"nodata\" data-default=\"204\">\n\
-                 <option value=\"204\" selected>204 No Content</option>\n\
-                 <option value=\"404\">404 Not Found</option>\n\
-               </select>\n\
-             </div>\n\
+             {nodata_field}\
            </div>\n\
          </fieldset>\n\
          {}\n\
@@ -845,7 +854,7 @@ fn render_event_fields(cfg: &FdsnwsConfig) -> String {
     let quakeml_group = render_group_field(
         "grp-quakeml-options",
         "QuakeML Options",
-        true,
+        "field--span-all",
         "<div class=\"check-stack\">\n\
            <label class=\"check-row\"><input type=\"checkbox\" data-param=\"includeallorigins\" data-default=\"false\" value=\"true\"><span>includeallorigins</span></label>\n\
            <label class=\"check-row\"><input type=\"checkbox\" data-param=\"includeallmagnitudes\" data-default=\"false\" value=\"true\"><span>includeallmagnitudes</span></label>\n\
@@ -853,10 +862,11 @@ fn render_event_fields(cfg: &FdsnwsConfig) -> String {
            <label class=\"check-row\"><input type=\"checkbox\" data-param=\"formatted\" data-default=\"false\" value=\"true\"><span>formatted (pretty XML)</span></label>\n\
          </div>",
     );
+    let nodata_field = render_nodata_field();
     format!(
         "<fieldset>\n\
            <legend>Event Identifier (mutually exclusive with search filters)</legend>\n\
-           <div id=\"eventid-notice\" class=\"notice is-warn hidden\" role=\"status\" aria-live=\"polite\" aria-atomic=\"true\"><span class=\"status-badge warn\">Locked</span><span><code>eventid</code> is set: search filter parameters below are disabled per FDSN fdsnws-event v1.2 strict mutual exclusion.</span></div>\n\
+           <div id=\"eventid-notice\" class=\"notice is-warn hidden\"><span class=\"status-badge warn\">Locked</span><span><code>eventid</code> is set: search filter parameters below are disabled per FDSN fdsnws-event v1.2 strict mutual exclusion.</span></div>\n\
            <div class=\"form-grid form-grid--1\">\n\
              <div class=\"field\">\n\
                <label for=\"f-eventid\">eventid (comma-separated generates repeated keys)</label>\n\
@@ -901,13 +911,7 @@ fn render_event_fields(cfg: &FdsnwsConfig) -> String {
                  {geojson_opt}\n\
                </select>\n\
              </div>\n\
-             <div class=\"field\">\n\
-               <label for=\"f-nodata\">nodata</label>\n\
-               <select id=\"f-nodata\" data-param=\"nodata\" data-default=\"204\">\n\
-                 <option value=\"204\" selected>204 No Content</option>\n\
-                 <option value=\"404\">404 Not Found</option>\n\
-               </select>\n\
-             </div>\n\
+             {nodata_field}\
              {quakeml_group}\
            </div>\n\
          </fieldset>\n",
@@ -917,42 +921,33 @@ fn render_event_fields(cfg: &FdsnwsConfig) -> String {
 }
 
 fn render_availability_fields(cfg: &FdsnwsConfig) -> String {
-    let restricted_default = if cfg.services.availability_includerestricted_default {
-        "true"
-    } else {
-        "false"
-    };
-    let restricted_checked = if cfg.services.availability_includerestricted_default {
-        " checked"
-    } else {
-        ""
-    };
     let merge_group = render_group_field(
         "grp-merge",
         "merge",
-        true,
+        "field--span-all",
         "<div class=\"check-stack\">\n\
            <label class=\"check-row\"><input type=\"checkbox\" data-param=\"merge\" data-multi=\"merge\" value=\"samplerate\"><span>samplerate</span></label>\n\
            <label class=\"check-row\"><input type=\"checkbox\" data-param=\"merge\" data-multi=\"merge\" value=\"quality\"><span>quality</span></label>\n\
            <label id=\"merge-overlap-wrap\" class=\"check-row\"><input type=\"checkbox\" data-param=\"merge\" data-multi=\"merge\" value=\"overlap\"><span>overlap (query only)</span></label>\n\
          </div>",
     );
-    let restricted_group = render_group_field(
-        "grp-includerestricted",
-        "includerestricted",
-        false,
-        &format!(
-            "<label class=\"check-row\"><input type=\"checkbox\" data-param=\"includerestricted\" data-default=\"{restricted_default}\" value=\"true\"{restricted_checked}><span>Include restricted</span></label>"
-        ),
+    let restricted_group = render_includerestricted_group(
+        cfg.services.availability_includerestricted_default,
+        "Include restricted",
     );
-    let show_group = "<div class=\"field avail-query-only\" role=\"group\" aria-labelledby=\"grp-show\">\n\
-                        <span id=\"grp-show\" class=\"field-group-label\">show</span>\n\
-                        <label class=\"check-row\"><input type=\"checkbox\" data-param=\"show\" value=\"latestupdate\"><span>latestupdate</span></label>\n\
-                      </div>\n";
-    let exclude_group = "<div class=\"field avail-query-only\" role=\"group\" aria-labelledby=\"grp-excludetoolarge\">\n\
-                           <span id=\"grp-excludetoolarge\" class=\"field-group-label\">excludetoolarge</span>\n\
-                           <label class=\"check-row\"><input type=\"checkbox\" data-param=\"excludetoolarge\" data-default=\"true\" value=\"true\" checked><span>Exclude oversized streams</span></label>\n\
-                         </div>\n";
+    let show_group = render_group_field(
+        "grp-show",
+        "show",
+        "avail-query-only",
+        "<label class=\"check-row\"><input type=\"checkbox\" data-param=\"show\" value=\"latestupdate\"><span>latestupdate</span></label>",
+    );
+    let exclude_group = render_group_field(
+        "grp-excludetoolarge",
+        "excludetoolarge",
+        "avail-query-only",
+        "<label class=\"check-row\"><input type=\"checkbox\" data-param=\"excludetoolarge\" data-default=\"true\" value=\"true\" checked><span>Exclude oversized streams</span></label>",
+    );
+    let nodata_field = render_nodata_field();
 
     format!(
         "<fieldset>\n\
@@ -997,13 +992,7 @@ fn render_availability_fields(cfg: &FdsnwsConfig) -> String {
                  <option value=\"request\">request</option>\n\
                </select>\n\
              </div>\n\
-             <div class=\"field\">\n\
-               <label for=\"f-nodata\">nodata</label>\n\
-               <select id=\"f-nodata\" data-param=\"nodata\" data-default=\"204\">\n\
-                 <option value=\"204\" selected>204 No Content</option>\n\
-                 <option value=\"404\">404 Not Found</option>\n\
-               </select>\n\
-             </div>\n\
+             {nodata_field}\
              {merge_group}\
            </div>\n\
          </fieldset>\n",
