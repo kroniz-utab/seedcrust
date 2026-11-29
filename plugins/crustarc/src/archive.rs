@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
@@ -621,7 +623,30 @@ impl ArchiveDataStream {
         Ok(flushed)
     }
 
-    /// Phase 2 of two-phase flush: call `sync_data()` only on dirty FDs, clearing `dirty = false`.
+    /// Phase 2 of 3-phase flush: hint kernel writeback asynchronously across all dirty FDs
+    /// (`sync_file_range(SYNC_FILE_RANGE_WRITE)`) so SSD/kernel queues batch dirty pages in
+    /// parallel before sequential `sync_data()` (`fdatasync`) durability barriers.
+    pub fn prefetch_writeback_dirty(&self) {
+        #[cfg(target_os = "linux")]
+        {
+            for group in self.groups.values() {
+                if group.dirty {
+                    // SAFETY: `group.file` owns a valid open fd; `offset = 0`, `nbytes = 0`
+                    // initiates non-blocking background writeback over the file before `sync_data()`.
+                    let _ = unsafe {
+                        libc::sync_file_range(
+                            group.file.as_raw_fd(),
+                            0,
+                            0,
+                            libc::SYNC_FILE_RANGE_WRITE,
+                        )
+                    };
+                }
+            }
+        }
+    }
+
+    /// Phase 3 of 3-phase flush: call `sync_data()` only on dirty FDs, clearing `dirty = false`.
     pub fn sync_dirty(&mut self) -> Result<usize, CrustArcError> {
         self.sync_dirty_with_hook(|_| {})
     }
@@ -644,9 +669,10 @@ impl ArchiveDataStream {
         Ok(self.last_sync_count)
     }
 
-    /// Flush all buffered records across open files using two-phase write-before-sync ordering:
+    /// Flush all buffered records across open files using 3-phase write-before-sync ordering:
     /// Phase 1 writes every non-empty buffer to OS page cache; Phase 2 (when `sync == true`)
-    /// calls `sync_data()` only on dirty FDs.
+    /// hints parallel writeback via `sync_file_range(WRITE)`; Phase 3 calls `sync_data()`
+    /// only on dirty FDs.
     pub fn flush_all(&mut self, sync: bool, now: Instant) -> Result<(), CrustArcError> {
         self.flush_all_with_sync_hook(sync, now, |_| {})
     }
@@ -663,6 +689,7 @@ impl ArchiveDataStream {
     {
         self.flush_buffers(now)?;
         if sync {
+            self.prefetch_writeback_dirty();
             self.sync_dirty_with_hook(on_sync)?;
         } else {
             self.last_sync_count = 0;
@@ -703,7 +730,20 @@ impl ArchiveDataStream {
                 group.dirty = true;
             }
         }
-        // Phase 2: sync_data only dirty idle groups before dropping their FDs.
+        // Phase 2: dispatch async writeback across dirty idle groups before `sync_data()`.
+        #[cfg(target_os = "linux")]
+        for key in &keys_to_close {
+            if let Some(group) = self.groups.get(key)
+                && group.dirty
+            {
+                // SAFETY: `group.file` owns a valid open fd; `offset = 0`, `nbytes = 0` hints
+                // writeback across the entire dirty file before `sync_data()`.
+                let _ = unsafe {
+                    libc::sync_file_range(group.file.as_raw_fd(), 0, 0, libc::SYNC_FILE_RANGE_WRITE)
+                };
+            }
+        }
+        // Phase 3: sync_data only dirty idle groups before dropping their FDs.
         for key in &keys_to_close {
             if let Some(group) = self.groups.get_mut(key)
                 && group.dirty
@@ -987,7 +1027,20 @@ impl ArchiveSet {
         Ok(archived_any)
     }
 
-    /// Flush all buffered data across every archive stream to disk using two-phase write-before-sync ordering.
+    /// Write all non-empty RAM buffers across every archive stream to OS page cache without
+    /// issuing `sync_data()`, returning the number of stream groups flushed.
+    pub fn flush_buffers(&mut self) -> Result<usize, CrustArcError> {
+        let now = Instant::now();
+        let mut flushed = 0usize;
+        for stream in &mut self.streams {
+            flushed += stream.flush_buffers(now)?;
+            stream.last_sync_count = 0;
+        }
+        Ok(flushed)
+    }
+
+    /// Flush all buffered data across every archive stream to disk using 3-phase write-before-sync
+    /// ordering (`flush_buffers` -> `sync_file_range(WRITE)` -> `sync_data`).
     pub fn flush_all(&mut self, sync: bool) -> Result<(), CrustArcError> {
         self.flush_all_with_sync_hook(sync, |_| {})
     }
@@ -1006,8 +1059,12 @@ impl ArchiveSet {
         for stream in &mut self.streams {
             stream.flush_buffers(now)?;
         }
-        // Phase 2: sync_data only dirty FDs across all archive targets.
         if sync {
+            // Phase 2: initiate parallel writeback across all dirty FDs across all archive targets.
+            for stream in &self.streams {
+                stream.prefetch_writeback_dirty();
+            }
+            // Phase 3: sync_data only dirty FDs across all archive targets.
             for stream in &mut self.streams {
                 stream.sync_dirty_with_hook(&mut on_sync)?;
             }

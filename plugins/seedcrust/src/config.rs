@@ -1,6 +1,7 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crust_config::CrustRoot;
+use crust_ipc::resolve_shm_uri;
 use serde::{Deserialize, Serialize};
 
 /// Top-level `seedcrust` configuration deserialized from CrustComP's 6-layer TOML config.
@@ -28,14 +29,55 @@ impl SeedcrustConfig {
         }
     }
 
-    /// Resolve the `shm://` egress path (`$CRUSTCOMP_ROOT/var/run/seedcrust-waveforms.shm` when unset).
+    /// Resolve the `shm://` egress path (`$CRUSTCOMP_SHM_DIR` / `[ipc].shm_dir` / hardened
+    /// `/dev/shm` tmpfs, or `var/run/` fallback when `shm.path` is empty or a logical filename).
     pub fn shm_path(&self, root: &CrustRoot) -> PathBuf {
-        if self.shm.path.trim().is_empty() {
-            root.var_run_dir().join("seedcrust-waveforms.shm")
+        self.resolve_shm_path_in(&root.shm_dir(), root)
+            .unwrap_or_else(|_| PathBuf::from(self.shm.path.trim()))
+    }
+
+    /// Ensure the target `shm://` directory exists and resolve the egress file path within it.
+    pub fn ensure_shm_path(&self, root: &CrustRoot) -> Result<PathBuf, String> {
+        let trimmed = self.shm.path.trim();
+        let uses_shm_dir = trimmed.is_empty()
+            || is_logical_shm_name(trimmed)
+            || trimmed
+                .strip_prefix("shm://")
+                .is_some_and(|rest| !rest.starts_with('/'));
+        if uses_shm_dir {
+            let shm_dir = root
+                .ensure_shm_dir()
+                .map_err(|e| format!("failed to prepare shm:// directory: {e}"))?;
+            self.resolve_shm_path_in(&shm_dir, root)
         } else {
-            PathBuf::from(&self.shm.path)
+            self.resolve_shm_path_in(&root.shm_dir(), root)
         }
     }
+
+    fn resolve_shm_path_in(&self, shm_dir: &Path, root: &CrustRoot) -> Result<PathBuf, String> {
+        let trimmed = self.shm.path.trim();
+        if trimmed.is_empty() {
+            return Ok(shm_dir.join("seedcrust-waveforms.shm"));
+        }
+        if trimmed.starts_with("shm://") {
+            return resolve_shm_uri(trimmed, shm_dir)
+                .map_err(|e| format!("invalid shm.path URI '{trimmed}': {e}"));
+        }
+        if is_logical_shm_name(trimmed) {
+            return resolve_shm_uri(&format!("shm://{trimmed}"), shm_dir)
+                .map_err(|e| format!("invalid shm.path '{trimmed}': {e}"));
+        }
+        let p = Path::new(trimmed);
+        if p.is_absolute() {
+            Ok(p.to_path_buf())
+        } else {
+            Ok(root.path().join(p))
+        }
+    }
+}
+
+fn is_logical_shm_name(raw: &str) -> bool {
+    !raw.is_empty() && raw != "." && raw != ".." && !raw.contains('/') && !raw.contains('\\')
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -132,7 +132,10 @@ fn colocated_acquisition_node_supervisor_e2e() {
     let fifo_path = root.join("var/run/ingest.fifo");
     let spool_dir = root.join("spool");
     fs::create_dir_all(&spool_dir).expect("create spool");
-    let shm_path = root.join("var/run/seedcrust-waveforms.shm");
+    let shm_path = crust_config::CrustRoot::from_path(&root)
+        .expect("crust root")
+        .shm_dir()
+        .join("seedcrust-waveforms.shm");
 
     fs::write(
         root.join("etc/plugins/seedcrust.toml"),

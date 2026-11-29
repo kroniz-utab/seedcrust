@@ -6,7 +6,7 @@ Index of Chief-of-Staff engineering records, decisions, subsystem audits, and pr
 
 ## Decisions & Process
 
-- [decisions-log.md](decisions-log.md) — Dated governance, branching, triage, and architecture decisions recorded on 2026-11-25..2026-11-26 (PR `#22`/`#23`, `#24`–`#29`, `fix/test-bench-findings`, and `crust-fdsnws` Wave F1–F6 `#32`–`#48`).
+- [decisions-log.md](decisions-log.md) — Dated governance, branching, triage, and architecture decisions recorded on 2026-11-25..2026-11-26 (PR `#22`/`#23`, `#24`–`#29`, `fix/test-bench-findings`, `fix/IO-disk-improvement` `#41`, and `crust-fdsnws` Wave F1–F6 `#32`–`#48`).
 
 ## Subsystems & Issues
 
@@ -17,6 +17,7 @@ Index of Chief-of-Staff engineering records, decisions, subsystem audits, and pr
 ## Research Notes
 
 - [2026-11-25-tohoku-bench-and-memmap2.md](../research/2026-11-25-tohoku-bench-and-memmap2.md) — Primary-source synthesis of `crustcomp-bench@9dea782` Tohoku 2011 benchmark methodology and campaign results, `seedcrust@836ef62` `Cargo.lock` crate versions, and `memmap2 0.9.12` / Linux `msync(2)` writeback semantics.
+- [2026-11-26-write-io-amplification-and-sync-analysis.md](../research/2026-11-26-write-io-amplification-and-sync-analysis.md) — Dated 2026-11-26 synthesis of the 12 post-fix `crustcomp-bench` campaigns, the 5 stress `FAIL_INTEGRITY` trials, disk-backed SHM vs `tmpfs`, `fdatasync`/`sync_file_range(WRITE)` probes, and `fix/IO-disk-improvement` fixes.
 - [2026-11-26-fdsn-webservices-spec-and-architecture.md](../research/2026-11-26-fdsn-webservices-spec-and-architecture.md) : Primary-source specification, strict compliance contract, client compatibility pitfalls, and CrustComP/SeedCrust integration baseline for FDSN web services as of 2026-11-26 (`seedcrust@1fbdecf`, `crustcomp@398d39c`).
 - [2026-11-26-fdsnws-archive-ringbuffer.md](../research/2026-11-26-fdsnws-archive-ringbuffer.md) : Primary-source investigation of `EarthScope/mseedindex` SQLite WAL indexing, incremental `SDS`/`BUD`/`DLOG` scanning, and `seedcrust` `ring.bin` concurrency invariants (`seedcrust@1fbdecf`, 2026-11-26).
 - [2026-11-26-fdsnws-stationxml-response.md](../research/2026-11-26-fdsnws-stationxml-response.md) : Primary-source field audit of `crust-inventory` parsers (`crustcomp@398d39c`), StationXML 1.2 / ObsPy response requirements, and `quick-xml` 0.42 O(1)-memory streaming cache design (2026-11-26).

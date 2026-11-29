@@ -164,7 +164,7 @@ pub fn run_watcher_with_root(root: CrustRoot) -> Result<(), RuntimeError> {
     if let Some(parent) = state_path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let default_shm_path = root.var_run_dir().join("seedcrust-waveforms.shm");
+    let default_shm_path = root.shm_dir().join("seedcrust-waveforms.shm");
 
     let ctx = PluginContext::load_with_root(root, PLUGIN_NAME)?;
     let log_level = extract_logging_level(ctx.config());

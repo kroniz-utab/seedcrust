@@ -622,3 +622,137 @@ async fn concurrent_ingest_record_latency_does_not_stall_during_periodic_flush()
     let (flags_final, _) = read_ring_header_flags_and_gen(&ring_path);
     assert_eq!(flags_final, 1, "shutdown must persist FLAG_CLEAN");
 }
+
+#[test]
+fn shm_path_resolves_to_crust_root_shm_dir_and_honors_overrides() {
+    let dir = TempDir::new().unwrap();
+    let custom_shm = dir.path().join("custom_tmpfs_shm");
+    let root = crust_config::CrustRoot::from_path(dir.path()).unwrap();
+    crust_config::init_root(&root).unwrap();
+
+    let mut cfg = SeedcrustConfig::default();
+    assert_eq!(
+        cfg.shm_path(&root),
+        root.shm_dir().join("seedcrust-waveforms.shm")
+    );
+
+    cfg.shm.path = "wave.shm".to_string();
+    assert_eq!(cfg.shm_path(&root), root.shm_dir().join("wave.shm"));
+
+    cfg.shm.path = "shm://logical.shm".to_string();
+    assert_eq!(cfg.shm_path(&root), root.shm_dir().join("logical.shm"));
+
+    cfg.shm.path = "var/run/explicit.shm".to_string();
+    assert_eq!(
+        cfg.shm_path(&root),
+        root.path().join("var/run/explicit.shm")
+    );
+
+    cfg.shm.path = "shm:///abs/explicit.shm".to_string();
+    assert_eq!(
+        cfg.shm_path(&root),
+        std::path::PathBuf::from("/abs/explicit.shm")
+    );
+
+    // Override via [ipc].shm_dir in etc/global.toml (thread-safe across parallel tests).
+    std::fs::write(
+        root.global_config_path(),
+        format!("[ipc]\nshm_dir = \"{}\"\n", custom_shm.display()),
+    )
+    .unwrap();
+    cfg.shm.path.clear();
+    assert_eq!(
+        cfg.shm_path(&root),
+        custom_shm.join("seedcrust-waveforms.shm")
+    );
+    let ensured = cfg.ensure_shm_path(&root).unwrap();
+    assert_eq!(ensured, custom_shm.join("seedcrust-waveforms.shm"));
+    assert!(custom_shm.is_dir());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn shm_egress_in_ensure_shm_dir_causes_zero_disk_write_amplification() {
+    let dir = TempDir::new().unwrap();
+    let root = crust_config::CrustRoot::from_path(dir.path()).unwrap();
+    crust_config::init_root(&root).unwrap();
+
+    let cfg = SeedcrustConfig::default();
+    let shm_path = cfg.ensure_shm_path(&root).unwrap();
+    let shm_parent = shm_path.parent().unwrap().to_path_buf();
+
+    // Only assert zero block write_bytes when the environment mounted /dev/shm tmpfs.
+    if !shm_path.starts_with("/dev/shm") {
+        let _ = std::fs::remove_dir_all(&shm_parent);
+        return;
+    }
+
+    let read_write_bytes = || -> u64 {
+        let raw = std::fs::read_to_string("/proc/thread-self/io")
+            .or_else(|_| std::fs::read_to_string("/proc/self/io"))
+            .expect("read thread io stats");
+        raw.lines()
+            .find_map(|l| l.strip_prefix("write_bytes:"))
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .expect("write_bytes in io stats")
+    };
+
+    let io_before = read_write_bytes();
+    let egress = seedcrust::shm::ShmEgress::create(&shm_path, 4096, 4352).unwrap();
+    let raw = build_ms2("XX", "SHMIO", "BHZ", 1);
+    let hdr = crust_mseed::parse_header(&raw).unwrap();
+    for seq in 1..=8192u64 {
+        let pkt = seedcrust::ringbuffer::RingPacket {
+            seq,
+            mseed_version: hdr.format_version,
+            data_type: 'D',
+            source_id: hdr.source_id.clone(),
+            station_id: "XX_SHMIO".to_string(),
+            start_time: hdr.start_time,
+            end_time: hdr.end_time(),
+            raw: raw.clone(),
+        };
+        egress.publish(&pkt);
+    }
+    let io_after = read_write_bytes();
+    let disk_written = io_after.saturating_sub(io_before);
+    let _ = std::fs::remove_dir_all(&shm_parent);
+
+    assert!(
+        disk_written < 64 * 1024,
+        "expected < 64 KiB disk writes for 2 full wraps of tmpfs SHM, got {disk_written} bytes"
+    );
+}
+
+#[test]
+fn wrapped_ringbuffer_graceful_shutdown_persists_clean_header_and_fast_recovers() {
+    let dir = TempDir::new().unwrap();
+    let ring_path = dir.path().join("wrapped_clean.bin");
+    // 32 KiB total -> 28 KiB data capacity; 120 x 552B slots (~64.7 KiB) wraps >2x.
+    let size_bytes = 32 * 1024;
+    let total = 120usize;
+
+    {
+        let mut rb = RingBuffer::open_or_create(&ring_path, size_bytes).unwrap();
+        for i in 1..=total {
+            rb.append(&build_ms2("XX", "WRAP", "BHZ", i as i32))
+                .unwrap();
+        }
+        rb.graceful_shutdown().unwrap();
+    }
+
+    let (flags, _) = read_ring_header_flags_and_gen(&ring_path);
+    assert_eq!(
+        flags, 1,
+        "expected FLAG_CLEAN after wrapped graceful_shutdown"
+    );
+
+    let reopened = RingBuffer::open_or_create(&ring_path, size_bytes).unwrap();
+    assert!(!reopened.recovered_from_scan());
+    assert_eq!(reopened.newest_seq(), Some(total as u64));
+    let oldest = reopened.oldest_seq().unwrap();
+    let (pkts, next_c) = reopened.read_from(oldest, total);
+    assert_eq!(next_c, (total + 1) as u64);
+    let seqs: Vec<u64> = pkts.iter().map(|p| p.seq).collect();
+    assert_eq!(seqs, (oldest..=total as u64).collect::<Vec<u64>>());
+}

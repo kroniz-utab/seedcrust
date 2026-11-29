@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crust_ipc::resolve_shm_uri;
 use crust_mseed::parse_header;
 use crust_plugin_sdk::log_structured;
 use crust_recordstream::{
@@ -18,6 +19,50 @@ use crate::slink_info::parse_info_payload;
 use crate::state::current_unix_ns;
 
 const PLUGIN_NAME: &str = "crust-watcher";
+
+fn resolve_watcher_shm_path(raw: &str, default_shm_path: &Path) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return default_shm_path.to_path_buf();
+    }
+    if trimmed.starts_with("shm://") {
+        if let Some(shm_dir) = default_shm_path.parent()
+            && let Ok(resolved) = resolve_shm_uri(trimmed, shm_dir)
+        {
+            return resolved;
+        }
+        if let Ok(StreamEndpoint::Shm { path, .. }) = parse_stream_uri(trimmed) {
+            return maybe_fallback_legacy_shm(path, default_shm_path);
+        }
+    }
+    if !trimmed.contains('/')
+        && !trimmed.contains('\\')
+        && let Some(shm_dir) = default_shm_path.parent()
+    {
+        return shm_dir.join(trimmed);
+    }
+    maybe_fallback_legacy_shm(PathBuf::from(trimmed), default_shm_path)
+}
+
+fn maybe_fallback_legacy_shm(path: PathBuf, default_shm_path: &Path) -> PathBuf {
+    if path.ends_with("var/run/seedcrust-waveforms.shm")
+        && !path.exists()
+        && default_shm_path.exists()
+        && path != default_shm_path
+    {
+        log_structured(
+            "WARN",
+            PLUGIN_NAME,
+            &format!(
+                "legacy shm_path {} not found; using {}",
+                path.display(),
+                default_shm_path.display()
+            ),
+        );
+        return default_shm_path.to_path_buf();
+    }
+    path
+}
 
 /// Build a [`StreamEndpoint`] from a [`TargetConfig`], applying optional auth and TLS settings.
 pub fn build_target_endpoint(
@@ -53,8 +98,8 @@ pub fn build_target_endpoint(
         let shm_path = target
             .shm_path
             .as_deref()
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
+            .filter(|s| !s.trim().is_empty())
+            .map(|raw| resolve_watcher_shm_path(raw, default_shm_path))
             .unwrap_or_else(|| default_shm_path.to_path_buf());
         let seedlink_str = target
             .seedlink_url
@@ -72,26 +117,36 @@ pub fn build_target_endpoint(
         return Ok((endpoint, Some(remote)));
     }
 
+    if target.endpoint.starts_with("shm://") {
+        let path = if let Some(shm_dir) = default_shm_path.parent()
+            && let Ok(resolved) = resolve_shm_uri(&target.endpoint, shm_dir)
+        {
+            resolved
+        } else if let StreamEndpoint::Shm { path, .. } = parse_stream_uri(&target.endpoint)? {
+            maybe_fallback_legacy_shm(path, default_shm_path)
+        } else {
+            return Err(RecordStreamError::InvalidUri(target.endpoint.clone()));
+        };
+        let mut backfill = None;
+        if let Some(sl_str) = target.seedlink_url.as_deref().filter(|s| !s.is_empty())
+            && let StreamEndpoint::SeedLink(mut ep) = parse_stream_uri(sl_str)?
+        {
+            apply_auth_tls(&mut ep);
+            backfill = Some(ep);
+        }
+        return Ok((
+            StreamEndpoint::Shm {
+                path,
+                backfill: backfill.clone().map(Box::new),
+            },
+            backfill,
+        ));
+    }
+
     match parse_stream_uri(&target.endpoint)? {
         StreamEndpoint::SeedLink(mut ep) => {
             apply_auth_tls(&mut ep);
             Ok((StreamEndpoint::SeedLink(ep.clone()), Some(ep)))
-        }
-        StreamEndpoint::Shm { path, .. } => {
-            let mut backfill = None;
-            if let Some(sl_str) = target.seedlink_url.as_deref().filter(|s| !s.is_empty())
-                && let StreamEndpoint::SeedLink(mut ep) = parse_stream_uri(sl_str)?
-            {
-                apply_auth_tls(&mut ep);
-                backfill = Some(ep);
-            }
-            Ok((
-                StreamEndpoint::Shm {
-                    path,
-                    backfill: backfill.clone().map(Box::new),
-                },
-                backfill,
-            ))
         }
         other => Ok((other, None)),
     }

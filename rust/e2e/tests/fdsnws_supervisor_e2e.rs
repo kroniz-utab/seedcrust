@@ -866,7 +866,10 @@ fn full_bundle_colocated_stitching_and_availability_e2e() {
     let watcher_port = alloc_free_port().expect("watcher port");
     let fdsnws_port = alloc_free_port().expect("fdsnws port");
     let fifo_path = root.join("var/run/ingest.fifo");
-    let shm_path = root.join("var/run/seedcrust-waveforms.shm");
+    let shm_path = crust_config::CrustRoot::from_path(&root)
+        .expect("crust root")
+        .shm_dir()
+        .join("seedcrust-waveforms.shm");
 
     fs::write(
         root.join("etc/plugins/seedcrust.toml"),

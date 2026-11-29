@@ -2303,3 +2303,95 @@ async fn review_mf3_apply_state_file_ignores_unsubscribed_station_for_startup_ga
 
     srv_handle.abort();
 }
+
+#[tokio::test]
+async fn shm_auto_headroom_and_post_backfill_lookahead_cleanup() {
+    let dir = TempDir::new().unwrap();
+    let shm_path = dir.path().join("auto_headroom.shm");
+
+    let mut writer = ShmRingWriter::create(&shm_path, 32, 4352).unwrap();
+    let mut all_records = Vec::new();
+    for seq in 1..=70u64 {
+        let raw = build_ms3("FDSN:XX_HR_00_B_H_Z", seq as i32);
+        all_records.push((seq, "XX_HR".to_string(), raw.clone()));
+    }
+
+    // Write 1..=32 into the 32-slot SHM ring, then let consumer read 1..=2.
+    for (seq, _, raw) in all_records.iter().take(32) {
+        writer
+            .write_frame(
+                &WaveformEnvelope::from_mseed_record(*seq, raw.clone())
+                    .unwrap()
+                    .to_ipc_frame()
+                    .unwrap(),
+            )
+            .unwrap();
+    }
+
+    let (port, conns, srv_handle) =
+        spawn_mock_seedlink_server(all_records.clone(), None, false, None).await;
+
+    let mut cfg = RecordStreamConfig::new(
+        StreamEndpoint::Shm {
+            path: shm_path.clone(),
+            backfill: Some(Box::new(SeedLinkEndpoint::plaintext("127.0.0.1", port))),
+        },
+        vec![StreamConfig {
+            station_id: "XX_HR".into(),
+            selectors: vec!["00_B_H_Z".into()],
+            last_seq: None,
+            last_timestamp: None,
+        }],
+    );
+    cfg.shm_poll_interval = Duration::from_millis(5);
+    assert_eq!(cfg.shm_overrun_headroom, None);
+
+    let mut rs = RecordStream::connect(cfg).await.unwrap();
+    for expected in 1..=2u64 {
+        let rec = rs.next_record().await.unwrap().unwrap();
+        assert_eq!(rec.origin, StreamOrigin::Shm);
+        assert_eq!(rec.envelope.sequence, expected);
+    }
+
+    // Overrun the 32-slot ring with sequences 33..=70 (head=70, ring retains 39..=70).
+    // With auto headroom (32/4 = 8 slots), reset jumps to 70 - (32 - 8) = 46 instead of 38,
+    // keeping an 8-slot safety margin while writer continues, AND post-backfill cleanup
+    // clears any stale lookahead <= last_seq.
+    for (seq, _, raw) in all_records.iter().skip(32) {
+        writer
+            .write_frame(
+                &WaveformEnvelope::from_mseed_record(*seq, raw.clone())
+                    .unwrap()
+                    .to_ipc_frame()
+                    .unwrap(),
+            )
+            .unwrap();
+    }
+
+    let mut got = vec![1u64, 2u64];
+    for expected in 3..=70u64 {
+        let rec = tokio::time::timeout(Duration::from_secs(3), rs.next_record())
+            .await
+            .expect("must recover 3..=70 without stall")
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec.envelope.sequence, expected);
+        got.push(rec.envelope.sequence);
+    }
+    assert_eq!(got, (1..=70).collect::<Vec<u64>>());
+    assert_eq!(rs.backfill_events(), 1);
+    assert_eq!(conns.load(Ordering::SeqCst), 1);
+
+    // Explicit shm_overrun_headroom is also honored cleanly.
+    let mut cfg_explicit = RecordStreamConfig::new(
+        StreamEndpoint::Shm {
+            path: shm_path,
+            backfill: None,
+        },
+        vec![],
+    );
+    cfg_explicit.shm_overrun_headroom = Some(4);
+    let _rs_explicit = RecordStream::connect(cfg_explicit).await.unwrap();
+
+    srv_handle.abort();
+}
