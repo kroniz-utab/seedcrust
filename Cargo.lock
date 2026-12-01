@@ -335,7 +335,7 @@ dependencies = [
 
 [[package]]
 name = "crust-logging"
-version = "0.1.0"
+version = "0.1.0-nightly"
 dependencies = [
  "crust-config",
  "serde",
@@ -365,7 +365,7 @@ dependencies = [
 
 [[package]]
 name = "crust-mseed"
-version = "0.1.0"
+version = "0.1.0-nightly"
 dependencies = [
  "serde",
  "serde_json",
@@ -387,7 +387,7 @@ dependencies = [
 
 [[package]]
 name = "crust-recordstream"
-version = "0.1.0"
+version = "0.1.0-nightly"
 dependencies = [
  "crust-ipc",
  "crust-mseed",
@@ -405,7 +405,7 @@ dependencies = [
 
 [[package]]
 name = "crust-slink-proto"
-version = "0.1.0"
+version = "0.1.0-nightly"
 dependencies = [
  "crust-mseed",
  "serde",
@@ -415,7 +415,7 @@ dependencies = [
 
 [[package]]
 name = "crust-watcher"
-version = "0.1.0"
+version = "0.1.0-nightly"
 dependencies = [
  "axum",
  "crust-config",
@@ -440,7 +440,7 @@ dependencies = [
 
 [[package]]
 name = "crustarc"
-version = "0.1.0"
+version = "0.1.0-nightly"
 dependencies = [
  "crust-config",
  "crust-inventory",
@@ -883,7 +883,7 @@ dependencies = [
 
 [[package]]
 name = "mseed-oracle"
-version = "0.1.0"
+version = "0.1.0-nightly"
 dependencies = [
  "cc",
  "crust-mseed",
@@ -977,7 +977,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "plugin-oracle"
-version = "0.1.0"
+version = "0.1.0-nightly"
 dependencies = [
  "cc",
  "crust-mseed",
@@ -1228,7 +1228,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "seedcrust"
-version = "0.1.0"
+version = "0.1.0-nightly"
 dependencies = [
  "base64",
  "clap",
@@ -1260,7 +1260,7 @@ dependencies = [
 
 [[package]]
 name = "seedcrust-e2e"
-version = "0.1.0"
+version = "0.1.0-nightly"
 dependencies = [
  "axum",
  "crust-config",
@@ -1418,7 +1418,7 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "slink-oracle"
-version = "0.1.0"
+version = "0.1.0-nightly"
 dependencies = [
  "cc",
  "crust-mseed",

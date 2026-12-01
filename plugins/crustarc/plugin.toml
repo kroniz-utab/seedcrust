@@ -1,5 +1,5 @@
 name = "crustarc"
-version = "0.1.0"
+version = "0.1.0-nightly"
 description = "SeedLink & shared-memory miniSEED waveform archiver replacing slarchive"
 entrypoint = "crustarc"
 crustcomp_api = "^0.1.0"

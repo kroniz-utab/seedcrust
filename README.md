@@ -10,9 +10,9 @@ SeedCrust replaces the SeisComP SeedLink acquisition suite (`seedlink`, `slarchi
 
 | Plugin | Version | Provides | Consumes | Role |
 | :--- | :---: | :--- | :--- | :--- |
-| `seedcrust` | `0.1.0` | `seedlink-server`, `waveform-shm` | — | Persistent `mmap` **Ringbuffer** (`ring.bin`), lock-free `shm://` waveform egress, dual-version SeedLink v3.1 / FDSN v4.0 TCP (`18000`) & opt-in TLS (`18500`) server with `AUTH USERPASS \| JWT`, native **Drivers** (`chain`, `mseedscan`, `mseedfifo`), and opt-in `fd 63` **Legacy Shim** (`legacy_pipe`). |
-| `crustarc` | `0.1.0` | — | `waveform-shm`, `seedlink-server` | Waveform archiver (`SDS`, `BUD`, `DLOG`, and custom **Archive Layouts**) with `-Fi`/`-Fc` **Overlap Filters**, `RLIMIT_NOFILE` idle-FD eviction, two-phase dirty-FD syncing, atomic `#V2`/legacy **State Files**, and automatic SeedLink backfill on shared-memory `OverrunGap` (plus `slarchive`-compatible standalone CLI mode). |
-| `crust-watcher` | `0.1.0` | — | `waveform-shm`, `seedlink-server` | Real-time stream latency monitor computing **Data Latency**, **Feed Latency**, and **Diff Latency** with channel-band priority (`HH > BH > SH > EH > LH > other`), worst-channel **Station Rollup**, `MmapInventory` coordinate enrichment, `axum` HTTP JSON API (`127.0.0.1:18080`), and opt-in Prometheus `/metrics`. |
+| `seedcrust` | `0.1.0-nightly` | `seedlink-server`, `waveform-shm` | — | Persistent `mmap` **Ringbuffer** (`ring.bin`), lock-free `shm://` waveform egress, dual-version SeedLink v3.1 / FDSN v4.0 TCP (`18000`) & opt-in TLS (`18500`) server with `AUTH USERPASS \| JWT`, native **Drivers** (`chain`, `mseedscan`, `mseedfifo`), and opt-in `fd 63` **Legacy Shim** (`legacy_pipe`). |
+| `crustarc` | `0.1.0-nightly` | — | `waveform-shm`, `seedlink-server` | Waveform archiver (`SDS`, `BUD`, `DLOG`, and custom **Archive Layouts**) with `-Fi`/`-Fc` **Overlap Filters**, `RLIMIT_NOFILE` idle-FD eviction, two-phase dirty-FD syncing, atomic `#V2`/legacy **State Files**, and automatic SeedLink backfill on shared-memory `OverrunGap` (plus `slarchive`-compatible standalone CLI mode). |
+| `crust-watcher` | `0.1.0-nightly` | — | `waveform-shm`, `seedlink-server` | Real-time stream latency monitor computing **Data Latency**, **Feed Latency**, and **Diff Latency** with channel-band priority (`HH > BH > SH > EH > LH > other`), worst-channel **Station Rollup**, `MmapInventory` coordinate enrichment, `axum` HTTP JSON API (`127.0.0.1:18080`), and opt-in Prometheus `/metrics`. |
 
 ### Workspace Crates
 
