@@ -122,7 +122,8 @@ pub async fn run_archiver(
         config.buffer_blocks,
         config.idle_timeout_secs,
         config.overlap,
-    );
+    )
+    .with_max_open_files(config.max_open_files);
     let mut visibility = StationVisibility::from_config(&config);
 
     let mut stream = connect_with_state(&config).await?;
@@ -216,6 +217,7 @@ pub async fn run_archiver(
                         if config.archives != new_cfg.archives
                             || config.buffer_blocks != new_cfg.buffer_blocks
                             || config.idle_timeout_secs != new_cfg.idle_timeout_secs
+                            || config.max_open_files != new_cfg.max_open_files
                             || config.overlap != new_cfg.overlap
                         {
                             if let Err(err) = archives.shutdown() {
@@ -227,7 +229,8 @@ pub async fn run_archiver(
                                 new_cfg.buffer_blocks,
                                 new_cfg.idle_timeout_secs,
                                 new_cfg.overlap,
-                            );
+                            )
+                            .with_max_open_files(new_cfg.max_open_files);
                         }
                         config = *new_cfg;
                         if endpoint_changed {

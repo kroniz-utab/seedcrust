@@ -52,6 +52,7 @@ fn build_archiver_cfg(
         }],
         buffer_blocks: 0,
         idle_timeout_secs: 300,
+        max_open_files: None,
         overlap: OverlapFilterConfig::default(),
         state_file,
         state_format: StateFileFormat::V2,
