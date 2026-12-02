@@ -1101,8 +1101,8 @@ pub(super) const BUILDER_JS: &str = r#"
         if (isoStr.charAt(isoStr.length - 1) !== "Z") isoStr += "Z";
         var ms = Date.parse(isoStr);
         if (isNaN(ms)) throw new Error("Unparseable origin time: " + cols[1]);
-        var tStart = new Date(ms - minsBefore * 60000).toISOString().replace(/\.\d{3}Z$/, "Z");
-        var tEnd = new Date(ms + minsAfter * 60000).toISOString().replace(/\.\d{3}Z$/, "Z");
+        var tStart = new Date(ms - minsBefore * 60000).toISOString().replace(/\.000Z$/, "Z");
+        var tEnd = new Date(ms + minsAfter * 60000).toISOString().replace(/\.000Z$/, "Z");
         if (startEl) startEl.value = tStart;
         if (endEl) endEl.value = tEnd;
         restoreLookupBtn();

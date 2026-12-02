@@ -522,11 +522,11 @@ pub fn render_service_builder_html(
              </div>\n\
              <div class=\"field\">\n\
                <label for=\"lookup-mins-before\">Minutes before origin</label>\n\
-               <input id=\"lookup-mins-before\" type=\"number\" step=\"any\" inputmode=\"decimal\" value=\"2\">\n\
+               <input id=\"lookup-mins-before\" type=\"number\" min=\"0\" step=\"any\" inputmode=\"decimal\" value=\"2\">\n\
              </div>\n\
              <div class=\"field\">\n\
                <label for=\"lookup-mins-after\">Minutes after origin</label>\n\
-               <input id=\"lookup-mins-after\" type=\"number\" step=\"any\" inputmode=\"decimal\" value=\"10\">\n\
+               <input id=\"lookup-mins-after\" type=\"number\" min=\"0\" step=\"any\" inputmode=\"decimal\" value=\"10\">\n\
              </div>\n\
            </div>\n\
            <div class=\"lookup-bar\">\n\

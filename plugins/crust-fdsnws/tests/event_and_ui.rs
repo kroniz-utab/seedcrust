@@ -1154,6 +1154,14 @@ fn assert_ui_a11y_and_hygiene(html: &str, page_label: &str) {
                 "{page_label}: #{id_val} must not duplicate live-region announcements"
             );
         }
+        if let Some(id_val) = tag_id
+            && matches!(id_val, "lookup-mins-before" | "lookup-mins-after")
+        {
+            assert!(
+                attrs.iter().any(|(k, v)| *k == "min" && *v == "0"),
+                "{page_label}: #{id_val} must declare min=\"0\""
+            );
+        }
     }
 
     for (attr, target) in refs {
@@ -1816,6 +1824,9 @@ async function flush() {
   const actions = document.getElementById("preview-actions");
   const trunc = document.getElementById("preview-truncation-notice");
 
+  assert.equal(document.getElementById("lookup-mins-before").getAttribute("min"), "0");
+  assert.equal(document.getElementById("lookup-mins-after").getAttribute("min"), "0");
+
   netInput.value = "IU";
   form.dispatchEvent({ type: "input", target: netInput, bubbles: true });
   assert.equal(builtUrl.textContent, "https://fdsn.example.org/fdsnws/dataselect/1/query?network=IU");
@@ -1830,6 +1841,8 @@ async function flush() {
   await flush();
   assert.equal(fetchCalls.length, 1);
   assert.ok(fetchCalls[0].url.startsWith("/crust/fdsnws/event/1/query?eventid="));
+  assert.equal(document.getElementById("f-start").value, "2024-06-01T11:58:00.123Z");
+  assert.equal(document.getElementById("f-end").value, "2024-06-01T12:10:00.123Z");
 
   // Enter while focused on network input triggers Fetch Preview once on same-origin subpath.
   netInput.focus();
@@ -1915,6 +1928,9 @@ async function flush() {
   const radios = form.querySelectorAll('input[name="endpoint-mode"]');
   const overlapWrap = document.getElementById("merge-overlap-wrap");
 
+  assert.equal(document.getElementById("lookup-mins-before").getAttribute("min"), "0");
+  assert.equal(document.getElementById("lookup-mins-after").getAttribute("min"), "0");
+
   assert.equal(overlapWrap.classList.contains("hidden"), false);
   for (const r of radios) r.checked = r.value === "extent";
   form.dispatchEvent({ type: "change", target: radios[2], bubbles: true });
@@ -1923,6 +1939,37 @@ async function flush() {
     document.getElementById("built-url").textContent,
     "https://fdsn.example.org/fdsnws/availability/1/extent"
   );
+}
+
+// Verify Event Time Window Lookup preserves non-zero ms and strips only .000Z.
+{
+  let originTime = "";
+  const { document } = mountPage(pages.dataselect, "/fdsnws/dataselect/1/builder", async () => ({
+    ok: true,
+    status: 200,
+    statusText: "OK",
+    headers: new Headers({ "content-type": "text/plain; charset=utf-8" }),
+    async text() {
+      return `#EventID|Time\nsmi:org.example/ev/1|${originTime}\n`;
+    },
+  }));
+  const evLookupInput = document.getElementById("lookup-event-id");
+  const lookupBtn = document.getElementById("event-lookup-btn");
+  const startEl = document.getElementById("f-start");
+  const endEl = document.getElementById("f-end");
+  evLookupInput.value = "smi:org.example/ev/1";
+
+  for (const tc of [
+    { origin: "2024-06-01T12:00:00.123456", start: "2024-06-01T11:58:00.123Z", end: "2024-06-01T12:10:00.123Z" },
+    { origin: "2024-06-01T12:00:00.000Z", start: "2024-06-01T11:58:00Z", end: "2024-06-01T12:10:00Z" },
+    { origin: "2024-06-01T12:00:00", start: "2024-06-01T11:58:00Z", end: "2024-06-01T12:10:00Z" },
+  ]) {
+    originTime = tc.origin;
+    lookupBtn.click();
+    await flush();
+    assert.equal(startEl.value, tc.start, `origin=${tc.origin} starttime`);
+    assert.equal(endEl.value, tc.end, `origin=${tc.origin} endtime`);
+  }
 }
 "##;
     fs::write(&harness_path, harness_js).unwrap();
