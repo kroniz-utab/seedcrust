@@ -74,10 +74,10 @@ if [[ -n "$ARCHIVE_BASE_URL" ]]; then
   fi
 fi
 
-PLUGINS=("seedcrust" "crustarc" "crust-watcher")
+PLUGINS=("seedcrust" "crustarc" "crust-watcher" "crust-fdsnws")
 
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
-  cargo build --release -p seedcrust -p crustarc -p crust-watcher
+  cargo build --release -p seedcrust -p crustarc -p crust-watcher -p crust-fdsnws
 fi
 
 mkdir -p "$DIST_DIR" "$(dirname "$OUT_MANIFEST")"
@@ -165,7 +165,7 @@ def q(s: str) -> str:
 lines = [
     "[marketplace]",
     'name = "seedcrust"',
-    'description = "SeedCrust multi-plugin Marketplace for seismic waveform acquisition, archiving, and latency monitoring"',
+    'description = "SeedCrust multi-plugin Marketplace for seismic waveform acquisition, archiving, latency monitoring, and FDSN web services"',
 ]
 if pub_hex:
     lines.append(f"public_key = {q(pub_hex)}")
@@ -192,6 +192,8 @@ lines.extend([
     "",
     "[bundles]",
     'acquisition = ["seedcrust", "crustarc", "crust-watcher"]',
+    'webservices = ["crust-fdsnws"]',
+    'full = ["seedcrust", "crustarc", "crust-watcher", "crust-fdsnws"]',
     "",
 ])
 
@@ -279,11 +281,16 @@ for name in expected_plugins:
         )
 
 bundles = catalog.get("bundles", {})
-assert bundles == {"acquisition": ["seedcrust", "crustarc", "crust-watcher"]}, (
-    f"bundle mismatch: {bundles}"
+expected_bundles = {
+    "acquisition": ["seedcrust", "crustarc", "crust-watcher"],
+    "webservices": ["crust-fdsnws"],
+    "full": ["seedcrust", "crustarc", "crust-watcher", "crust-fdsnws"],
+}
+assert bundles == expected_bundles, (
+    f"bundle mismatch: {bundles} != {expected_bundles}"
 )
 sig_note = ", Ed25519 signatures verified" if pub_der is not None else ""
-print(f"Verified {mkt_path}: {len(expected_plugins)} plugins, SHA-256 digests valid{sig_note}.")
+print(f"Verified {mkt_path}: {len(expected_plugins)} plugins, {len(expected_bundles)} bundles, SHA-256 digests valid{sig_note}.")
 PY
 
 echo "Updated $OUT_MANIFEST"

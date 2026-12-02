@@ -1,0 +1,976 @@
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crust_mseed::header::{MS2_FSDH_LEN, MS3_FSDH_LEN};
+use crust_mseed::{ParseOptions, detect_record_len, parse_header_with_options};
+use tokio::sync::watch;
+
+use crate::config::ArchiveConfig;
+use crate::index::driver::{
+    AppendFileUpdate, AvailabilityIndexDriver, FileIndexState, IndexError, NewArchiveFile,
+    NewSection, NewSpan, SectionExtension, SpanExtension, TimeIndexEntry, decode_timeindex,
+    encode_timeindex,
+};
+
+const READ_CHUNK_BYTES: usize = 64 * 1024;
+const SAMPLE_RATE_REL_EPSILON: f64 = 1e-6;
+
+/// Resolved archive root combining `[[archives]]` configuration with its numeric `root_id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedArchiveRoot {
+    pub root_id: i64,
+    pub name: String,
+    pub layout: String,
+    pub root_path: PathBuf,
+    pub template: String,
+}
+
+impl ResolvedArchiveRoot {
+    /// Resolve all configured `[[archives]]` entries relative to `base_dir` (if provided),
+    /// assigning each root a stable non-negative `root_id` independent of slice position.
+    pub fn from_configs(archives: &[ArchiveConfig], base_dir: Option<&Path>) -> Vec<Self> {
+        let mut used_ids = HashSet::with_capacity(archives.len());
+        archives
+            .iter()
+            .map(|cfg| {
+                let raw = PathBuf::from(cfg.path.trim());
+                let root_path = if raw.is_absolute() {
+                    raw
+                } else if let Some(base) = base_dir {
+                    base.join(raw)
+                } else {
+                    raw
+                };
+                let root_id = stable_root_id(&root_path, &cfg.name, &mut used_ids);
+                Self {
+                    root_id,
+                    name: cfg.name.clone(),
+                    layout: cfg.layout.trim().to_ascii_lowercase(),
+                    root_path,
+                    template: cfg.template.clone(),
+                }
+            })
+            .collect()
+    }
+}
+
+fn stable_root_id(root_path: &Path, name: &str, used_ids: &mut HashSet<i64>) -> i64 {
+    const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0100_0000_01b3;
+
+    let mut hash = FNV_OFFSET_BASIS;
+    for byte in root_path.to_string_lossy().as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    if !used_ids.insert((hash & 0x7FFF_FFFF_FFFF_FFFF) as i64) {
+        for byte in name.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
+        let mut candidate = (hash & 0x7FFF_FFFF_FFFF_FFFF) as i64;
+        while !used_ids.insert(candidate) {
+            candidate = candidate.wrapping_add(1) & 0x7FFF_FFFF_FFFF_FFFF;
+        }
+        return candidate;
+    }
+    (hash & 0x7FFF_FFFF_FFFF_FFFF) as i64
+}
+
+/// Summary statistics returned by an archive reconciliation or single-file scan.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScanReport {
+    pub files_seen: u64,
+    pub files_skipped_unchanged: u64,
+    pub files_appended: u64,
+    pub files_reindexed: u64,
+    pub files_deleted: u64,
+}
+
+/// Compute SeisComP / FDSN contiguity jitter tolerance `1 / (2 * sample_rate)` in nanoseconds.
+pub fn jitter_ns_for_sample_rate(sample_rate_hz: f64) -> i64 {
+    if !sample_rate_hz.is_finite() || sample_rate_hz <= 0.0 {
+        return 0;
+    }
+    let ns = (500_000_000.0 / sample_rate_hz).round();
+    if !ns.is_finite() || ns <= 0.0 {
+        0
+    } else if ns >= i64::MAX as f64 {
+        i64::MAX
+    } else {
+        ns as i64
+    }
+}
+
+/// Compare two sample rates for equality within relative floating-point tolerance.
+pub fn sample_rates_equal(a: f64, b: f64) -> bool {
+    let scale = a.abs().max(b.abs()).max(1.0);
+    (a - b).abs() <= SAMPLE_RATE_REL_EPSILON * scale
+}
+
+/// Reconcile every configured archive root incrementally against `driver`.
+pub async fn reconcile_all_archives(
+    driver: &Arc<dyn AvailabilityIndexDriver>,
+    roots: &[ResolvedArchiveRoot],
+    subindex_secs: u64,
+) -> Result<ScanReport, IndexError> {
+    reconcile_all_archives_with_shutdown(driver, roots, subindex_secs, None).await
+}
+
+/// Reconcile every configured archive root incrementally against `driver`, checking `shutdown_rx`
+/// between roots and files so large archives abort cleanly without pruning unvisited files.
+pub async fn reconcile_all_archives_with_shutdown(
+    driver: &Arc<dyn AvailabilityIndexDriver>,
+    roots: &[ResolvedArchiveRoot],
+    subindex_secs: u64,
+    shutdown_rx: Option<&watch::Receiver<bool>>,
+) -> Result<ScanReport, IndexError> {
+    let mut total = ScanReport::default();
+    for root in roots {
+        if shutdown_rx.is_some_and(|rx| *rx.borrow()) {
+            return Ok(total);
+        }
+        let rep =
+            reconcile_archive_root_with_shutdown(driver, root, subindex_secs, shutdown_rx).await?;
+        total.files_seen += rep.files_seen;
+        total.files_skipped_unchanged += rep.files_skipped_unchanged;
+        total.files_appended += rep.files_appended;
+        total.files_reindexed += rep.files_reindexed;
+        total.files_deleted += rep.files_deleted;
+        if shutdown_rx.is_some_and(|rx| *rx.borrow()) {
+            return Ok(total);
+        }
+    }
+    let active_root_ids: HashSet<i64> = roots.iter().map(|r| r.root_id).collect();
+    total.files_deleted += driver.delete_roots_not_in(&active_root_ids).await?;
+    Ok(total)
+}
+
+/// Reconcile a single archive root (`sds`, `bud`, `dlog`, or `custom` template) incrementally.
+///
+/// - Skips unchanged `(size_bytes, mtime_ns, inode)` files with zero file reads.
+/// - Uses the append-only fast path when `inode` matches and `size_bytes` grew.
+/// - Performs a full reindex on shrink, inode change, or unparseable tail.
+/// - Prunes deleted files no longer present on disk.
+pub async fn reconcile_archive_root(
+    driver: &Arc<dyn AvailabilityIndexDriver>,
+    root: &ResolvedArchiveRoot,
+    subindex_secs: u64,
+) -> Result<ScanReport, IndexError> {
+    reconcile_archive_root_with_shutdown(driver, root, subindex_secs, None).await
+}
+
+/// Reconcile a single archive root incrementally while honoring an optional `shutdown_rx`.
+pub async fn reconcile_archive_root_with_shutdown(
+    driver: &Arc<dyn AvailabilityIndexDriver>,
+    root: &ResolvedArchiveRoot,
+    subindex_secs: u64,
+    shutdown_rx: Option<&watch::Receiver<bool>>,
+) -> Result<ScanReport, IndexError> {
+    let mut report = ScanReport::default();
+    let root_path = root.root_path.clone();
+
+    if shutdown_rx.is_some_and(|rx| *rx.borrow()) {
+        return Ok(report);
+    }
+
+    let root_is_dir = tokio::fs::metadata(&root_path)
+        .await
+        .is_ok_and(|m| m.is_dir());
+    if !root_is_dir {
+        let deleted = driver
+            .delete_files_not_in(root.root_id, &HashSet::new())
+            .await?;
+        report.files_deleted = deleted;
+        return Ok(report);
+    }
+
+    let existing_list = driver.list_files_for_root(root.root_id).await?;
+    let existing_map: HashMap<String, _> = existing_list
+        .into_iter()
+        .map(|f| (f.rel_path.clone(), f))
+        .collect();
+
+    let discovered = tokio::task::spawn_blocking(move || discover_archive_files(&root_path))
+        .await
+        .map_err(|e| IndexError::Io(std::io::Error::other(format!("scanner join error: {e}"))))??;
+
+    let mut present_rel_paths = HashSet::with_capacity(discovered.len());
+
+    for entry in discovered {
+        if shutdown_rx.is_some_and(|rx| *rx.borrow()) {
+            // Return before delete_files_not_in so unvisited files are not falsely pruned.
+            return Ok(report);
+        }
+        report.files_seen += 1;
+
+        if let Some(prev) = existing_map.get(&entry.rel_path)
+            && prev.size_bytes == entry.meta.size_bytes
+            && prev.mtime_ns == entry.meta.mtime_ns
+            && prev.inode == entry.meta.inode
+        {
+            present_rel_paths.insert(entry.rel_path);
+            report.files_skipped_unchanged += 1;
+            continue;
+        }
+
+        let outcome = index_single_file(driver, root, &entry.abs_path, subindex_secs).await?;
+        match outcome {
+            SingleFileOutcome::IndexedFull => {
+                present_rel_paths.insert(entry.rel_path);
+                report.files_reindexed += 1;
+            }
+            SingleFileOutcome::Appended => {
+                present_rel_paths.insert(entry.rel_path);
+                report.files_appended += 1;
+            }
+            SingleFileOutcome::Unchanged => {
+                present_rel_paths.insert(entry.rel_path);
+                report.files_skipped_unchanged += 1;
+            }
+            SingleFileOutcome::EmptyOrNonMseed | SingleFileOutcome::Removed => {}
+        }
+    }
+
+    let deleted = driver
+        .delete_files_not_in(root.root_id, &present_rel_paths)
+        .await?;
+    report.files_deleted = deleted;
+    Ok(report)
+}
+
+/// Result of indexing a single file path under an archive root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SingleFileOutcome {
+    Unchanged,
+    Appended,
+    IndexedFull,
+    EmptyOrNonMseed,
+    Removed,
+}
+
+/// Incrementally index or remove a single file inside `root` (used by both reconciliation sweeps
+/// and the `notify` filesystem watcher).
+pub async fn index_single_file(
+    driver: &Arc<dyn AvailabilityIndexDriver>,
+    root: &ResolvedArchiveRoot,
+    abs_path: &Path,
+    subindex_secs: u64,
+) -> Result<SingleFileOutcome, IndexError> {
+    let Ok(rel) = abs_path.strip_prefix(&root.root_path) else {
+        return Ok(SingleFileOutcome::EmptyOrNonMseed);
+    };
+    let rel_path = rel.to_string_lossy().replace('\\', "/");
+    if rel_path.is_empty() || should_skip_rel_path(&rel_path) {
+        return Ok(SingleFileOutcome::EmptyOrNonMseed);
+    }
+
+    let meta = match tokio::fs::metadata(abs_path).await {
+        Ok(m) if m.is_file() => FileStat::from_metadata(&m),
+        Ok(_) => return Ok(SingleFileOutcome::EmptyOrNonMseed),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(prev) = driver.get_file_state(root.root_id, &rel_path).await? {
+                driver.delete_file(prev.file.file_id).await?;
+                return Ok(SingleFileOutcome::Removed);
+            }
+            return Ok(SingleFileOutcome::Removed);
+        }
+        Err(err) => return Err(IndexError::Io(err)),
+    };
+
+    let existing_state = driver.get_file_state(root.root_id, &rel_path).await?;
+    if let Some(state) = &existing_state
+        && state.file.size_bytes == meta.size_bytes
+        && state.file.mtime_ns == meta.mtime_ns
+        && state.file.inode == meta.inode
+    {
+        return Ok(SingleFileOutcome::Unchanged);
+    }
+
+    let subindex_ns = i64::try_from(subindex_secs)
+        .unwrap_or(3600)
+        .saturating_mul(1_000_000_000);
+    let scanned_ns = current_utc_ns();
+    let updated_ns = if meta.mtime_ns > 0 {
+        meta.mtime_ns
+    } else {
+        scanned_ns
+    };
+
+    // Append-only fast path: same inode, file grew, and we have a prior indexed prefix.
+    if let Some(state) = existing_state.as_ref()
+        && state.file.inode == meta.inode
+        && meta.size_bytes > state.file.size_bytes
+        && state.file.size_bytes > 0
+    {
+        let start_offset = state.file.size_bytes as u64;
+        let path_owned = abs_path.to_path_buf();
+        let parsed_tail = tokio::task::spawn_blocking(move || {
+            parse_mseed_records_from_offset(&path_owned, start_offset)
+        })
+        .await
+        .map_err(|e| IndexError::Io(std::io::Error::other(format!("scanner join error: {e}"))))?;
+
+        if let Ok(tail) = parsed_tail {
+            if tail.valid_prefix_at_start && !tail.records.is_empty() {
+                let append_update = build_append_update(
+                    state,
+                    tail.end_offset as i64,
+                    meta.mtime_ns,
+                    scanned_ns,
+                    updated_ns,
+                    subindex_ns,
+                    &tail.records,
+                );
+                driver.append_file_index(append_update).await?;
+                return Ok(SingleFileOutcome::Appended);
+            }
+            if tail.records.is_empty() && tail.truncated_at_eof {
+                // Incomplete trailing record mid-flush; keep prior indexed prefix intact.
+                return Ok(SingleFileOutcome::Unchanged);
+            }
+        }
+    }
+
+    // Full scan fallback (new file, shrunk/truncated file, rotated inode, or rewritten tail).
+    let path_owned = abs_path.to_path_buf();
+    let full = tokio::task::spawn_blocking(move || parse_mseed_records_from_offset(&path_owned, 0))
+        .await
+        .map_err(|e| IndexError::Io(std::io::Error::other(format!("scanner join error: {e}"))))??;
+
+    if full.records.is_empty() {
+        if let Some(prev) = existing_state {
+            driver.delete_file(prev.file.file_id).await?;
+            return Ok(SingleFileOutcome::Removed);
+        }
+        return Ok(SingleFileOutcome::EmptyOrNonMseed);
+    }
+
+    let sections = build_sections_from_records(&full.records, subindex_ns, updated_ns);
+    let new_file = NewArchiveFile {
+        root_id: root.root_id,
+        rel_path,
+        size_bytes: full.end_offset as i64,
+        mtime_ns: meta.mtime_ns,
+        inode: meta.inode,
+        scanned_ns,
+    };
+    driver.replace_file_index(new_file, sections).await?;
+    Ok(SingleFileOutcome::IndexedFull)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FileStat {
+    size_bytes: i64,
+    mtime_ns: i64,
+    inode: i64,
+}
+
+impl FileStat {
+    fn from_metadata(meta: &fs::Metadata) -> Self {
+        let size_bytes = i64::try_from(meta.len()).unwrap_or(i64::MAX);
+        let mtime_ns = meta
+            .mtime()
+            .saturating_mul(1_000_000_000)
+            .saturating_add(meta.mtime_nsec());
+        let inode = meta.ino() as i64;
+        Self {
+            size_bytes,
+            mtime_ns,
+            inode,
+        }
+    }
+}
+
+struct DiscoveredFile {
+    abs_path: PathBuf,
+    rel_path: String,
+    meta: FileStat,
+}
+
+fn discover_archive_files(root: &Path) -> Result<Vec<DiscoveredFile>, IndexError> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+
+    while let Some(dir) = stack.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(IndexError::Io(err)),
+        };
+
+        for entry_res in entries {
+            let entry = match entry_res {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                stack.push(path);
+            } else if ft.is_file() {
+                let Ok(rel) = path.strip_prefix(root) else {
+                    continue;
+                };
+                let rel_path = rel.to_string_lossy().replace('\\', "/");
+                if should_skip_rel_path(&rel_path) {
+                    continue;
+                }
+                if let Ok(meta) = entry.metadata() {
+                    out.push(DiscoveredFile {
+                        abs_path: path,
+                        rel_path,
+                        meta: FileStat::from_metadata(&meta),
+                    });
+                }
+            }
+        }
+    }
+
+    out.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    Ok(out)
+}
+
+pub(crate) fn should_skip_rel_path(rel_path: &str) -> bool {
+    let lower = rel_path.to_ascii_lowercase();
+    for seg in rel_path.split('/') {
+        if seg.starts_with('.') {
+            return true;
+        }
+    }
+    const IGNORED_EXTS: &[&str] = &[
+        ".tmp", ".part", ".lock", ".db", ".db-wal", ".db-shm", ".sqlite", ".sqlite3", ".toml",
+        ".json", ".xml", ".txt", ".md", ".log", ".rkyv",
+    ];
+    IGNORED_EXTS.iter().any(|ext| lower.ends_with(ext))
+}
+
+#[derive(Debug, Clone)]
+struct ParsedMseedRecord {
+    network: String,
+    station: String,
+    location: String,
+    channel: String,
+    quality: String,
+    sample_rate: f64,
+    format_version: i32,
+    start_ns: i64,
+    end_ns: i64,
+    byte_offset: i64,
+    byte_len: i64,
+}
+
+struct ParseResult {
+    records: Vec<ParsedMseedRecord>,
+    end_offset: u64,
+    valid_prefix_at_start: bool,
+    truncated_at_eof: bool,
+}
+
+fn is_partial_v2_header_prefix(buf: &[u8]) -> bool {
+    buf.len() >= 7
+        && buf[..6].iter().all(u8::is_ascii_digit)
+        && matches!(buf[6], b'D' | b'R' | b'Q' | b'M' | b' ')
+}
+
+fn parse_mseed_records_from_offset(
+    path: &Path,
+    start_offset: u64,
+) -> Result<ParseResult, IndexError> {
+    let mut file = File::open(path)?;
+    let file_len = file.metadata()?.len();
+    if start_offset >= file_len {
+        return Ok(ParseResult {
+            records: Vec::new(),
+            end_offset: start_offset,
+            valid_prefix_at_start: true,
+            truncated_at_eof: false,
+        });
+    }
+    file.seek(SeekFrom::Start(start_offset))?;
+
+    let mut records = Vec::new();
+    let mut buf = Vec::with_capacity(READ_CHUNK_BYTES);
+    let mut read_buf = vec![0u8; READ_CHUNK_BYTES];
+    let mut cursor_file_offset = start_offset;
+    let mut eof = false;
+    let mut valid_prefix_at_start = false;
+    let mut truncated_at_eof = false;
+    let parse_opts = ParseOptions {
+        validate_crc: false,
+        validate_extra_json: false,
+    };
+
+    loop {
+        while !eof && buf.len() < MS2_FSDH_LEN.max(READ_CHUNK_BYTES) {
+            let n = file.read(&mut read_buf)?;
+            if n == 0 {
+                eof = true;
+                break;
+            }
+            buf.extend_from_slice(&read_buf[..n]);
+        }
+
+        if buf.len() < MS3_FSDH_LEN {
+            if !buf.is_empty() {
+                truncated_at_eof = true;
+            }
+            break;
+        }
+
+        let (_ver, reclen) = match detect_record_len(&buf) {
+            Ok(v) => v,
+            Err(_) => {
+                if eof && buf.len() < MS2_FSDH_LEN && is_partial_v2_header_prefix(&buf) {
+                    truncated_at_eof = true;
+                }
+                break;
+            }
+        };
+
+        while !eof && buf.len() < reclen {
+            let n = file.read(&mut read_buf)?;
+            if n == 0 {
+                eof = true;
+                break;
+            }
+            buf.extend_from_slice(&read_buf[..n]);
+        }
+
+        if buf.len() < reclen {
+            // Trailing partial record still being flushed; stop cleanly at last complete record.
+            truncated_at_eof = true;
+            break;
+        }
+
+        let rec_slice = &buf[..reclen];
+        let header = match parse_header_with_options(rec_slice, parse_opts) {
+            Ok(h) => h,
+            Err(_) => break,
+        };
+
+        if cursor_file_offset == start_offset {
+            valid_prefix_at_start = true;
+        }
+
+        let sr_hz = header.sample_rate_hz();
+        if header.sample_count > 0 && sr_hz.is_finite() && sr_hz > 0.0 {
+            let start_ns = header.start_time.as_nanos();
+            // SeisComP / FDSN DataSegment exclusive end timestamp: start + sample_count / sample_rate.
+            let end_ns = header
+                .start_time
+                .sample_time(i64::from(header.sample_count), header.sample_rate)
+                .as_nanos();
+            let quality = crate::dataselect::extract_record_quality(&header);
+            records.push(ParsedMseedRecord {
+                network: header.source_id.network().to_string(),
+                station: header.source_id.station().to_string(),
+                location: header.source_id.location().to_string(),
+                channel: header.source_id.channel_code(),
+                quality,
+                sample_rate: sr_hz,
+                format_version: i32::from(header.format_version),
+                start_ns,
+                end_ns: end_ns.max(start_ns),
+                byte_offset: i64::try_from(cursor_file_offset).unwrap_or(i64::MAX),
+                byte_len: i64::try_from(reclen).unwrap_or(i64::MAX),
+            });
+        }
+
+        buf.drain(..reclen);
+        cursor_file_offset = cursor_file_offset.saturating_add(reclen as u64);
+    }
+
+    Ok(ParseResult {
+        records,
+        end_offset: cursor_file_offset,
+        valid_prefix_at_start,
+        truncated_at_eof,
+    })
+}
+
+struct SectionBuilder {
+    network: String,
+    station: String,
+    location: String,
+    channel: String,
+    quality: String,
+    sample_rate: f64,
+    format_version: i32,
+    start_ns: i64,
+    end_ns: i64,
+    byte_offset: i64,
+    byte_len: i64,
+    timeindex: Option<Vec<TimeIndexEntry>>,
+    updated_ns: i64,
+    spans: Vec<NewSpan>,
+}
+
+impl SectionBuilder {
+    fn new(rec: &ParsedMseedRecord, updated_ns: i64) -> Self {
+        Self {
+            network: rec.network.clone(),
+            station: rec.station.clone(),
+            location: rec.location.clone(),
+            channel: rec.channel.clone(),
+            quality: rec.quality.clone(),
+            sample_rate: rec.sample_rate,
+            format_version: rec.format_version,
+            start_ns: rec.start_ns,
+            end_ns: rec.end_ns,
+            byte_offset: rec.byte_offset,
+            byte_len: rec.byte_len,
+            timeindex: Some(vec![TimeIndexEntry {
+                timestamp_ns: rec.start_ns,
+                byte_offset: rec.byte_offset,
+            }]),
+            updated_ns,
+            spans: vec![NewSpan {
+                network: rec.network.clone(),
+                station: rec.station.clone(),
+                location: rec.location.clone(),
+                channel: rec.channel.clone(),
+                quality: rec.quality.clone(),
+                sample_rate: rec.sample_rate,
+                start_ns: rec.start_ns,
+                end_ns: rec.end_ns,
+                updated_ns,
+            }],
+        }
+    }
+
+    fn matches_section(&self, rec: &ParsedMseedRecord) -> bool {
+        self.network == rec.network
+            && self.station == rec.station
+            && self.location == rec.location
+            && self.channel == rec.channel
+            && self.quality == rec.quality
+            && sample_rates_equal(self.sample_rate, rec.sample_rate)
+            && self.format_version == rec.format_version
+            && self.byte_offset.saturating_add(self.byte_len) == rec.byte_offset
+    }
+
+    fn push_record(&mut self, rec: &ParsedMseedRecord, subindex_ns: i64, updated_ns: i64) {
+        // Invalidate sparse timeindex whenever a record starts before the section's prior max
+        // end time so overlapping or negative-jitter records cannot cause byte seeks to skip data.
+        if rec.start_ns < self.end_ns {
+            self.timeindex = None;
+        } else if let Some(entries) = &mut self.timeindex {
+            let should_add = entries
+                .last()
+                .is_none_or(|last| rec.start_ns.saturating_sub(last.timestamp_ns) >= subindex_ns);
+            if should_add {
+                entries.push(TimeIndexEntry {
+                    timestamp_ns: rec.start_ns,
+                    byte_offset: rec.byte_offset,
+                });
+            }
+        }
+        self.start_ns = self.start_ns.min(rec.start_ns);
+        self.end_ns = self.end_ns.max(rec.end_ns);
+        self.byte_len = self.byte_len.saturating_add(rec.byte_len);
+        self.updated_ns = updated_ns;
+
+        if let Some(last_span) = self.spans.last_mut()
+            && can_merge_contiguous(
+                last_span.sample_rate,
+                last_span.end_ns,
+                rec.sample_rate,
+                rec.start_ns,
+            )
+        {
+            last_span.start_ns = last_span.start_ns.min(rec.start_ns);
+            last_span.end_ns = last_span.end_ns.max(rec.end_ns);
+            last_span.updated_ns = updated_ns;
+            return;
+        }
+
+        self.spans.push(NewSpan {
+            network: rec.network.clone(),
+            station: rec.station.clone(),
+            location: rec.location.clone(),
+            channel: rec.channel.clone(),
+            quality: rec.quality.clone(),
+            sample_rate: rec.sample_rate,
+            start_ns: rec.start_ns,
+            end_ns: rec.end_ns,
+            updated_ns,
+        });
+    }
+
+    fn finish(self) -> NewSection {
+        NewSection {
+            network: self.network,
+            station: self.station,
+            location: self.location,
+            channel: self.channel,
+            quality: self.quality,
+            sample_rate: self.sample_rate,
+            format_version: self.format_version,
+            start_ns: self.start_ns,
+            end_ns: self.end_ns,
+            byte_offset: self.byte_offset,
+            byte_len: self.byte_len,
+            timeindex_blob: self.timeindex.map(|entries| encode_timeindex(&entries)),
+            updated_ns: self.updated_ns,
+            spans: self.spans,
+        }
+    }
+}
+
+fn can_merge_contiguous(
+    prev_rate: f64,
+    prev_end_ns: i64,
+    next_rate: f64,
+    next_start_ns: i64,
+) -> bool {
+    if !sample_rates_equal(prev_rate, next_rate) {
+        return false;
+    }
+    let jitter_ns = jitter_ns_for_sample_rate(prev_rate);
+    let diff = next_start_ns.saturating_sub(prev_end_ns);
+    diff <= jitter_ns && diff.saturating_neg() <= jitter_ns
+}
+
+fn build_sections_from_records(
+    records: &[ParsedMseedRecord],
+    subindex_ns: i64,
+    updated_ns: i64,
+) -> Vec<NewSection> {
+    let mut sections: Vec<SectionBuilder> = Vec::new();
+    for rec in records {
+        if let Some(current) = sections.last_mut()
+            && current.matches_section(rec)
+        {
+            current.push_record(rec, subindex_ns, updated_ns);
+            continue;
+        }
+        sections.push(SectionBuilder::new(rec, updated_ns));
+    }
+    sections.into_iter().map(SectionBuilder::finish).collect()
+}
+
+fn build_append_update(
+    state: &FileIndexState,
+    new_size_bytes: i64,
+    new_mtime_ns: i64,
+    scanned_ns: i64,
+    updated_ns: i64,
+    subindex_ns: i64,
+    tail_records: &[ParsedMseedRecord],
+) -> AppendFileUpdate {
+    let mut idx = 0usize;
+    let mut extend_section: Option<SectionExtension> = None;
+    let mut extend_span: Option<SpanExtension> = None;
+    let mut extra_spans_for_last_section: Vec<NewSpan> = Vec::new();
+
+    if let Some(last_sec) = &state.last_section {
+        let mut sec_start_ns = last_sec.start_ns;
+        let mut sec_end_ns = last_sec.end_ns;
+        let mut sec_byte_len = last_sec.byte_len;
+        let mut timeindex = last_sec.timeindex_blob.as_deref().map(decode_timeindex);
+        let mut cur_span_ext = state
+            .last_span
+            .as_ref()
+            .map(|sp| (sp.span_id, sp.sample_rate, sp.start_ns, sp.end_ns, false));
+        let mut extended_any = false;
+
+        while idx < tail_records.len() {
+            let rec = &tail_records[idx];
+            let expected_off = last_sec.byte_offset.saturating_add(sec_byte_len);
+            if rec.network != last_sec.network
+                || rec.station != last_sec.station
+                || rec.location != last_sec.location
+                || rec.channel != last_sec.channel
+                || rec.quality != last_sec.quality
+                || !sample_rates_equal(last_sec.sample_rate, rec.sample_rate)
+                || rec.format_version != last_sec.format_version
+                || rec.byte_offset != expected_off
+            {
+                break;
+            }
+
+            extended_any = true;
+            if rec.start_ns < sec_end_ns
+                || timeindex
+                    .as_ref()
+                    .and_then(|e| e.last())
+                    .is_some_and(|last| rec.start_ns < last.timestamp_ns)
+            {
+                timeindex = None;
+            } else if let Some(entries) = &mut timeindex {
+                let should_add = entries.last().is_none_or(|last| {
+                    rec.start_ns.saturating_sub(last.timestamp_ns) >= subindex_ns
+                });
+                if should_add {
+                    entries.push(TimeIndexEntry {
+                        timestamp_ns: rec.start_ns,
+                        byte_offset: rec.byte_offset,
+                    });
+                }
+            }
+            sec_start_ns = sec_start_ns.min(rec.start_ns);
+            sec_end_ns = sec_end_ns.max(rec.end_ns);
+            sec_byte_len = sec_byte_len.saturating_add(rec.byte_len);
+
+            if let Some(last_extra) = extra_spans_for_last_section.last_mut() {
+                if can_merge_contiguous(
+                    last_extra.sample_rate,
+                    last_extra.end_ns,
+                    rec.sample_rate,
+                    rec.start_ns,
+                ) {
+                    last_extra.start_ns = last_extra.start_ns.min(rec.start_ns);
+                    last_extra.end_ns = last_extra.end_ns.max(rec.end_ns);
+                    last_extra.updated_ns = updated_ns;
+                } else {
+                    extra_spans_for_last_section.push(NewSpan {
+                        network: rec.network.clone(),
+                        station: rec.station.clone(),
+                        location: rec.location.clone(),
+                        channel: rec.channel.clone(),
+                        quality: rec.quality.clone(),
+                        sample_rate: rec.sample_rate,
+                        start_ns: rec.start_ns,
+                        end_ns: rec.end_ns,
+                        updated_ns,
+                    });
+                }
+            } else if let Some((_, sp_rate, sp_start, sp_end, modified)) = &mut cur_span_ext
+                && can_merge_contiguous(*sp_rate, *sp_end, rec.sample_rate, rec.start_ns)
+            {
+                *sp_start = (*sp_start).min(rec.start_ns);
+                *sp_end = (*sp_end).max(rec.end_ns);
+                *modified = true;
+            } else {
+                extra_spans_for_last_section.push(NewSpan {
+                    network: rec.network.clone(),
+                    station: rec.station.clone(),
+                    location: rec.location.clone(),
+                    channel: rec.channel.clone(),
+                    quality: rec.quality.clone(),
+                    sample_rate: rec.sample_rate,
+                    start_ns: rec.start_ns,
+                    end_ns: rec.end_ns,
+                    updated_ns,
+                });
+            }
+
+            idx += 1;
+        }
+
+        if extended_any {
+            extend_section = Some(SectionExtension {
+                section_id: last_sec.section_id,
+                start_ns: sec_start_ns,
+                end_ns: sec_end_ns,
+                byte_len: sec_byte_len,
+                timeindex_blob: timeindex.map(|entries| encode_timeindex(&entries)),
+                updated_ns,
+            });
+            if let Some((span_id, _, start_ns, end_ns, true)) = cur_span_ext {
+                extend_span = Some(SpanExtension {
+                    span_id,
+                    start_ns,
+                    end_ns,
+                    updated_ns,
+                });
+            }
+        }
+    }
+
+    let new_sections = if idx < tail_records.len() {
+        build_sections_from_records(&tail_records[idx..], subindex_ns, updated_ns)
+    } else {
+        Vec::new()
+    };
+
+    AppendFileUpdate {
+        file_id: state.file.file_id,
+        size_bytes: new_size_bytes,
+        mtime_ns: new_mtime_ns,
+        scanned_ns,
+        extend_section,
+        extend_span,
+        extra_spans_for_last_section,
+        new_sections,
+    }
+}
+
+fn current_utc_ns() -> i64 {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(dur) => {
+            let secs = i64::try_from(dur.as_secs()).unwrap_or(0);
+            secs.saturating_mul(1_000_000_000)
+                .saturating_add(i64::from(dur.subsec_nanos()))
+        }
+        Err(_) => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jitter_tolerance_matches_half_sample_period() {
+        assert_eq!(jitter_ns_for_sample_rate(100.0), 5_000_000);
+        assert_eq!(jitter_ns_for_sample_rate(50.0), 10_000_000);
+        assert_eq!(jitter_ns_for_sample_rate(20.0), 25_000_000);
+        assert_eq!(jitter_ns_for_sample_rate(1.0), 500_000_000);
+        assert_eq!(jitter_ns_for_sample_rate(0.0), 0);
+    }
+
+    #[test]
+    fn can_merge_contiguous_enforces_exact_jitter_bound() {
+        // 100 Hz -> jitter = 5 ms
+        assert!(can_merge_contiguous(
+            100.0,
+            1_000_000_000,
+            100.0,
+            1_000_000_000
+        ));
+        assert!(can_merge_contiguous(
+            100.0,
+            1_000_000_000,
+            100.0,
+            1_005_000_000
+        ));
+        assert!(can_merge_contiguous(
+            100.0,
+            1_000_000_000,
+            100.0,
+            995_000_000
+        ));
+        assert!(!can_merge_contiguous(
+            100.0,
+            1_000_000_000,
+            100.0,
+            1_005_000_001
+        ));
+        assert!(!can_merge_contiguous(
+            100.0,
+            1_000_000_000,
+            100.0,
+            994_999_999
+        ));
+        assert!(!can_merge_contiguous(
+            100.0,
+            1_000_000_000,
+            50.0,
+            1_000_000_000
+        ));
+    }
+}

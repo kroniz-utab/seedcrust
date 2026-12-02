@@ -1,15 +1,14 @@
-use std::fs::{self, OpenOptions};
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::fs;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::net::{SocketAddr, TcpStream};
 use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crust_config::CrustRoot;
-use crust_marketplace::{MarketplaceCatalog, PluginManifest, sha256_hex};
-use crust_mseed::{Encoding, NsTime, PackOptions, SampleSlice, SourceId, pack_v2, pack_v3};
+use crust_marketplace::{MarketplaceCatalog, PluginManifest};
 use crust_recordstream::{
     ProtocolPreference, RecordStream, RecordStreamConfig, SeedLinkEndpoint, StreamEndpoint,
     TlsClientOptions,
@@ -19,388 +18,23 @@ use crust_watcher::config::{PollingConfig, TargetConfig, WatcherConfig};
 use crust_watcher::http::{SharedStore, build_router};
 use crust_watcher::ingest::run_target_loop;
 use crust_watcher::state::{InventoryLookup, WatcherStore};
-use ring::digest::{SHA256, digest};
 use seedcrust::SeedcrustService;
 use seedcrust::config::SeedcrustConfig;
 use seedcrust::ringbuffer::RingBuffer;
 use seedcrust::shm::{IngestPipeline, ShmEgress};
+use seedcrust_e2e::{
+    ACQUISITION_PLUGINS as PLUGINS, ALL_PLUGINS, SupervisorGuard, alloc_free_port,
+    build_temp_marketplace, collect_files_recursive, ensure_test_prerequisites, find_crustcomp_bin,
+    http_get, init_supervisor_node, make_ms2, make_ms3, read_proc_vmrss_kib, run_crustcomp,
+    sha256_password_hash, short_temp_dir, stationxml_payload, status_json, wait_plugins_healthy,
+    wait_until, wait_until_with_logs, workspace_root, write_fifo_record,
+};
 use serde_json::Value;
 use tempfile::TempDir;
 
-const PLUGINS: [&str; 3] = ["seedcrust", "crustarc", "crust-watcher"];
-
-fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("rust dir")
-        .parent()
-        .expect("workspace root")
-        .to_path_buf()
-}
-
-fn find_crustcomp_bin() -> Option<PathBuf> {
-    if let Ok(explicit) = std::env::var("CRUSTCOMP_BIN") {
-        let p = PathBuf::from(explicit);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let cand = dir.join("crustcomp");
-            if cand.is_file() {
-                return Some(cand);
-            }
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        let cand = PathBuf::from(home).join(".local/bin/crustcomp");
-        if cand.is_file() {
-            return Some(cand);
-        }
-    }
-    None
-}
-
-fn find_plugin_bin(root: &Path, name: &str, prefer_release: bool) -> Option<PathBuf> {
-    let (first, second) = if prefer_release {
-        (
-            root.join("target/release").join(name),
-            root.join("target/debug").join(name),
-        )
-    } else {
-        (
-            root.join("target/debug").join(name),
-            root.join("target/release").join(name),
-        )
-    };
-    if first.is_file() {
-        Some(first)
-    } else if second.is_file() {
-        Some(second)
-    } else {
-        None
-    }
-}
-
-fn ensure_test_prerequisites() -> Option<(PathBuf, PathBuf)> {
-    let crustcomp = find_crustcomp_bin()?;
-    let ws = workspace_root();
-    for p in PLUGINS {
-        if find_plugin_bin(&ws, p, false).is_none() {
-            eprintln!("skipping supervisor E2E: missing compiled binary for {p}");
-            return None;
-        }
-    }
-    Some((crustcomp, ws))
-}
-
-fn alloc_free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    listener.local_addr().expect("local addr").port()
-}
-
-fn short_temp_dir(prefix: &str) -> TempDir {
-    // Keep socket paths under the ~104-byte Unix sun_path limit.
-    let base = if std::env::temp_dir().to_string_lossy().len() < 40 {
-        std::env::temp_dir()
-    } else {
-        PathBuf::from("/tmp")
-    };
-    tempfile::Builder::new()
-        .prefix(prefix)
-        .tempdir_in(base)
-        .expect("create short tempdir")
-}
-
-fn run_cmd(bin: &Path, args: &[&str]) -> Output {
-    let out = Command::new(bin)
-        .args(args)
-        .output()
-        .unwrap_or_else(|e| panic!("failed running {} {:?}: {e}", bin.display(), args));
-    if !out.status.success() {
-        panic!(
-            "{} {:?} failed ({}):\nstdout: {}\nstderr: {}",
-            bin.display(),
-            args,
-            out.status,
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-    out
-}
-
-fn run_crustcomp(crustcomp: &Path, root: &Path, args: &[&str]) -> Output {
-    let root_str = root.to_string_lossy().into_owned();
-    let mut full = vec!["--root", &root_str];
-    full.extend_from_slice(args);
-    run_cmd(crustcomp, &full)
-}
-
-struct SupervisorGuard {
-    crustcomp: PathBuf,
-    root: PathBuf,
-}
-
-impl Drop for SupervisorGuard {
-    fn drop(&mut self) {
-        let _ = Command::new(&self.crustcomp)
-            .arg("--root")
-            .arg(&self.root)
-            .arg("stop")
-            .output();
-    }
-}
-
-fn build_temp_marketplace(crustcomp: &Path, ws: &Path, mkt_dir: &Path, prefer_release: bool) {
-    let dist_dir = mkt_dir.join("dist");
-    fs::create_dir_all(&dist_dir).expect("create temp dist");
-
-    let mut plugins_toml = String::new();
-    for name in PLUGINS {
-        let plugin_dir = ws.join("plugins").join(name);
-        let bin = find_plugin_bin(ws, name, prefer_release).expect("plugin binary");
-        let manifest_raw =
-            fs::read_to_string(plugin_dir.join("plugin.toml")).expect("read plugin.toml");
-        let manifest =
-            PluginManifest::from_toml_str(&plugin_dir.join("plugin.toml"), &manifest_raw)
-                .expect("parse plugin.toml");
-
-        let archive_rel = format!("dist/{name}-{}.tar.zst", manifest.version);
-        let archive_abs = mkt_dir.join(&archive_rel);
-        run_cmd(
-            crustcomp,
-            &[
-                "plugin",
-                "pack",
-                &plugin_dir.to_string_lossy(),
-                "--bin",
-                &bin.to_string_lossy(),
-                "--out",
-                &archive_abs.to_string_lossy(),
-            ],
-        );
-        let bytes = fs::read(&archive_abs).expect("read archive");
-        let sha = sha256_hex(&bytes);
-        let desc = manifest.description.as_deref().unwrap_or("");
-        plugins_toml.push_str(&format!(
-            "\n[[plugins]]\nname = \"{name}\"\nversion = \"{}\"\ndescription = \"{desc}\"\narchive = \"{archive_rel}\"\nsha256 = \"{sha}\"\ncrustcomp_api = \"{}\"\nipc_proto = \"{}\"\nos = \"{}\"\narch = \"{}\"\ndependencies = []\n",
-            manifest.version, manifest.crustcomp_api, manifest.ipc_proto, manifest.os, manifest.arch
-        ));
-    }
-
-    let catalog = format!(
-        "[marketplace]\nname = \"seedcrust\"\ndescription = \"SeedCrust test marketplace\"\n{plugins_toml}\n[bundles]\nacquisition = [\"seedcrust\", \"crustarc\", \"crust-watcher\"]\n"
-    );
-    fs::write(mkt_dir.join("marketplace.toml"), catalog).expect("write marketplace.toml");
-}
-
-fn stationxml_payload(include_zz_extra: bool) -> String {
-    let extra = if include_zz_extra {
-        r#"  <Network code="ZZ">
-    <Station code="EXTRA">
-      <Latitude>-12.5</Latitude>
-      <Longitude>130.8</Longitude>
-      <Elevation>42.0</Elevation>
-      <Site><Name>Extra Reload Station</Name></Site>
-      <Channel code="BHZ" locationCode="00">
-        <SampleRate>100.0</SampleRate>
-      </Channel>
-    </Station>
-  </Network>
-"#
-    } else {
-        ""
-    };
-    format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1" schemaVersion="1.0">
-  <Network code="IU">
-    <Station code="ANMO">
-      <Latitude>34.9459</Latitude>
-      <Longitude>-106.4572</Longitude>
-      <Elevation>1850.0</Elevation>
-      <Site><Name>Albuquerque, New Mexico, USA</Name></Site>
-      <Channel code="BHZ" locationCode="00">
-        <Latitude>34.9459</Latitude>
-        <Longitude>-106.4572</Longitude>
-        <Elevation>1850.0</Elevation>
-        <SampleRate>100.0</SampleRate>
-      </Channel>
-    </Station>
-  </Network>
-  <Network code="XX">
-    <Station code="TEST">
-      <Latitude>45.0</Latitude>
-      <Longitude>10.0</Longitude>
-      <Elevation>100.0</Elevation>
-      <Site><Name>Test Station</Name></Site>
-      <Channel code="BHZ" locationCode="00">
-        <SampleRate>100.0</SampleRate>
-      </Channel>
-    </Station>
-  </Network>
-{extra}</FDSNStationXML>
-"#
-    )
-}
-
-fn make_ms2(net: &str, sta: &str, cha: &str, secs_offset: u8, tag: i32) -> Vec<u8> {
-    let sid = SourceId::from_nslc(net, sta, "00", cha).expect("source id");
-    let t = NsTime::from_ymd_hms_ns(2024, 6, 15, 12, 0, secs_offset % 60, 0).expect("nstime");
-    let mut opts = PackOptions::new(sid, t, 100.0);
-    opts.encoding = Encoding::Steim2;
-    opts.record_len = 512;
-    pack_v2(&opts, SampleSlice::I32(&[tag, tag + 1, tag + 2, tag + 3]))
-        .expect("pack_v2")
-        .0
-        .pop()
-        .expect("record")
-}
-
-fn make_ms3(sid_str: &str, secs_offset: u8, tag: i32) -> Vec<u8> {
-    let sid = SourceId::parse(sid_str).expect("source id");
-    let t = NsTime::from_ymd_hms_ns(2024, 6, 15, 12, 0, secs_offset % 60, 0).expect("nstime");
-    let mut opts = PackOptions::new(sid, t, 100.0);
-    opts.encoding = Encoding::Steim2;
-    pack_v3(&opts, SampleSlice::I32(&[tag, tag + 10, tag + 20]))
-        .expect("pack_v3")
-        .0
-        .pop()
-        .expect("record")
-}
-
-fn write_fifo_record(fifo_path: &Path, bytes: &[u8]) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        match OpenOptions::new().write(true).open(fifo_path) {
-            Ok(mut f) => {
-                f.write_all(bytes).expect("write fifo");
-                f.flush().expect("flush fifo");
-                return;
-            }
-            Err(_) if Instant::now() < deadline => {
-                thread::sleep(Duration::from_millis(50));
-            }
-            Err(e) => panic!("failed opening FIFO {}: {e}", fifo_path.display()),
-        }
-    }
-}
-
-fn wait_until_with_logs<F: FnMut() -> bool>(
-    timeout: Duration,
-    desc: &str,
-    log_dirs: &[&Path],
-    mut cond: F,
-) {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if cond() {
-            return;
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-    let mut logs = String::new();
-    for root in log_dirs {
-        let log_dir = root.join("var/log");
-        if let Ok(entries) = fs::read_dir(&log_dir) {
-            for entry in entries.flatten() {
-                if let Ok(text) = fs::read_to_string(entry.path()) {
-                    logs.push_str(&format!("\n=== {} ===\n{text}", entry.path().display()));
-                }
-            }
-        }
-    }
-    panic!("timed out after {timeout:?} waiting for: {desc}{logs}");
-}
-
-fn wait_until<F: FnMut() -> bool>(timeout: Duration, desc: &str, cond: F) {
-    wait_until_with_logs(timeout, desc, &[], cond);
-}
-
-fn status_json(crustcomp: &Path, root: &Path) -> Value {
-    let out = run_crustcomp(crustcomp, root, &["status", "--json"]);
-    serde_json::from_slice(&out.stdout).expect("parse status json")
-}
-
-fn wait_plugins_healthy(
-    crustcomp: &Path,
-    root: &Path,
-    expected_names: &[&str],
-    expected_stations: usize,
-) -> Value {
-    let mut last = Value::Null;
-    wait_until(
-        Duration::from_secs(15),
-        "plugins running, healthy, and inventory_mapped",
-        || {
-            last = status_json(crustcomp, root);
-            if !last["daemon_running"].as_bool().unwrap_or(false) {
-                return false;
-            }
-            let Some(arr) = last["plugins"].as_array() else {
-                return false;
-            };
-            expected_names.iter().all(|name| {
-                arr.iter().any(|p| {
-                    p["name"].as_str() == Some(*name)
-                        && p["state"].as_str() == Some("running")
-                        && p["healthy"].as_bool() == Some(true)
-                        && p["inventory_mapped"].as_bool() == Some(true)
-                        && p["inventory_stations"].as_u64() == Some(expected_stations as u64)
-                })
-            })
-        },
-    );
-    last
-}
-
-fn http_get(addr: SocketAddr, path: &str) -> (u16, String) {
-    let mut stream = TcpStream::connect(addr).expect("connect http");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("set read timeout");
-    let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
-    stream.write_all(req.as_bytes()).expect("write http req");
-    let mut raw = String::new();
-    stream.read_to_string(&mut raw).expect("read http resp");
-    let (head, body) = raw.split_once("\r\n\r\n").expect("http header separator");
-    let status = head
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|c| c.parse::<u16>().ok())
-        .expect("http status code");
-    (status, body.to_string())
-}
-
-fn collect_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if p.is_dir() {
-            collect_files_recursive(&p, out);
-        } else if p.is_file() {
-            out.push(p);
-        }
-    }
-}
-
-fn sha256_password_hash(password: &str) -> String {
-    let d = digest(&SHA256, password.as_bytes());
-    let mut hex = String::from("sha256:");
-    for b in d.as_ref() {
-        hex.push_str(&format!("{b:02x}"));
-    }
-    hex
-}
-
 #[test]
 fn marketplace_toml_validates_with_crust_marketplace() {
-    let ws = workspace_root();
+    let ws = workspace_root().expect("workspace root");
     let mkt_path = ws.join("marketplace.toml");
     let raw = fs::read_to_string(&mkt_path).expect("read marketplace.toml");
     let catalog = MarketplaceCatalog::from_toml_str(&mkt_path, &raw).expect("parse marketplace");
@@ -418,9 +52,24 @@ fn marketplace_toml_validates_with_crust_marketplace() {
             "crust-watcher".to_string()
         ]
     );
-    assert_eq!(catalog.plugins.len(), 3);
+    let ws_bundle = catalog
+        .bundles
+        .get("webservices")
+        .expect("webservices bundle");
+    assert_eq!(ws_bundle, &vec!["crust-fdsnws".to_string()]);
+    let full = catalog.bundles.get("full").expect("full bundle");
+    assert_eq!(
+        full,
+        &vec![
+            "seedcrust".to_string(),
+            "crustarc".to_string(),
+            "crust-watcher".to_string(),
+            "crust-fdsnws".to_string()
+        ]
+    );
+    assert_eq!(catalog.plugins.len(), 4);
 
-    for name in PLUGINS {
+    for name in ALL_PLUGINS {
         let entry = catalog
             .find_plugin(name)
             .unwrap_or_else(|| panic!("missing plugin {name} in marketplace.toml"));
@@ -429,6 +78,7 @@ fn marketplace_toml_validates_with_crust_marketplace() {
         let manifest = PluginManifest::from_toml_str(&manifest_path, &manifest_raw)
             .expect("parse plugin.toml");
         assert_eq!(entry.version, manifest.version);
+        assert_eq!(entry.version, "0.1.2");
         assert_eq!(entry.crustcomp_api, manifest.crustcomp_api);
         assert_eq!(entry.ipc_proto, manifest.ipc_proto);
         assert_eq!(entry.os, manifest.os);
@@ -439,62 +89,43 @@ fn marketplace_toml_validates_with_crust_marketplace() {
 
 #[test]
 fn colocated_acquisition_node_supervisor_e2e() {
-    let Some((crustcomp, ws)) = ensure_test_prerequisites() else {
+    let Some((crustcomp, ws)) = ensure_test_prerequisites(&PLUGINS) else {
         return;
     };
 
-    let tmp = short_temp_dir("sc-coloc-");
+    let tmp = short_temp_dir("sc-coloc-").expect("tempdir");
     let mkt_dir = tmp.path().join("mkt");
     let root = tmp.path().join("root");
     let standalone_root = tmp.path().join("solo");
-    build_temp_marketplace(&crustcomp, &ws, &mkt_dir, false);
+    build_temp_marketplace(&crustcomp, &ws, &mkt_dir, &PLUGINS, false)
+        .expect("build temp marketplace");
 
     // Verify standalone compatibility gate for each plugin individually without --force.
     for name in PLUGINS {
-        let solo = standalone_root.join(name);
-        run_crustcomp(&crustcomp, &solo, &["init"]);
-        run_crustcomp(
+        let target = format!("{name}@seedcrust");
+        init_supervisor_node(
             &crustcomp,
-            &solo,
-            &[
-                "marketplace",
-                "add",
-                "seedcrust",
-                &mkt_dir.to_string_lossy(),
-            ],
-        );
-        run_crustcomp(
-            &crustcomp,
-            &solo,
-            &["plugin", "install", &format!("{name}@seedcrust")],
-        );
+            &standalone_root.join(name),
+            &mkt_dir,
+            &[],
+            &[&[target.as_str()]],
+        )
+        .expect("init solo node");
     }
 
     // Co-located acquisition node setup: init -> inventory sync -> bundle install.
-    run_crustcomp(&crustcomp, &root, &["init"]);
-    let inv_dir = root.join("etc/inventory");
-    fs::create_dir_all(&inv_dir).expect("create inventory dir");
-    fs::write(inv_dir.join("stations.xml"), stationxml_payload(false)).expect("write stations.xml");
-    run_crustcomp(&crustcomp, &root, &["inventory", "sync"]);
-
-    run_crustcomp(
+    let inv_xml = stationxml_payload(false);
+    init_supervisor_node(
         &crustcomp,
         &root,
-        &[
-            "marketplace",
-            "add",
-            "seedcrust",
-            &mkt_dir.to_string_lossy(),
-        ],
-    );
-    run_crustcomp(
-        &crustcomp,
-        &root,
-        &["plugin", "install", "--bundle", "acquisition@seedcrust"],
-    );
+        &mkt_dir,
+        &[("stations.xml", &inv_xml)],
+        &[&["--bundle", "acquisition@seedcrust"]],
+    )
+    .expect("init colocated node");
 
-    let sl_port = alloc_free_port();
-    let http_port = alloc_free_port();
+    let sl_port = alloc_free_port().expect("sl port");
+    let http_port = alloc_free_port().expect("http port");
     let http_addr: SocketAddr = format!("127.0.0.1:{http_port}")
         .parse()
         .expect("socket addr");
@@ -589,23 +220,29 @@ group = "acq"
         &crustcomp,
         &root,
         &["enable", "seedcrust", "crustarc", "crust-watcher"],
-    );
+    )
+    .expect("enable");
     let _guard = SupervisorGuard {
         crustcomp: crustcomp.clone(),
         root: root.clone(),
     };
     // Start seedcrust first so shm:// egress and TCP listener exist before consumers attach.
-    run_crustcomp(&crustcomp, &root, &["start", "seedcrust"]);
-    wait_plugins_healthy(&crustcomp, &root, &["seedcrust"], 2);
-    run_crustcomp(&crustcomp, &root, &["start", "crustarc", "crust-watcher"]);
+    run_crustcomp(&crustcomp, &root, &["start", "seedcrust"]).expect("start seedcrust");
+    wait_plugins_healthy(&crustcomp, &root, &["seedcrust"], 2).expect("seedcrust healthy");
+    run_crustcomp(&crustcomp, &root, &["start", "crustarc", "crust-watcher"])
+        .expect("start consumers");
 
-    wait_plugins_healthy(&crustcomp, &root, &PLUGINS, 2);
+    wait_plugins_healthy(&crustcomp, &root, &PLUGINS, 2).expect("all healthy");
 
     // Inject miniSEED v2 via mseedfifo and miniSEED v3 via mseedscan.
-    write_fifo_record(&fifo_path, &make_ms2("IU", "ANMO", "BHZ", 1, 10));
+    write_fifo_record(
+        &fifo_path,
+        &make_ms2("IU", "ANMO", "BHZ", 1, 10).expect("ms2"),
+    )
+    .expect("write fifo");
     fs::write(
         spool_dir.join("xx_test.mseed3"),
-        make_ms3("FDSN:XX_TEST_00_B_H_Z", 2, 20),
+        make_ms3("FDSN:XX_TEST_00_B_H_Z", 2, 20).expect("ms3"),
     )
     .expect("write mseed3");
 
@@ -630,14 +267,17 @@ group = "acq"
             });
             has_iu && has_xx && state_ok
         },
-    );
+    )
+    .expect("wait archives");
 
     // Verify crust-watcher HTTP JSON API & MmapInventory coordinate enrichment.
     wait_until(
         Duration::from_secs(10),
         "crust-watcher summary and inventory coordinates",
         || {
-            let (code, body) = http_get(http_addr, "/api/v1/summary");
+            let Ok((code, body)) = http_get(http_addr, "/api/v1/summary") else {
+                return false;
+            };
             if code != 200 {
                 return false;
             }
@@ -645,8 +285,12 @@ group = "acq"
             if sum["total_stations"].as_u64().unwrap_or(0) < 2 {
                 return false;
             }
-            let (c1, b1) = http_get(http_addr, "/api/v1/stations/IU_ANMO");
-            let (c2, b2) = http_get(http_addr, "/api/v1/stations/XX_TEST");
+            let Ok((c1, b1)) = http_get(http_addr, "/api/v1/stations/IU_ANMO") else {
+                return false;
+            };
+            let Ok((c2, b2)) = http_get(http_addr, "/api/v1/stations/XX_TEST") else {
+                return false;
+            };
             if c1 != 200 || c2 != 200 {
                 return false;
             }
@@ -659,12 +303,17 @@ group = "acq"
                 && (lon1 - (-106.4572)).abs() < 1e-4
                 && (lat2 - 45.0).abs() < 1e-4
         },
-    );
+    )
+    .expect("wait watcher");
 
     // Verify live reload --json after updating inventory.
-    fs::write(inv_dir.join("stations.xml"), stationxml_payload(true)).expect("update stations.xml");
-    run_crustcomp(&crustcomp, &root, &["inventory", "sync"]);
-    let reload_out = run_crustcomp(&crustcomp, &root, &["reload", "--json"]);
+    fs::write(
+        root.join("etc/inventory/stations.xml"),
+        stationxml_payload(true),
+    )
+    .expect("update stations.xml");
+    run_crustcomp(&crustcomp, &root, &["inventory", "sync"]).expect("inv sync reload");
+    let reload_out = run_crustcomp(&crustcomp, &root, &["reload", "--json"]).expect("reload");
     let reload_json: Value = serde_json::from_slice(&reload_out.stdout).expect("parse reload json");
     let reloaded = reload_json["reloaded"].as_array().expect("reloaded array");
     assert_eq!(reloaded.len(), 3);
@@ -686,14 +335,18 @@ group = "acq"
     assert_eq!(&ok_ack, b"OK\r\nOK\r\n");
 
     // Inject a live XX.TEST packet and verify it arrives on the v3 stream.
-    write_fifo_record(&fifo_path, &make_ms2("XX", "TEST", "BHZ", 4, 30));
+    write_fifo_record(
+        &fifo_path,
+        &make_ms2("XX", "TEST", "BHZ", 4, 30).expect("ms2"),
+    )
+    .expect("write fifo");
     let mut sl_pkt = [0u8; 520];
     v3_live.read_exact(&mut sl_pkt).expect("read SL packet");
     assert!(sl_pkt.starts_with(b"SL"));
 
     // Apply live Scope filter `net:IU` across all three plugins.
     for p in PLUGINS {
-        run_crustcomp(&crustcomp, &root, &["plugin", "set-scope", p, "net:IU"]);
+        run_crustcomp(&crustcomp, &root, &["plugin", "set-scope", p, "net:IU"]).expect("set scope");
     }
 
     // Verify visible-stations on seedcrust reports only IU.ANMO.
@@ -701,7 +354,8 @@ group = "acq"
         &crustcomp,
         &root,
         &["plugin", "visible-stations", "seedcrust", "--json"],
-    );
+    )
+    .expect("visible stations");
     let vis_json: Value = serde_json::from_slice(&vis_out.stdout).expect("visible json");
     assert_eq!(vis_json["visible_stations"], serde_json::json!(["IU.ANMO"]));
 
@@ -737,9 +391,9 @@ group = "acq"
     );
 
     // Verify crust-watcher hides XX_TEST (404) while keeping IU_ANMO (200).
-    let (c_iu, _) = http_get(http_addr, "/api/v1/stations/IU_ANMO");
-    let (c_xx, _) = http_get(http_addr, "/api/v1/stations/XX_TEST");
-    let (c_sum, b_sum) = http_get(http_addr, "/api/v1/summary");
+    let (c_iu, _) = http_get(http_addr, "/api/v1/stations/IU_ANMO").expect("get iu");
+    let (c_xx, _) = http_get(http_addr, "/api/v1/stations/XX_TEST").expect("get xx");
+    let (c_sum, b_sum) = http_get(http_addr, "/api/v1/summary").expect("get sum");
     assert_eq!(c_iu, 200);
     assert_eq!(c_xx, 404);
     assert_eq!(c_sum, 200);
@@ -754,7 +408,11 @@ group = "acq"
         .find(|p| p.to_string_lossy().contains("XX.TEST.00.BHZ.D"))
         .expect("xx file");
     let len_before = fs::metadata(&xx_file).expect("xx metadata").len();
-    write_fifo_record(&fifo_path, &make_ms2("XX", "TEST", "BHZ", 9, 99));
+    write_fifo_record(
+        &fifo_path,
+        &make_ms2("XX", "TEST", "BHZ", 9, 99).expect("ms2"),
+    )
+    .expect("write fifo");
     thread::sleep(Duration::from_millis(300));
     let len_after = fs::metadata(&xx_file).expect("xx metadata after").len();
     assert_eq!(
@@ -763,7 +421,7 @@ group = "acq"
     );
 
     // Clear scope and verify AssignStations fencing on seedcrust.
-    run_crustcomp(&crustcomp, &root, &["plugin", "set-scope", "seedcrust"]);
+    run_crustcomp(&crustcomp, &root, &["plugin", "set-scope", "seedcrust"]).expect("clear scope");
     run_crustcomp(
         &crustcomp,
         &root,
@@ -775,12 +433,14 @@ group = "acq"
             "1",
             "XX.TEST",
         ],
-    );
+    )
+    .expect("assign stations");
     let vis_assigned = run_crustcomp(
         &crustcomp,
         &root,
         &["plugin", "visible-stations", "seedcrust", "--json"],
-    );
+    )
+    .expect("visible assigned");
     let vis_assigned_json: Value =
         serde_json::from_slice(&vis_assigned.stdout).expect("visible assigned json");
     assert_eq!(
@@ -788,22 +448,23 @@ group = "acq"
         serde_json::json!(["XX.TEST"])
     );
 
-    run_crustcomp(&crustcomp, &root, &["stop"]);
-    let stopped = status_json(&crustcomp, &root);
+    run_crustcomp(&crustcomp, &root, &["stop"]).expect("stop");
+    let stopped = status_json(&crustcomp, &root).expect("status stopped");
     assert_eq!(stopped["daemon_running"].as_bool(), Some(false));
 }
 
 #[test]
 fn distributed_processing_only_node_e2e() {
-    let Some((crustcomp, ws)) = ensure_test_prerequisites() else {
+    let Some((crustcomp, ws)) = ensure_test_prerequisites(&PLUGINS) else {
         return;
     };
 
-    let tmp = short_temp_dir("sc-dist-");
+    let tmp = short_temp_dir("sc-dist-").expect("tempdir");
     let mkt_dir = tmp.path().join("mkt");
     let acq_root = tmp.path().join("acq");
     let proc_root = tmp.path().join("proc");
-    build_temp_marketplace(&crustcomp, &ws, &mkt_dir, false);
+    build_temp_marketplace(&crustcomp, &ws, &mkt_dir, &PLUGINS, false)
+        .expect("build temp marketplace");
 
     // Generate self-signed TLS certificate for acquisition node `localhost`.
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).expect("rcgen");
@@ -817,32 +478,18 @@ fn distributed_processing_only_node_e2e() {
     fs::write(&key_path, key_pem.as_bytes()).expect("write key");
 
     // Node 1: Acquisition node running seedcrust with TLS + USERPASS auth.
-    run_crustcomp(&crustcomp, &acq_root, &["init"]);
-    fs::create_dir_all(acq_root.join("etc/inventory")).expect("acq inventory dir");
-    fs::write(
-        acq_root.join("etc/inventory/stations.xml"),
-        stationxml_payload(false),
+    let inv_xml = stationxml_payload(false);
+    init_supervisor_node(
+        &crustcomp,
+        &acq_root,
+        &mkt_dir,
+        &[("stations.xml", &inv_xml)],
+        &[&["seedcrust@seedcrust"]],
     )
-    .expect("write acq stations.xml");
-    run_crustcomp(&crustcomp, &acq_root, &["inventory", "sync"]);
-    run_crustcomp(
-        &crustcomp,
-        &acq_root,
-        &[
-            "marketplace",
-            "add",
-            "seedcrust",
-            &mkt_dir.to_string_lossy(),
-        ],
-    );
-    run_crustcomp(
-        &crustcomp,
-        &acq_root,
-        &["plugin", "install", "seedcrust@seedcrust"],
-    );
+    .expect("init acq node");
 
-    let acq_tcp_port = alloc_free_port();
-    let acq_tls_port = alloc_free_port();
+    let acq_tcp_port = alloc_free_port().expect("acq tcp port");
+    let acq_tls_port = alloc_free_port().expect("acq tls port");
     let fifo_path = acq_root.join("var/run/ingest.fifo");
     let dist_cred = format!("{}-fixture-input", "procnode");
     let pw_hash = sha256_password_hash(&dist_cred);
@@ -885,55 +532,44 @@ reopen_on_eof = true
     )
     .expect("write acq seedcrust.toml");
 
-    run_crustcomp(&crustcomp, &acq_root, &["enable", "seedcrust"]);
+    run_crustcomp(&crustcomp, &acq_root, &["enable", "seedcrust"]).expect("enable acq");
     let _acq_guard = SupervisorGuard {
         crustcomp: crustcomp.clone(),
         root: acq_root.clone(),
     };
-    run_crustcomp(&crustcomp, &acq_root, &["start"]);
-    wait_plugins_healthy(&crustcomp, &acq_root, &["seedcrust"], 2);
+    run_crustcomp(&crustcomp, &acq_root, &["start"]).expect("start acq");
+    wait_plugins_healthy(&crustcomp, &acq_root, &["seedcrust"], 2).expect("acq healthy");
 
     // Inject IU.ANMO (allowed) and XX.TEST (not allowed for procnode).
-    write_fifo_record(&fifo_path, &make_ms2("IU", "ANMO", "BHZ", 5, 42));
-    write_fifo_record(&fifo_path, &make_ms2("XX", "TEST", "BHZ", 6, 43));
+    write_fifo_record(
+        &fifo_path,
+        &make_ms2("IU", "ANMO", "BHZ", 5, 42).expect("ms2"),
+    )
+    .expect("write fifo");
+    write_fifo_record(
+        &fifo_path,
+        &make_ms2("XX", "TEST", "BHZ", 6, 43).expect("ms2"),
+    )
+    .expect("write fifo");
 
     // Node 2: Processing-only node WITHOUT seedcrust installed!
-    run_crustcomp(&crustcomp, &proc_root, &["init"]);
-    fs::create_dir_all(proc_root.join("etc/inventory")).expect("proc inventory dir");
-    fs::write(
-        proc_root.join("etc/inventory/stations.xml"),
-        stationxml_payload(false),
+    let proc_inv_xml = stationxml_payload(false);
+    init_supervisor_node(
+        &crustcomp,
+        &proc_root,
+        &mkt_dir,
+        &[("stations.xml", &proc_inv_xml)],
+        &[&["crustarc@seedcrust"], &["crust-watcher@seedcrust"]],
     )
-    .expect("write proc stations.xml");
-    run_crustcomp(&crustcomp, &proc_root, &["inventory", "sync"]);
-    run_crustcomp(
-        &crustcomp,
-        &proc_root,
-        &[
-            "marketplace",
-            "add",
-            "seedcrust",
-            &mkt_dir.to_string_lossy(),
-        ],
-    );
-    run_crustcomp(
-        &crustcomp,
-        &proc_root,
-        &["plugin", "install", "crustarc@seedcrust"],
-    );
-    run_crustcomp(
-        &crustcomp,
-        &proc_root,
-        &["plugin", "install", "crust-watcher@seedcrust"],
-    );
+    .expect("init proc node");
 
     // Assert seedcrust is NOT installed on Node 2.
-    let list_out = run_crustcomp(&crustcomp, &proc_root, &["plugin", "list"]);
+    let list_out = run_crustcomp(&crustcomp, &proc_root, &["plugin", "list"]).expect("plugin list");
     let list_txt = String::from_utf8_lossy(&list_out.stdout);
     assert!(!list_txt.lines().any(|l| l.starts_with("seedcrust ")));
     assert!(!proc_root.join("plugins/seedcrust").exists());
 
-    let proc_http_port = alloc_free_port();
+    let proc_http_port = alloc_free_port().expect("proc http port");
     let proc_http_addr: SocketAddr = format!("127.0.0.1:{proc_http_port}")
         .parse()
         .expect("proc http addr");
@@ -988,17 +624,27 @@ ca_cert = "{}"
         &crustcomp,
         &proc_root,
         &["enable", "crustarc", "crust-watcher"],
-    );
+    )
+    .expect("enable proc");
     let _proc_guard = SupervisorGuard {
         crustcomp: crustcomp.clone(),
         root: proc_root.clone(),
     };
-    run_crustcomp(&crustcomp, &proc_root, &["start"]);
-    wait_plugins_healthy(&crustcomp, &proc_root, &["crustarc", "crust-watcher"], 2);
+    run_crustcomp(&crustcomp, &proc_root, &["start"]).expect("start proc");
+    wait_plugins_healthy(&crustcomp, &proc_root, &["crustarc", "crust-watcher"], 2)
+        .expect("proc healthy");
     // Allow TLS + SeedLink v4 AUTH handshake to settle, then inject live records into Node 1.
     thread::sleep(Duration::from_millis(400));
-    write_fifo_record(&fifo_path, &make_ms2("IU", "ANMO", "BHZ", 7, 50));
-    write_fifo_record(&fifo_path, &make_ms2("XX", "TEST", "BHZ", 8, 51));
+    write_fifo_record(
+        &fifo_path,
+        &make_ms2("IU", "ANMO", "BHZ", 7, 50).expect("ms2"),
+    )
+    .expect("write fifo");
+    write_fifo_record(
+        &fifo_path,
+        &make_ms2("XX", "TEST", "BHZ", 8, 51).expect("ms2"),
+    )
+    .expect("write fifo");
 
     // Verify standalone crustarc archived IU.ANMO over slinks:// (and did NOT receive restricted XX.TEST).
     let proc_archive_root = proc_root.join("var/data/archive");
@@ -1020,14 +666,17 @@ ca_cert = "{}"
                 .is_ok_and(|s| s.starts_with("#V2 ") && s.contains("IU_ANMO"));
             has_iu && !has_xx && state_ok
         },
-    );
+    )
+    .expect("wait proc archive");
 
     // Verify standalone crust-watcher reports IU_ANMO with coordinates over slinks://.
     wait_until(
         Duration::from_secs(10),
         "distributed crust-watcher station detail over slinks://",
         || {
-            let (code, body) = http_get(proc_http_addr, "/api/v1/stations/IU_ANMO");
+            let Ok((code, body)) = http_get(proc_http_addr, "/api/v1/stations/IU_ANMO") else {
+                return false;
+            };
             if code != 200 {
                 return false;
             }
@@ -1035,7 +684,8 @@ ca_cert = "{}"
             let lat = st["coordinates"]["lat"].as_f64().unwrap_or(0.0);
             (lat - 34.9459).abs() < 1e-4
         },
-    );
+    )
+    .expect("wait proc watcher");
 
     // Verify direct crust-recordstream consumer pulls waveforms over slinks:// (TLS + AUTH).
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -1081,8 +731,8 @@ ca_cert = "{}"
         assert!(rs.next_record().await.expect("end").is_none());
     });
 
-    run_crustcomp(&crustcomp, &proc_root, &["stop"]);
-    run_crustcomp(&crustcomp, &acq_root, &["stop"]);
+    run_crustcomp(&crustcomp, &proc_root, &["stop"]).expect("stop proc");
+    run_crustcomp(&crustcomp, &acq_root, &["stop"]).expect("stop acq");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1094,7 +744,7 @@ async fn crust_watcher_default_live_stream_false_v4_info_polling_against_seedcru
     let mut sc_cfg = SeedcrustConfig::default();
     sc_cfg.server.bind_addr = "127.0.0.1".into();
     sc_cfg.server.port = 0;
-    sc_cfg.ringbuffer.size_bytes = 256 * 1024;
+    sc_cfg.ringbuffer.size_bytes = 262_144;
     sc_cfg.shm.enabled = false;
 
     let svc = SeedcrustService::start(sc_cfg, &root, None)
@@ -1102,10 +752,10 @@ async fn crust_watcher_default_live_stream_false_v4_info_polling_against_seedcru
         .expect("start seedcrust");
 
     svc.pipeline
-        .ingest_record(&make_ms2("IU", "ANMO", "BHZ", 10, 1))
+        .ingest_record(&make_ms2("IU", "ANMO", "BHZ", 10, 1).expect("ms2"))
         .expect("ingest IU_ANMO BHZ");
     svc.pipeline
-        .ingest_record(&make_ms3("FDSN:XX_TEST_00_H_H_Z", 20, 2))
+        .ingest_record(&make_ms3("FDSN:XX_TEST_00_H_H_Z", 20, 2).expect("ms3"))
         .expect("ingest XX_TEST HHZ");
 
     let target = TargetConfig {
@@ -1171,11 +821,13 @@ async fn crust_watcher_default_live_stream_false_v4_info_polling_against_seedcru
     let (stations_json, streams_json) = loop {
         let (sc, sb) = tokio::task::spawn_blocking(move || http_get(http_addr, "/api/v1/stations"))
             .await
-            .expect("http stations join");
+            .expect("http stations join")
+            .expect("http stations");
         let (stc, stb) =
             tokio::task::spawn_blocking(move || http_get(http_addr, "/api/v1/streams"))
                 .await
-                .expect("http streams join");
+                .expect("http streams join")
+                .expect("http streams");
         if sc == 200 && stc == 200 {
             let sj: Value = serde_json::from_str(&sb).expect("stations json");
             let stj: Value = serde_json::from_str(&stb).expect("streams json");
@@ -1304,7 +956,7 @@ async fn crust_watcher_default_live_stream_false_v4_info_polling_against_seedcru
         .expect("initial last_data")
         .to_string();
     svc.pipeline
-        .ingest_record(&make_ms2("IU", "ANMO", "BHZ", 35, 3))
+        .ingest_record(&make_ms2("IU", "ANMO", "BHZ", 35, 3).expect("ms2"))
         .expect("ingest newer IU_ANMO BHZ");
 
     let advance_deadline = Instant::now() + Duration::from_secs(10);
@@ -1312,7 +964,8 @@ async fn crust_watcher_default_live_stream_false_v4_info_polling_against_seedcru
         let (stc, stb) =
             tokio::task::spawn_blocking(move || http_get(http_addr, "/api/v1/streams?sta=ANMO"))
                 .await
-                .expect("http filtered streams join");
+                .expect("http filtered streams join")
+                .expect("http filtered streams");
         if stc == 200 {
             let stj: Value = serde_json::from_str(&stb).expect("filtered streams json");
             if let Some(s) = stj["streams"].as_array().and_then(|a| a.first())
@@ -1343,8 +996,8 @@ async fn crust_watcher_default_live_stream_false_v4_info_polling_against_seedcru
 #[test]
 #[ignore = "footprint and throughput benchmark run explicitly for MAP.md measurements"]
 fn benchmark_ringbuffer_shm_and_rss() {
-    let ws = workspace_root();
-    let tmp = short_temp_dir("sc-bench-");
+    let ws = workspace_root().expect("workspace root");
+    let tmp = short_temp_dir("sc-bench-").expect("tempdir");
 
     // 1. Measure sustained Ringbuffer + shm:// ingestion throughput.
     let rb_path = tmp.path().join("bench-ring.bin");
@@ -1354,7 +1007,7 @@ fn benchmark_ringbuffer_shm_and_rss() {
     ));
     let egress = std::sync::Arc::new(ShmEgress::create(&shm_path, 4096, 4352).expect("shm egress"));
     let pipeline = IngestPipeline::new(ring, Some(egress));
-    let sample = make_ms2("IU", "ANMO", "BHZ", 1, 100);
+    let sample = make_ms2("IU", "ANMO", "BHZ", 1, 100).expect("ms2");
 
     let count: u64 = 50_000;
     let t0 = Instant::now();
@@ -1415,35 +1068,22 @@ fn benchmark_ringbuffer_shm_and_rss() {
     }
 
     let mkt_dir = tmp.path().join("mkt");
-    build_temp_marketplace(&crustcomp, &ws, &mkt_dir, true);
+    build_temp_marketplace(&crustcomp, &ws, &mkt_dir, &PLUGINS, true)
+        .expect("build temp marketplace");
 
     let root = tmp.path().join("root");
-    run_crustcomp(&crustcomp, &root, &["init"]);
-    fs::create_dir_all(root.join("etc/inventory")).expect("inv dir");
-    fs::write(
-        root.join("etc/inventory/stations.xml"),
-        stationxml_payload(false),
+    let inv_xml = stationxml_payload(false);
+    init_supervisor_node(
+        &crustcomp,
+        &root,
+        &mkt_dir,
+        &[("stations.xml", &inv_xml)],
+        &[&["--bundle", "acquisition@seedcrust"]],
     )
-    .expect("stations.xml");
-    run_crustcomp(&crustcomp, &root, &["inventory", "sync"]);
-    run_crustcomp(
-        &crustcomp,
-        &root,
-        &[
-            "marketplace",
-            "add",
-            "seedcrust",
-            &mkt_dir.to_string_lossy(),
-        ],
-    );
-    run_crustcomp(
-        &crustcomp,
-        &root,
-        &["plugin", "install", "--bundle", "acquisition@seedcrust"],
-    );
+    .expect("init bench node");
 
-    let sl_port = alloc_free_port();
-    let http_port = alloc_free_port();
+    let sl_port = alloc_free_port().expect("sl port");
+    let http_port = alloc_free_port().expect("http port");
     let mut sc = SeedcrustConfig::default();
     sc.server.bind_addr = "127.0.0.1".into();
     sc.server.port = sl_port;
@@ -1470,25 +1110,21 @@ fn benchmark_ringbuffer_shm_and_rss() {
         &crustcomp,
         &root,
         &["enable", "seedcrust", "crustarc", "crust-watcher"],
-    );
+    )
+    .expect("enable");
     let _guard = SupervisorGuard {
         crustcomp: crustcomp.clone(),
         root: root.clone(),
     };
-    run_crustcomp(&crustcomp, &root, &["start"]);
-    let st = wait_plugins_healthy(&crustcomp, &root, &PLUGINS, 2);
+    run_crustcomp(&crustcomp, &root, &["start"]).expect("start");
+    let st = wait_plugins_healthy(&crustcomp, &root, &PLUGINS, 2).expect("healthy");
     thread::sleep(Duration::from_secs(1));
 
     for p in st["plugins"].as_array().expect("plugins array") {
         let name = p["name"].as_str().expect("name");
         let pid = p["pid"].as_u64().expect("pid");
-        let proc_status = fs::read_to_string(format!("/proc/{pid}/status")).expect("proc status");
-        let vmrss = proc_status
-            .lines()
-            .find(|l| l.starts_with("VmRSS:"))
-            .unwrap_or("unknown")
-            .trim();
-        println!("BENCH_RSS: {name} pid={pid} {vmrss}");
+        let vmrss_kib = read_proc_vmrss_kib(pid).expect("read VmRSS");
+        println!("BENCH_RSS: {name} pid={pid} VmRSS={vmrss_kib} kB");
     }
-    run_crustcomp(&crustcomp, &root, &["stop"]);
+    run_crustcomp(&crustcomp, &root, &["stop"]).expect("stop");
 }

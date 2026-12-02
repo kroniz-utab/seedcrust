@@ -10,8 +10,8 @@ name = "seedcrust"
 path = "src/main.rs"
 
 [dependencies]
-base64 = "0.22"
 clap = { workspace = true }
+crust-auth = { path = "../../crates/crust-auth" }
 crust-config = { workspace = true }
 crust-inventory = { workspace = true }
 crust-ipc = { workspace = true }
@@ -22,13 +22,11 @@ crust-recordstream = { path = "../../crates/crust-recordstream" }
 crust-slink-proto = { path = "../../crates/crust-slink-proto" }
 libc = { workspace = true }
 memmap2 = { workspace = true }
-ring = "0.17"
 rustls = { workspace = true, default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"
 rustls-pki-types = "1"
 serde = { workspace = true }
 serde_json = { workspace = true }
-subtle = "2"
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true, default-features = false, features = ["ring", "tls12"] }
@@ -36,5 +34,7 @@ toml = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+base64 = { workspace = true }
 rcgen = "0.13"
+ring = { workspace = true }
 tempfile = { workspace = true }

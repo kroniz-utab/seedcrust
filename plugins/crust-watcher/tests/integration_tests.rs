@@ -675,7 +675,10 @@ fn plugin_manifest_and_defaults_toml_parse_cleanly() {
     let manifest_raw = include_str!("../plugin.toml");
     let manifest: toml::Value = toml::from_str(manifest_raw).expect("parse plugin.toml");
     assert_eq!(manifest["name"].as_str(), Some("crust-watcher"));
-    assert_eq!(manifest["version"].as_str(), Some("0.1.0"));
+    assert_eq!(
+        manifest["version"].as_str(),
+        Some(env!("CARGO_PKG_VERSION"))
+    );
     assert_eq!(manifest["entrypoint"].as_str(), Some("crust-watcher"));
     assert_eq!(manifest["crustcomp_api"].as_str(), Some("^0.1.0"));
     assert_eq!(manifest["ipc_proto"].as_str(), Some("1.0"));

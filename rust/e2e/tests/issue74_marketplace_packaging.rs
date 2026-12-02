@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -16,7 +18,7 @@ use crust_marketplace::{
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 
-const PLUGINS: [&str; 3] = ["seedcrust", "crustarc", "crust-watcher"];
+const PLUGINS: [&str; 4] = ["seedcrust", "crustarc", "crust-watcher", "crust-fdsnws"];
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

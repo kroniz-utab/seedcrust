@@ -123,27 +123,7 @@ impl Default for ServerConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct AuthConfig {
-    pub users: Vec<UserPassEntry>,
-    pub restricted_stations: Vec<String>,
-    pub jwt_hs256_secret: String,
-    pub jwt_eddsa_public_key_pem: String,
-    pub jwt_eddsa_public_key_path: String,
-    pub jwt_rs256_public_key_pem: String,
-    pub jwt_rs256_public_key_path: String,
-    pub jwt_issuer: String,
-    pub jwt_audience: String,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct UserPassEntry {
-    pub username: String,
-    pub password_hash: String,
-    pub allow_stations: Vec<String>,
-}
+pub use crust_auth::{AuthConfig, UserPassEntry};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
