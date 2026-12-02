@@ -142,33 +142,48 @@ impl V3Frame {
 }
 
 fn detect_v3_payload_len(payload: &[u8]) -> Result<Option<usize>, ProtoError> {
+    /// Maximum prefix scan (64 KiB) before rejecting an unrecoverable corrupt v3 payload.
+    const MAX_V3_RESYNC_SCAN: usize = 65_536;
+
     if payload.len() < 64 {
         return Ok(None);
     }
     match detect_record_len(payload) {
         Ok((_ver, reclen)) => Ok(Some(reclen)),
         Err(crust_mseed::MseedError::Truncated { .. }) => Ok(None),
-        Err(e) => {
-            // Fallback: scan at 64-byte boundaries for a subsequent SL/SLINFO/v2 header
-            // for records lacking B1000 (mirrors libslink detect()).
-            if matches!(e, crust_mseed::MseedError::InvalidHeader(_)) {
-                let mut offset = 64usize;
-                while offset + 48 <= payload.len() {
-                    let candidate = &payload[offset..];
-                    if (&candidate[..2] == SIGNATURE_V3 || &candidate[..6] == INFO_SIGNATURE_V3)
-                        && candidate.len() >= SL_HEAD_SIZE_V3 + 48
-                    {
-                        return Ok(Some(offset));
-                    }
-                    if detect_record_len(candidate).is_ok() {
-                        return Ok(Some(offset));
-                    }
-                    offset += 64;
+        Err(e)
+            if matches!(
+                e,
+                crust_mseed::MseedError::NotMiniSeed | crust_mseed::MseedError::InvalidHeader(_)
+            ) =>
+        {
+            // Scan at 64-byte boundaries for a subsequent SL/SLINFO/END/miniSEED boundary
+            // for records lacking B1000 or corrupt payloads (mirrors libslink detect()).
+            let mut offset = 64usize;
+            while offset <= MAX_V3_RESYNC_SCAN && offset + 3 <= payload.len() {
+                let candidate = &payload[offset..];
+                if offset >= SL_RECORD_SIZE_V3 && candidate == b"END" {
+                    return Ok(Some(offset));
                 }
-                return Ok(None);
+                if candidate.len() >= SL_HEAD_SIZE_V3 + 48 {
+                    if &candidate[..2] == SIGNATURE_V3 && parse_v3_seq(&candidate[2..8]).is_ok() {
+                        return Ok(Some(offset));
+                    }
+                    if &candidate[..6] == INFO_SIGNATURE_V3 && matches!(candidate[7], b' ' | b'*') {
+                        return Ok(Some(offset));
+                    }
+                }
+                if candidate.len() >= 48 && detect_record_len(candidate).is_ok() {
+                    return Ok(Some(offset));
+                }
+                offset += 64;
             }
-            Err(ProtoError::Mseed(e))
+            if payload.len() > MAX_V3_RESYNC_SCAN {
+                return Err(ProtoError::Mseed(e));
+            }
+            Ok(None)
         }
+        Err(e) => Err(ProtoError::Mseed(e)),
     }
 }
 

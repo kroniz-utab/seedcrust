@@ -509,3 +509,129 @@ fn v3_data_and_fetch_digit_only_hex_sequences_without_slproto() {
         [ServerAction::SendReply(ServerReply::Error { .. })]
     ));
 }
+
+#[test]
+fn issue68_v3_try_decode_resyncs_not_miniseed_frame_followed_by_sl_slinfo_and_end() {
+    let corrupt_x = vec![b'X'; 512];
+    let corrupt_y = vec![b'Y'; 512];
+    assert_eq!(
+        crust_mseed::detect_record_len(&corrupt_x),
+        Err(crust_mseed::MseedError::NotMiniSeed)
+    );
+
+    let ms2 = make_ms2("XX", "TEST", "00", "BHZ");
+    let make_v3_raw = |seq: u32, payload: &[u8]| {
+        let mut raw = Vec::with_capacity(8 + payload.len());
+        raw.extend_from_slice(b"SL");
+        raw.extend_from_slice(&format_v3_seq(u64::from(seq)));
+        raw.extend_from_slice(payload);
+        raw
+    };
+
+    // 1) Corrupt SL frame followed by valid SL frame
+    let mut buf_sl = make_v3_raw(1, &corrupt_x);
+    buf_sl.extend_from_slice(
+        &V3Frame::Data {
+            seq: 2,
+            payload: ms2.clone(),
+        }
+        .encode()
+        .unwrap(),
+    );
+    let (f1, used1) = V3Frame::try_decode(&buf_sl).unwrap().unwrap();
+    assert_eq!(used1, 520);
+    assert_eq!(
+        f1,
+        V3Frame::Data {
+            seq: 1,
+            payload: corrupt_x.clone()
+        }
+    );
+    let (f2, used2) = V3Frame::try_decode(&buf_sl[used1..]).unwrap().unwrap();
+    assert_eq!(used2, 520);
+    assert_eq!(
+        f2,
+        V3Frame::Data {
+            seq: 2,
+            payload: ms2.clone()
+        }
+    );
+
+    // 2) Corrupt SL frame followed by SLINFO frame
+    let info_frames = chunk_v3_info_xml(b"<seedlink/>").unwrap();
+    let mut buf_info = make_v3_raw(3, &corrupt_x);
+    buf_info.extend_from_slice(&info_frames[0].encode().unwrap());
+    let (f3, used3) = V3Frame::try_decode(&buf_info).unwrap().unwrap();
+    assert_eq!(used3, 520);
+    assert_eq!(
+        f3,
+        V3Frame::Data {
+            seq: 3,
+            payload: corrupt_x.clone()
+        }
+    );
+    let (f_info, used_info) = V3Frame::try_decode(&buf_info[used3..]).unwrap().unwrap();
+    assert_eq!(used_info, 520);
+    assert!(matches!(f_info, V3Frame::Info { .. }));
+
+    // 3) Corrupt SL frame followed directly by 3-byte END sentinel
+    let mut buf_end = make_v3_raw(4, &corrupt_x);
+    buf_end.extend_from_slice(b"END");
+    let (f4, used4) = V3Frame::try_decode(&buf_end).unwrap().unwrap();
+    assert_eq!(used4, 520);
+    assert_eq!(
+        f4,
+        V3Frame::Data {
+            seq: 4,
+            payload: corrupt_x.clone()
+        }
+    );
+    let (f_end, used_end) = V3Frame::try_decode(&buf_end[used4..]).unwrap().unwrap();
+    assert_eq!(used_end, 3);
+    assert_eq!(f_end, V3Frame::End);
+
+    // 4) Chained corrupt frames followed by valid SL frame
+    let mut buf_chain = make_v3_raw(5, &corrupt_x);
+    buf_chain.extend_from_slice(&make_v3_raw(6, &corrupt_y));
+    buf_chain.extend_from_slice(
+        &V3Frame::Data {
+            seq: 7,
+            payload: ms2.clone(),
+        }
+        .encode()
+        .unwrap(),
+    );
+    let (c1, u1) = V3Frame::try_decode(&buf_chain).unwrap().unwrap();
+    assert_eq!(u1, 520);
+    assert_eq!(
+        c1,
+        V3Frame::Data {
+            seq: 5,
+            payload: corrupt_x.clone()
+        }
+    );
+    let (c2, u2) = V3Frame::try_decode(&buf_chain[u1..]).unwrap().unwrap();
+    assert_eq!(u2, 520);
+    assert_eq!(
+        c2,
+        V3Frame::Data {
+            seq: 6,
+            payload: corrupt_y
+        }
+    );
+    let (c3, u3) = V3Frame::try_decode(&buf_chain[u1 + u2..]).unwrap().unwrap();
+    assert_eq!(u3, 520);
+    assert_eq!(
+        c3,
+        V3Frame::Data {
+            seq: 7,
+            payload: ms2
+        }
+    );
+
+    // 5) Truncated isolated corrupt frame awaits more bytes; >64 KiB corrupt garbage fails bounded
+    let isolated = make_v3_raw(8, &corrupt_x);
+    assert_eq!(V3Frame::try_decode(&isolated).unwrap(), None);
+    let oversized_garbage = make_v3_raw(9, &vec![b'Z'; 70_000]);
+    assert!(V3Frame::try_decode(&oversized_garbage).is_err());
+}
