@@ -99,3 +99,33 @@ _Avoid_: Clock drift, transport offset
 **Station Rollup**:
 The aggregated health status of a station derived from its monitored streams using channel-band priority and worst-channel semantics.
 _Avoid_: Station ping, heartbeat summary
+
+### FDSN Web Services (`crust-fdsnws`)
+
+**AvailabilityIndexDriver**:
+The internal SQL persistence trait behind `crust-fdsnws` (`[index].database_url`) indexing `archive_files`, `sections` (with sparse `timeindex_blob`), and `spans` across SQLite WAL, PostgreSQL, and MySQL/MariaDB.
+_Avoid_: scardac DB, extent cache DB
+
+**EventDriver**:
+The internal async catalog query trait behind `fdsnws-event` (`SqlEventDriver` in `v0.1.2`), designed so a future `crust-bus` IPC backend can swap in without configuration changes.
+_Avoid_: Event repository, catalog service
+
+**StationCache**:
+The two-tier `rkyv` cache (`var/cache/crust-fdsnws/station-cache.rkyv`) combining Tier 1 channel/station filter metadata with a Tier 2 SHA-256 content-addressed StationXML 1.2 `<Response>` XML pool.
+_Avoid_: Inventory mirror, XML DOM cache
+
+**Hot-Cold Stitching**:
+Seamless boundary joining in `fdsnws-dataselect` between archived miniSEED records indexed by `AvailabilityIndexDriver` and recent live packets from `seedcrust` via `RecordStream` (`slink://`/`slinks://`/`shm://`), deduplicating overlaps in favor of archival records.
+_Avoid_: Live splicing, dual-read hack
+
+**EIDA Auth Bridge**:
+The opt-in stateless `POST /fdsnws/dataselect/1/auth` endpoint issuing HMAC-derived short-lived Digest credentials via `crates/crust-auth` for ObsPy `set_eida_token()` compatibility.
+_Avoid_: GPG session store, token DB
+
+**WADL**:
+The XML service descriptor (`application.wadl` under namespace `http://wadl.dev.java.net/2009/02`) dynamically rendered by `crust-fdsnws` with `<doc>` tags and accurate `xsd:*` types for `ObsPy` `WADLParser` and `Pyrocko`.
+_Avoid_: Static XML template, schema stub
+
+**Bundle (`webservices` / `full`)**:
+Named Marketplace install groups in `marketplace.toml`: `webservices` containing `crust-fdsnws` standalone, and `full` grouping `seedcrust`, `crustarc`, `crust-watcher`, and `crust-fdsnws`.
+_Avoid_: Suite, plugin pack

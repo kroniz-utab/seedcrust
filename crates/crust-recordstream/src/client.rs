@@ -52,6 +52,11 @@ pub struct StreamRecord {
     pub station_id: String,
 }
 
+/// Default maximum number of interleaved waveform records buffered while waiting for an `INFO` reply.
+pub const DEFAULT_MAX_INFO_PENDING_RECORDS: usize = 1024;
+/// Default maximum cumulative waveform payload bytes buffered while waiting for an `INFO` reply.
+pub const DEFAULT_MAX_INFO_PENDING_BYTES: usize = 16 * 1024 * 1024;
+
 /// Configuration for opening a [`RecordStream`].
 #[derive(Debug, Clone)]
 pub struct RecordStreamConfig {
@@ -70,6 +75,10 @@ pub struct RecordStreamConfig {
     /// Optional explicit overrun recovery headroom in SHM slots (`None` = auto-compute for
     /// rings with >= 16 slots as `(slot_count / 4).min(256)`).
     pub shm_overrun_headroom: Option<u32>,
+    /// Maximum interleaved waveform records buffered during `request_info()`.
+    pub max_info_pending_records: usize,
+    /// Maximum interleaved waveform payload bytes buffered during `request_info()`.
+    pub max_info_pending_bytes: usize,
 }
 
 impl RecordStreamConfig {
@@ -88,6 +97,8 @@ impl RecordStreamConfig {
             backoff: BackoffPolicy::default(),
             shm_poll_interval: Duration::from_millis(5),
             shm_overrun_headroom: None,
+            max_info_pending_records: DEFAULT_MAX_INFO_PENDING_RECORDS,
+            max_info_pending_bytes: DEFAULT_MAX_INFO_PENDING_BYTES,
         }
     }
 }
@@ -95,10 +106,22 @@ impl RecordStreamConfig {
 trait AsyncByteStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncByteStream for T {}
 
+type ConnectFuture = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<ActiveSeedLinkConn, RecordStreamError>> + Send>,
+>;
+
+struct PendingWrite {
+    bytes: Vec<u8>,
+    written: usize,
+    deadline: tokio::time::Instant,
+}
+
 struct ActiveSeedLinkConn {
     stream: Box<dyn AsyncByteStream>,
     protocol: ProtocolVersion,
     recv_buf: Vec<u8>,
+    read_deadline: Option<tokio::time::Instant>,
+    pending_write: Option<PendingWrite>,
 }
 
 struct ShmStreamFilterEntry {
@@ -179,6 +202,7 @@ struct ShmBackfillState {
     pending: bool,
     episode_counted: bool,
     conn: Option<ActiveSeedLinkConn>,
+    connecting: Option<ConnectFuture>,
     backoff: BackoffState,
     next_retry_at: Option<tokio::time::Instant>,
     started_at: Option<tokio::time::Instant>,
@@ -192,6 +216,7 @@ impl ShmBackfillState {
             pending: false,
             episode_counted: false,
             conn: None,
+            connecting: None,
             backoff: BackoffState::new(policy),
             next_retry_at: None,
             started_at: None,
@@ -204,6 +229,7 @@ impl ShmBackfillState {
         self.pending = true;
         self.episode_counted = false;
         self.conn = None;
+        self.connecting = None;
         self.backoff.reset();
         self.next_retry_at = None;
         self.started_at = Some(tokio::time::Instant::now());
@@ -221,6 +247,7 @@ impl ShmBackfillState {
         self.pending = false;
         self.episode_counted = false;
         self.conn = None;
+        self.connecting = None;
         self.backoff.reset();
         self.next_retry_at = None;
         self.recovered = 0;
@@ -242,7 +269,11 @@ struct ShmTransportState {
 struct SeedLinkTransportState {
     endpoint: SeedLinkEndpoint,
     conn: Option<ActiveSeedLinkConn>,
+    connecting: Option<ConnectFuture>,
     backoff: BackoffState,
+    next_retry_at: Option<tokio::time::Instant>,
+    idle_deadline: Option<tokio::time::Instant>,
+    awaiting_keepalive: bool,
     finished: bool,
     pending_records: VecDeque<StreamRecord>,
 }
@@ -334,7 +365,11 @@ impl RecordStream {
                     transport: TransportState::SeedLink(Box::new(SeedLinkTransportState {
                         endpoint: remote.clone(),
                         conn: None,
+                        connecting: None,
                         backoff: BackoffState::new(config.backoff),
+                        next_retry_at: None,
+                        idle_deadline: None,
+                        awaiting_keepalive: false,
                         finished: false,
                         pending_records: VecDeque::new(),
                     })),
@@ -343,7 +378,7 @@ impl RecordStream {
                     last_seq: initial_last_seq,
                     backfill_events: 0,
                 };
-                stream.ensure_seedlink_connected().await?;
+                stream.ensure_seedlink_connected(None).await?;
                 Ok(stream)
             }
             StreamEndpoint::SeedLink(endpoint) => {
@@ -351,7 +386,11 @@ impl RecordStream {
                     transport: TransportState::SeedLink(Box::new(SeedLinkTransportState {
                         endpoint: endpoint.clone(),
                         conn: None,
+                        connecting: None,
                         backoff: BackoffState::new(config.backoff),
+                        next_retry_at: None,
+                        idle_deadline: None,
+                        awaiting_keepalive: false,
                         finished: false,
                         pending_records: VecDeque::new(),
                     })),
@@ -360,10 +399,56 @@ impl RecordStream {
                     last_seq: initial_last_seq,
                     backfill_events: 0,
                 };
-                stream.ensure_seedlink_connected().await?;
+                stream.ensure_seedlink_connected(None).await?;
                 Ok(stream)
             }
         }
+    }
+
+    /// Open a SeedLink connection strictly for `INFO` queries without negotiating station
+    /// streams (`STATION`/`SELECT`/`DATA`/`FETCH`/`END`/`BATCH`).
+    pub async fn connect_info_only(config: RecordStreamConfig) -> Result<Self, RecordStreamError> {
+        let endpoint = match &config.endpoint {
+            StreamEndpoint::SeedLink(ep) => ep.clone(),
+            StreamEndpoint::Auto { remote, .. } => remote.clone(),
+            StreamEndpoint::Shm { .. } => {
+                return Err(RecordStreamError::InvalidConfig(
+                    "connect_info_only requires a SeedLink or Auto endpoint".into(),
+                ));
+            }
+        };
+
+        let mut hs = ClientHandshake::new(config.user_agent.clone(), Vec::new());
+        hs.info_only = true;
+        hs.preferred_protocol = match endpoint.protocol {
+            ProtocolPreference::Auto => None,
+            ProtocolPreference::PinV4 => Some(ProtocolVersion::V4_0),
+            ProtocolPreference::PinV3 => Some(ProtocolVersion::V3_1),
+        };
+        hs.auth = endpoint.auth.clone();
+
+        let backoff = config.backoff;
+        let mut session = ClientSession::new(hs);
+        let conn = connect_and_negotiate(&endpoint, &session.handshake, config.io_timeout).await?;
+        session.protocol = Some(conn.protocol);
+
+        Ok(Self {
+            config,
+            session,
+            transport: TransportState::SeedLink(Box::new(SeedLinkTransportState {
+                endpoint,
+                conn: Some(conn),
+                connecting: None,
+                backoff: BackoffState::new(backoff),
+                next_retry_at: None,
+                idle_deadline: None,
+                awaiting_keepalive: false,
+                finished: false,
+                pending_records: VecDeque::new(),
+            })),
+            last_seq: None,
+            backfill_events: 0,
+        })
     }
 
     /// Return the active primary transport origin (`Shm` or `SeedLink`).
@@ -374,6 +459,32 @@ impl RecordStream {
         }
     }
 
+    /// Return `true` when the primary transport currently holds an active connection (always `true`
+    /// for `shm://`; `true` for SeedLink only when a negotiated TCP/TLS connection is open).
+    pub fn is_connected(&self) -> bool {
+        match &self.transport {
+            TransportState::Shm(_) => true,
+            TransportState::SeedLink(sl) => sl.conn.is_some(),
+        }
+    }
+
+    /// Return the negotiated SeedLink protocol version if connected or known.
+    pub fn protocol_version(&self) -> Option<ProtocolVersion> {
+        match &self.transport {
+            TransportState::SeedLink(sl) => sl
+                .conn
+                .as_ref()
+                .map(|c| c.protocol)
+                .or(self.session.protocol),
+            TransportState::Shm(_) => None,
+        }
+    }
+
+    /// Gracefully close the underlying SeedLink connection with `BYE`.
+    pub async fn close(&mut self) {
+        self.disconnect_seedlink_cleanly(self.config.io_timeout)
+            .await;
+    }
     /// Last global [`Sequence`](u64) consumed by this stream, if any.
     pub fn last_sequence(&self) -> Option<u64> {
         self.last_seq
@@ -484,18 +595,21 @@ impl RecordStream {
     /// Issue an inline `INFO <level>` request on a SeedLink stream and reassemble the full XML/JSON body.
     pub async fn request_info(&mut self, level: InfoLevel) -> Result<Vec<u8>, RecordStreamError> {
         let io_timeout = self.config.io_timeout;
+        let max_records = self.config.max_info_pending_records;
+        let max_bytes = self.config.max_info_pending_bytes;
         let TransportState::SeedLink(_) = &self.transport else {
             return Err(RecordStreamError::InvalidConfig(
                 "INFO query requires a SeedLink transport".into(),
             ));
         };
-        self.ensure_seedlink_connected().await?;
+        self.ensure_seedlink_connected(None).await?;
 
         let TransportState::SeedLink(sl) = &mut self.transport else {
             return Err(RecordStreamError::InvalidConfig(
                 "expected SeedLink transport".into(),
             ));
         };
+        let info_deadline = tokio::time::Instant::now() + io_timeout;
         let active = sl.conn.as_mut().ok_or_else(|| {
             RecordStreamError::Io(std::io::Error::new(
                 std::io::ErrorKind::NotConnected,
@@ -503,56 +617,144 @@ impl RecordStream {
             ))
         })?;
         let pending_records = &mut sl.pending_records;
+        let awaiting_keepalive = &mut sl.awaiting_keepalive;
 
-        let wire = Command::Info {
-            level,
-            filter: None,
-        }
-        .to_wire(active.protocol)?;
-        write_all_timed(&mut active.stream, wire.as_bytes(), io_timeout).await?;
-
-        let mut assembled = Vec::new();
-        loop {
-            match read_next_seedlink_packet(active, io_timeout).await? {
-                RawPacket::V3Info { continued, payload } => {
-                    let xml = extract_v3_info_xml(&payload)?;
-                    assembled.extend_from_slice(xml);
-                    if !continued {
-                        return Ok(assembled);
+        if *awaiting_keepalive {
+            if active
+                .pending_write
+                .as_ref()
+                .is_some_and(|pw| pw.written == 0)
+            {
+                active.pending_write = None;
+                *awaiting_keepalive = false;
+            } else {
+                flush_pending_write(active).await?;
+                loop {
+                    match read_next_seedlink_packet(active, io_timeout, None).await? {
+                        RawPacket::V3Info {
+                            continued: false, ..
+                        }
+                        | RawPacket::V4Packet {
+                            format: PAYLOAD_FMT_JSON,
+                            subformat: PAYLOAD_SUB_JSON_INFO | PAYLOAD_SUB_JSON_ERROR,
+                            ..
+                        } => {
+                            *awaiting_keepalive = false;
+                            break;
+                        }
+                        RawPacket::V3Info {
+                            continued: true, ..
+                        } => {}
+                        RawPacket::End => {
+                            *awaiting_keepalive = false;
+                            return Err(RecordStreamError::Io(std::io::Error::new(
+                                std::io::ErrorKind::UnexpectedEof,
+                                "stream ended before keepalive INFO response",
+                            )));
+                        }
+                        other @ (RawPacket::V3Data { .. } | RawPacket::V4Packet { .. }) => {
+                            if let Some(rec) = raw_packet_to_record(other)? {
+                                pending_records.push_back(rec);
+                            }
+                        }
                     }
                 }
-                RawPacket::V4Packet {
-                    format: PAYLOAD_FMT_JSON,
-                    subformat: PAYLOAD_SUB_JSON_INFO,
-                    payload,
-                    ..
-                } => {
-                    return Ok(payload);
-                }
-                RawPacket::V4Packet {
-                    format: PAYLOAD_FMT_JSON,
-                    subformat: PAYLOAD_SUB_JSON_ERROR,
-                    payload,
-                    ..
-                } => {
-                    return Err(RecordStreamError::Protocol(ProtoError::InvalidReply(
-                        String::from_utf8_lossy(&payload).into_owned(),
-                    )));
-                }
-                RawPacket::End => {
+            }
+        } else {
+            flush_pending_write(active).await?;
+        }
+
+        let res: Result<Vec<u8>, RecordStreamError> = async {
+            let mut pending_bytes: usize = pending_records
+                .iter()
+                .map(|r| r.envelope.record.len())
+                .sum();
+
+            let remaining = info_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(RecordStreamError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "INFO request timed out before send",
+                )));
+            }
+            let wire = Command::Info {
+                level,
+                filter: None,
+            }
+            .to_wire(active.protocol)?;
+            write_all_timed(&mut active.stream, wire.as_bytes(), remaining).await?;
+            active.read_deadline = None;
+
+            let mut assembled = Vec::new();
+            loop {
+                let remaining =
+                    info_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
                     return Err(RecordStreamError::Io(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "stream ended before INFO response",
+                        std::io::ErrorKind::TimedOut,
+                        "INFO response exceeded overall io_timeout deadline",
                     )));
                 }
-                // Buffer interleaved waveform packets so callers do not miss records while awaiting INFO
-                other @ (RawPacket::V3Data { .. } | RawPacket::V4Packet { .. }) => {
-                    if let Some(rec) = raw_packet_to_record(other)? {
-                        pending_records.push_back(rec);
+                match read_next_seedlink_packet(active, remaining, None).await? {
+                    RawPacket::V3Info { continued, payload } => {
+                        let xml = extract_v3_info_xml(&payload)?;
+                        assembled.extend_from_slice(xml);
+                        if !continued {
+                            return Ok(assembled);
+                        }
+                    }
+                    RawPacket::V4Packet {
+                        format: PAYLOAD_FMT_JSON,
+                        subformat: PAYLOAD_SUB_JSON_INFO,
+                        payload,
+                        ..
+                    } => {
+                        return Ok(payload);
+                    }
+                    RawPacket::V4Packet {
+                        format: PAYLOAD_FMT_JSON,
+                        subformat: PAYLOAD_SUB_JSON_ERROR,
+                        payload,
+                        ..
+                    } => {
+                        return Err(RecordStreamError::Protocol(ProtoError::InvalidReply(
+                            String::from_utf8_lossy(&payload).into_owned(),
+                        )));
+                    }
+                    RawPacket::End => {
+                        return Err(RecordStreamError::Io(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "stream ended before INFO response",
+                        )));
+                    }
+                    // Buffer interleaved waveform packets so callers do not miss records while awaiting INFO
+                    other @ (RawPacket::V3Data { .. } | RawPacket::V4Packet { .. }) => {
+                        if let Some(rec) = raw_packet_to_record(other)? {
+                            let rec_len = rec.envelope.record.len();
+                            if pending_records.len() + 1 > max_records
+                                || pending_bytes.saturating_add(rec_len) > max_bytes
+                            {
+                                return Err(RecordStreamError::BufferLimitExceeded {
+                                    max_records,
+                                    max_bytes,
+                                });
+                            }
+                            pending_bytes = pending_bytes.saturating_add(rec_len);
+                            pending_records.push_back(rec);
+                        }
                     }
                 }
             }
         }
+        .await;
+
+        if let Err(ref e) = res
+            && !matches!(e, RecordStreamError::Protocol(ProtoError::InvalidReply(_)))
+        {
+            sl.conn = None;
+            sl.awaiting_keepalive = false;
+        }
+        res
     }
 
     async fn next_shm_or_backfill_record(
@@ -827,25 +1029,59 @@ impl RecordStream {
             _ => false,
         };
         if needs_connect {
-            let endpoint = match &self.transport {
-                TransportState::Shm(shm) => match shm.backfill_endpoint.as_ref() {
-                    Some(ep) => ep.clone(),
-                    None => {
-                        if let TransportState::Shm(shm) = &mut self.transport {
-                            let _ = shm.backfill.finish_episode();
-                        }
-                        return Ok(None);
+            let has_endpoint = {
+                let mut missing_endpoint = false;
+                let endpoint_and_hs = {
+                    let TransportState::Shm(shm) = &mut self.transport else {
+                        return Err(RecordStreamError::InvalidConfig(
+                            "expected SHM transport".into(),
+                        ));
+                    };
+                    if shm.backfill.connecting.is_some() {
+                        None
+                    } else if let Some(ep) = shm.backfill_endpoint.as_ref() {
+                        Some(ep.clone())
+                    } else {
+                        let _ = shm.backfill.finish_episode();
+                        missing_endpoint = true;
+                        None
                     }
-                },
-                _ => {
+                };
+                if missing_endpoint {
+                    false
+                } else if let Some(endpoint) = endpoint_and_hs {
+                    let hs = self.build_backfill_handshake(&endpoint);
+                    if let TransportState::Shm(shm) = &mut self.transport {
+                        shm.backfill.connecting = Some(Box::pin(connect_and_negotiate_owned(
+                            endpoint, hs, io_timeout,
+                        )));
+                    }
+                    true
+                } else {
+                    true
+                }
+            };
+            if !has_endpoint {
+                return Ok(None);
+            }
+
+            let connect_res = {
+                let TransportState::Shm(shm) = &mut self.transport else {
                     return Err(RecordStreamError::InvalidConfig(
                         "expected SHM transport".into(),
                     ));
+                };
+                match shm.backfill.connecting.as_mut() {
+                    Some(fut) => {
+                        let res = fut.as_mut().await;
+                        shm.backfill.connecting = None;
+                        res
+                    }
+                    None => return Ok(None),
                 }
             };
 
-            let hs = self.build_backfill_handshake(&endpoint);
-            match connect_and_negotiate(&endpoint, &hs, io_timeout).await {
+            match connect_res {
                 Ok(new_conn) => {
                     let should_count = if let TransportState::Shm(shm) = &mut self.transport {
                         shm.backfill.conn = Some(new_conn);
@@ -894,7 +1130,10 @@ impl RecordStream {
             match shm.backfill.conn.as_mut() {
                 Some(conn) => {
                     let proto = conn.protocol;
-                    (read_next_seedlink_packet(conn, io_timeout).await, proto)
+                    (
+                        read_next_seedlink_packet(conn, io_timeout, None).await,
+                        proto,
+                    )
                 }
                 None => return Ok(None),
             }
@@ -916,8 +1155,49 @@ impl RecordStream {
                 Ok(None)
             }
             Ok(raw) => {
-                let Some(mut rec) = raw_packet_to_record(raw)? else {
-                    return Ok(None);
+                let skip_meta = raw_packet_skip_meta(&raw);
+                let mut rec = match raw_packet_to_record(raw) {
+                    Ok(Some(rec)) => rec,
+                    Ok(None) => {
+                        if let TransportState::Shm(shm) = &mut self.transport {
+                            finish_shm_backfill_if_trailing_end(shm, self.last_seq);
+                        }
+                        return Ok(None);
+                    }
+                    Err(
+                        e @ (RecordStreamError::Mseed(_) | RecordStreamError::InvalidEnvelope(_)),
+                    ) => {
+                        if let Some(meta) = skip_meta {
+                            let start_seq = match &self.transport {
+                                TransportState::Shm(shm) => shm.backfill.start_seq,
+                                _ => None,
+                            };
+                            let station_ref = meta
+                                .station_id
+                                .as_deref()
+                                .and_then(|s| self.session.progress.get(s).map(|p| p.last_seq))
+                                .or(self.last_seq)
+                                .or(start_seq);
+                            let resolved_seq =
+                                resolve_backfill_sequence(conn_proto, meta.seq, station_ref);
+                            warn!(
+                                error = %e,
+                                raw_seq = meta.seq,
+                                resolved_seq = ?resolved_seq,
+                                station_id = ?meta.station_id,
+                                payload_len = meta.payload_len,
+                                "skipping corrupt miniSEED record during shm:// SeedLink backfill"
+                            );
+                            if let Some(seq) = resolved_seq {
+                                self.advance_skipped_sequence(seq, meta.station_id.as_deref());
+                            }
+                        }
+                        if let TransportState::Shm(shm) = &mut self.transport {
+                            finish_shm_backfill_if_trailing_end(shm, self.last_seq);
+                        }
+                        return Ok(None);
+                    }
+                    Err(e) => return Err(e),
                 };
 
                 let (start_seq, matches, ts) = {
@@ -943,10 +1223,16 @@ impl RecordStream {
                 let Some(resolved_seq) =
                     resolve_backfill_sequence(conn_proto, rec.envelope.sequence, station_ref)
                 else {
+                    if let TransportState::Shm(shm) = &mut self.transport {
+                        finish_shm_backfill_if_trailing_end(shm, self.last_seq);
+                    }
                     return Ok(None);
                 };
 
                 if !matches {
+                    if let TransportState::Shm(shm) = &mut self.transport {
+                        finish_shm_backfill_if_trailing_end(shm, self.last_seq);
+                    }
                     return Ok(None);
                 }
 
@@ -963,20 +1249,7 @@ impl RecordStream {
 
                 if let TransportState::Shm(shm) = &mut self.transport {
                     shm.backfill.recovered = shm.backfill.recovered.saturating_add(1);
-                    if let Some(conn) = shm.backfill.conn.as_mut()
-                        && conn.recv_buf.len() >= 3
-                        && &conn.recv_buf[..3] == b"END"
-                    {
-                        conn.recv_buf.drain(..3);
-                        let (recovered, duration_ms) = shm.backfill.finish_episode();
-                        clear_stale_lookahead(shm, self.last_seq);
-                        info!(
-                            recovered,
-                            duration_ms,
-                            last_seq = ?self.last_seq,
-                            "completed shm:// SeedLink backfill"
-                        );
-                    }
+                    finish_shm_backfill_if_trailing_end(shm, self.last_seq);
                 }
 
                 Ok(Some(rec))
@@ -987,6 +1260,7 @@ impl RecordStream {
             Err(e) => {
                 if let TransportState::Shm(shm) = &mut self.transport {
                     shm.backfill.conn = None;
+                    shm.backfill.connecting = None;
                     let delay = shm.backfill.backoff.next_delay();
                     warn!(
                         error = %e,
@@ -1003,13 +1277,16 @@ impl RecordStream {
         }
     }
 
-    async fn ensure_seedlink_connected(&mut self) -> Result<(), RecordStreamError> {
+    async fn ensure_seedlink_connected(
+        &mut self,
+        cap_deadline: Option<tokio::time::Instant>,
+    ) -> Result<bool, RecordStreamError> {
         let io_timeout = self.config.io_timeout;
         let TransportState::SeedLink(sl) = &mut self.transport else {
-            return Ok(());
+            return Ok(true);
         };
         if sl.finished || sl.conn.is_some() {
-            return Ok(());
+            return Ok(true);
         }
 
         self.session.handshake.preferred_protocol = match sl.endpoint.protocol {
@@ -1020,12 +1297,56 @@ impl RecordStream {
         self.session.handshake.auth = sl.endpoint.auth.clone();
 
         loop {
-            match connect_and_negotiate(&sl.endpoint, &self.session.handshake, io_timeout).await {
+            if let Some(retry_dl) = sl.next_retry_at {
+                if let Some(cap) = cap_deadline
+                    && cap <= retry_dl
+                {
+                    if cap > tokio::time::Instant::now() {
+                        tokio::time::sleep_until(cap).await;
+                    }
+                    return Ok(false);
+                }
+                if retry_dl > tokio::time::Instant::now() {
+                    tokio::time::sleep_until(retry_dl).await;
+                }
+                sl.next_retry_at = None;
+            }
+
+            if sl.connecting.is_none() {
+                let endpoint = sl.endpoint.clone();
+                let hs = self.session.handshake.clone();
+                sl.connecting = Some(Box::pin(connect_and_negotiate_owned(
+                    endpoint, hs, io_timeout,
+                )));
+            }
+
+            let connect_res = match sl.connecting.as_mut() {
+                Some(fut) => {
+                    if let Some(cap) = cap_deadline {
+                        tokio::select! {
+                            biased;
+                            _ = tokio::time::sleep_until(cap) => return Ok(false),
+                            res = fut.as_mut() => {
+                                sl.connecting = None;
+                                res
+                            }
+                        }
+                    } else {
+                        let res = fut.as_mut().await;
+                        sl.connecting = None;
+                        res
+                    }
+                }
+                None => continue,
+            };
+
+            match connect_res {
                 Ok(new_conn) => {
                     self.session.protocol = Some(new_conn.protocol);
-                    sl.backoff.reset();
+                    sl.next_retry_at = None;
+                    sl.awaiting_keepalive = false;
                     sl.conn = Some(new_conn);
-                    return Ok(());
+                    return Ok(true);
                 }
                 Err(e @ RecordStreamError::AuthFailed(_))
                 | Err(e @ RecordStreamError::InvalidConfig(_))
@@ -1040,23 +1361,28 @@ impl RecordStream {
                         attempt = sl.backoff.attempts(),
                         "SeedLink connect/negotiate failed; backing off"
                     );
-                    tokio::time::sleep(delay).await;
+                    sl.next_retry_at = Some(tokio::time::Instant::now() + delay);
                 }
             }
         }
     }
 
     async fn next_seedlink_record(&mut self) -> Result<Option<StreamRecord>, RecordStreamError> {
+        if self.session.handshake.info_only {
+            return Err(RecordStreamError::InvalidConfig(
+                "next_record() is not supported on an info-only RecordStream".into(),
+            ));
+        }
         let io_timeout = self.config.io_timeout;
         let idle_timeout = self.config.idle_timeout;
         let keepalive_interval = self.config.keepalive_interval.filter(|d| !d.is_zero());
-        let mut idle_deadline = idle_timeout.map(|d| tokio::time::Instant::now() + d);
-        let mut awaiting_keepalive = false;
 
         loop {
             if let TransportState::SeedLink(sl) = &mut self.transport
                 && let Some(rec) = sl.pending_records.pop_front()
             {
+                sl.backoff.reset();
+                sl.idle_deadline = None;
                 let ts = parse_header(&rec.envelope.record)
                     .ok()
                     .map(|h| h.start_time.to_string());
@@ -1065,11 +1391,21 @@ impl RecordStream {
                 self.session.record_packet(&rec.station_id, seq, ts);
                 return Ok(Some(rec));
             }
-            if let TransportState::SeedLink(sl) = &self.transport
+            if let TransportState::SeedLink(sl) = &mut self.transport
                 && sl.finished
             {
+                sl.idle_deadline = None;
                 return Ok(None);
             }
+
+            let idle_deadline = if let TransportState::SeedLink(sl) = &mut self.transport {
+                if sl.idle_deadline.is_none() {
+                    sl.idle_deadline = idle_timeout.map(|d| tokio::time::Instant::now() + d);
+                }
+                sl.idle_deadline
+            } else {
+                None
+            };
 
             if let Some(dl) = idle_deadline
                 && tokio::time::Instant::now() >= dl
@@ -1078,8 +1414,31 @@ impl RecordStream {
                 return Ok(None);
             }
 
-            self.ensure_seedlink_connected().await?;
+            if !self.ensure_seedlink_connected(idle_deadline).await? {
+                continue;
+            }
 
+            let flush_res = {
+                let TransportState::SeedLink(sl) = &mut self.transport else {
+                    return Ok(None);
+                };
+                match sl.conn.as_mut() {
+                    Some(c) if c.pending_write.is_some() => Some(flush_pending_write(c).await),
+                    _ => None,
+                }
+            };
+            if let Some(Err(send_err)) = flush_res {
+                self.schedule_seedlink_disconnect(send_err);
+                if let TransportState::SeedLink(sl) = &mut self.transport {
+                    sl.idle_deadline = idle_timeout.map(|d| tokio::time::Instant::now() + d);
+                }
+                continue;
+            }
+
+            let awaiting_keepalive = match &self.transport {
+                TransportState::SeedLink(sl) => sl.awaiting_keepalive,
+                _ => false,
+            };
             let mut wait_timeout = if !awaiting_keepalive
                 && let Some(ka) = keepalive_interval
                 && ka <= io_timeout
@@ -1102,7 +1461,7 @@ impl RecordStream {
                     return Ok(None);
                 };
                 match sl.conn.as_mut() {
-                    Some(c) => read_next_seedlink_packet(c, wait_timeout).await,
+                    Some(c) => read_next_seedlink_packet(c, wait_timeout, idle_deadline).await,
                     None => continue,
                 }
             };
@@ -1110,21 +1469,52 @@ impl RecordStream {
             match pkt_res {
                 Ok(RawPacket::End) => {
                     if let TransportState::SeedLink(sl) = &mut self.transport {
+                        sl.backoff.reset();
                         sl.conn = None;
+                        sl.connecting = None;
+                        sl.next_retry_at = None;
+                        sl.idle_deadline = None;
+                        sl.awaiting_keepalive = false;
                         sl.finished = true;
                     }
                     return Ok(None);
                 }
                 Ok(raw) => {
-                    awaiting_keepalive = false;
-                    if let Some(rec) = raw_packet_to_record(raw)? {
-                        let ts = parse_header(&rec.envelope.record)
-                            .ok()
-                            .map(|h| h.start_time.to_string());
-                        let seq = rec.envelope.sequence;
-                        self.last_seq = Some(self.last_seq.map_or(seq, |cur| cur.max(seq)));
-                        self.session.record_packet(&rec.station_id, seq, ts);
-                        return Ok(Some(rec));
+                    if let TransportState::SeedLink(sl) = &mut self.transport {
+                        sl.awaiting_keepalive = false;
+                    }
+                    let skip_meta = raw_packet_skip_meta(&raw);
+                    match raw_packet_to_record(raw) {
+                        Ok(Some(rec)) => {
+                            if let TransportState::SeedLink(sl) = &mut self.transport {
+                                sl.backoff.reset();
+                                sl.idle_deadline = None;
+                            }
+                            let ts = parse_header(&rec.envelope.record)
+                                .ok()
+                                .map(|h| h.start_time.to_string());
+                            let seq = rec.envelope.sequence;
+                            self.last_seq = Some(self.last_seq.map_or(seq, |cur| cur.max(seq)));
+                            self.session.record_packet(&rec.station_id, seq, ts);
+                            return Ok(Some(rec));
+                        }
+                        Ok(None) => {}
+                        Err(
+                            e @ (RecordStreamError::Mseed(_)
+                            | RecordStreamError::InvalidEnvelope(_)),
+                        ) => {
+                            if let Some(meta) = skip_meta {
+                                warn!(
+                                    error = %e,
+                                    seq = meta.seq,
+                                    station_id = ?meta.station_id,
+                                    payload_len = meta.payload_len,
+                                    "skipping corrupt miniSEED record on SeedLink stream"
+                                );
+                                self.advance_skipped_sequence(meta.seq, meta.station_id.as_deref());
+                            }
+                        }
+                        Err(e) => return Err(e),
                     }
                 }
                 Err(e)
@@ -1144,37 +1534,38 @@ impl RecordStream {
                         && let Some(ka) = keepalive_interval
                         && ka <= io_timeout
                     {
-                        let send_res = {
+                        let queue_res = {
                             let TransportState::SeedLink(sl) = &mut self.transport else {
                                 return Ok(None);
                             };
                             match sl.conn.as_mut() {
-                                Some(c) => send_keepalive_probe(c, io_timeout).await,
+                                Some(c) => queue_keepalive_probe(c, io_timeout),
                                 None => Ok(()),
                             }
                         };
-                        match send_res {
+                        match queue_res {
                             Ok(()) => {
-                                awaiting_keepalive = true;
+                                if let TransportState::SeedLink(sl) = &mut self.transport {
+                                    sl.awaiting_keepalive = true;
+                                }
                                 continue;
                             }
                             Err(send_err) => {
-                                self.handle_seedlink_disconnect(send_err).await;
-                                awaiting_keepalive = false;
-                                idle_deadline =
-                                    idle_timeout.map(|d| tokio::time::Instant::now() + d);
+                                self.schedule_seedlink_disconnect(send_err);
+                                if let TransportState::SeedLink(sl) = &mut self.transport {
+                                    sl.idle_deadline =
+                                        idle_timeout.map(|d| tokio::time::Instant::now() + d);
+                                }
                                 continue;
                             }
                         }
                     }
-                    self.handle_seedlink_disconnect(e).await;
-                    awaiting_keepalive = false;
+                    self.schedule_seedlink_disconnect(e);
                 }
                 Err(e @ RecordStreamError::AuthFailed(_))
                 | Err(e @ RecordStreamError::InvalidConfig(_)) => return Err(e),
                 Err(e) => {
-                    self.handle_seedlink_disconnect(e).await;
-                    awaiting_keepalive = false;
+                    self.schedule_seedlink_disconnect(e);
                 }
             }
         }
@@ -1182,29 +1573,91 @@ impl RecordStream {
 
     async fn disconnect_seedlink_cleanly(&mut self, io_timeout: Duration) {
         if let TransportState::SeedLink(sl) = &mut self.transport {
+            sl.finished = true;
+            sl.connecting = None;
+            sl.next_retry_at = None;
+            sl.idle_deadline = None;
+            sl.awaiting_keepalive = false;
             if let Some(mut c) = sl.conn.take() {
                 let bye_timeout = io_timeout.min(Duration::from_millis(100));
                 if let Ok(wire) = Command::Bye.to_wire(c.protocol) {
                     let _ = write_all_timed(&mut c.stream, wire.as_bytes(), bye_timeout).await;
                 }
+                let _ = timeout(bye_timeout, c.stream.shutdown()).await;
             }
-            sl.finished = true;
         }
     }
 
-    async fn handle_seedlink_disconnect(&mut self, err: RecordStreamError) {
-        let delay = if let TransportState::SeedLink(sl) = &mut self.transport {
+    fn schedule_seedlink_disconnect(&mut self, err: RecordStreamError) {
+        if let TransportState::SeedLink(sl) = &mut self.transport {
             sl.conn = None;
-            sl.backoff.next_delay()
-        } else {
-            Duration::from_secs(1)
-        };
-        warn!(
-            error = %err,
-            delay_ms = delay.as_millis(),
-            "SeedLink stream interrupted; reconnecting after backoff"
+            sl.connecting = None;
+            sl.awaiting_keepalive = false;
+            let delay = sl.backoff.next_delay();
+            warn!(
+                error = %err,
+                delay_ms = delay.as_millis(),
+                attempt = sl.backoff.attempts(),
+                "SeedLink stream interrupted; reconnecting after backoff"
+            );
+            sl.next_retry_at = Some(tokio::time::Instant::now() + delay);
+        }
+    }
+
+    fn advance_skipped_sequence(&mut self, seq: u64, station_id: Option<&str>) {
+        self.last_seq = Some(self.last_seq.map_or(seq, |cur| cur.max(seq)));
+        if let Some(sta) = station_id {
+            self.session.record_packet(sta, seq, None);
+        } else if self.session.handshake.streams.len() == 1
+            && !self.session.handshake.streams[0].is_wildcard()
+        {
+            let sole_sta = self.session.handshake.streams[0].station_id.clone();
+            self.session.record_packet(&sole_sta, seq, None);
+        }
+    }
+}
+
+struct SkippedPacketMeta {
+    seq: u64,
+    station_id: Option<String>,
+    payload_len: usize,
+}
+
+fn raw_packet_skip_meta(raw: &RawPacket) -> Option<SkippedPacketMeta> {
+    match raw {
+        RawPacket::V3Data { seq, payload } => Some(SkippedPacketMeta {
+            seq: u64::from(*seq),
+            station_id: None,
+            payload_len: payload.len(),
+        }),
+        RawPacket::V4Packet {
+            seq,
+            station_id,
+            payload,
+            ..
+        } => Some(SkippedPacketMeta {
+            seq: *seq,
+            station_id: (!station_id.is_empty()).then(|| station_id.clone()),
+            payload_len: payload.len(),
+        }),
+        RawPacket::V3Info { .. } | RawPacket::End => None,
+    }
+}
+
+fn finish_shm_backfill_if_trailing_end(shm: &mut ShmTransportState, last_seq: Option<u64>) {
+    if let Some(conn) = shm.backfill.conn.as_mut()
+        && conn.recv_buf.len() >= 3
+        && &conn.recv_buf[..3] == b"END"
+    {
+        conn.recv_buf.drain(..3);
+        let (recovered, duration_ms) = shm.backfill.finish_episode();
+        clear_stale_lookahead(shm, last_seq);
+        info!(
+            recovered,
+            duration_ms,
+            last_seq = ?last_seq,
+            "completed shm:// SeedLink backfill"
         );
-        tokio::time::sleep(delay).await;
     }
 }
 
@@ -1247,7 +1700,7 @@ fn resolve_backfill_sequence(
     }
 }
 
-async fn send_keepalive_probe(
+fn queue_keepalive_probe(
     conn: &mut ActiveSeedLinkConn,
     io_timeout: Duration,
 ) -> Result<(), RecordStreamError> {
@@ -1256,7 +1709,68 @@ async fn send_keepalive_probe(
         filter: None,
     }
     .to_wire(conn.protocol)?;
-    write_all_timed(&mut conn.stream, wire.as_bytes(), io_timeout).await
+    conn.pending_write = Some(PendingWrite {
+        bytes: wire.into_bytes(),
+        written: 0,
+        deadline: tokio::time::Instant::now() + io_timeout,
+    });
+    conn.read_deadline = None;
+    Ok(())
+}
+
+async fn flush_pending_write(conn: &mut ActiveSeedLinkConn) -> Result<(), RecordStreamError> {
+    let Some(pw) = conn.pending_write.as_mut() else {
+        return Ok(());
+    };
+    while pw.written < pw.bytes.len() {
+        match tokio::time::timeout_at(pw.deadline, conn.stream.write(&pw.bytes[pw.written..])).await
+        {
+            Ok(Ok(0)) => {
+                conn.pending_write = None;
+                return Err(RecordStreamError::Io(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "SeedLink socket write returned 0 bytes",
+                )));
+            }
+            Ok(Ok(n)) => pw.written += n,
+            Ok(Err(e)) => {
+                conn.pending_write = None;
+                return Err(e.into());
+            }
+            Err(_) => {
+                conn.pending_write = None;
+                return Err(RecordStreamError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "SeedLink socket write timed out",
+                )));
+            }
+        }
+    }
+    match tokio::time::timeout_at(pw.deadline, conn.stream.flush()).await {
+        Ok(Ok(())) => {
+            conn.pending_write = None;
+            Ok(())
+        }
+        Ok(Err(e)) => {
+            conn.pending_write = None;
+            Err(e.into())
+        }
+        Err(_) => {
+            conn.pending_write = None;
+            Err(RecordStreamError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "SeedLink socket write timed out",
+            )))
+        }
+    }
+}
+
+async fn connect_and_negotiate_owned(
+    endpoint: SeedLinkEndpoint,
+    hs: ClientHandshake,
+    io_timeout: Duration,
+) -> Result<ActiveSeedLinkConn, RecordStreamError> {
+    connect_and_negotiate(&endpoint, &hs, io_timeout).await
 }
 
 enum RawPacket {
@@ -1409,7 +1923,7 @@ async fn connect_and_negotiate(
             let _cap_reply =
                 ServerReply::parse(&read_crlf_line(&mut stream, &mut recv_buf, io_timeout).await?)?;
         }
-        if hs.batch_mode {
+        if hs.batch_mode && !hs.info_only {
             let batch_cmd = Command::Batch.to_wire(proto)?;
             write_all_timed(&mut stream, batch_cmd.as_bytes(), io_timeout).await?;
             let _ =
@@ -1418,73 +1932,75 @@ async fn connect_and_negotiate(
     }
 
     // 3. Stream negotiation (STATION / SELECT / DATA / FETCH / TIME / END / ENDFETCH)
-    let commands = hs.build_stream_commands(proto)?;
-    if proto == ProtocolVersion::V4_0 {
-        // Pipeline commands in batches (excluding trailing END/ENDFETCH), then read all replies.
-        let (pipeline, terminator) = if commands
-            .last()
-            .is_some_and(|c| matches!(c, Command::End | Command::EndFetch))
-        {
-            (&commands[..commands.len() - 1], commands.last())
-        } else {
-            (&commands[..], None)
-        };
-
-        for chunk in pipeline.chunks(100) {
-            let mut batch_wire = String::new();
-            for c in chunk {
-                batch_wire.push_str(&c.to_wire(proto)?);
-            }
-            write_all_timed(&mut stream, batch_wire.as_bytes(), io_timeout).await?;
-            for c in chunk {
-                let reply = ServerReply::parse(
-                    &read_crlf_line(&mut stream, &mut recv_buf, io_timeout).await?,
-                )?;
-                if let ServerReply::Error { code, message, .. } = reply {
-                    return Err(RecordStreamError::Protocol(ProtoError::InvalidCommand(
-                        format!("{c:?} rejected ({code:?}): {}", message.unwrap_or_default()),
-                    )));
-                }
-            }
-        }
-
-        if let Some(end_cmd) = terminator {
-            let wire = end_cmd.to_wire(proto)?;
-            write_all_timed(&mut stream, wire.as_bytes(), io_timeout).await?;
-        }
-    } else {
-        let is_uni = !commands.is_empty()
-            && !commands
-                .iter()
-                .any(|c| matches!(c, Command::Station(_) | Command::End));
-        for cmd in &commands {
-            let wire = cmd.to_wire(proto)?;
-            write_all_timed(&mut stream, wire.as_bytes(), io_timeout).await?;
-            let expects_ack = match cmd {
-                Command::Select(_) => !hs.batch_mode || is_uni,
-                Command::Station(_) => !hs.batch_mode,
-                Command::Data { .. } | Command::Fetch { .. } | Command::Time { .. } => {
-                    !is_uni && !hs.batch_mode
-                }
-                Command::End => false,
-                _ => false,
+    if !hs.info_only {
+        let commands = hs.build_stream_commands(proto)?;
+        if proto == ProtocolVersion::V4_0 {
+            // Pipeline commands in batches (excluding trailing END/ENDFETCH), then read all replies.
+            let (pipeline, terminator) = if commands
+                .last()
+                .is_some_and(|c| matches!(c, Command::End | Command::EndFetch))
+            {
+                (&commands[..commands.len() - 1], commands.last())
+            } else {
+                (&commands[..], None)
             };
-            if expects_ack {
-                let reply = ServerReply::parse(
-                    &read_crlf_line(&mut stream, &mut recv_buf, io_timeout).await?,
-                )?;
-                if !reply.is_ok()
-                    && matches!(
-                        cmd,
-                        Command::Select(_)
-                            | Command::Data { .. }
-                            | Command::Fetch { .. }
-                            | Command::Time { .. }
-                    )
-                {
-                    return Err(RecordStreamError::Protocol(ProtoError::InvalidCommand(
-                        format!("v3 command rejected: {cmd:?}"),
-                    )));
+
+            for chunk in pipeline.chunks(100) {
+                let mut batch_wire = String::new();
+                for c in chunk {
+                    batch_wire.push_str(&c.to_wire(proto)?);
+                }
+                write_all_timed(&mut stream, batch_wire.as_bytes(), io_timeout).await?;
+                for c in chunk {
+                    let reply = ServerReply::parse(
+                        &read_crlf_line(&mut stream, &mut recv_buf, io_timeout).await?,
+                    )?;
+                    if let ServerReply::Error { code, message, .. } = reply {
+                        return Err(RecordStreamError::Protocol(ProtoError::InvalidCommand(
+                            format!("{c:?} rejected ({code:?}): {}", message.unwrap_or_default()),
+                        )));
+                    }
+                }
+            }
+
+            if let Some(end_cmd) = terminator {
+                let wire = end_cmd.to_wire(proto)?;
+                write_all_timed(&mut stream, wire.as_bytes(), io_timeout).await?;
+            }
+        } else {
+            let is_uni = !commands.is_empty()
+                && !commands
+                    .iter()
+                    .any(|c| matches!(c, Command::Station(_) | Command::End));
+            for cmd in &commands {
+                let wire = cmd.to_wire(proto)?;
+                write_all_timed(&mut stream, wire.as_bytes(), io_timeout).await?;
+                let expects_ack = match cmd {
+                    Command::Select(_) => !hs.batch_mode || is_uni,
+                    Command::Station(_) => !hs.batch_mode,
+                    Command::Data { .. } | Command::Fetch { .. } | Command::Time { .. } => {
+                        !is_uni && !hs.batch_mode
+                    }
+                    Command::End => false,
+                    _ => false,
+                };
+                if expects_ack {
+                    let reply = ServerReply::parse(
+                        &read_crlf_line(&mut stream, &mut recv_buf, io_timeout).await?,
+                    )?;
+                    if !reply.is_ok()
+                        && matches!(
+                            cmd,
+                            Command::Select(_)
+                                | Command::Data { .. }
+                                | Command::Fetch { .. }
+                                | Command::Time { .. }
+                        )
+                    {
+                        return Err(RecordStreamError::Protocol(ProtoError::InvalidCommand(
+                            format!("v3 command rejected: {cmd:?}"),
+                        )));
+                    }
                 }
             }
         }
@@ -1494,6 +2010,8 @@ async fn connect_and_negotiate(
         stream,
         protocol: proto,
         recv_buf,
+        read_deadline: None,
+        pending_write: None,
     })
 }
 
@@ -1558,13 +2076,15 @@ async fn read_crlf_line(
 
 async fn read_next_seedlink_packet(
     conn: &mut ActiveSeedLinkConn,
-    io_timeout: Duration,
+    wait_timeout: Duration,
+    cap_deadline: Option<tokio::time::Instant>,
 ) -> Result<RawPacket, RecordStreamError> {
     loop {
         match conn.protocol {
             ProtocolVersion::V3_1 => {
                 if let Some((frame, consumed)) = V3Frame::try_decode(&conn.recv_buf)? {
                     conn.recv_buf.drain(..consumed);
+                    conn.read_deadline = None;
                     return Ok(match frame {
                         V3Frame::Data { seq, payload } => RawPacket::V3Data { seq, payload },
                         V3Frame::Info { continued, payload } => {
@@ -1577,6 +2097,7 @@ async fn read_next_seedlink_packet(
             ProtocolVersion::V4_0 => {
                 if let Some((frame, consumed)) = V4Frame::try_decode(&conn.recv_buf)? {
                     conn.recv_buf.drain(..consumed);
+                    conn.read_deadline = None;
                     return Ok(match frame {
                         V4Frame::Packet {
                             format,
@@ -1598,6 +2119,7 @@ async fn read_next_seedlink_packet(
         }
 
         if conn.recv_buf.len() >= MAX_RECV_BUF_BYTES {
+            conn.read_deadline = None;
             return Err(RecordStreamError::Protocol(ProtoError::InvalidFrame(
                 format!("SeedLink receive buffer exceeds {MAX_RECV_BUF_BYTES} byte limit"),
             )));
@@ -1605,14 +2127,26 @@ async fn read_next_seedlink_packet(
 
         let mut tmp = [0u8; 8192];
         let max_read = (MAX_RECV_BUF_BYTES - conn.recv_buf.len()).min(tmp.len());
-        let n = timeout(io_timeout, conn.stream.read(&mut tmp[..max_read]))
+        let base_deadline = *conn
+            .read_deadline
+            .get_or_insert_with(|| tokio::time::Instant::now() + wait_timeout);
+        let effective_deadline = match cap_deadline {
+            Some(cap) => base_deadline.min(cap),
+            None => base_deadline,
+        };
+        let n = tokio::time::timeout_at(effective_deadline, conn.stream.read(&mut tmp[..max_read]))
             .await
             .map_err(|_| {
+                conn.read_deadline = None;
                 RecordStreamError::Io(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     "SeedLink packet read timed out",
                 ))
-            })??;
+            })?
+            .inspect_err(|_| {
+                conn.read_deadline = None;
+            })?;
+        conn.read_deadline = None;
         if n == 0 {
             return Err(RecordStreamError::Io(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
@@ -1630,11 +2164,7 @@ fn open_shm_reader(
     let reader = ShmRingReader::open(path)?;
     let headroom = configured_headroom.unwrap_or_else(|| {
         let slots = reader.slot_count();
-        if slots >= 16 {
-            (slots / 4).min(256)
-        } else {
-            0
-        }
+        if slots >= 16 { (slots / 4).min(256) } else { 0 }
     });
     Ok(reader.with_overrun_headroom(headroom))
 }
@@ -1680,6 +2210,8 @@ mod tests {
             stream: Box::new(client_io),
             protocol: ProtocolVersion::V4_0,
             recv_buf: Vec::new(),
+            read_deadline: None,
+            pending_write: None,
         };
         tokio::spawn(async move {
             let mut hdr = Vec::with_capacity(17);
@@ -1689,7 +2221,7 @@ mod tests {
             hdr.push(0);
             let _ = server_io.write_all(&hdr).await;
         });
-        let err = read_next_seedlink_packet(&mut conn, Duration::from_secs(2))
+        let err = read_next_seedlink_packet(&mut conn, Duration::from_secs(2), None)
             .await
             .err()
             .expect("oversized V4 header must fail");
@@ -1708,6 +2240,8 @@ mod tests {
             stream: Box::new(client_stream),
             protocol: ProtocolVersion::V4_0,
             recv_buf: Vec::new(),
+            read_deadline: None,
+            pending_write: None,
         };
         let writer = tokio::spawn(async move {
             let mut hdr = Vec::with_capacity(17 + 255);
@@ -1724,7 +2258,7 @@ mod tests {
                 }
             }
         });
-        let pkt = read_next_seedlink_packet(&mut conn_stream, Duration::from_secs(5))
+        let pkt = read_next_seedlink_packet(&mut conn_stream, Duration::from_secs(5), None)
             .await
             .expect("maximum-size valid V4Frame must succeed within MAX_RECV_BUF_BYTES");
         writer.abort();

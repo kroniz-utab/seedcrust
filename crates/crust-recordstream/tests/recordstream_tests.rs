@@ -2395,3 +2395,2067 @@ async fn shm_auto_headroom_and_post_backfill_lookahead_cleanup() {
 
     srv_handle.abort();
 }
+
+async fn next_record_under_select_ticks(
+    rs: &mut RecordStream,
+    tick_every: Duration,
+    overall_timeout: Duration,
+) -> Result<Option<crust_recordstream::StreamRecord>, String> {
+    let deadline = tokio::time::Instant::now() + overall_timeout;
+    let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + tick_every, tick_every);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(format!(
+                "next_record_under_select_ticks timed out after {}ms",
+                overall_timeout.as_millis()
+            ));
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep(remaining) => {
+                return Err(format!(
+                    "next_record_under_select_ticks timed out after {}ms",
+                    overall_timeout.as_millis()
+                ));
+            }
+            _ = ticker.tick() => {}
+            res = rs.next_record() => {
+                return res.map_err(|e| e.to_string());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn issue72_seedlink_backoff_and_slow_handshake_survive_select_cancellation() {
+    use std::sync::atomic::AtomicBool;
+    use tokio::sync::Mutex;
+
+    let r1 = build_ms3("FDSN:XX_S00_00_B_H_Z", 1);
+    let r2 = build_ms3("FDSN:XX_S00_00_B_H_Z", 2);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let conns = Arc::new(AtomicUsize::new(0));
+    let aborted_handshakes = Arc::new(AtomicUsize::new(0));
+    let disconnect_at: Arc<Mutex<Option<tokio::time::Instant>>> = Arc::new(Mutex::new(None));
+    let reconnect_at: Arc<Mutex<Option<tokio::time::Instant>>> = Arc::new(Mutex::new(None));
+    let test_done = Arc::new(AtomicBool::new(false));
+
+    let conns_bg = Arc::clone(&conns);
+    let aborted_bg = Arc::clone(&aborted_handshakes);
+    let disc_bg = Arc::clone(&disconnect_at);
+    let reconn_bg = Arc::clone(&reconnect_at);
+    let done_bg = Arc::clone(&test_done);
+
+    let srv = tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = listener.accept().await {
+            let conn_idx = conns_bg.fetch_add(1, Ordering::SeqCst) + 1;
+            if conn_idx == 2 {
+                let mut g = reconn_bg.lock().await;
+                if g.is_none() {
+                    *g = Some(tokio::time::Instant::now());
+                }
+            }
+            let r1 = r1.clone();
+            let r2 = r2.clone();
+            let aborted_bg = Arc::clone(&aborted_bg);
+            let disc_bg = Arc::clone(&disc_bg);
+            let done_bg = Arc::clone(&done_bg);
+
+            tokio::spawn(async move {
+                let mut session = ServerSession::new(false);
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 2048];
+                let mut in_handshake = true;
+
+                loop {
+                    while let Some((line_bytes, _, consumed)) =
+                        crust_slink_proto::try_read_command_line(&buf)
+                    {
+                        let line = String::from_utf8_lossy(line_bytes).into_owned();
+                        buf.drain(..consumed);
+                        for act in session.handle_command(&line) {
+                            match act {
+                                ServerAction::SendHello => {
+                                    if conn_idx >= 2 {
+                                        tokio::time::sleep(Duration::from_millis(25)).await;
+                                    }
+                                    let hello = HelloResponse {
+                                        software: "SeedLink v4.0 (mock)".into(),
+                                        organization: "Test".into(),
+                                        capabilities: vec!["SLPROTO:4.0".into()],
+                                    };
+                                    if tcp.write_all(hello.to_wire().as_bytes()).await.is_err() {
+                                        if in_handshake && !done_bg.load(Ordering::SeqCst) {
+                                            aborted_bg.fetch_add(1, Ordering::SeqCst);
+                                        }
+                                        return;
+                                    }
+                                }
+                                ServerAction::SendReply(rep) => {
+                                    if conn_idx >= 2 {
+                                        tokio::time::sleep(Duration::from_millis(25)).await;
+                                    }
+                                    if tcp.write_all(rep.to_wire_v4().as_bytes()).await.is_err() {
+                                        if in_handshake && !done_bg.load(Ordering::SeqCst) {
+                                            aborted_bg.fetch_add(1, Ordering::SeqCst);
+                                        }
+                                        return;
+                                    }
+                                }
+                                ServerAction::StartTransfer { .. } => {
+                                    in_handshake = false;
+                                    let min_seq = session
+                                        .slots
+                                        .iter()
+                                        .find(|s| s.station_pattern == "XX_S00")
+                                        .and_then(|s| s.start_seq)
+                                        .unwrap_or(0);
+                                    if conn_idx == 1 {
+                                        if min_seq <= 1 {
+                                            let pkt =
+                                                V4Frame::mseed_data(3, 1, "XX_S00", r1.clone())
+                                                    .unwrap()
+                                                    .encode()
+                                                    .unwrap();
+                                            let _ = tcp.write_all(&pkt).await;
+                                        }
+                                        tokio::time::sleep(Duration::from_millis(30)).await;
+                                        *disc_bg.lock().await = Some(tokio::time::Instant::now());
+                                        return;
+                                    } else if min_seq <= 2 {
+                                        let pkt = V4Frame::mseed_data(3, 2, "XX_S00", r2.clone())
+                                            .unwrap()
+                                            .encode()
+                                            .unwrap();
+                                        if tcp.write_all(&pkt).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                }
+                                ServerAction::Close => return,
+                                ServerAction::VerifyAuth(_)
+                                | ServerAction::SendInfo { .. }
+                                | ServerAction::SendCat => {}
+                            }
+                        }
+                    }
+                    match tcp.read(&mut tmp).await {
+                        Ok(0) | Err(_) => {
+                            if in_handshake && !done_bg.load(Ordering::SeqCst) {
+                                aborted_bg.fetch_add(1, Ordering::SeqCst);
+                            }
+                            return;
+                        }
+                        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    }
+                }
+            });
+        }
+    });
+
+    let streams: Vec<StreamConfig> = (0..6)
+        .map(|i| StreamConfig {
+            station_id: format!("XX_S{i:02}"),
+            selectors: vec!["00_B_H_Z".into()],
+            last_seq: None,
+            last_timestamp: None,
+        })
+        .collect();
+
+    let mut cfg = RecordStreamConfig::new(
+        StreamEndpoint::SeedLink(SeedLinkEndpoint::plaintext("127.0.0.1", port)),
+        streams,
+    );
+    cfg.io_timeout = Duration::from_secs(3);
+    cfg.backoff = crust_recordstream::BackoffPolicy {
+        initial: Duration::from_millis(350),
+        max: Duration::from_millis(700),
+        multiplier: 2.0,
+    };
+
+    let mut rs = RecordStream::connect(cfg).await.unwrap();
+    let rec1 = rs.next_record().await.unwrap().unwrap();
+    assert_eq!(rec1.envelope.sequence, 1);
+
+    let rec2 =
+        next_record_under_select_ticks(&mut rs, Duration::from_millis(100), Duration::from_secs(4))
+            .await
+            .expect("seq 2 must arrive across 100ms select! cancellations")
+            .expect("expected Some(rec2)");
+    assert_eq!(rec2.envelope.sequence, 2);
+
+    test_done.store(true, Ordering::SeqCst);
+    srv.abort();
+
+    let disc = disconnect_at.lock().await.expect("disconnect_at recorded");
+    let reconn = reconnect_at.lock().await.expect("reconnect_at recorded");
+    let elapsed = reconn.saturating_duration_since(disc);
+    assert!(
+        elapsed >= Duration::from_millis(300),
+        "expected >=300ms backoff preserved under 100ms ticks, got {}ms",
+        elapsed.as_millis()
+    );
+    assert_eq!(conns.load(Ordering::SeqCst), 2);
+    assert_eq!(aborted_handshakes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn issue72_stalled_seedlink_honors_io_timeout_keepalive_and_idle_timeout_across_select_ticks()
+{
+    use std::sync::atomic::AtomicBool;
+    use tokio::sync::Notify;
+
+    // 1. Stalled SeedLink socket with io_timeout=300ms under 100ms select! ticks.
+    {
+        let r1 = build_ms3("FDSN:XX_TEST_00_B_H_Z", 1);
+        let r2 = build_ms3("FDSN:XX_TEST_00_B_H_Z", 2);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let conns = Arc::new(AtomicUsize::new(0));
+        let hold_notify = Arc::new(Notify::new());
+        let test_done = Arc::new(AtomicBool::new(false));
+
+        let conns_bg = Arc::clone(&conns);
+        let hold_bg = Arc::clone(&hold_notify);
+        let done_bg = Arc::clone(&test_done);
+
+        let srv = tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = listener.accept().await {
+                let conn_idx = conns_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                let r1 = r1.clone();
+                let r2 = r2.clone();
+                let hold_bg = Arc::clone(&hold_bg);
+                let done_bg = Arc::clone(&done_bg);
+
+                tokio::spawn(async move {
+                    let mut session = ServerSession::new(false).with_single_station("XX_TEST");
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 2048];
+                    loop {
+                        while let Some((line_bytes, _, consumed)) =
+                            crust_slink_proto::try_read_command_line(&buf)
+                        {
+                            let line = String::from_utf8_lossy(line_bytes).into_owned();
+                            buf.drain(..consumed);
+                            for act in session.handle_command(&line) {
+                                match act {
+                                    ServerAction::SendHello => {
+                                        let hello = HelloResponse {
+                                            software: "SeedLink v4.0 (stalled mock)".into(),
+                                            organization: "Test".into(),
+                                            capabilities: vec!["SLPROTO:4.0".into()],
+                                        };
+                                        let _ = tcp.write_all(hello.to_wire().as_bytes()).await;
+                                    }
+                                    ServerAction::SendReply(rep) => {
+                                        let _ = tcp.write_all(rep.to_wire_v4().as_bytes()).await;
+                                    }
+                                    ServerAction::StartTransfer { .. } => {
+                                        if conn_idx == 1 {
+                                            let pkt =
+                                                V4Frame::mseed_data(3, 1, "XX_TEST", r1.clone())
+                                                    .unwrap()
+                                                    .encode()
+                                                    .unwrap();
+                                            let _ = tcp.write_all(&pkt).await;
+                                            while !done_bg.load(Ordering::SeqCst) {
+                                                hold_bg.notified().await;
+                                            }
+                                            return;
+                                        } else {
+                                            let pkt =
+                                                V4Frame::mseed_data(3, 2, "XX_TEST", r2.clone())
+                                                    .unwrap()
+                                                    .encode()
+                                                    .unwrap();
+                                            let _ = tcp.write_all(&pkt).await;
+                                        }
+                                    }
+                                    ServerAction::Close => return,
+                                    ServerAction::VerifyAuth(_)
+                                    | ServerAction::SendInfo { .. }
+                                    | ServerAction::SendCat => {}
+                                }
+                            }
+                        }
+                        if done_bg.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        match tcp.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    }
+                });
+            }
+        });
+
+        let mut cfg = RecordStreamConfig::new(
+            StreamEndpoint::SeedLink(SeedLinkEndpoint::plaintext("127.0.0.1", port)),
+            vec![StreamConfig {
+                station_id: "XX_TEST".into(),
+                selectors: vec!["00_B_H_Z".into()],
+                last_seq: None,
+                last_timestamp: None,
+            }],
+        );
+        cfg.io_timeout = Duration::from_millis(300);
+        cfg.keepalive_interval = None;
+        cfg.backoff.initial = Duration::from_millis(50);
+
+        let mut rs = RecordStream::connect(cfg).await.unwrap();
+        assert_eq!(
+            rs.next_record().await.unwrap().unwrap().envelope.sequence,
+            1
+        );
+
+        let rec2 = next_record_under_select_ticks(
+            &mut rs,
+            Duration::from_millis(100),
+            Duration::from_millis(1500),
+        )
+        .await
+        .expect("stalled SeedLink must hit 300ms io_timeout and deliver seq 2 under 100ms ticks")
+        .expect("expected seq 2");
+        assert_eq!(rec2.envelope.sequence, 2);
+        assert_eq!(conns.load(Ordering::SeqCst), 2);
+
+        test_done.store(true, Ordering::SeqCst);
+        hold_notify.notify_waiters();
+        srv.abort();
+    }
+
+    // 2. Quiet SeedLink socket with keepalive=220ms, io_timeout=400ms, idle_timeout=550ms under 100ms ticks.
+    {
+        let r1 = build_ms3("FDSN:XX_TEST_00_B_H_Z", 1);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let conns = Arc::new(AtomicUsize::new(0));
+        let info_probes = Arc::new(AtomicUsize::new(0));
+        let conns_bg = Arc::clone(&conns);
+        let probes_bg = Arc::clone(&info_probes);
+
+        let srv = tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = listener.accept().await {
+                conns_bg.fetch_add(1, Ordering::SeqCst);
+                let probes_bg = Arc::clone(&probes_bg);
+                let r1 = r1.clone();
+                tokio::spawn(async move {
+                    let mut session = ServerSession::new(false).with_single_station("XX_TEST");
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 2048];
+                    loop {
+                        while let Some((line_bytes, _, consumed)) =
+                            crust_slink_proto::try_read_command_line(&buf)
+                        {
+                            let line = String::from_utf8_lossy(line_bytes).into_owned();
+                            buf.drain(..consumed);
+                            for act in session.handle_command(&line) {
+                                match act {
+                                    ServerAction::SendHello => {
+                                        let hello = HelloResponse {
+                                            software: "SeedLink v4.0 (quiet mock)".into(),
+                                            organization: "Test".into(),
+                                            capabilities: vec!["SLPROTO:4.0".into()],
+                                        };
+                                        let _ = tcp.write_all(hello.to_wire().as_bytes()).await;
+                                    }
+                                    ServerAction::SendReply(rep) => {
+                                        let _ = tcp.write_all(rep.to_wire_v4().as_bytes()).await;
+                                    }
+                                    ServerAction::SendInfo { level, .. } => {
+                                        probes_bg.fetch_add(1, Ordering::SeqCst);
+                                        let json = format!(
+                                            "{{\"software\":\"quiet\",\"item\":\"{level}\"}}"
+                                        );
+                                        let frame = V4Frame::json_info(1, json.into_bytes());
+                                        let _ = tcp.write_all(&frame.encode().unwrap()).await;
+                                    }
+                                    ServerAction::StartTransfer { .. } => {
+                                        let pkt = V4Frame::mseed_data(3, 1, "XX_TEST", r1.clone())
+                                            .unwrap()
+                                            .encode()
+                                            .unwrap();
+                                        let _ = tcp.write_all(&pkt).await;
+                                    }
+                                    ServerAction::Close => return,
+                                    ServerAction::VerifyAuth(_) | ServerAction::SendCat => {}
+                                }
+                            }
+                        }
+                        match tcp.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    }
+                });
+            }
+        });
+
+        let mut cfg = RecordStreamConfig::new(
+            StreamEndpoint::SeedLink(SeedLinkEndpoint::plaintext("127.0.0.1", port)),
+            vec![StreamConfig {
+                station_id: "XX_TEST".into(),
+                selectors: vec!["00_B_H_Z".into()],
+                last_seq: None,
+                last_timestamp: None,
+            }],
+        );
+        cfg.io_timeout = Duration::from_millis(400);
+        cfg.keepalive_interval = Some(Duration::from_millis(220));
+        cfg.idle_timeout = Some(Duration::from_millis(550));
+        cfg.backoff.initial = Duration::from_millis(20);
+
+        let mut rs = RecordStream::connect(cfg).await.unwrap();
+        assert_eq!(
+            rs.next_record().await.unwrap().unwrap().envelope.sequence,
+            1
+        );
+
+        let idle_res = next_record_under_select_ticks(
+            &mut rs,
+            Duration::from_millis(100),
+            Duration::from_millis(1500),
+        )
+        .await
+        .expect("idle_timeout must fire within 1500ms under 100ms select! ticks");
+        assert!(idle_res.is_none(), "expected Ok(None) on idle_timeout");
+        assert_eq!(conns.load(Ordering::SeqCst), 1);
+        assert!(
+            info_probes.load(Ordering::SeqCst) >= 2,
+            "expected >=2 INFO ID keepalive probes across 100ms ticks, got {}",
+            info_probes.load(Ordering::SeqCst)
+        );
+        srv.abort();
+    }
+
+    // 3. Disconnect backoff capped by idle_timeout both under 100ms select! ticks and without ticks.
+    {
+        let r1 = build_ms3("FDSN:XX_TEST_00_B_H_Z", 1);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let conns = Arc::new(AtomicUsize::new(0));
+        let conns_bg = Arc::clone(&conns);
+
+        let srv = tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = listener.accept().await {
+                conns_bg.fetch_add(1, Ordering::SeqCst);
+                let r1 = r1.clone();
+                tokio::spawn(async move {
+                    let mut session = ServerSession::new(false).with_single_station("XX_TEST");
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 2048];
+                    loop {
+                        while let Some((line_bytes, _, consumed)) =
+                            crust_slink_proto::try_read_command_line(&buf)
+                        {
+                            let line = String::from_utf8_lossy(line_bytes).into_owned();
+                            buf.drain(..consumed);
+                            for act in session.handle_command(&line) {
+                                match act {
+                                    ServerAction::SendHello => {
+                                        let hello = HelloResponse {
+                                            software: "SeedLink v4.0 (disc mock)".into(),
+                                            organization: "Test".into(),
+                                            capabilities: vec!["SLPROTO:4.0".into()],
+                                        };
+                                        let _ = tcp.write_all(hello.to_wire().as_bytes()).await;
+                                    }
+                                    ServerAction::SendReply(rep) => {
+                                        let _ = tcp.write_all(rep.to_wire_v4().as_bytes()).await;
+                                    }
+                                    ServerAction::StartTransfer { .. } => {
+                                        let min_seq = session
+                                            .slots
+                                            .first()
+                                            .and_then(|s| s.start_seq)
+                                            .unwrap_or(0);
+                                        if min_seq <= 1 {
+                                            let pkt =
+                                                V4Frame::mseed_data(3, 1, "XX_TEST", r1.clone())
+                                                    .unwrap()
+                                                    .encode()
+                                                    .unwrap();
+                                            let _ = tcp.write_all(&pkt).await;
+                                            tokio::time::sleep(Duration::from_millis(20)).await;
+                                            return;
+                                        }
+                                    }
+                                    ServerAction::Close => return,
+                                    ServerAction::VerifyAuth(_)
+                                    | ServerAction::SendInfo { .. }
+                                    | ServerAction::SendCat => {}
+                                }
+                            }
+                        }
+                        match tcp.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    }
+                });
+            }
+        });
+
+        let mut cfg = RecordStreamConfig::new(
+            StreamEndpoint::SeedLink(SeedLinkEndpoint::plaintext("127.0.0.1", port)),
+            vec![StreamConfig {
+                station_id: "XX_TEST".into(),
+                selectors: vec!["00_B_H_Z".into()],
+                last_seq: None,
+                last_timestamp: None,
+            }],
+        );
+        cfg.io_timeout = Duration::from_secs(2);
+        cfg.idle_timeout = Some(Duration::from_millis(300));
+        cfg.backoff = crust_recordstream::BackoffPolicy {
+            initial: Duration::from_millis(1500),
+            max: Duration::from_millis(3000),
+            multiplier: 2.0,
+        };
+
+        let mut rs = RecordStream::connect(cfg.clone()).await.unwrap();
+        assert_eq!(
+            rs.next_record().await.unwrap().unwrap().envelope.sequence,
+            1
+        );
+
+        let t0 = tokio::time::Instant::now();
+        let tick_res = next_record_under_select_ticks(
+            &mut rs,
+            Duration::from_millis(100),
+            Duration::from_millis(700),
+        )
+        .await
+        .expect("idle_timeout must cap 1500ms backoff under 100ms select! ticks");
+        assert!(tick_res.is_none());
+        assert!(t0.elapsed() < Duration::from_millis(700));
+        assert_eq!(conns.load(Ordering::SeqCst), 1);
+
+        let mut rs_plain = RecordStream::connect(cfg).await.unwrap();
+        assert_eq!(
+            rs_plain
+                .next_record()
+                .await
+                .unwrap()
+                .unwrap()
+                .envelope
+                .sequence,
+            1
+        );
+        let t1 = tokio::time::Instant::now();
+        let plain_res = tokio::time::timeout(Duration::from_millis(700), rs_plain.next_record())
+            .await
+            .expect("idle_timeout must cap 1500ms backoff without ticks")
+            .unwrap();
+        assert!(plain_res.is_none());
+        assert!(t1.elapsed() < Duration::from_millis(700));
+        assert_eq!(conns.load(Ordering::SeqCst), 2);
+        srv.abort();
+    }
+}
+
+#[tokio::test]
+async fn issue72_shm_backfill_slow_handshake_backoff_and_io_timeout_survive_select_ticks() {
+    use std::sync::atomic::AtomicBool;
+    use tokio::sync::{Mutex, Notify};
+
+    let dir = TempDir::new().unwrap();
+    let shm_path = dir.path().join("issue72_backfill_slow_hs.shm");
+    let mut writer = ShmRingWriter::create(&shm_path, 4, 4352).unwrap();
+
+    let mut all_records = Vec::new();
+    for seq in 1..=8u64 {
+        let raw = build_ms3("FDSN:XX_S00_00_B_H_Z", seq as i32);
+        all_records.push((seq, "XX_S00".to_string(), raw));
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let conns = Arc::new(AtomicUsize::new(0));
+    let aborted_handshakes = Arc::new(AtomicUsize::new(0));
+    let disconnect_at: Arc<Mutex<Option<tokio::time::Instant>>> = Arc::new(Mutex::new(None));
+    let reconnect_at: Arc<Mutex<Option<tokio::time::Instant>>> = Arc::new(Mutex::new(None));
+    let hold_notify = Arc::new(Notify::new());
+    let test_done = Arc::new(AtomicBool::new(false));
+
+    let conns_bg = Arc::clone(&conns);
+    let aborted_bg = Arc::clone(&aborted_handshakes);
+    let disc_bg = Arc::clone(&disconnect_at);
+    let reconn_bg = Arc::clone(&reconnect_at);
+    let hold_bg = Arc::clone(&hold_notify);
+    let done_bg = Arc::clone(&test_done);
+    let stored = all_records.clone();
+
+    let srv = tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = listener.accept().await {
+            let conn_idx = conns_bg.fetch_add(1, Ordering::SeqCst) + 1;
+            if conn_idx == 2 {
+                let mut g = reconn_bg.lock().await;
+                if g.is_none() {
+                    *g = Some(tokio::time::Instant::now());
+                }
+            }
+            let stored = stored.clone();
+            let aborted_bg = Arc::clone(&aborted_bg);
+            let disc_bg = Arc::clone(&disc_bg);
+            let hold_bg = Arc::clone(&hold_bg);
+            let done_bg = Arc::clone(&done_bg);
+
+            tokio::spawn(async move {
+                let mut session = ServerSession::new(false);
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 2048];
+                let mut in_handshake = true;
+
+                loop {
+                    while let Some((line_bytes, _, consumed)) =
+                        crust_slink_proto::try_read_command_line(&buf)
+                    {
+                        let line = String::from_utf8_lossy(line_bytes).into_owned();
+                        buf.drain(..consumed);
+                        for act in session.handle_command(&line) {
+                            match act {
+                                ServerAction::SendHello => {
+                                    tokio::time::sleep(Duration::from_millis(25)).await;
+                                    let hello = HelloResponse {
+                                        software: "SeedLink v4.0 (slow backfill)".into(),
+                                        organization: "Test".into(),
+                                        capabilities: vec!["SLPROTO:4.0".into()],
+                                    };
+                                    if tcp.write_all(hello.to_wire().as_bytes()).await.is_err() {
+                                        if in_handshake && !done_bg.load(Ordering::SeqCst) {
+                                            aborted_bg.fetch_add(1, Ordering::SeqCst);
+                                        }
+                                        return;
+                                    }
+                                }
+                                ServerAction::SendReply(rep) => {
+                                    tokio::time::sleep(Duration::from_millis(25)).await;
+                                    if tcp.write_all(rep.to_wire_v4().as_bytes()).await.is_err() {
+                                        if in_handshake && !done_bg.load(Ordering::SeqCst) {
+                                            aborted_bg.fetch_add(1, Ordering::SeqCst);
+                                        }
+                                        return;
+                                    }
+                                }
+                                ServerAction::StartTransfer { fetch_only } => {
+                                    in_handshake = false;
+                                    let min_seq = session
+                                        .slots
+                                        .iter()
+                                        .find(|s| s.station_pattern == "XX_S00")
+                                        .and_then(|s| s.start_seq)
+                                        .unwrap_or(0);
+                                    if conn_idx == 1 {
+                                        for (seq, sta, raw) in &stored {
+                                            if *seq == 3 && *seq >= min_seq {
+                                                let pkt =
+                                                    V4Frame::mseed_data(3, *seq, sta, raw.clone())
+                                                        .unwrap()
+                                                        .encode()
+                                                        .unwrap();
+                                                let _ = tcp.write_all(&pkt).await;
+                                                break;
+                                            }
+                                        }
+                                        // Stall until the client's 300ms io_timeout closes the socket.
+                                        tokio::select! {
+                                            _ = hold_bg.notified() => return,
+                                            _ = tcp.read(&mut tmp) => {
+                                                let mut g = disc_bg.lock().await;
+                                                if g.is_none() {
+                                                    *g = Some(tokio::time::Instant::now());
+                                                }
+                                                return;
+                                            }
+                                        }
+                                    } else {
+                                        for (seq, sta, raw) in &stored {
+                                            if *seq < min_seq {
+                                                continue;
+                                            }
+                                            let pkt =
+                                                V4Frame::mseed_data(3, *seq, sta, raw.clone())
+                                                    .unwrap()
+                                                    .encode()
+                                                    .unwrap();
+                                            if tcp.write_all(&pkt).await.is_err() {
+                                                return;
+                                            }
+                                        }
+                                        if fetch_only {
+                                            let _ = tcp.write_all(b"END").await;
+                                        }
+                                    }
+                                }
+                                ServerAction::Close => return,
+                                ServerAction::VerifyAuth(_)
+                                | ServerAction::SendInfo { .. }
+                                | ServerAction::SendCat => {}
+                            }
+                        }
+                    }
+                    if done_bg.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    match tcp.read(&mut tmp).await {
+                        Ok(0) | Err(_) => {
+                            if in_handshake && !done_bg.load(Ordering::SeqCst) {
+                                aborted_bg.fetch_add(1, Ordering::SeqCst);
+                            }
+                            return;
+                        }
+                        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    }
+                }
+            });
+        }
+    });
+
+    for (seq, _, raw) in &all_records[0..2] {
+        let env = WaveformEnvelope::from_mseed_record(*seq, raw.clone()).unwrap();
+        writer.write_frame(&env.to_ipc_frame().unwrap()).unwrap();
+    }
+
+    let streams: Vec<StreamConfig> = (0..6)
+        .map(|i| StreamConfig {
+            station_id: format!("XX_S{i:02}"),
+            selectors: vec!["00_B_H_Z".into()],
+            last_seq: None,
+            last_timestamp: None,
+        })
+        .collect();
+
+    let mut cfg = RecordStreamConfig::new(
+        StreamEndpoint::Shm {
+            path: shm_path,
+            backfill: Some(Box::new(SeedLinkEndpoint::plaintext("127.0.0.1", port))),
+        },
+        streams,
+    );
+    cfg.shm_poll_interval = Duration::from_millis(5);
+    cfg.io_timeout = Duration::from_millis(300);
+    cfg.backoff = crust_recordstream::BackoffPolicy {
+        initial: Duration::from_millis(300),
+        max: Duration::from_millis(600),
+        multiplier: 2.0,
+    };
+
+    let mut rs = RecordStream::connect(cfg).await.unwrap();
+    assert_eq!(
+        rs.next_record().await.unwrap().unwrap().envelope.sequence,
+        1
+    );
+    assert_eq!(
+        rs.next_record().await.unwrap().unwrap().envelope.sequence,
+        2
+    );
+
+    for (seq, _, raw) in &all_records[2..8] {
+        let env = WaveformEnvelope::from_mseed_record(*seq, raw.clone()).unwrap();
+        writer.write_frame(&env.to_ipc_frame().unwrap()).unwrap();
+    }
+
+    let mut got = vec![1u64, 2u64];
+    for expected in 3..=8u64 {
+        let rec = next_record_under_select_ticks(
+            &mut rs,
+            Duration::from_millis(100),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("backfill seq {expected} failed under 100ms ticks: {e}"))
+        .unwrap();
+        assert_eq!(rec.envelope.sequence, expected);
+        got.push(rec.envelope.sequence);
+    }
+
+    test_done.store(true, Ordering::SeqCst);
+    hold_notify.notify_waiters();
+    srv.abort();
+
+    assert_eq!(got, (1..=8).collect::<Vec<u64>>());
+    assert_eq!(conns.load(Ordering::SeqCst), 2);
+    assert_eq!(aborted_handshakes.load(Ordering::SeqCst), 0);
+
+    let disc = disconnect_at.lock().await.expect("disconnect_at recorded");
+    let reconn = reconnect_at.lock().await.expect("reconnect_at recorded");
+    let elapsed = reconn.saturating_duration_since(disc);
+    assert!(
+        elapsed >= Duration::from_millis(250),
+        "expected >=250ms backfill backoff preserved across 100ms ticks, got {}ms",
+        elapsed.as_millis()
+    );
+}
+
+#[tokio::test]
+async fn issue72_request_info_does_not_return_stale_keepalive_info_id_reply() {
+    use tokio::sync::Notify;
+
+    let r1 = build_ms3("FDSN:XX_TEST_00_B_H_Z", 1);
+    let r2 = build_ms3("FDSN:XX_TEST_00_B_H_Z", 2);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let info_id_seen = Arc::new(Notify::new());
+    let info_id_bg = Arc::clone(&info_id_seen);
+
+    let srv = tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = listener.accept().await {
+            let r1 = r1.clone();
+            let r2 = r2.clone();
+            let info_id_bg = Arc::clone(&info_id_bg);
+
+            tokio::spawn(async move {
+                let mut session = ServerSession::new(false).with_single_station("XX_TEST");
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 2048];
+                loop {
+                    while let Some((line_bytes, _, consumed)) =
+                        crust_slink_proto::try_read_command_line(&buf)
+                    {
+                        let line = String::from_utf8_lossy(line_bytes).into_owned();
+                        buf.drain(..consumed);
+                        for act in session.handle_command(&line) {
+                            match act {
+                                ServerAction::SendHello => {
+                                    let hello = HelloResponse {
+                                        software: "SeedLink v4.0 (ka-interleave mock)".into(),
+                                        organization: "Test".into(),
+                                        capabilities: vec!["SLPROTO:4.0".into()],
+                                    };
+                                    if tcp.write_all(hello.to_wire().as_bytes()).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                ServerAction::SendReply(rep) => {
+                                    if tcp.write_all(rep.to_wire_v4().as_bytes()).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                ServerAction::SendInfo { level, .. } => {
+                                    if level == InfoLevel::Id {
+                                        info_id_bg.notify_one();
+                                        tokio::time::sleep(Duration::from_millis(40)).await;
+                                        let frame = V4Frame::json_info(
+                                            1,
+                                            br#"{"software":"keepalive-id","item":"ID"}"#.to_vec(),
+                                        );
+                                        if tcp.write_all(&frame.encode().unwrap()).await.is_err() {
+                                            return;
+                                        }
+                                    } else {
+                                        let frame = V4Frame::json_info(
+                                            2,
+                                            br#"{"software":"streams-body","station":[{"id":"XX_TEST"}]}"#.to_vec(),
+                                        );
+                                        if tcp.write_all(&frame.encode().unwrap()).await.is_err() {
+                                            return;
+                                        }
+                                        let pkt = V4Frame::mseed_data(3, 2, "XX_TEST", r2.clone())
+                                            .unwrap()
+                                            .encode()
+                                            .unwrap();
+                                        if tcp.write_all(&pkt).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                }
+                                ServerAction::StartTransfer { .. } => {
+                                    let pkt = V4Frame::mseed_data(3, 1, "XX_TEST", r1.clone())
+                                        .unwrap()
+                                        .encode()
+                                        .unwrap();
+                                    if tcp.write_all(&pkt).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                ServerAction::Close => return,
+                                ServerAction::VerifyAuth(_) | ServerAction::SendCat => {}
+                            }
+                        }
+                    }
+                    match tcp.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    }
+                }
+            });
+        }
+    });
+
+    let mut cfg = RecordStreamConfig::new(
+        StreamEndpoint::SeedLink(SeedLinkEndpoint::plaintext("127.0.0.1", port)),
+        vec![StreamConfig {
+            station_id: "XX_TEST".into(),
+            selectors: vec!["00_B_H_Z".into()],
+            last_seq: None,
+            last_timestamp: None,
+        }],
+    );
+    cfg.io_timeout = Duration::from_secs(2);
+    cfg.keepalive_interval = Some(Duration::from_millis(120));
+
+    let mut rs = RecordStream::connect(cfg).await.unwrap();
+    assert_eq!(
+        rs.next_record().await.unwrap().unwrap().envelope.sequence,
+        1
+    );
+
+    // Trigger keepalive INFO ID send inside next_record(), then cancel immediately before reply arrives.
+    tokio::select! {
+        biased;
+        _ = info_id_seen.notified() => {}
+        res = rs.next_record() => {
+            panic!("expected next_record() to be cancelled while awaiting keepalive INFO ID, got {res:?}");
+        }
+    }
+
+    let info_bytes =
+        tokio::time::timeout(Duration::from_secs(2), rs.request_info(InfoLevel::Streams))
+            .await
+            .expect("request_info must complete within 2s")
+            .unwrap();
+    let info_txt = String::from_utf8_lossy(&info_bytes);
+    assert!(
+        info_txt.contains("XX_TEST") && !info_txt.contains("keepalive-id"),
+        "expected INFO STREAMS body rather than stale keepalive INFO ID reply, got: {info_txt}"
+    );
+
+    let rec2 = tokio::time::timeout(Duration::from_secs(2), rs.next_record())
+        .await
+        .expect("seq 2 must arrive after request_info")
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec2.envelope.sequence, 2);
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn issue68_v3_corrupt_mseed_record_skipped_without_disconnect() {
+    use std::sync::atomic::AtomicUsize;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let conns = Arc::new(AtomicUsize::new(0));
+    let conns_bg = Arc::clone(&conns);
+    let ms2_1 = build_ms2("XX", "TEST", 1);
+    let ms2_3 = build_ms2("XX", "TEST", 3);
+
+    let srv_handle = tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = listener.accept().await {
+            let conns_bg = Arc::clone(&conns_bg);
+            let ms2_1 = ms2_1.clone();
+            let ms2_3 = ms2_3.clone();
+            tokio::spawn(async move {
+                let mut session = ServerSession::new(false).with_single_station("XX_TEST");
+                let mut conn_idx = 0usize;
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 2048];
+                loop {
+                    while let Some((line_bytes, _, consumed)) =
+                        crust_slink_proto::try_read_command_line(&buf)
+                    {
+                        let line = String::from_utf8_lossy(line_bytes).into_owned();
+                        buf.drain(..consumed);
+                        for act in session.handle_command(&line) {
+                            match act {
+                                ServerAction::SendHello => {
+                                    if conn_idx == 0 {
+                                        conn_idx = conns_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                                    }
+                                    let hello = HelloResponse {
+                                        software: "SeedLink v3.1 (mock)".into(),
+                                        organization: "Test".into(),
+                                        capabilities: vec!["SLPROTO:3.1".into()],
+                                    };
+                                    if tcp.write_all(hello.to_wire().as_bytes()).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                ServerAction::SendReply(rep) => {
+                                    if conn_idx == 0 {
+                                        return;
+                                    }
+                                    let wire = rep.to_wire_v3();
+                                    if tcp.write_all(wire.as_bytes()).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                ServerAction::StartTransfer { .. } => {
+                                    if conn_idx == 0 {
+                                        return;
+                                    }
+                                    let mut payload_bytes = Vec::new();
+                                    payload_bytes.extend_from_slice(
+                                        &V3Frame::Data {
+                                            seq: 1,
+                                            payload: ms2_1.clone(),
+                                        }
+                                        .encode()
+                                        .unwrap(),
+                                    );
+                                    payload_bytes.extend_from_slice(b"SL000002");
+                                    payload_bytes.extend_from_slice(&vec![b'X'; 512]);
+                                    payload_bytes.extend_from_slice(
+                                        &V3Frame::Data {
+                                            seq: 3,
+                                            payload: ms2_3.clone(),
+                                        }
+                                        .encode()
+                                        .unwrap(),
+                                    );
+                                    if tcp.write_all(&payload_bytes).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    match tcp.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    }
+                }
+            });
+        }
+    });
+
+    let mut ep = SeedLinkEndpoint::plaintext("127.0.0.1", port);
+    ep.protocol = ProtocolPreference::PinV3;
+    let mut cfg = RecordStreamConfig::new(
+        StreamEndpoint::SeedLink(ep),
+        vec![StreamConfig {
+            station_id: "XX_TEST".into(),
+            selectors: vec![],
+            last_seq: None,
+            last_timestamp: None,
+        }],
+    );
+    cfg.io_timeout = Duration::from_secs(1);
+
+    let mut rs = RecordStream::connect(cfg).await.unwrap();
+    let r1 = tokio::time::timeout(Duration::from_secs(2), rs.next_record())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(r1.envelope.sequence, 1);
+
+    let r3 = tokio::time::timeout(Duration::from_secs(2), rs.next_record())
+        .await
+        .expect("must skip corrupt v3 record and yield seq 3")
+        .unwrap()
+        .unwrap();
+    assert_eq!(r3.envelope.sequence, 3);
+    assert_eq!(conns.load(Ordering::SeqCst), 1);
+    assert_eq!(rs.last_sequence(), Some(3));
+
+    srv_handle.abort();
+}
+
+#[tokio::test]
+async fn issue68_v4_corrupt_mseed_record_skipped_and_advances_sequence_live_and_backfill() {
+    use std::sync::atomic::AtomicU64;
+
+    // Part A: live SeedLink v4 skips corrupt record, advances sequence past it on reconnect.
+    let live_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let live_port = live_listener.local_addr().unwrap().port();
+    let live_conns = Arc::new(AtomicUsize::new(0));
+    let live_conns_bg = Arc::clone(&live_conns);
+    let live_conn2_start = Arc::new(AtomicU64::new(u64::MAX));
+    let live_conn2_start_bg = Arc::clone(&live_conn2_start);
+
+    let live_srv = tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = live_listener.accept().await {
+            let live_conns_bg = Arc::clone(&live_conns_bg);
+            let live_conn2_start_bg = Arc::clone(&live_conn2_start_bg);
+            tokio::spawn(async move {
+                let mut session = ServerSession::new(false).with_single_station("XX_TEST");
+                let mut conn_idx = 0usize;
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 2048];
+                loop {
+                    while let Some((line_bytes, _, consumed)) =
+                        crust_slink_proto::try_read_command_line(&buf)
+                    {
+                        let line = String::from_utf8_lossy(line_bytes).into_owned();
+                        buf.drain(..consumed);
+                        for act in session.handle_command(&line) {
+                            match act {
+                                ServerAction::SendHello => {
+                                    if conn_idx == 0 {
+                                        conn_idx = live_conns_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                                    }
+                                    let hello = HelloResponse {
+                                        software: "SeedLink v4.0 (mock)".into(),
+                                        organization: "Test".into(),
+                                        capabilities: vec![
+                                            "SLPROTO:3.1".into(),
+                                            "SLPROTO:4.0".into(),
+                                            "CAP".into(),
+                                        ],
+                                    };
+                                    if tcp.write_all(hello.to_wire().as_bytes()).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                ServerAction::SendReply(rep) => {
+                                    if conn_idx == 0 {
+                                        return;
+                                    }
+                                    let wire = rep.to_wire_v4();
+                                    if tcp.write_all(wire.as_bytes()).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                ServerAction::StartTransfer { .. } => {
+                                    if conn_idx == 0 {
+                                        return;
+                                    }
+                                    if conn_idx == 1 {
+                                        let valid10 = V4Frame::mseed_data(
+                                            3,
+                                            10,
+                                            "XX_TEST",
+                                            build_ms3("FDSN:XX_TEST_00_B_H_Z", 10),
+                                        )
+                                        .unwrap()
+                                        .encode()
+                                        .unwrap();
+                                        let corrupt11 = V4Frame::Packet {
+                                            format: b'3',
+                                            subformat: b'D',
+                                            seq: 11,
+                                            station_id: "XX_TEST".into(),
+                                            payload: vec![b'B'; 64],
+                                        }
+                                        .encode()
+                                        .unwrap();
+                                        let _ = tcp.write_all(&valid10).await;
+                                        let _ = tcp.write_all(&corrupt11).await;
+                                        let _ = tcp.shutdown().await;
+                                        return;
+                                    }
+                                    let start_seq = session
+                                        .slots
+                                        .first()
+                                        .and_then(|s| s.start_seq)
+                                        .unwrap_or(0);
+                                    if conn_idx == 2 {
+                                        live_conn2_start_bg.store(start_seq, Ordering::SeqCst);
+                                    }
+                                    let seq = start_seq.max(12);
+                                    let valid_next = V4Frame::mseed_data(
+                                        3,
+                                        seq,
+                                        "XX_TEST",
+                                        build_ms3("FDSN:XX_TEST_00_B_H_Z", seq as i32),
+                                    )
+                                    .unwrap()
+                                    .encode()
+                                    .unwrap();
+                                    if tcp.write_all(&valid_next).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    match tcp.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    }
+                }
+            });
+        }
+    });
+
+    let mut live_cfg = RecordStreamConfig::new(
+        StreamEndpoint::SeedLink(SeedLinkEndpoint::plaintext("127.0.0.1", live_port)),
+        vec![StreamConfig {
+            station_id: "XX_TEST".into(),
+            selectors: vec![],
+            last_seq: None,
+            last_timestamp: None,
+        }],
+    );
+    live_cfg.backoff.initial = Duration::from_millis(15);
+    live_cfg.backoff.max = Duration::from_millis(40);
+    live_cfg.io_timeout = Duration::from_secs(1);
+
+    let mut live_rs = RecordStream::connect(live_cfg).await.unwrap();
+    let r10 = tokio::time::timeout(Duration::from_secs(2), live_rs.next_record())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(r10.envelope.sequence, 10);
+
+    let r12 = tokio::time::timeout(Duration::from_secs(2), live_rs.next_record())
+        .await
+        .expect("must skip corrupt v4 seq 11 and resume at seq 12")
+        .unwrap()
+        .unwrap();
+    assert_eq!(r12.envelope.sequence, 12);
+    assert_eq!(live_conn2_start.load(Ordering::SeqCst), 12);
+    assert_eq!(live_conns.load(Ordering::SeqCst), 2);
+    live_srv.abort();
+
+    // Part B: shm:// backfill skips corrupt v4 records, advances sequence across reconnect,
+    // and completes the episode when END trails a corrupt last record.
+    let dir = TempDir::new().unwrap();
+    let shm_path = dir.path().join("wave_issue68.shm");
+    let mut writer = ShmRingWriter::create(&shm_path, 32, 4352).unwrap();
+
+    let all_records: Vec<(u64, Vec<u8>)> = (1..=70u64)
+        .map(|seq| (seq, build_ms3("FDSN:XX_TEST_00_B_H_Z", seq as i32)))
+        .collect();
+    for (seq, raw) in all_records.iter().take(32) {
+        writer
+            .write_frame(
+                &WaveformEnvelope::from_mseed_record(*seq, raw.clone())
+                    .unwrap()
+                    .to_ipc_frame()
+                    .unwrap(),
+            )
+            .unwrap();
+    }
+
+    let bf_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bf_port = bf_listener.local_addr().unwrap().port();
+    let bf_conns = Arc::new(AtomicUsize::new(0));
+    let bf_conns_bg = Arc::clone(&bf_conns);
+    let bf_conn2_start = Arc::new(AtomicU64::new(u64::MAX));
+    let bf_conn2_start_bg = Arc::clone(&bf_conn2_start);
+    let bf_records = all_records.clone();
+
+    let bf_srv = tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = bf_listener.accept().await {
+            let bf_conns_bg = Arc::clone(&bf_conns_bg);
+            let bf_conn2_start_bg = Arc::clone(&bf_conn2_start_bg);
+            let bf_records = bf_records.clone();
+            tokio::spawn(async move {
+                let mut session = ServerSession::new(false).with_single_station("XX_TEST");
+                let mut conn_idx = 0usize;
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 2048];
+                loop {
+                    while let Some((line_bytes, _, consumed)) =
+                        crust_slink_proto::try_read_command_line(&buf)
+                    {
+                        let line = String::from_utf8_lossy(line_bytes).into_owned();
+                        buf.drain(..consumed);
+                        for act in session.handle_command(&line) {
+                            match act {
+                                ServerAction::SendHello => {
+                                    if conn_idx == 0 {
+                                        conn_idx = bf_conns_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                                    }
+                                    let hello = HelloResponse {
+                                        software: "SeedLink v4.0 (mock)".into(),
+                                        organization: "Test".into(),
+                                        capabilities: vec![
+                                            "SLPROTO:3.1".into(),
+                                            "SLPROTO:4.0".into(),
+                                            "CAP".into(),
+                                        ],
+                                    };
+                                    if tcp.write_all(hello.to_wire().as_bytes()).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                ServerAction::SendReply(rep) => {
+                                    if conn_idx == 0 {
+                                        return;
+                                    }
+                                    let wire = rep.to_wire_v4();
+                                    if tcp.write_all(wire.as_bytes()).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                ServerAction::StartTransfer { .. } => {
+                                    if conn_idx == 0 {
+                                        return;
+                                    }
+                                    let start_seq = session
+                                        .slots
+                                        .first()
+                                        .and_then(|s| s.start_seq)
+                                        .unwrap_or(0);
+                                    if conn_idx == 1 {
+                                        // Send 3..=9 valid, then corrupt 10, then drop TCP.
+                                        for seq in start_seq..=10u64 {
+                                            let frame = if seq == 10 {
+                                                V4Frame::Packet {
+                                                    format: b'3',
+                                                    subformat: b'D',
+                                                    seq,
+                                                    station_id: "XX_TEST".into(),
+                                                    payload: vec![b'B'; 64],
+                                                }
+                                            } else {
+                                                let (_, raw) = &bf_records[(seq - 1) as usize];
+                                                V4Frame::mseed_data(3, seq, "XX_TEST", raw.clone())
+                                                    .unwrap()
+                                            };
+                                            let _ = tcp.write_all(&frame.encode().unwrap()).await;
+                                        }
+                                        let _ = tcp.shutdown().await;
+                                        return;
+                                    }
+
+                                    if conn_idx == 2 {
+                                        bf_conn2_start_bg.store(start_seq, Ordering::SeqCst);
+                                    }
+                                    // Send start_seq..=45 valid, then corrupt 46, then END (lookahead starts at 47 with auto headroom).
+                                    let mut batch = Vec::new();
+                                    for seq in start_seq..=46u64 {
+                                        let frame = if seq == 46 {
+                                            V4Frame::Packet {
+                                                format: b'3',
+                                                subformat: b'D',
+                                                seq,
+                                                station_id: "XX_TEST".into(),
+                                                payload: vec![b'B'; 64],
+                                            }
+                                        } else {
+                                            let (_, raw) = &bf_records[(seq - 1) as usize];
+                                            V4Frame::mseed_data(3, seq, "XX_TEST", raw.clone())
+                                                .unwrap()
+                                        };
+                                        batch.extend_from_slice(&frame.encode().unwrap());
+                                    }
+                                    batch.extend_from_slice(b"END");
+                                    let _ = tcp.write_all(&batch).await;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    match tcp.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    }
+                }
+            });
+        }
+    });
+
+    let mut bf_cfg = RecordStreamConfig::new(
+        StreamEndpoint::Shm {
+            path: shm_path,
+            backfill: Some(Box::new(SeedLinkEndpoint::plaintext("127.0.0.1", bf_port))),
+        },
+        vec![StreamConfig {
+            station_id: "XX_TEST".into(),
+            selectors: vec!["00_B_H_Z".into()],
+            last_seq: None,
+            last_timestamp: None,
+        }],
+    );
+    bf_cfg.shm_poll_interval = Duration::from_millis(5);
+    bf_cfg.backoff.initial = Duration::from_millis(15);
+    bf_cfg.backoff.max = Duration::from_millis(40);
+
+    let mut bf_rs = RecordStream::connect(bf_cfg).await.unwrap();
+    let mut got = Vec::new();
+    for expected in 1..=2u64 {
+        let rec = bf_rs.next_record().await.unwrap().unwrap();
+        assert_eq!(rec.origin, StreamOrigin::Shm);
+        assert_eq!(rec.envelope.sequence, expected);
+        got.push(rec.envelope.sequence);
+    }
+
+    for (seq, raw) in all_records.iter().skip(32) {
+        writer
+            .write_frame(
+                &WaveformEnvelope::from_mseed_record(*seq, raw.clone())
+                    .unwrap()
+                    .to_ipc_frame()
+                    .unwrap(),
+            )
+            .unwrap();
+    }
+
+    let mut expected_after: Vec<u64> = (3..=9).chain(11..=45).chain(47..=70).collect();
+    for expected in expected_after.drain(..) {
+        let rec = tokio::time::timeout(Duration::from_secs(3), bf_rs.next_record())
+            .await
+            .expect("backfill + shm must skip corrupt records and complete without stall")
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec.envelope.sequence, expected);
+        got.push(rec.envelope.sequence);
+    }
+    let expected_all: Vec<u64> = (1..=9).chain(11..=45).chain(47..=70).collect();
+    assert_eq!(got, expected_all);
+    assert_eq!(bf_conn2_start.load(Ordering::SeqCst), 11);
+    assert_eq!(bf_conns.load(Ordering::SeqCst), 2);
+
+    bf_srv.abort();
+}
+
+#[tokio::test]
+async fn issue68_post_handshake_disconnect_applies_exponential_backoff_until_valid_record() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let conns = Arc::new(AtomicUsize::new(0));
+    let conns_bg = Arc::clone(&conns);
+    let timestamps = Arc::new(std::sync::Mutex::new(Vec::<tokio::time::Instant>::new()));
+    let timestamps_bg = Arc::clone(&timestamps);
+
+    let srv_handle = tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = listener.accept().await {
+            let conns_bg = Arc::clone(&conns_bg);
+            let timestamps_bg = Arc::clone(&timestamps_bg);
+            tokio::spawn(async move {
+                let mut session = ServerSession::new(false).with_single_station("XX_TEST");
+                let mut conn_idx = 0usize;
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 2048];
+                loop {
+                    while let Some((line_bytes, _, consumed)) =
+                        crust_slink_proto::try_read_command_line(&buf)
+                    {
+                        let line = String::from_utf8_lossy(line_bytes).into_owned();
+                        buf.drain(..consumed);
+                        for act in session.handle_command(&line) {
+                            match act {
+                                ServerAction::SendHello => {
+                                    if conn_idx == 0 {
+                                        conn_idx = conns_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                                        timestamps_bg
+                                            .lock()
+                                            .unwrap()
+                                            .push(tokio::time::Instant::now());
+                                    }
+                                    let hello = HelloResponse {
+                                        software: "SeedLink v4.0 (mock)".into(),
+                                        organization: "Test".into(),
+                                        capabilities: vec![
+                                            "SLPROTO:3.1".into(),
+                                            "SLPROTO:4.0".into(),
+                                            "CAP".into(),
+                                        ],
+                                    };
+                                    if tcp.write_all(hello.to_wire().as_bytes()).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                ServerAction::SendReply(rep) => {
+                                    if conn_idx == 0 {
+                                        return;
+                                    }
+                                    let wire = rep.to_wire_v4();
+                                    if tcp.write_all(wire.as_bytes()).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                ServerAction::StartTransfer { .. } => {
+                                    if conn_idx == 0 {
+                                        return;
+                                    }
+                                    match conn_idx {
+                                        1..=3 => {
+                                            let _ = tcp.shutdown().await;
+                                            return;
+                                        }
+                                        4 => {
+                                            let valid1 = V4Frame::mseed_data(
+                                                3,
+                                                1,
+                                                "XX_TEST",
+                                                build_ms3("FDSN:XX_TEST_00_B_H_Z", 1),
+                                            )
+                                            .unwrap()
+                                            .encode()
+                                            .unwrap();
+                                            let _ = tcp.write_all(&valid1).await;
+                                            let _ = tcp.shutdown().await;
+                                            return;
+                                        }
+                                        _ => {
+                                            let valid2 = V4Frame::mseed_data(
+                                                3,
+                                                2,
+                                                "XX_TEST",
+                                                build_ms3("FDSN:XX_TEST_00_B_H_Z", 2),
+                                            )
+                                            .unwrap()
+                                            .encode()
+                                            .unwrap();
+                                            if tcp.write_all(&valid2).await.is_err() {
+                                                return;
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    match tcp.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    }
+                }
+            });
+        }
+    });
+
+    let mut cfg = RecordStreamConfig::new(
+        StreamEndpoint::SeedLink(SeedLinkEndpoint::plaintext("127.0.0.1", port)),
+        vec![StreamConfig {
+            station_id: "XX_TEST".into(),
+            selectors: vec![],
+            last_seq: None,
+            last_timestamp: None,
+        }],
+    );
+    cfg.backoff.initial = Duration::from_millis(60);
+    cfg.backoff.max = Duration::from_millis(400);
+    cfg.backoff.multiplier = 2.0;
+    cfg.io_timeout = Duration::from_secs(1);
+
+    let mut rs = RecordStream::connect(cfg).await.unwrap();
+    let r1 = tokio::time::timeout(Duration::from_secs(3), rs.next_record())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(r1.envelope.sequence, 1);
+
+    let r2 = tokio::time::timeout(Duration::from_secs(3), rs.next_record())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(r2.envelope.sequence, 2);
+
+    let times = timestamps.lock().unwrap().clone();
+    assert_eq!(
+        times.len(),
+        5,
+        "expected 5 connections, got {}",
+        times.len()
+    );
+    let gap23 = times[2].duration_since(times[1]);
+    let gap34 = times[3].duration_since(times[2]);
+    let gap45 = times[4].duration_since(times[3]);
+    assert!(
+        gap23 >= Duration::from_millis(95),
+        "expected exponential backoff (~120ms) between conn 2 and 3 without valid record reset, got {gap23:?}"
+    );
+    assert!(
+        gap34 >= Duration::from_millis(180),
+        "expected exponential backoff (~240ms) between conn 3 and 4 without valid record reset, got {gap34:?}"
+    );
+    assert!(
+        gap45 < Duration::from_millis(160),
+        "expected reset backoff (~60ms) between conn 4 and 5 after valid record delivery, got {gap45:?}"
+    );
+
+    srv_handle.abort();
+}
+
+#[tokio::test]
+async fn issue69_connect_info_only_fetches_info_without_station_data_or_end() {
+    use tokio::sync::Notify;
+
+    let shm_dir = TempDir::new().unwrap();
+    let shm_cfg = RecordStreamConfig::new(
+        StreamEndpoint::Shm {
+            path: shm_dir.path().join("rejected.shm"),
+            backfill: None,
+        },
+        vec![],
+    );
+    assert!(matches!(
+        RecordStream::connect_info_only(shm_cfg).await,
+        Err(RecordStreamError::InvalidConfig(_))
+    ));
+
+    async fn spawn_recording_server(
+        v3_only: bool,
+    ) -> (
+        u16,
+        Arc<std::sync::Mutex<Vec<String>>>,
+        Arc<Notify>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let recorded_bg = Arc::clone(&recorded);
+        let bye_notify = Arc::new(Notify::new());
+        let bye_notify_bg = Arc::clone(&bye_notify);
+
+        let handle = tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = listener.accept().await {
+                let recorded_bg = Arc::clone(&recorded_bg);
+                let bye_notify_bg = Arc::clone(&bye_notify_bg);
+                tokio::spawn(async move {
+                    let mut session = ServerSession::new(!v3_only).with_single_station("XX_TEST");
+                    let mut is_seedlink_client = false;
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 2048];
+                    loop {
+                        while let Some((line_bytes, _, consumed)) =
+                            crust_slink_proto::try_read_command_line(&buf)
+                        {
+                            let line = String::from_utf8_lossy(line_bytes).into_owned();
+                            let trimmed = line.trim_end_matches(['\r', '\n']).to_string();
+                            buf.drain(..consumed);
+                            for act in session.handle_command(&line) {
+                                match act {
+                                    ServerAction::SendHello => {
+                                        is_seedlink_client = true;
+                                        recorded_bg.lock().unwrap().push(trimmed.clone());
+                                        let caps = if v3_only {
+                                            vec!["SLPROTO:3.1".into(), "CAP".into()]
+                                        } else {
+                                            vec![
+                                                "SLPROTO:3.1".into(),
+                                                "SLPROTO:4.0".into(),
+                                                "CAP".into(),
+                                                "AUTH:USERPASS".into(),
+                                            ]
+                                        };
+                                        let hello = HelloResponse {
+                                            software: "SeedLink v4.0 (mock)".into(),
+                                            organization: "Test".into(),
+                                            capabilities: caps,
+                                        };
+                                        if tcp.write_all(hello.to_wire().as_bytes()).await.is_err()
+                                        {
+                                            return;
+                                        }
+                                    }
+                                    ServerAction::SendReply(rep) => {
+                                        if !is_seedlink_client {
+                                            return;
+                                        }
+                                        recorded_bg.lock().unwrap().push(trimmed.clone());
+                                        let wire = match session.protocol {
+                                            ProtocolVersion::V3_1 => rep.to_wire_v3(),
+                                            ProtocolVersion::V4_0 => rep.to_wire_v4(),
+                                        };
+                                        if tcp.write_all(wire.as_bytes()).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    ServerAction::VerifyAuth(creds) => {
+                                        if !is_seedlink_client {
+                                            return;
+                                        }
+                                        recorded_bg.lock().unwrap().push(trimmed.clone());
+                                        let ok = creds.to_wire_arg().ok().as_deref()
+                                            == Some("USERPASS alice secret");
+                                        let rep = session.set_authenticated(ok);
+                                        if tcp.write_all(rep.to_wire_v4().as_bytes()).await.is_err()
+                                        {
+                                            return;
+                                        }
+                                    }
+                                    ServerAction::SendInfo { level, .. } => {
+                                        if !is_seedlink_client {
+                                            return;
+                                        }
+                                        recorded_bg.lock().unwrap().push(trimmed.clone());
+                                        match session.protocol {
+                                            ProtocolVersion::V3_1 => {
+                                                let xml = format!("<seedlink level=\"{level}\"/>");
+                                                for frame in
+                                                    chunk_v3_info_xml(xml.as_bytes()).unwrap()
+                                                {
+                                                    let _ = tcp
+                                                        .write_all(&frame.encode().unwrap())
+                                                        .await;
+                                                }
+                                            }
+                                            ProtocolVersion::V4_0 => {
+                                                let json = format!(
+                                                    "{{\"software\":\"info-only-v4\",\"item\":\"{level}\"}}"
+                                                );
+                                                let frame =
+                                                    V4Frame::json_info(1, json.into_bytes());
+                                                let _ =
+                                                    tcp.write_all(&frame.encode().unwrap()).await;
+                                            }
+                                        }
+                                    }
+                                    ServerAction::Close => {
+                                        if is_seedlink_client {
+                                            recorded_bg.lock().unwrap().push(trimmed.clone());
+                                            bye_notify_bg.notify_waiters();
+                                        }
+                                        return;
+                                    }
+                                    _ => {
+                                        if !is_seedlink_client {
+                                            return;
+                                        }
+                                        recorded_bg.lock().unwrap().push(trimmed.clone());
+                                    }
+                                }
+                            }
+                        }
+                        match tcp.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    }
+                });
+            }
+        });
+        (port, recorded, bye_notify, handle)
+    }
+
+    let forbidden = [
+        "STATION", "SELECT", "DATA", "FETCH", "TIME", "END", "ENDFETCH", "BATCH",
+    ];
+
+    // 1) V4 + AUTH + batch_mode/dialup configured -> info-only skips all stream negotiation
+    let (v4_port, v4_cmds, v4_bye, v4_srv) = spawn_recording_server(false).await;
+    let mut v4_ep = SeedLinkEndpoint::plaintext("127.0.0.1", v4_port);
+    v4_ep.protocol = ProtocolPreference::PinV4;
+    v4_ep.auth = Some(AuthCredentials::UserPass {
+        username: "alice".into(),
+        password: "secret".into(),
+    });
+    let mut v4_cfg = RecordStreamConfig::new(
+        StreamEndpoint::SeedLink(v4_ep),
+        vec![StreamConfig {
+            station_id: "XX_TEST".into(),
+            selectors: vec!["00_B_H_Z".into()],
+            last_seq: Some(10),
+            last_timestamp: None,
+        }],
+    );
+    v4_cfg.batch_mode = true;
+    v4_cfg.dialup = true;
+    v4_cfg.io_timeout = Duration::from_secs(2);
+
+    let mut v4_rs = RecordStream::connect_info_only(v4_cfg).await.unwrap();
+    assert_eq!(v4_rs.protocol_version(), Some(ProtocolVersion::V4_0));
+    let v4_info = v4_rs.request_info(InfoLevel::Streams).await.unwrap();
+    assert!(
+        String::from_utf8_lossy(&v4_info).contains("info-only-v4"),
+        "unexpected v4 INFO payload"
+    );
+    assert!(matches!(
+        v4_rs.next_record().await,
+        Err(RecordStreamError::InvalidConfig(_))
+    ));
+    v4_rs.close().await;
+    let _ = tokio::time::timeout(Duration::from_secs(1), v4_bye.notified()).await;
+    let seen_v4 = v4_cmds.lock().unwrap().clone();
+    assert!(seen_v4.iter().any(|c| c == "HELLO"));
+    assert!(seen_v4.iter().any(|c| c == "SLPROTO 4.0"));
+    assert!(seen_v4.iter().any(|c| c.starts_with("USERAGENT ")));
+    assert!(seen_v4.iter().any(|c| c == "AUTH USERPASS alice secret"));
+    assert!(seen_v4.iter().any(|c| c == "INFO STREAMS"));
+    assert!(seen_v4.iter().any(|c| c == "BYE"));
+    for cmd in &seen_v4 {
+        let verb = cmd.split_ascii_whitespace().next().unwrap_or("");
+        assert!(
+            !forbidden.contains(&verb),
+            "forbidden command {cmd:?} sent on info-only v4 stream: {seen_v4:?}"
+        );
+    }
+    v4_srv.abort();
+
+    // 2) V3 PinV3 + batch_mode -> info-only skips BATCH and STATION/SELECT/DATA/END
+    let (v3_port, v3_cmds, v3_bye, v3_srv) = spawn_recording_server(true).await;
+    let mut v3_ep = SeedLinkEndpoint::plaintext("127.0.0.1", v3_port);
+    v3_ep.protocol = ProtocolPreference::PinV3;
+    let mut v3_cfg = RecordStreamConfig::new(
+        StreamEndpoint::SeedLink(v3_ep),
+        vec![StreamConfig {
+            station_id: "XX_TEST".into(),
+            selectors: vec!["BHZ".into()],
+            last_seq: Some(5),
+            last_timestamp: None,
+        }],
+    );
+    v3_cfg.batch_mode = true;
+    v3_cfg.io_timeout = Duration::from_secs(2);
+
+    let mut v3_rs = RecordStream::connect_info_only(v3_cfg).await.unwrap();
+    assert_eq!(v3_rs.protocol_version(), Some(ProtocolVersion::V3_1));
+    let v3_info = v3_rs.request_info(InfoLevel::Streams).await.unwrap();
+    assert!(String::from_utf8_lossy(&v3_info).contains("STREAMS"));
+    assert!(matches!(
+        v3_rs.next_record().await,
+        Err(RecordStreamError::InvalidConfig(_))
+    ));
+    v3_rs.close().await;
+    let _ = tokio::time::timeout(Duration::from_secs(1), v3_bye.notified()).await;
+    let seen_v3 = v3_cmds.lock().unwrap().clone();
+    assert!(seen_v3.iter().any(|c| c == "HELLO"));
+    assert!(seen_v3.iter().any(|c| c == "INFO STREAMS"));
+    assert!(seen_v3.iter().any(|c| c == "BYE"));
+    for cmd in &seen_v3 {
+        let verb = cmd.split_ascii_whitespace().next().unwrap_or("");
+        assert!(
+            !forbidden.contains(&verb),
+            "forbidden command {cmd:?} sent on info-only v3 stream: {seen_v3:?}"
+        );
+    }
+    v3_srv.abort();
+}
+
+#[tokio::test]
+async fn issue69_request_info_enforces_pending_records_cap() {
+    async fn spawn_flood_on_info_server(count: usize) -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let ms3 = build_ms3("FDSN:XX_TEST_00_B_H_Z", 1);
+
+        let handle = tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = listener.accept().await {
+                let ms3 = ms3.clone();
+                tokio::spawn(async move {
+                    let mut session = ServerSession::new(false).with_single_station("XX_TEST");
+                    let mut is_seedlink_client = false;
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 2048];
+                    loop {
+                        while let Some((line_bytes, _, consumed)) =
+                            crust_slink_proto::try_read_command_line(&buf)
+                        {
+                            let line = String::from_utf8_lossy(line_bytes).into_owned();
+                            buf.drain(..consumed);
+                            for act in session.handle_command(&line) {
+                                match act {
+                                    ServerAction::SendHello => {
+                                        is_seedlink_client = true;
+                                        let hello = HelloResponse {
+                                            software: "SeedLink v4.0 (mock)".into(),
+                                            organization: "Test".into(),
+                                            capabilities: vec![
+                                                "SLPROTO:3.1".into(),
+                                                "SLPROTO:4.0".into(),
+                                                "CAP".into(),
+                                            ],
+                                        };
+                                        if tcp.write_all(hello.to_wire().as_bytes()).await.is_err()
+                                        {
+                                            return;
+                                        }
+                                    }
+                                    ServerAction::SendReply(rep) => {
+                                        if !is_seedlink_client {
+                                            return;
+                                        }
+                                        let wire = rep.to_wire_v4();
+                                        if tcp.write_all(wire.as_bytes()).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    ServerAction::SendInfo { .. } => {
+                                        if !is_seedlink_client {
+                                            return;
+                                        }
+                                        // Flood waveform frames without sending INFO reply
+                                        for seq in 1..=(count as u64) {
+                                            let frame =
+                                                V4Frame::mseed_data(3, seq, "XX_TEST", ms3.clone())
+                                                    .unwrap()
+                                                    .encode()
+                                                    .unwrap();
+                                            if tcp.write_all(&frame).await.is_err() {
+                                                return;
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        match tcp.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    }
+                });
+            }
+        });
+        (port, handle)
+    }
+
+    // Subcase A: record-count cap (3)
+    let (port_a, srv_a) = spawn_flood_on_info_server(10).await;
+    let mut cfg_a = RecordStreamConfig::new(
+        StreamEndpoint::SeedLink(SeedLinkEndpoint::plaintext("127.0.0.1", port_a)),
+        vec![StreamConfig {
+            station_id: "XX_TEST".into(),
+            selectors: vec![],
+            last_seq: None,
+            last_timestamp: None,
+        }],
+    );
+    cfg_a.io_timeout = Duration::from_secs(2);
+    cfg_a.max_info_pending_records = 3;
+    cfg_a.max_info_pending_bytes = 1024 * 1024;
+
+    let mut rs_a = RecordStream::connect(cfg_a).await.unwrap();
+    let res_a = tokio::time::timeout(Duration::from_secs(2), rs_a.request_info(InfoLevel::Id))
+        .await
+        .expect("must abort cleanly at max_info_pending_records=3");
+    assert!(
+        matches!(
+            res_a,
+            Err(RecordStreamError::BufferLimitExceeded { max_records: 3, .. })
+        ),
+        "expected BufferLimitExceeded(max_records: 3), got {res_a:?}"
+    );
+    srv_a.abort();
+
+    // Subcase B: byte cap (100 bytes; even 2 waveform records exceed 100 bytes)
+    let (port_b, srv_b) = spawn_flood_on_info_server(10).await;
+    let mut cfg_b = RecordStreamConfig::new(
+        StreamEndpoint::SeedLink(SeedLinkEndpoint::plaintext("127.0.0.1", port_b)),
+        vec![StreamConfig {
+            station_id: "XX_TEST".into(),
+            selectors: vec![],
+            last_seq: None,
+            last_timestamp: None,
+        }],
+    );
+    cfg_b.io_timeout = Duration::from_secs(2);
+    cfg_b.max_info_pending_records = 100;
+    cfg_b.max_info_pending_bytes = 100;
+
+    let mut rs_b = RecordStream::connect(cfg_b).await.unwrap();
+    let res_b = tokio::time::timeout(Duration::from_secs(2), rs_b.request_info(InfoLevel::Id))
+        .await
+        .expect("must abort cleanly at max_info_pending_bytes=100");
+    assert!(
+        matches!(
+            res_b,
+            Err(RecordStreamError::BufferLimitExceeded { max_bytes: 100, .. })
+        ),
+        "expected BufferLimitExceeded(max_bytes: 100), got {res_b:?}"
+    );
+    srv_b.abort();
+}
+
+#[tokio::test]
+async fn issue69_request_info_enforces_overall_io_timeout_deadline() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let ms3 = build_ms3("FDSN:XX_TEST_00_B_H_Z", 1);
+
+    let srv = tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = listener.accept().await {
+            let ms3 = ms3.clone();
+            tokio::spawn(async move {
+                let mut session = ServerSession::new(false).with_single_station("XX_TEST");
+                let mut is_seedlink_client = false;
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 2048];
+                loop {
+                    while let Some((line_bytes, _, consumed)) =
+                        crust_slink_proto::try_read_command_line(&buf)
+                    {
+                        let line = String::from_utf8_lossy(line_bytes).into_owned();
+                        buf.drain(..consumed);
+                        for act in session.handle_command(&line) {
+                            match act {
+                                ServerAction::SendHello => {
+                                    is_seedlink_client = true;
+                                    let hello = HelloResponse {
+                                        software: "SeedLink v4.0 (mock)".into(),
+                                        organization: "Test".into(),
+                                        capabilities: vec![
+                                            "SLPROTO:3.1".into(),
+                                            "SLPROTO:4.0".into(),
+                                            "CAP".into(),
+                                        ],
+                                    };
+                                    if tcp.write_all(hello.to_wire().as_bytes()).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                ServerAction::SendReply(rep) => {
+                                    if !is_seedlink_client {
+                                        return;
+                                    }
+                                    let wire = rep.to_wire_v4();
+                                    if tcp.write_all(wire.as_bytes()).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                ServerAction::SendInfo { .. } => {
+                                    if !is_seedlink_client {
+                                        return;
+                                    }
+                                    // Trickle 1 waveform record every 60ms (< 250ms io_timeout) without INFO reply.
+                                    for seq in 1..=20u64 {
+                                        tokio::time::sleep(Duration::from_millis(60)).await;
+                                        let frame =
+                                            V4Frame::mseed_data(3, seq, "XX_TEST", ms3.clone())
+                                                .unwrap()
+                                                .encode()
+                                                .unwrap();
+                                        if tcp.write_all(&frame).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    match tcp.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    }
+                }
+            });
+        }
+    });
+
+    let mut cfg = RecordStreamConfig::new(
+        StreamEndpoint::SeedLink(SeedLinkEndpoint::plaintext("127.0.0.1", port)),
+        vec![StreamConfig {
+            station_id: "XX_TEST".into(),
+            selectors: vec![],
+            last_seq: None,
+            last_timestamp: None,
+        }],
+    );
+    cfg.io_timeout = Duration::from_millis(250);
+    cfg.max_info_pending_records = 1000;
+    cfg.max_info_pending_bytes = 1024 * 1024;
+
+    let mut rs = RecordStream::connect(cfg).await.unwrap();
+    let started = tokio::time::Instant::now();
+    let res = tokio::time::timeout(Duration::from_millis(800), rs.request_info(InfoLevel::Id))
+        .await
+        .expect("overall io_timeout deadline must fire within 800ms despite 60ms packet trickle");
+    let elapsed = started.elapsed();
+
+    assert!(
+        matches!(
+            res,
+            Err(RecordStreamError::Io(ref e)) if e.kind() == std::io::ErrorKind::TimedOut
+        ),
+        "expected Io(TimedOut), got {res:?} in {elapsed:?}"
+    );
+    assert!(elapsed < Duration::from_millis(800), "elapsed {elapsed:?}");
+    srv.abort();
+}

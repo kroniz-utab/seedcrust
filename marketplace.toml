@@ -1,13 +1,13 @@
 [marketplace]
 name = "seedcrust"
-description = "SeedCrust multi-plugin Marketplace for seismic waveform acquisition, archiving, and latency monitoring"
+description = "SeedCrust multi-plugin Marketplace for seismic waveform acquisition, archiving, latency monitoring, and FDSN web services"
 
 [[plugins]]
 name = "seedcrust"
 version = "0.1.0-nightly"
 description = "Unified persistent mmap Ringbuffer, shm:// waveform egress, and dual-version SeedLink v3.1/v4.0 TCP/TLS server"
 archive = "dist/seedcrust-0.1.0-nightly.tar.zst"
-sha256 = "17778c4e816af0cb205d11e33e49ad89baed5fcef70071158220f1ac74353040"
+sha256 = "8fa35f3ccb885c941bde7f5c706be7c7d31b08f020516c0536b9deb2769abea6"
 crustcomp_api = "^0.1.0"
 ipc_proto = "1.0"
 os = "linux"
@@ -19,7 +19,7 @@ name = "crustarc"
 version = "0.1.0-nightly"
 description = "SeedLink & shared-memory miniSEED waveform archiver replacing slarchive"
 archive = "dist/crustarc-0.1.0-nightly.tar.zst"
-sha256 = "d94ebf5d6dc52270c5cc3ef9e9ac0732c48df4d8c6070b1c38e0c8d99f704f1b"
+sha256 = "f25e1f034e19643e228d6877b43440d67edc6c2b3fb0581d749bf398f01627e7"
 crustcomp_api = "^0.1.0"
 ipc_proto = "1.0"
 os = "linux"
@@ -31,7 +31,19 @@ name = "crust-watcher"
 version = "0.1.0-nightly"
 description = "Real-time seismic stream latency monitor with JSON API and opt-in Prometheus metrics"
 archive = "dist/crust-watcher-0.1.0-nightly.tar.zst"
-sha256 = "b99d01cdfd52584c3a50b9c631bb5b9cbe19d34e5cb7629e4367e7989d51e867"
+sha256 = "979b0761453e4cbf23cd8a1257676c9975b71e361e4a4de9270549caa67d5914"
+crustcomp_api = "^0.1.0"
+ipc_proto = "1.0"
+os = "linux"
+arch = "x86_64"
+dependencies = []
+
+[[plugins]]
+name = "crust-fdsnws"
+version = "0.1.0-nightly"
+description = "FDSN Web Services v1.x (dataselect, station, event, availability) server with HTTP/2 TLS, ObsPy-hardened WADL, and hot-cold SeedLink stitching"
+archive = "dist/crust-fdsnws-0.1.0-nightly.tar.zst"
+sha256 = "a61f345de03ad9a7635c1467a2dba79f429d297343662126d3cde867dcd1b5ff"
 crustcomp_api = "^0.1.0"
 ipc_proto = "1.0"
 os = "linux"
@@ -40,3 +52,5 @@ dependencies = []
 
 [bundles]
 acquisition = ["seedcrust", "crustarc", "crust-watcher"]
+webservices = ["crust-fdsnws"]
+full = ["seedcrust", "crustarc", "crust-watcher", "crust-fdsnws"]

@@ -1,8 +1,5 @@
 # Default layered configuration for the crustarc CrustComP Plugin.
 
-[logging]
-level = "info"
-
 # Primary waveform transport:
 # - "auto": attach to local shm:// if present, otherwise connect to seedlink_url
 # - "shm": read strictly from local shm_path (with seedlink_url backfill on OverrunGap)
@@ -44,6 +41,9 @@ buffer_blocks = 1000
 # Idle file-descriptor eviction timeout in seconds (-i)
 idle_timeout_secs = 300
 
+# Optional proactive open-FD cap across all archive targets (defaults safely below RLIMIT_NOFILE)
+# max_open_files = 3840
+
 # Network reconnect & I/O timeouts in seconds (-nt / -nd / -k)
 network_timeout_secs = 600
 reconnect_delay_secs = 30
@@ -59,6 +59,9 @@ streams = []
 
 # B2000 ECDSA signature verification mode ("ignore" only in v0.1)
 signature_mode = "ignore"
+
+[logging]
+level = "info"
 
 # Archive outputs (SDS, BUD, DLOG, or custom template)
 [[archives]]

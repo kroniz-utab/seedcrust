@@ -52,10 +52,23 @@ If `~/.local/bin` was newly added to your `PATH`, reload your shell profile or r
 
 ### 2. Register the SeedCrust Marketplace
 
+Register the published SeedCrust Marketplace from GitHub Releases (where `marketplace.toml` and the `.tar.zst` Plugin archives are hosted together):
+
 ```bash
-crustcomp marketplace add seedcrust https://raw.githubusercontent.com/kroniz-utab/seedcrust/development
+crustcomp marketplace add seedcrust https://github.com/kroniz-utab/seedcrust/releases/latest/download
+# Or pin a specific release tag:
+# crustcomp marketplace add seedcrust https://github.com/kroniz-utab/seedcrust/releases/download/v0.1.0
 crustcomp plugin search
 ```
+
+For local development builds from a source checkout, package the Plugins into `dist/` and register the directory directly:
+
+```bash
+./scripts/package-marketplace.sh
+crustcomp marketplace add seedcrust /path/to/seedcrust
+```
+
+> Release catalogs uploaded to GitHub Releases are generated with `./scripts/package-marketplace.sh --archive-base-url https://github.com/kroniz-utab/seedcrust/releases/download/<tag>` so `marketplace.toml` references reachable flat release asset URLs instead of gitignored `dist/*.tar.zst` paths.
 
 ### 3. Install Plugins
 

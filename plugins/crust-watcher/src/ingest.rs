@@ -8,7 +8,7 @@ use crust_recordstream::{
     RecordStream, RecordStreamConfig, RecordStreamError, SeedLinkEndpoint, StreamEndpoint,
     TlsClientOptions, parse_stream_uri,
 };
-use crust_slink_proto::{AuthCredentials, InfoLevel, StreamConfig};
+use crust_slink_proto::{AuthCredentials, InfoLevel, ProtocolVersion, StreamConfig};
 use tokio::sync::watch;
 use tokio::time::{interval, timeout};
 
@@ -35,7 +35,8 @@ fn resolve_watcher_shm_path(raw: &str, default_shm_path: &Path) -> PathBuf {
             return maybe_fallback_legacy_shm(path, default_shm_path);
         }
     }
-    if !trimmed.contains('/') && !trimmed.contains('\\')
+    if !trimmed.contains('/')
+        && !trimmed.contains('\\')
         && let Some(shm_dir) = default_shm_path.parent()
     {
         return shm_dir.join(trimmed);
@@ -180,25 +181,30 @@ pub async fn poll_info_on_stream(
     let mut replace_gaps = false;
 
     if fetch_gaps {
-        match stream.request_info(InfoLevel::Gaps).await {
-            Ok(gaps_bytes) => match parse_info_payload(&gaps_bytes) {
-                Ok(gaps_parsed) => {
-                    replace_gaps = true;
-                    if !gaps_parsed.stations.is_empty() {
-                        parsed = gaps_parsed;
+        if stream.protocol_version() == Some(ProtocolVersion::V4_0) {
+            // FDSN SeedLink v4 removed INFO GAPS; clear stale gaps and rely on INFO STREAMS.
+            replace_gaps = true;
+        } else {
+            match stream.request_info(InfoLevel::Gaps).await {
+                Ok(gaps_bytes) => match parse_info_payload(&gaps_bytes) {
+                    Ok(gaps_parsed) => {
+                        replace_gaps = true;
+                        if !gaps_parsed.stations.is_empty() {
+                            parsed = gaps_parsed;
+                        }
                     }
+                    Err(e) => {
+                        log_structured(
+                            "WARN",
+                            PLUGIN_NAME,
+                            &format!("target '{}': failed parsing INFO GAPS: {e}", target.name),
+                        );
+                    }
+                },
+                Err(_) => {
+                    // FDSN SeedLink v4 removed INFO GAPS; clear stale gaps and rely on INFO STREAMS.
+                    replace_gaps = true;
                 }
-                Err(e) => {
-                    log_structured(
-                        "WARN",
-                        PLUGIN_NAME,
-                        &format!("target '{}': failed parsing INFO GAPS: {e}", target.name),
-                    );
-                }
-            },
-            Err(_) => {
-                // FDSN SeedLink v4 removed INFO GAPS; clear stale gaps and rely on INFO STREAMS.
-                replace_gaps = true;
             }
         }
     }
@@ -233,19 +239,18 @@ pub async fn poll_seedlink_once(
     fetch_gaps: bool,
     store: &SharedStore,
 ) -> Result<(), String> {
-    let mut cfg = RecordStreamConfig::new(
-        StreamEndpoint::SeedLink(endpoint.clone()),
-        build_stream_configs(target),
-    );
+    let mut cfg = RecordStreamConfig::new(StreamEndpoint::SeedLink(endpoint.clone()), Vec::new());
     cfg.io_timeout = io_timeout;
     cfg.user_agent = format!("crust-watcher/{}", env!("CARGO_PKG_VERSION"));
 
-    let mut stream = timeout(io_timeout, RecordStream::connect(cfg))
+    let mut stream = timeout(io_timeout, RecordStream::connect_info_only(cfg))
         .await
         .map_err(|_| format!("connect to {} timed out", endpoint.socket_addr_str()))?
         .map_err(|e| format!("connect to {} failed: {e}", endpoint.socket_addr_str()))?;
 
-    poll_info_on_stream(&mut stream, target, fetch_gaps, store).await
+    let res = poll_info_on_stream(&mut stream, target, fetch_gaps, store).await;
+    stream.close().await;
+    res
 }
 
 /// Run periodic INFO polling and optional live header streaming for one target until shutdown.
@@ -327,6 +332,14 @@ pub async fn run_target_loop(
     }
 }
 
+async fn wait_for_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
+    while !*shutdown_rx.borrow() {
+        if shutdown_rx.changed().await.is_err() {
+            break;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_live_and_poll_loop(
     target: TargetConfig,
@@ -339,6 +352,7 @@ async fn run_live_and_poll_loop(
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let mut ticker = interval(Duration::from_secs(interval_secs));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         if *shutdown_rx.borrow() {
@@ -350,7 +364,7 @@ async fn run_live_and_poll_loop(
         cfg.user_agent = format!("crust-watcher/{}", env!("CARGO_PKG_VERSION"));
 
         let connect_res = tokio::select! {
-            _ = shutdown_rx.changed() => break,
+            _ = wait_for_shutdown(&mut shutdown_rx) => return,
             res = timeout(io_timeout, RecordStream::connect(cfg)) => res,
         };
 
@@ -367,7 +381,7 @@ async fn run_live_and_poll_loop(
                     guard.record_target_error(&target.name, target.group.as_deref(), msg);
                 }
                 tokio::select! {
-                    _ = shutdown_rx.changed() => break,
+                    _ = wait_for_shutdown(&mut shutdown_rx) => return,
                     _ = tokio::time::sleep(Duration::from_secs(interval_secs.min(5))) => continue,
                 }
             }
@@ -382,7 +396,7 @@ async fn run_live_and_poll_loop(
                     guard.record_target_error(&target.name, target.group.as_deref(), msg);
                 }
                 tokio::select! {
-                    _ = shutdown_rx.changed() => break,
+                    _ = wait_for_shutdown(&mut shutdown_rx) => return,
                     _ = tokio::time::sleep(Duration::from_secs(interval_secs.min(5))) => continue,
                 }
             }
@@ -393,36 +407,47 @@ async fn run_live_and_poll_loop(
             crust_recordstream::StreamOrigin::Shm
         );
 
-        if !is_shm
-            && let Err(e) = poll_info_on_stream(&mut stream, &target, fetch_gaps, &store).await
-        {
-            log_structured(
-                "WARN",
-                PLUGIN_NAME,
-                &format!("target '{}': {e}", target.name),
-            );
+        if !is_shm {
+            let info_res = tokio::select! {
+                _ = wait_for_shutdown(&mut shutdown_rx) => return,
+                res = poll_info_on_stream(&mut stream, &target, fetch_gaps, &store) => res,
+            };
+            if let Err(e) = info_res {
+                log_structured(
+                    "WARN",
+                    PLUGIN_NAME,
+                    &format!("target '{}': {e}", target.name),
+                );
+            }
+            ticker.reset();
         }
 
         loop {
             tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
-                        return;
-                    }
-                }
+                _ = wait_for_shutdown(&mut shutdown_rx) => return,
                 _ = ticker.tick() => {
                     if is_shm {
-                        if let Some(sl_ep) = &info_endpoint
-                            && let Err(e) = poll_seedlink_once(sl_ep, &target, io_timeout, fetch_gaps, &store).await
-                        {
+                        if let Some(sl_ep) = &info_endpoint {
+                            let res = tokio::select! {
+                                _ = wait_for_shutdown(&mut shutdown_rx) => return,
+                                r = poll_seedlink_once(sl_ep, &target, io_timeout, fetch_gaps, &store) => r,
+                            };
+                            if let Err(e) = res {
+                                log_structured("WARN", PLUGIN_NAME, &format!("target '{}': {e}", target.name));
+                            }
+                        }
+                    } else if stream.is_connected() {
+                        let res = tokio::select! {
+                            _ = wait_for_shutdown(&mut shutdown_rx) => return,
+                            r = poll_info_on_stream(&mut stream, &target, fetch_gaps, &store) => r,
+                        };
+                        if let Err(e) = res {
                             log_structured("WARN", PLUGIN_NAME, &format!("target '{}': {e}", target.name));
+                            if let Ok(mut guard) = store.write() {
+                                guard.record_target_error(&target.name, target.group.as_deref(), e);
+                            }
+                            break;
                         }
-                    } else if let Err(e) = poll_info_on_stream(&mut stream, &target, fetch_gaps, &store).await {
-                        log_structured("WARN", PLUGIN_NAME, &format!("target '{}': {e}", target.name));
-                        if let Ok(mut guard) = store.write() {
-                            guard.record_target_error(&target.name, target.group.as_deref(), e);
-                        }
-                        break;
                     }
                 }
                 rec_res = stream.next_record() => {
