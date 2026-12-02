@@ -1161,3 +1161,259 @@ async fn issue72_live_target_loop_does_not_block_shutdown_in_info_tick_during_re
         .expect("run_target_loop must exit within 500ms even if INFO tick fired during stalled reconnect")
         .unwrap();
 }
+
+#[tokio::test]
+async fn issue69_poll_seedlink_once_uses_info_only_and_skips_v4_info_gaps() {
+    use tokio::sync::Notify;
+
+    async fn spawn_recording_info_server(
+        v4: bool,
+        streams_body: String,
+        gaps_body: Option<String>,
+    ) -> (
+        u16,
+        Arc<std::sync::Mutex<Vec<String>>>,
+        Arc<Notify>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let recorded_bg = Arc::clone(&recorded);
+        let bye_notify = Arc::new(Notify::new());
+        let bye_notify_bg = Arc::clone(&bye_notify);
+
+        let handle = tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = listener.accept().await {
+                let recorded_bg = Arc::clone(&recorded_bg);
+                let bye_notify_bg = Arc::clone(&bye_notify_bg);
+                let streams_body = streams_body.clone();
+                let gaps_body = gaps_body.clone();
+                tokio::spawn(async move {
+                    let mut session = ServerSession::new(false).with_single_station("IU_ANMO");
+                    let mut is_seedlink_client = false;
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 2048];
+                    loop {
+                        while let Some((line_bytes, _, consumed)) =
+                            crust_slink_proto::try_read_command_line(&buf)
+                        {
+                            let line = String::from_utf8_lossy(line_bytes).into_owned();
+                            let trimmed = line.trim_end_matches(['\r', '\n']).to_string();
+                            buf.drain(..consumed);
+                            for act in session.handle_command(&line) {
+                                match act {
+                                    ServerAction::SendHello => {
+                                        is_seedlink_client = true;
+                                        recorded_bg.lock().unwrap().push(trimmed.clone());
+                                        let caps = if v4 {
+                                            vec!["SLPROTO:4.0".into(), "SLPROTO:3.1".into()]
+                                        } else {
+                                            vec!["SLPROTO:3.1".into(), "CAP".into()]
+                                        };
+                                        let hello = HelloResponse {
+                                            software: "SeedLink mock".into(),
+                                            organization: "Test".into(),
+                                            capabilities: caps,
+                                        };
+                                        if tcp.write_all(hello.to_wire().as_bytes()).await.is_err()
+                                        {
+                                            return;
+                                        }
+                                    }
+                                    ServerAction::SendReply(rep) => {
+                                        if !is_seedlink_client {
+                                            return;
+                                        }
+                                        recorded_bg.lock().unwrap().push(trimmed.clone());
+                                        let wire = match session.protocol {
+                                            ProtocolVersion::V3_1 => rep.to_wire_v3(),
+                                            ProtocolVersion::V4_0 => rep.to_wire_v4(),
+                                        };
+                                        if tcp.write_all(wire.as_bytes()).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    ServerAction::SendInfo { level, .. } => {
+                                        if !is_seedlink_client {
+                                            return;
+                                        }
+                                        recorded_bg.lock().unwrap().push(trimmed.clone());
+                                        match session.protocol {
+                                            ProtocolVersion::V3_1 => {
+                                                let xml = match level {
+                                                    InfoLevel::Gaps => gaps_body
+                                                        .clone()
+                                                        .unwrap_or_else(|| streams_body.clone()),
+                                                    _ => streams_body.clone(),
+                                                };
+                                                for frame in
+                                                    chunk_v3_info_xml(xml.as_bytes()).unwrap()
+                                                {
+                                                    if tcp
+                                                        .write_all(&frame.encode().unwrap())
+                                                        .await
+                                                        .is_err()
+                                                    {
+                                                        return;
+                                                    }
+                                                }
+                                            }
+                                            ProtocolVersion::V4_0 => {
+                                                let frame = V4Frame::json_info(
+                                                    1,
+                                                    streams_body.as_bytes().to_vec(),
+                                                );
+                                                let _ =
+                                                    tcp.write_all(&frame.encode().unwrap()).await;
+                                            }
+                                        }
+                                    }
+                                    ServerAction::Close => {
+                                        if is_seedlink_client {
+                                            recorded_bg.lock().unwrap().push(trimmed.clone());
+                                            bye_notify_bg.notify_one();
+                                        }
+                                        return;
+                                    }
+                                    _ => {
+                                        if !is_seedlink_client {
+                                            return;
+                                        }
+                                        recorded_bg.lock().unwrap().push(trimmed.clone());
+                                    }
+                                }
+                            }
+                        }
+                        match tcp.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    }
+                });
+            }
+        });
+        (port, recorded, bye_notify, handle)
+    }
+
+    let (_dir, root) = setup_test_root_with_inventory();
+    let ctx = PluginContext::load_with_root(root, "crust-watcher").expect("load ctx");
+    let inv = InventoryLookup::from_context(&ctx);
+
+    let v3_gaps_xml = r#"<seedlink software="SeedLink v3.1" organization="GFZ" started="2026/11/24 00:00:00.0000">
+  <station name="APE" network="GE" description="Apiranthos" begin_seq="000001" end_seq="000010" stream_check="enabled">
+    <stream location="00" seedname="HHZ" type="D" begin_time="2026/11/24 05:00:00.0000" end_time="2026/11/24 05:59:50.0000" begin_recno="000001" end_recno="000010" gap_check="enabled" gap_treshold="1000">
+      <gap begin_time="2026/11/24 05:10:00.0000" end_time="2026/11/24 05:10:30.0000"/>
+    </stream>
+  </station>
+</seedlink>"#
+        .to_string();
+
+    let v4_json = r#"{
+  "software": "SeedLink v4.0",
+  "organization": "IRIS",
+  "station": [
+    {
+      "id": "IU_ANMO",
+      "description": "Albuquerque",
+      "start_seq": 1,
+      "end_seq": 20,
+      "stream": [
+        {
+          "id": "00_B_H_Z",
+          "format": "3D",
+          "start_time": "2026-11-24T05:00:00Z",
+          "end_time": "2026-11-24T05:59:55Z"
+        }
+      ]
+    }
+  ]
+}"#
+    .to_string();
+
+    let (v4_port, v4_cmds, v4_bye, v4_srv) = spawn_recording_info_server(true, v4_json, None).await;
+    let (v3_port, v3_cmds, v3_bye, v3_srv) =
+        spawn_recording_info_server(false, v3_gaps_xml.clone(), Some(v3_gaps_xml)).await;
+
+    let t_v4 = TargetConfig {
+        name: "v4-iu".into(),
+        endpoint: format!("slink://127.0.0.1:{v4_port}"),
+        stations: vec!["IU_*".into()],
+        ..Default::default()
+    };
+    let t_v3 = TargetConfig {
+        name: "v3-ge".into(),
+        endpoint: format!("slink://127.0.0.1:{v3_port}"),
+        stations: vec!["GE_*".into()],
+        ..Default::default()
+    };
+
+    let cfg = WatcherConfig {
+        targets: vec![t_v4.clone(), t_v3.clone()],
+        ..Default::default()
+    };
+    let store: SharedStore = Arc::new(RwLock::new(WatcherStore::new(cfg, inv)));
+
+    poll_seedlink_once(
+        &SeedLinkEndpoint::plaintext("127.0.0.1", v4_port),
+        &t_v4,
+        Duration::from_secs(2),
+        true,
+        &store,
+    )
+    .await
+    .expect("v4 poll_seedlink_once");
+    let _ = tokio::time::timeout(Duration::from_secs(1), v4_bye.notified()).await;
+
+    poll_seedlink_once(
+        &SeedLinkEndpoint::plaintext("127.0.0.1", v3_port),
+        &t_v3,
+        Duration::from_secs(2),
+        true,
+        &store,
+    )
+    .await
+    .expect("v3 poll_seedlink_once");
+    let _ = tokio::time::timeout(Duration::from_secs(1), v3_bye.notified()).await;
+
+    let (addr, shutdown_tx) = spawn_http_server(Arc::clone(&store)).await;
+    let s = http_request(addr, "GET", "/api/v1/stations", &[]).await;
+    assert_eq!(s.status, 200);
+    let s_json: Value = serde_json::from_str(&s.body).unwrap();
+    assert_eq!(s_json["count"], 2);
+    let _ = shutdown_tx.send(true);
+
+    let forbidden_common = [
+        "STATION", "SELECT", "DATA", "FETCH", "TIME", "END", "ENDFETCH", "BATCH",
+    ];
+
+    let seen_v4 = v4_cmds.lock().unwrap().clone();
+    assert!(seen_v4.iter().any(|c| c == "INFO STREAMS"), "{seen_v4:?}");
+    assert!(seen_v4.iter().any(|c| c == "BYE"), "{seen_v4:?}");
+    assert!(
+        !seen_v4.iter().any(|c| c == "INFO GAPS"),
+        "v4 info poll must skip INFO GAPS: {seen_v4:?}"
+    );
+    for cmd in &seen_v4 {
+        let verb = cmd.split_ascii_whitespace().next().unwrap_or("");
+        assert!(
+            !forbidden_common.contains(&verb),
+            "forbidden stream negotiation command {cmd:?} sent on v4 info poll: {seen_v4:?}"
+        );
+    }
+
+    let seen_v3 = v3_cmds.lock().unwrap().clone();
+    assert!(seen_v3.iter().any(|c| c == "INFO STREAMS"), "{seen_v3:?}");
+    assert!(seen_v3.iter().any(|c| c == "INFO GAPS"), "{seen_v3:?}");
+    assert!(seen_v3.iter().any(|c| c == "BYE"), "{seen_v3:?}");
+    for cmd in &seen_v3 {
+        let verb = cmd.split_ascii_whitespace().next().unwrap_or("");
+        assert!(
+            !forbidden_common.contains(&verb),
+            "forbidden stream negotiation command {cmd:?} sent on v3 info poll: {seen_v3:?}"
+        );
+    }
+
+    v4_srv.abort();
+    v3_srv.abort();
+}

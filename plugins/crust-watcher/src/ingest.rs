@@ -8,7 +8,7 @@ use crust_recordstream::{
     RecordStream, RecordStreamConfig, RecordStreamError, SeedLinkEndpoint, StreamEndpoint,
     TlsClientOptions, parse_stream_uri,
 };
-use crust_slink_proto::{AuthCredentials, InfoLevel, StreamConfig};
+use crust_slink_proto::{AuthCredentials, InfoLevel, ProtocolVersion, StreamConfig};
 use tokio::sync::watch;
 use tokio::time::{interval, timeout};
 
@@ -181,25 +181,30 @@ pub async fn poll_info_on_stream(
     let mut replace_gaps = false;
 
     if fetch_gaps {
-        match stream.request_info(InfoLevel::Gaps).await {
-            Ok(gaps_bytes) => match parse_info_payload(&gaps_bytes) {
-                Ok(gaps_parsed) => {
-                    replace_gaps = true;
-                    if !gaps_parsed.stations.is_empty() {
-                        parsed = gaps_parsed;
+        if stream.protocol_version() == Some(ProtocolVersion::V4_0) {
+            // FDSN SeedLink v4 removed INFO GAPS; clear stale gaps and rely on INFO STREAMS.
+            replace_gaps = true;
+        } else {
+            match stream.request_info(InfoLevel::Gaps).await {
+                Ok(gaps_bytes) => match parse_info_payload(&gaps_bytes) {
+                    Ok(gaps_parsed) => {
+                        replace_gaps = true;
+                        if !gaps_parsed.stations.is_empty() {
+                            parsed = gaps_parsed;
+                        }
                     }
+                    Err(e) => {
+                        log_structured(
+                            "WARN",
+                            PLUGIN_NAME,
+                            &format!("target '{}': failed parsing INFO GAPS: {e}", target.name),
+                        );
+                    }
+                },
+                Err(_) => {
+                    // FDSN SeedLink v4 removed INFO GAPS; clear stale gaps and rely on INFO STREAMS.
+                    replace_gaps = true;
                 }
-                Err(e) => {
-                    log_structured(
-                        "WARN",
-                        PLUGIN_NAME,
-                        &format!("target '{}': failed parsing INFO GAPS: {e}", target.name),
-                    );
-                }
-            },
-            Err(_) => {
-                // FDSN SeedLink v4 removed INFO GAPS; clear stale gaps and rely on INFO STREAMS.
-                replace_gaps = true;
             }
         }
     }
@@ -234,19 +239,18 @@ pub async fn poll_seedlink_once(
     fetch_gaps: bool,
     store: &SharedStore,
 ) -> Result<(), String> {
-    let mut cfg = RecordStreamConfig::new(
-        StreamEndpoint::SeedLink(endpoint.clone()),
-        build_stream_configs(target),
-    );
+    let mut cfg = RecordStreamConfig::new(StreamEndpoint::SeedLink(endpoint.clone()), Vec::new());
     cfg.io_timeout = io_timeout;
     cfg.user_agent = format!("crust-watcher/{}", env!("CARGO_PKG_VERSION"));
 
-    let mut stream = timeout(io_timeout, RecordStream::connect(cfg))
+    let mut stream = timeout(io_timeout, RecordStream::connect_info_only(cfg))
         .await
         .map_err(|_| format!("connect to {} timed out", endpoint.socket_addr_str()))?
         .map_err(|e| format!("connect to {} failed: {e}", endpoint.socket_addr_str()))?;
 
-    poll_info_on_stream(&mut stream, target, fetch_gaps, store).await
+    let res = poll_info_on_stream(&mut stream, target, fetch_gaps, store).await;
+    stream.close().await;
+    res
 }
 
 /// Run periodic INFO polling and optional live header streaming for one target until shutdown.

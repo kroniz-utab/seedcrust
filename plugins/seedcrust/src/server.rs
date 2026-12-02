@@ -323,6 +323,9 @@ async fn handle_client_stream<S>(
     let mut idle_deadline = Instant::now() + snapshot.io_timeout;
 
     loop {
+        if *shutdown_rx.borrow() {
+            return;
+        }
         // Process any buffered complete command lines before waiting on I/O.
         while let Some((line_bytes, term, consumed)) = try_read_command_line(&recv_buf) {
             pending_lf = term == b"\r" && consumed == recv_buf.len();
@@ -534,6 +537,7 @@ async fn handle_client_stream<S>(
         }
 
         // If streaming or fetching, drain available matching packets from RingBuffer.
+        let mut more_pending = false;
         if !transfer_finished
             && matches!(
                 session.phase,
@@ -559,7 +563,7 @@ async fn handle_client_stream<S>(
             )
             .await
             {
-                Ok(DrainResult::MorePending) => continue,
+                Ok(DrainResult::MorePending) => more_pending = true,
                 Ok(DrainResult::Finished) => {
                     if write_all_timed(&mut stream, b"END", cur_snap.io_timeout)
                         .await
@@ -583,6 +587,7 @@ async fn handle_client_stream<S>(
         }
 
         tokio::select! {
+            biased;
             changed = shutdown_rx.changed() => {
                 if changed.is_err() || *shutdown_rx.borrow() {
                     return;
@@ -592,14 +597,6 @@ async fn handle_client_stream<S>(
                 if scope_changed.is_ok() && session_sole_station_revoked(&session, &state.scope) {
                     return;
                 }
-            }
-            seq_changed = seq_rx.changed(), if session.phase == ServerPhase::Streaming => {
-                if seq_changed.is_err() {
-                    return;
-                }
-            }
-            _ = sleep_until(idle_deadline), if session.phase != ServerPhase::Streaming => {
-                return;
             }
             read_res = stream.read(&mut tmp) => {
                 match read_res {
@@ -617,6 +614,15 @@ async fn handle_client_stream<S>(
                         }
                     }
                 }
+            }
+            _ = tokio::task::yield_now(), if more_pending => {}
+            seq_changed = seq_rx.changed(), if !more_pending && session.phase == ServerPhase::Streaming => {
+                if seq_changed.is_err() {
+                    return;
+                }
+            }
+            _ = sleep_until(idle_deadline), if !more_pending && session.phase != ServerPhase::Streaming => {
+                return;
             }
         }
     }

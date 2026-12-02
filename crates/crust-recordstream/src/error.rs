@@ -35,4 +35,12 @@ pub enum RecordStreamError {
 
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+
+    #[error(
+        "INFO pending record buffer limit exceeded (max {max_records} records, {max_bytes} bytes)"
+    )]
+    BufferLimitExceeded {
+        max_records: usize,
+        max_bytes: usize,
+    },
 }
