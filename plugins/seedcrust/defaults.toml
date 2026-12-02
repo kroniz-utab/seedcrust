@@ -13,7 +13,8 @@ tls_bind_addr = "0.0.0.0"
 tls_port = 18500
 tls_cert_path = ""
 tls_key_path = ""
-software = "SeedLink v4.0 (seedcrust/0.1.0)"
+# Empty string derives "SeedLink v4.0 (seedcrust/<CARGO_PKG_VERSION>)" from the built package version.
+software = ""
 organization = "SeedCrust"
 require_auth = false
 single_station = ""
