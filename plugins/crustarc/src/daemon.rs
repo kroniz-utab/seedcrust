@@ -3,7 +3,9 @@ use std::sync::Arc;
 use std::thread;
 
 use crust_config::{CliOverride, CrustRoot, ResolveRequest, resolve_config};
-use crust_plugin_sdk::{PluginContext, PluginHooks, PluginRuntime, ScopeFilter, log_structured};
+use crust_plugin_sdk::{
+    PluginContext, PluginHooks, PluginRuntime, PluginShutdownHandle, ScopeFilter, log_structured,
+};
 use tokio::sync::{Notify, mpsc};
 
 use crate::config::ArchiverRunConfig;
@@ -55,6 +57,16 @@ impl PluginHooks for CrustArcHooks {
     }
 }
 
+struct ShutdownOnDrop {
+    handle: PluginShutdownHandle,
+}
+
+impl Drop for ShutdownOnDrop {
+    fn drop(&mut self) {
+        self.handle.request_shutdown();
+    }
+}
+
 /// Run `crustarc` in CrustComP Daemon mode:
 /// - `PluginRuntime` services `var/run/crustarc.sock` on a dedicated OS thread.
 /// - Tokio multi-thread runtime drives `RecordStream` ingestion and archive persistence.
@@ -83,6 +95,10 @@ pub fn run_daemon(
     };
     init_daemon_tracing(log_level.as_deref());
 
+    let tokio_rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+
     let (tx, rx) = mpsc::unbounded_channel();
     let shutdown = Arc::new(Notify::new());
     let hooks = CrustArcHooks {
@@ -92,6 +108,7 @@ pub fn run_daemon(
 
     let mut runtime = PluginRuntime::with_hooks(ctx, Box::new(hooks))?;
     runtime.bind()?;
+    let shutdown_handle = runtime.shutdown_handle();
 
     let rt_shutdown = Arc::clone(&shutdown);
     let control_handle = thread::Builder::new()
@@ -102,17 +119,29 @@ pub fn run_daemon(
             rt_shutdown.notify_waiters();
             res
         })?;
+    let _control_shutdown_guard = ShutdownOnDrop {
+        handle: shutdown_handle.clone(),
+    };
 
     log_structured("INFO", "crustarc", "starting Tokio archiver runtime");
-    let tokio_rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
     let archiver_res = tokio_rt.block_on(run_archiver(initial_cfg, Some(rx), shutdown));
+    shutdown_handle.request_shutdown();
 
     let control_res = control_handle
         .join()
-        .map_err(|_| CrustArcError::Config("control runtime thread panicked".into()))?;
-    control_res?;
-    archiver_res?;
-    Ok(())
+        .map_err(|_| CrustArcError::Config("control runtime thread panicked".into()))
+        .and_then(|res| res);
+    match (archiver_res, control_res) {
+        (Err(arch_err), Ok(())) => Err(arch_err),
+        (Err(arch_err), Err(ctrl_err)) => {
+            log_structured(
+                "WARN",
+                "crustarc",
+                &format!("control runtime exited with error during shutdown: {ctrl_err}"),
+            );
+            Err(arch_err)
+        }
+        (Ok(_), Err(ctrl_err)) => Err(ctrl_err),
+        (Ok(_), Ok(())) => Ok(()),
+    }
 }
