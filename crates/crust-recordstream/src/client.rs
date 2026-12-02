@@ -52,6 +52,11 @@ pub struct StreamRecord {
     pub station_id: String,
 }
 
+/// Default maximum number of interleaved waveform records buffered while waiting for an `INFO` reply.
+pub const DEFAULT_MAX_INFO_PENDING_RECORDS: usize = 1024;
+/// Default maximum cumulative waveform payload bytes buffered while waiting for an `INFO` reply.
+pub const DEFAULT_MAX_INFO_PENDING_BYTES: usize = 16 * 1024 * 1024;
+
 /// Configuration for opening a [`RecordStream`].
 #[derive(Debug, Clone)]
 pub struct RecordStreamConfig {
@@ -70,6 +75,10 @@ pub struct RecordStreamConfig {
     /// Optional explicit overrun recovery headroom in SHM slots (`None` = auto-compute for
     /// rings with >= 16 slots as `(slot_count / 4).min(256)`).
     pub shm_overrun_headroom: Option<u32>,
+    /// Maximum interleaved waveform records buffered during `request_info()`.
+    pub max_info_pending_records: usize,
+    /// Maximum interleaved waveform payload bytes buffered during `request_info()`.
+    pub max_info_pending_bytes: usize,
 }
 
 impl RecordStreamConfig {
@@ -88,6 +97,8 @@ impl RecordStreamConfig {
             backoff: BackoffPolicy::default(),
             shm_poll_interval: Duration::from_millis(5),
             shm_overrun_headroom: None,
+            max_info_pending_records: DEFAULT_MAX_INFO_PENDING_RECORDS,
+            max_info_pending_bytes: DEFAULT_MAX_INFO_PENDING_BYTES,
         }
     }
 }
@@ -394,6 +405,52 @@ impl RecordStream {
         }
     }
 
+    /// Open a SeedLink connection strictly for `INFO` queries without negotiating station
+    /// streams (`STATION`/`SELECT`/`DATA`/`FETCH`/`END`/`BATCH`).
+    pub async fn connect_info_only(config: RecordStreamConfig) -> Result<Self, RecordStreamError> {
+        let endpoint = match &config.endpoint {
+            StreamEndpoint::SeedLink(ep) => ep.clone(),
+            StreamEndpoint::Auto { remote, .. } => remote.clone(),
+            StreamEndpoint::Shm { .. } => {
+                return Err(RecordStreamError::InvalidConfig(
+                    "connect_info_only requires a SeedLink or Auto endpoint".into(),
+                ));
+            }
+        };
+
+        let mut hs = ClientHandshake::new(config.user_agent.clone(), Vec::new());
+        hs.info_only = true;
+        hs.preferred_protocol = match endpoint.protocol {
+            ProtocolPreference::Auto => None,
+            ProtocolPreference::PinV4 => Some(ProtocolVersion::V4_0),
+            ProtocolPreference::PinV3 => Some(ProtocolVersion::V3_1),
+        };
+        hs.auth = endpoint.auth.clone();
+
+        let backoff = config.backoff;
+        let mut session = ClientSession::new(hs);
+        let conn = connect_and_negotiate(&endpoint, &session.handshake, config.io_timeout).await?;
+        session.protocol = Some(conn.protocol);
+
+        Ok(Self {
+            config,
+            session,
+            transport: TransportState::SeedLink(Box::new(SeedLinkTransportState {
+                endpoint,
+                conn: Some(conn),
+                connecting: None,
+                backoff: BackoffState::new(backoff),
+                next_retry_at: None,
+                idle_deadline: None,
+                awaiting_keepalive: false,
+                finished: false,
+                pending_records: VecDeque::new(),
+            })),
+            last_seq: None,
+            backfill_events: 0,
+        })
+    }
+
     /// Return the active primary transport origin (`Shm` or `SeedLink`).
     pub fn active_origin(&self) -> StreamOrigin {
         match &self.transport {
@@ -411,6 +468,23 @@ impl RecordStream {
         }
     }
 
+    /// Return the negotiated SeedLink protocol version if connected or known.
+    pub fn protocol_version(&self) -> Option<ProtocolVersion> {
+        match &self.transport {
+            TransportState::SeedLink(sl) => sl
+                .conn
+                .as_ref()
+                .map(|c| c.protocol)
+                .or(self.session.protocol),
+            TransportState::Shm(_) => None,
+        }
+    }
+
+    /// Gracefully close the underlying SeedLink connection with `BYE`.
+    pub async fn close(&mut self) {
+        self.disconnect_seedlink_cleanly(self.config.io_timeout)
+            .await;
+    }
     /// Last global [`Sequence`](u64) consumed by this stream, if any.
     pub fn last_sequence(&self) -> Option<u64> {
         self.last_seq
@@ -521,6 +595,8 @@ impl RecordStream {
     /// Issue an inline `INFO <level>` request on a SeedLink stream and reassemble the full XML/JSON body.
     pub async fn request_info(&mut self, level: InfoLevel) -> Result<Vec<u8>, RecordStreamError> {
         let io_timeout = self.config.io_timeout;
+        let max_records = self.config.max_info_pending_records;
+        let max_bytes = self.config.max_info_pending_bytes;
         let TransportState::SeedLink(_) = &self.transport else {
             return Err(RecordStreamError::InvalidConfig(
                 "INFO query requires a SeedLink transport".into(),
@@ -533,6 +609,7 @@ impl RecordStream {
                 "expected SeedLink transport".into(),
             ));
         };
+        let info_deadline = tokio::time::Instant::now() + io_timeout;
         let active = sl.conn.as_mut().ok_or_else(|| {
             RecordStreamError::Io(std::io::Error::new(
                 std::io::ErrorKind::NotConnected,
@@ -587,56 +664,97 @@ impl RecordStream {
             flush_pending_write(active).await?;
         }
 
-        let wire = Command::Info {
-            level,
-            filter: None,
-        }
-        .to_wire(active.protocol)?;
-        write_all_timed(&mut active.stream, wire.as_bytes(), io_timeout).await?;
-        active.read_deadline = None;
+        let res: Result<Vec<u8>, RecordStreamError> = async {
+            let mut pending_bytes: usize = pending_records
+                .iter()
+                .map(|r| r.envelope.record.len())
+                .sum();
 
-        let mut assembled = Vec::new();
-        loop {
-            match read_next_seedlink_packet(active, io_timeout, None).await? {
-                RawPacket::V3Info { continued, payload } => {
-                    let xml = extract_v3_info_xml(&payload)?;
-                    assembled.extend_from_slice(xml);
-                    if !continued {
-                        return Ok(assembled);
-                    }
-                }
-                RawPacket::V4Packet {
-                    format: PAYLOAD_FMT_JSON,
-                    subformat: PAYLOAD_SUB_JSON_INFO,
-                    payload,
-                    ..
-                } => {
-                    return Ok(payload);
-                }
-                RawPacket::V4Packet {
-                    format: PAYLOAD_FMT_JSON,
-                    subformat: PAYLOAD_SUB_JSON_ERROR,
-                    payload,
-                    ..
-                } => {
-                    return Err(RecordStreamError::Protocol(ProtoError::InvalidReply(
-                        String::from_utf8_lossy(&payload).into_owned(),
-                    )));
-                }
-                RawPacket::End => {
+            let remaining = info_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(RecordStreamError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "INFO request timed out before send",
+                )));
+            }
+            let wire = Command::Info {
+                level,
+                filter: None,
+            }
+            .to_wire(active.protocol)?;
+            write_all_timed(&mut active.stream, wire.as_bytes(), remaining).await?;
+            active.read_deadline = None;
+
+            let mut assembled = Vec::new();
+            loop {
+                let remaining =
+                    info_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
                     return Err(RecordStreamError::Io(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "stream ended before INFO response",
+                        std::io::ErrorKind::TimedOut,
+                        "INFO response exceeded overall io_timeout deadline",
                     )));
                 }
-                // Buffer interleaved waveform packets so callers do not miss records while awaiting INFO
-                other @ (RawPacket::V3Data { .. } | RawPacket::V4Packet { .. }) => {
-                    if let Some(rec) = raw_packet_to_record(other)? {
-                        pending_records.push_back(rec);
+                match read_next_seedlink_packet(active, remaining, None).await? {
+                    RawPacket::V3Info { continued, payload } => {
+                        let xml = extract_v3_info_xml(&payload)?;
+                        assembled.extend_from_slice(xml);
+                        if !continued {
+                            return Ok(assembled);
+                        }
+                    }
+                    RawPacket::V4Packet {
+                        format: PAYLOAD_FMT_JSON,
+                        subformat: PAYLOAD_SUB_JSON_INFO,
+                        payload,
+                        ..
+                    } => {
+                        return Ok(payload);
+                    }
+                    RawPacket::V4Packet {
+                        format: PAYLOAD_FMT_JSON,
+                        subformat: PAYLOAD_SUB_JSON_ERROR,
+                        payload,
+                        ..
+                    } => {
+                        return Err(RecordStreamError::Protocol(ProtoError::InvalidReply(
+                            String::from_utf8_lossy(&payload).into_owned(),
+                        )));
+                    }
+                    RawPacket::End => {
+                        return Err(RecordStreamError::Io(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "stream ended before INFO response",
+                        )));
+                    }
+                    // Buffer interleaved waveform packets so callers do not miss records while awaiting INFO
+                    other @ (RawPacket::V3Data { .. } | RawPacket::V4Packet { .. }) => {
+                        if let Some(rec) = raw_packet_to_record(other)? {
+                            let rec_len = rec.envelope.record.len();
+                            if pending_records.len() + 1 > max_records
+                                || pending_bytes.saturating_add(rec_len) > max_bytes
+                            {
+                                return Err(RecordStreamError::BufferLimitExceeded {
+                                    max_records,
+                                    max_bytes,
+                                });
+                            }
+                            pending_bytes = pending_bytes.saturating_add(rec_len);
+                            pending_records.push_back(rec);
+                        }
                     }
                 }
             }
         }
+        .await;
+
+        if let Err(ref e) = res
+            && !matches!(e, RecordStreamError::Protocol(ProtoError::InvalidReply(_)))
+        {
+            sl.conn = None;
+            sl.awaiting_keepalive = false;
+        }
+        res
     }
 
     async fn next_shm_or_backfill_record(
@@ -1250,6 +1368,11 @@ impl RecordStream {
     }
 
     async fn next_seedlink_record(&mut self) -> Result<Option<StreamRecord>, RecordStreamError> {
+        if self.session.handshake.info_only {
+            return Err(RecordStreamError::InvalidConfig(
+                "next_record() is not supported on an info-only RecordStream".into(),
+            ));
+        }
         let io_timeout = self.config.io_timeout;
         let idle_timeout = self.config.idle_timeout;
         let keepalive_interval = self.config.keepalive_interval.filter(|d| !d.is_zero());
@@ -1460,6 +1583,7 @@ impl RecordStream {
                 if let Ok(wire) = Command::Bye.to_wire(c.protocol) {
                     let _ = write_all_timed(&mut c.stream, wire.as_bytes(), bye_timeout).await;
                 }
+                let _ = timeout(bye_timeout, c.stream.shutdown()).await;
             }
         }
     }
@@ -1799,7 +1923,7 @@ async fn connect_and_negotiate(
             let _cap_reply =
                 ServerReply::parse(&read_crlf_line(&mut stream, &mut recv_buf, io_timeout).await?)?;
         }
-        if hs.batch_mode {
+        if hs.batch_mode && !hs.info_only {
             let batch_cmd = Command::Batch.to_wire(proto)?;
             write_all_timed(&mut stream, batch_cmd.as_bytes(), io_timeout).await?;
             let _ =
@@ -1808,73 +1932,75 @@ async fn connect_and_negotiate(
     }
 
     // 3. Stream negotiation (STATION / SELECT / DATA / FETCH / TIME / END / ENDFETCH)
-    let commands = hs.build_stream_commands(proto)?;
-    if proto == ProtocolVersion::V4_0 {
-        // Pipeline commands in batches (excluding trailing END/ENDFETCH), then read all replies.
-        let (pipeline, terminator) = if commands
-            .last()
-            .is_some_and(|c| matches!(c, Command::End | Command::EndFetch))
-        {
-            (&commands[..commands.len() - 1], commands.last())
-        } else {
-            (&commands[..], None)
-        };
-
-        for chunk in pipeline.chunks(100) {
-            let mut batch_wire = String::new();
-            for c in chunk {
-                batch_wire.push_str(&c.to_wire(proto)?);
-            }
-            write_all_timed(&mut stream, batch_wire.as_bytes(), io_timeout).await?;
-            for c in chunk {
-                let reply = ServerReply::parse(
-                    &read_crlf_line(&mut stream, &mut recv_buf, io_timeout).await?,
-                )?;
-                if let ServerReply::Error { code, message, .. } = reply {
-                    return Err(RecordStreamError::Protocol(ProtoError::InvalidCommand(
-                        format!("{c:?} rejected ({code:?}): {}", message.unwrap_or_default()),
-                    )));
-                }
-            }
-        }
-
-        if let Some(end_cmd) = terminator {
-            let wire = end_cmd.to_wire(proto)?;
-            write_all_timed(&mut stream, wire.as_bytes(), io_timeout).await?;
-        }
-    } else {
-        let is_uni = !commands.is_empty()
-            && !commands
-                .iter()
-                .any(|c| matches!(c, Command::Station(_) | Command::End));
-        for cmd in &commands {
-            let wire = cmd.to_wire(proto)?;
-            write_all_timed(&mut stream, wire.as_bytes(), io_timeout).await?;
-            let expects_ack = match cmd {
-                Command::Select(_) => !hs.batch_mode || is_uni,
-                Command::Station(_) => !hs.batch_mode,
-                Command::Data { .. } | Command::Fetch { .. } | Command::Time { .. } => {
-                    !is_uni && !hs.batch_mode
-                }
-                Command::End => false,
-                _ => false,
+    if !hs.info_only {
+        let commands = hs.build_stream_commands(proto)?;
+        if proto == ProtocolVersion::V4_0 {
+            // Pipeline commands in batches (excluding trailing END/ENDFETCH), then read all replies.
+            let (pipeline, terminator) = if commands
+                .last()
+                .is_some_and(|c| matches!(c, Command::End | Command::EndFetch))
+            {
+                (&commands[..commands.len() - 1], commands.last())
+            } else {
+                (&commands[..], None)
             };
-            if expects_ack {
-                let reply = ServerReply::parse(
-                    &read_crlf_line(&mut stream, &mut recv_buf, io_timeout).await?,
-                )?;
-                if !reply.is_ok()
-                    && matches!(
-                        cmd,
-                        Command::Select(_)
-                            | Command::Data { .. }
-                            | Command::Fetch { .. }
-                            | Command::Time { .. }
-                    )
-                {
-                    return Err(RecordStreamError::Protocol(ProtoError::InvalidCommand(
-                        format!("v3 command rejected: {cmd:?}"),
-                    )));
+
+            for chunk in pipeline.chunks(100) {
+                let mut batch_wire = String::new();
+                for c in chunk {
+                    batch_wire.push_str(&c.to_wire(proto)?);
+                }
+                write_all_timed(&mut stream, batch_wire.as_bytes(), io_timeout).await?;
+                for c in chunk {
+                    let reply = ServerReply::parse(
+                        &read_crlf_line(&mut stream, &mut recv_buf, io_timeout).await?,
+                    )?;
+                    if let ServerReply::Error { code, message, .. } = reply {
+                        return Err(RecordStreamError::Protocol(ProtoError::InvalidCommand(
+                            format!("{c:?} rejected ({code:?}): {}", message.unwrap_or_default()),
+                        )));
+                    }
+                }
+            }
+
+            if let Some(end_cmd) = terminator {
+                let wire = end_cmd.to_wire(proto)?;
+                write_all_timed(&mut stream, wire.as_bytes(), io_timeout).await?;
+            }
+        } else {
+            let is_uni = !commands.is_empty()
+                && !commands
+                    .iter()
+                    .any(|c| matches!(c, Command::Station(_) | Command::End));
+            for cmd in &commands {
+                let wire = cmd.to_wire(proto)?;
+                write_all_timed(&mut stream, wire.as_bytes(), io_timeout).await?;
+                let expects_ack = match cmd {
+                    Command::Select(_) => !hs.batch_mode || is_uni,
+                    Command::Station(_) => !hs.batch_mode,
+                    Command::Data { .. } | Command::Fetch { .. } | Command::Time { .. } => {
+                        !is_uni && !hs.batch_mode
+                    }
+                    Command::End => false,
+                    _ => false,
+                };
+                if expects_ack {
+                    let reply = ServerReply::parse(
+                        &read_crlf_line(&mut stream, &mut recv_buf, io_timeout).await?,
+                    )?;
+                    if !reply.is_ok()
+                        && matches!(
+                            cmd,
+                            Command::Select(_)
+                                | Command::Data { .. }
+                                | Command::Fetch { .. }
+                                | Command::Time { .. }
+                        )
+                    {
+                        return Err(RecordStreamError::Protocol(ProtoError::InvalidCommand(
+                            format!("v3 command rejected: {cmd:?}"),
+                        )));
+                    }
                 }
             }
         }
