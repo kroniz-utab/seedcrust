@@ -14,7 +14,10 @@ pub mod tls;
 pub mod uri;
 
 pub use backoff::{BackoffPolicy, BackoffState};
-pub use client::{RecordStream, RecordStreamConfig, StreamOrigin, StreamRecord};
+pub use client::{
+    DEFAULT_MAX_INFO_PENDING_BYTES, DEFAULT_MAX_INFO_PENDING_RECORDS, RecordStream,
+    RecordStreamConfig, StreamOrigin, StreamRecord,
+};
 pub use envelope::{
     MseedFormatVersion, WAVEFORM_ENVELOPE_HEADER_LEN, WAVEFORM_ENVELOPE_MAGIC, WaveformEnvelope,
     WaveformEnvelopeRef,

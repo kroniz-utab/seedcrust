@@ -108,6 +108,7 @@ pub struct CrustArcTomlConfig {
     pub idle_flush_secs: u64,
     pub buffer_blocks: usize,
     pub idle_timeout_secs: i64,
+    pub max_open_files: Option<usize>,
     pub network_timeout_secs: u64,
     pub reconnect_delay_secs: u64,
     pub keepalive_secs: u64,
@@ -139,6 +140,7 @@ impl Default for CrustArcTomlConfig {
             idle_flush_secs: DEFAULT_IDLE_FLUSH_SECS,
             buffer_blocks: DEFAULT_BUFFER_BLOCKS,
             idle_timeout_secs: DEFAULT_IDLE_TIMEOUT_SECS,
+            max_open_files: None,
             network_timeout_secs: DEFAULT_NETWORK_TIMEOUT_SECS,
             reconnect_delay_secs: DEFAULT_RECONNECT_DELAY_SECS,
             keepalive_secs: 0,
@@ -164,6 +166,7 @@ pub struct ArchiverRunConfig {
     pub archives: Vec<ArchiveTarget>,
     pub buffer_blocks: usize,
     pub idle_timeout_secs: i64,
+    pub max_open_files: Option<usize>,
     pub overlap: OverlapFilterConfig,
     pub state_file: Option<PathBuf>,
     pub state_format: StateFileFormat,
@@ -193,6 +196,9 @@ impl ArchiverRunConfig {
             .deserialize()
             .map_err(|e| CrustArcError::Config(e.to_string()))?;
 
+        if cfg.max_open_files == Some(0) {
+            return Err(CrustArcError::Config("max_open_files must be >= 1".into()));
+        }
         let _ = SignatureMode::parse(&cfg.signature_mode)?;
 
         let tls_options = build_tls_options(
@@ -280,6 +286,7 @@ impl ArchiverRunConfig {
             archives,
             buffer_blocks: cfg.buffer_blocks,
             idle_timeout_secs: cfg.idle_timeout_secs,
+            max_open_files: cfg.max_open_files,
             overlap: OverlapFilterConfig {
                 initial_overlap_secs: cfg.initial_overlap_secs,
                 continuous_overlap_secs: cfg.continuous_overlap_secs,

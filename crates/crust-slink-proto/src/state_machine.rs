@@ -60,6 +60,7 @@ pub struct ClientHandshake {
     pub auth: Option<AuthCredentials>,
     pub dialup: bool,
     pub batch_mode: bool,
+    pub info_only: bool,
     pub start_time: Option<String>,
     pub end_time: Option<String>,
     pub last_packet_time: bool,
@@ -75,6 +76,7 @@ impl ClientHandshake {
             auth: None,
             dialup: false,
             batch_mode: false,
+            info_only: false,
             start_time: None,
             end_time: None,
             last_packet_time: false,
@@ -121,6 +123,9 @@ impl ClientHandshake {
         &self,
         proto: ProtocolVersion,
     ) -> Result<Vec<Command>, ProtoError> {
+        if self.info_only {
+            return Ok(Vec::new());
+        }
         let mut cmds = Vec::new();
         let is_uni_v3 = proto == ProtocolVersion::V3_1
             && !self.force_multi_station_v3

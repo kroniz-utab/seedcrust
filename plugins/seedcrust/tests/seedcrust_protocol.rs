@@ -255,7 +255,10 @@ async fn v3_single_station_multi_batch_cat_slinfo_fetch_and_cross_version_bridge
     .unwrap();
     let json_bytes = rs_info.request_info(InfoLevel::Streams).await.unwrap();
     let v: serde_json::Value = serde_json::from_slice(&json_bytes).unwrap();
-    assert_eq!(v["software"], "SeedLink v4.0 (seedcrust/0.1.0)");
+    assert_eq!(
+        v["software"],
+        format!("SeedLink v4.0 (seedcrust/{})", env!("CARGO_PKG_VERSION"))
+    );
     assert_eq!(v["organization"], "SeedCrust");
     assert!(v["station"].as_array().unwrap().len() >= 2);
 
@@ -1789,5 +1792,163 @@ async fn split_crlf_across_tcp_reads_does_not_emit_spurious_error() {
 
     // Trailing `\n` after `END\r` on a closed/fetching connection should not cause issues either.
     let _ = tcp.write_all(b"\n").await;
+    svc.shutdown().await;
+}
+
+#[tokio::test]
+async fn issue69_seedcrust_processes_info_and_bye_during_ringbuffer_burst() {
+    use crust_slink_proto::{PAYLOAD_FMT_JSON, PAYLOAD_SUB_JSON_INFO};
+
+    let dir = TempDir::new().unwrap();
+    let root = crust_config::CrustRoot::from_path(dir.path()).unwrap();
+    crust_config::init_root(&root).unwrap();
+
+    let mut cfg = SeedcrustConfig::default();
+    cfg.server.bind_addr = "127.0.0.1".into();
+    cfg.server.port = 0;
+    cfg.ringbuffer.size_bytes = 4 * 1024 * 1024;
+    cfg.shm.enabled = false;
+
+    let svc = SeedcrustService::start(cfg, &root, None).await.unwrap();
+    let base_rec = make_ms2("XX", "BURST", "BHZ", 1);
+
+    let mut tcp = TcpStream::connect(svc.tcp_addr).await.unwrap();
+    tcp.set_nodelay(true).unwrap();
+    let mut recv_buf = Vec::new();
+    let mut tmp = [0u8; 8192];
+
+    async fn read_crlf(tcp: &mut TcpStream, recv_buf: &mut Vec<u8>, tmp: &mut [u8]) -> String {
+        loop {
+            if let Some(pos) = recv_buf.windows(2).position(|w| w == b"\r\n") {
+                let line = String::from_utf8_lossy(&recv_buf[..pos]).into_owned();
+                recv_buf.drain(..pos + 2);
+                return line;
+            }
+            let n = tokio::time::timeout(Duration::from_secs(2), tcp.read(tmp))
+                .await
+                .expect("timed out reading SeedLink line")
+                .expect("tcp read");
+            assert!(n > 0, "unexpected EOF while negotiating SeedLink");
+            recv_buf.extend_from_slice(&tmp[..n]);
+        }
+    }
+
+    tcp.write_all(b"HELLO\r\n").await.unwrap();
+    let h1 = read_crlf(&mut tcp, &mut recv_buf, &mut tmp).await;
+    let _h2 = read_crlf(&mut tcp, &mut recv_buf, &mut tmp).await;
+    assert!(h1.contains("SLPROTO:4.0"), "unexpected HELLO: {h1}");
+
+    for cmd in [
+        b"SLPROTO 4.0\r\n".as_slice(),
+        b"STATION XX_BURST\r\n".as_slice(),
+        b"DATA ALL\r\n".as_slice(),
+    ] {
+        tcp.write_all(cmd).await.unwrap();
+        let rep = read_crlf(&mut tcp, &mut recv_buf, &mut tmp).await;
+        assert_eq!(rep, "OK");
+    }
+
+    // Pre-fill ringbuffer with 3000 records (~47 batches of STREAM_BATCH_LIMIT=64) so
+    // MorePending stays hot across INFO ID and BYE without needing a concurrent feeder.
+    for _ in 0..3000 {
+        svc.pipeline.ingest_record(&base_rec).unwrap();
+    }
+
+    tcp.write_all(b"END\r\n").await.unwrap();
+
+    // Wait for first waveform frame, then issue INFO ID on the active streaming connection.
+    let mut saw_first_data = false;
+    let mut sent_info = false;
+    let mut saw_info_id = false;
+    let mut data_frames = 0usize;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+
+    while !saw_info_id {
+        while let Some((frame, used)) = V4Frame::try_decode(&recv_buf).unwrap() {
+            recv_buf.drain(..used);
+            match frame {
+                V4Frame::Packet {
+                    format: PAYLOAD_FMT_JSON,
+                    subformat: PAYLOAD_SUB_JSON_INFO,
+                    payload,
+                    ..
+                } => {
+                    let body = String::from_utf8_lossy(&payload);
+                    assert!(
+                        body.contains("\"software\""),
+                        "expected software field in INFO ID response: {body}"
+                    );
+                    saw_info_id = true;
+                    break;
+                }
+                V4Frame::Packet { .. } => {
+                    data_frames += 1;
+                    if !saw_first_data {
+                        saw_first_data = true;
+                        tcp.write_all(b"INFO ID\r\n").await.unwrap();
+                        sent_info = true;
+                    }
+                    assert!(
+                        data_frames <= 1000,
+                        "exhausted 1000 data frame budget without receiving INFO ID reply during MorePending burst"
+                    );
+                }
+                V4Frame::End => panic!("unexpected END during live streaming burst"),
+            }
+        }
+        if saw_info_id {
+            break;
+        }
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!rem.is_zero(), "timed out waiting for INFO ID during burst");
+        let n = tokio::time::timeout(rem, tcp.read(&mut tmp))
+            .await
+            .expect("timed out reading burst frames / INFO ID reply")
+            .expect("tcp read");
+        assert!(
+            n > 0,
+            "server closed connection unexpectedly before INFO ID"
+        );
+        recv_buf.extend_from_slice(&tmp[..n]);
+    }
+    assert!(sent_info && saw_info_id);
+
+    // Immediately send BYE while ~2000+ MorePending frames remain, and verify early preemption.
+    tcp.write_all(b"BYE\r\n").await.unwrap();
+    let mut total_data_frames = data_frames;
+    let bye_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        while let Some((frame, used)) = V4Frame::try_decode(&recv_buf).unwrap() {
+            recv_buf.drain(..used);
+            if matches!(
+                frame,
+                V4Frame::Packet {
+                    format,
+                    subformat,
+                    ..
+                } if !(format == PAYLOAD_FMT_JSON && subformat == PAYLOAD_SUB_JSON_INFO)
+            ) {
+                total_data_frames += 1;
+            }
+        }
+        let rem = bye_deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !rem.is_zero(),
+            "server did not close connection on BYE during burst (total_data_frames={total_data_frames})"
+        );
+        let n = tokio::time::timeout(rem, tcp.read(&mut tmp))
+            .await
+            .expect("server did not close connection on BYE during burst")
+            .expect("tcp read after BYE");
+        if n == 0 {
+            break;
+        }
+        recv_buf.extend_from_slice(&tmp[..n]);
+    }
+    assert!(
+        total_data_frames < 2000,
+        "BYE should preempt remaining 3000-frame burst mid-drain, got total_data_frames={total_data_frames}"
+    );
+
     svc.shutdown().await;
 }
