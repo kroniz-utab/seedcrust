@@ -80,6 +80,11 @@ fn is_logical_shm_name(raw: &str) -> bool {
     !raw.is_empty() && raw != "." && raw != ".." && !raw.contains('/') && !raw.contains('\\')
 }
 
+/// Build the default SeedLink `software` banner derived from the compiled crate version.
+pub fn default_software() -> String {
+    format!("SeedLink v4.0 (seedcrust/{})", env!("CARGO_PKG_VERSION"))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ServerConfig {
@@ -108,7 +113,7 @@ impl Default for ServerConfig {
             tls_port: 18500,
             tls_cert_path: String::new(),
             tls_key_path: String::new(),
-            software: "SeedLink v4.0 (seedcrust/0.1.0)".to_string(),
+            software: default_software(),
             organization: "SeedCrust".to_string(),
             require_auth: false,
             single_station: String::new(),
@@ -118,27 +123,7 @@ impl Default for ServerConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct AuthConfig {
-    pub users: Vec<UserPassEntry>,
-    pub restricted_stations: Vec<String>,
-    pub jwt_hs256_secret: String,
-    pub jwt_eddsa_public_key_pem: String,
-    pub jwt_eddsa_public_key_path: String,
-    pub jwt_rs256_public_key_pem: String,
-    pub jwt_rs256_public_key_path: String,
-    pub jwt_issuer: String,
-    pub jwt_audience: String,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct UserPassEntry {
-    pub username: String,
-    pub password_hash: String,
-    pub allow_stations: Vec<String>,
-}
+pub use crust_auth::{AuthConfig, UserPassEntry};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]

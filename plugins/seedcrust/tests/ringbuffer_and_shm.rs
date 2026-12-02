@@ -643,7 +643,10 @@ fn shm_path_resolves_to_crust_root_shm_dir_and_honors_overrides() {
     assert_eq!(cfg.shm_path(&root), root.shm_dir().join("logical.shm"));
 
     cfg.shm.path = "var/run/explicit.shm".to_string();
-    assert_eq!(cfg.shm_path(&root), root.path().join("var/run/explicit.shm"));
+    assert_eq!(
+        cfg.shm_path(&root),
+        root.path().join("var/run/explicit.shm")
+    );
 
     cfg.shm.path = "shm:///abs/explicit.shm".to_string();
     assert_eq!(
@@ -658,7 +661,10 @@ fn shm_path_resolves_to_crust_root_shm_dir_and_honors_overrides() {
     )
     .unwrap();
     cfg.shm.path.clear();
-    assert_eq!(cfg.shm_path(&root), custom_shm.join("seedcrust-waveforms.shm"));
+    assert_eq!(
+        cfg.shm_path(&root),
+        custom_shm.join("seedcrust-waveforms.shm")
+    );
     let ensured = cfg.ensure_shm_path(&root).unwrap();
     assert_eq!(ensured, custom_shm.join("seedcrust-waveforms.shm"));
     assert!(custom_shm.is_dir());
@@ -729,13 +735,17 @@ fn wrapped_ringbuffer_graceful_shutdown_persists_clean_header_and_fast_recovers(
     {
         let mut rb = RingBuffer::open_or_create(&ring_path, size_bytes).unwrap();
         for i in 1..=total {
-            rb.append(&build_ms2("XX", "WRAP", "BHZ", i as i32)).unwrap();
+            rb.append(&build_ms2("XX", "WRAP", "BHZ", i as i32))
+                .unwrap();
         }
         rb.graceful_shutdown().unwrap();
     }
 
     let (flags, _) = read_ring_header_flags_and_gen(&ring_path);
-    assert_eq!(flags, 1, "expected FLAG_CLEAN after wrapped graceful_shutdown");
+    assert_eq!(
+        flags, 1,
+        "expected FLAG_CLEAN after wrapped graceful_shutdown"
+    );
 
     let reopened = RingBuffer::open_or_create(&ring_path, size_bytes).unwrap();
     assert!(!reopened.recovered_from_scan());

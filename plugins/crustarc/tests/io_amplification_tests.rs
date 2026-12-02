@@ -106,6 +106,7 @@ async fn regression_periodic_sync_eliminates_state_interval_100_write_amplificat
         }],
         buffer_blocks: 100,
         idle_timeout_secs: 300,
+        max_open_files: None,
         overlap: OverlapFilterConfig::default(),
         state_file: Some(state_path.clone()),
         state_format: StateFileFormat::V2,
@@ -154,7 +155,9 @@ async fn regression_periodic_sync_eliminates_state_interval_100_write_amplificat
 
     let mut archived_bytes: u64 = 0;
     for ch in 0..n_channels {
-        let p = sds_dir.join(format!("2024/XX/S{ch:03}/BHZ.D/XX.S{ch:03}.00.BHZ.D.2024.167"));
+        let p = sds_dir.join(format!(
+            "2024/XX/S{ch:03}/BHZ.D/XX.S{ch:03}.00.BHZ.D.2024.167"
+        ));
         archived_bytes += fs::metadata(&p).unwrap().len();
     }
     assert_eq!(archived_bytes, (total_records * 512) as u64);
@@ -191,6 +194,7 @@ async fn regression_periodic_mode_preserves_strict_state_after_sync_ordering() {
         }],
         buffer_blocks: 100,
         idle_timeout_secs: 300,
+        max_open_files: None,
         overlap: OverlapFilterConfig::default(),
         state_file: Some(state_path.clone()),
         state_format: StateFileFormat::V2,
@@ -282,13 +286,9 @@ async fn regression_sync_mode_parsing_and_buffered_strict_modes() {
     let ctx_bad = PluginContext::load_with_root(root, "crustarc").unwrap();
     assert!(ArchiverRunConfig::from_plugin_context(&ctx_bad).is_err());
 
-    let CliMode::Standalone(cli_cfg) = parse_args([
-        "crustarc",
-        "--sync-mode",
-        "buffered",
-        "127.0.0.1:18000",
-    ])
-    .unwrap() else {
+    let CliMode::Standalone(cli_cfg) =
+        parse_args(["crustarc", "--sync-mode", "buffered", "127.0.0.1:18000"]).unwrap()
+    else {
         panic!("expected standalone CLI mode");
     };
     assert_eq!(cli_cfg.sync_mode, SyncMode::Buffered);
@@ -320,6 +320,7 @@ async fn regression_sync_mode_parsing_and_buffered_strict_modes() {
             }],
             buffer_blocks: 100,
             idle_timeout_secs: 300,
+            max_open_files: None,
             overlap: OverlapFilterConfig::default(),
             state_file: Some(state_strict.clone()),
             state_format: StateFileFormat::V2,
@@ -382,6 +383,7 @@ async fn regression_sync_mode_parsing_and_buffered_strict_modes() {
             }],
             buffer_blocks: 100,
             idle_timeout_secs: 300,
+            max_open_files: None,
             overlap: OverlapFilterConfig::default(),
             state_file: Some(state_buf.clone()),
             state_format: StateFileFormat::V2,

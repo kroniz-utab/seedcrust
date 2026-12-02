@@ -96,6 +96,7 @@ fn parse_standalone_args(args: &[String]) -> Result<CliMode, CrustArcError> {
     let mut reconnect_delay_secs = DEFAULT_RECONNECT_DELAY_SECS;
     let mut keepalive_secs: u64 = 0;
     let mut idle_timeout_secs = DEFAULT_IDLE_TIMEOUT_SECS;
+    let mut max_open_files: Option<usize> = None;
     let mut buffer_blocks = DEFAULT_BUFFER_BLOCKS;
     let mut initial_overlap_secs: Option<i64> = None;
     let mut continuous_overlap_secs: Option<i64> = None;
@@ -245,6 +246,16 @@ fn parse_standalone_args(args: &[String]) -> Result<CliMode, CrustArcError> {
         } else if arg == "--backfill" {
             backfill_uri = Some(next_val(args, i, "--backfill")?.to_string());
             i += 2;
+        } else if arg == "--max-open-files" {
+            let val = next_val(args, i, "--max-open-files")?;
+            let parsed = parse_usize(val, "--max-open-files")?;
+            if parsed == 0 {
+                return Err(CrustArcError::InvalidArgument(
+                    "option --max-open-files must be >= 1".into(),
+                ));
+            }
+            max_open_files = Some(parsed);
+            i += 2;
         } else if arg.starts_with('-') {
             return Err(CrustArcError::InvalidArgument(format!(
                 "unknown option '{arg}'"
@@ -372,6 +383,7 @@ fn parse_standalone_args(args: &[String]) -> Result<CliMode, CrustArcError> {
         archives,
         buffer_blocks,
         idle_timeout_secs,
+        max_open_files,
         overlap: OverlapFilterConfig {
             initial_overlap_secs,
             continuous_overlap_secs,
@@ -474,6 +486,7 @@ pub fn usage_text() -> &'static str {
         " --state-format fmt  state file write format: v2 (default) or legacy\n",
         " --sync-mode mode    write durability mode: periodic (default), strict, or buffered\n",
         " -i timeout          idle stream entries might be closed (seconds), default 300\n",
+        " --max-open-files N  maximum open archive FDs (clamped below RLIMIT_NOFILE)\n",
         " -d                  configure the connection in dial-up mode\n",
         " -b                  configure the connection in batch mode\n",
         " -Fi[:overlap]       initially check existing files for overlap (default 2s)\n",
