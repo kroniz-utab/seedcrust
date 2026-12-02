@@ -80,6 +80,11 @@ fn is_logical_shm_name(raw: &str) -> bool {
     !raw.is_empty() && raw != "." && raw != ".." && !raw.contains('/') && !raw.contains('\\')
 }
 
+/// Build the default SeedLink `software` banner derived from the compiled crate version.
+pub fn default_software() -> String {
+    format!("SeedLink v4.0 (seedcrust/{})", env!("CARGO_PKG_VERSION"))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ServerConfig {
@@ -108,7 +113,7 @@ impl Default for ServerConfig {
             tls_port: 18500,
             tls_cert_path: String::new(),
             tls_key_path: String::new(),
-            software: "SeedLink v4.0 (seedcrust/0.1.0)".to_string(),
+            software: default_software(),
             organization: "SeedCrust".to_string(),
             require_auth: false,
             single_station: String::new(),

@@ -75,8 +75,13 @@ impl SeedcrustRuntimeSnapshot {
         } else {
             Some(cfg.server.single_station.trim().to_string())
         };
+        let software = if cfg.server.software.trim().is_empty() {
+            crate::config::default_software()
+        } else {
+            cfg.server.software.clone()
+        };
         Ok(Self {
-            software: cfg.server.software.clone(),
+            software,
             organization: cfg.server.organization.clone(),
             single_station,
             io_timeout: Duration::from_secs(cfg.server.io_timeout_secs.max(1)),

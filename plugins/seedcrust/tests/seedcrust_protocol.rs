@@ -255,7 +255,10 @@ async fn v3_single_station_multi_batch_cat_slinfo_fetch_and_cross_version_bridge
     .unwrap();
     let json_bytes = rs_info.request_info(InfoLevel::Streams).await.unwrap();
     let v: serde_json::Value = serde_json::from_slice(&json_bytes).unwrap();
-    assert_eq!(v["software"], "SeedLink v4.0 (seedcrust/0.1.0)");
+    assert_eq!(
+        v["software"],
+        format!("SeedLink v4.0 (seedcrust/{})", env!("CARGO_PKG_VERSION"))
+    );
     assert_eq!(v["organization"], "SeedCrust");
     assert!(v["station"].as_array().unwrap().len() >= 2);
 
