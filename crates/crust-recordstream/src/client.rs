@@ -1037,8 +1037,49 @@ impl RecordStream {
                 Ok(None)
             }
             Ok(raw) => {
-                let Some(mut rec) = raw_packet_to_record(raw)? else {
-                    return Ok(None);
+                let skip_meta = raw_packet_skip_meta(&raw);
+                let mut rec = match raw_packet_to_record(raw) {
+                    Ok(Some(rec)) => rec,
+                    Ok(None) => {
+                        if let TransportState::Shm(shm) = &mut self.transport {
+                            finish_shm_backfill_if_trailing_end(shm, self.last_seq);
+                        }
+                        return Ok(None);
+                    }
+                    Err(
+                        e @ (RecordStreamError::Mseed(_) | RecordStreamError::InvalidEnvelope(_)),
+                    ) => {
+                        if let Some(meta) = skip_meta {
+                            let start_seq = match &self.transport {
+                                TransportState::Shm(shm) => shm.backfill.start_seq,
+                                _ => None,
+                            };
+                            let station_ref = meta
+                                .station_id
+                                .as_deref()
+                                .and_then(|s| self.session.progress.get(s).map(|p| p.last_seq))
+                                .or(self.last_seq)
+                                .or(start_seq);
+                            let resolved_seq =
+                                resolve_backfill_sequence(conn_proto, meta.seq, station_ref);
+                            warn!(
+                                error = %e,
+                                raw_seq = meta.seq,
+                                resolved_seq = ?resolved_seq,
+                                station_id = ?meta.station_id,
+                                payload_len = meta.payload_len,
+                                "skipping corrupt miniSEED record during shm:// SeedLink backfill"
+                            );
+                            if let Some(seq) = resolved_seq {
+                                self.advance_skipped_sequence(seq, meta.station_id.as_deref());
+                            }
+                        }
+                        if let TransportState::Shm(shm) = &mut self.transport {
+                            finish_shm_backfill_if_trailing_end(shm, self.last_seq);
+                        }
+                        return Ok(None);
+                    }
+                    Err(e) => return Err(e),
                 };
 
                 let (start_seq, matches, ts) = {
@@ -1064,10 +1105,16 @@ impl RecordStream {
                 let Some(resolved_seq) =
                     resolve_backfill_sequence(conn_proto, rec.envelope.sequence, station_ref)
                 else {
+                    if let TransportState::Shm(shm) = &mut self.transport {
+                        finish_shm_backfill_if_trailing_end(shm, self.last_seq);
+                    }
                     return Ok(None);
                 };
 
                 if !matches {
+                    if let TransportState::Shm(shm) = &mut self.transport {
+                        finish_shm_backfill_if_trailing_end(shm, self.last_seq);
+                    }
                     return Ok(None);
                 }
 
@@ -1084,20 +1131,7 @@ impl RecordStream {
 
                 if let TransportState::Shm(shm) = &mut self.transport {
                     shm.backfill.recovered = shm.backfill.recovered.saturating_add(1);
-                    if let Some(conn) = shm.backfill.conn.as_mut()
-                        && conn.recv_buf.len() >= 3
-                        && &conn.recv_buf[..3] == b"END"
-                    {
-                        conn.recv_buf.drain(..3);
-                        let (recovered, duration_ms) = shm.backfill.finish_episode();
-                        clear_stale_lookahead(shm, self.last_seq);
-                        info!(
-                            recovered,
-                            duration_ms,
-                            last_seq = ?self.last_seq,
-                            "completed shm:// SeedLink backfill"
-                        );
-                    }
+                    finish_shm_backfill_if_trailing_end(shm, self.last_seq);
                 }
 
                 Ok(Some(rec))
@@ -1191,7 +1225,6 @@ impl RecordStream {
             match connect_res {
                 Ok(new_conn) => {
                     self.session.protocol = Some(new_conn.protocol);
-                    sl.backoff.reset();
                     sl.next_retry_at = None;
                     sl.awaiting_keepalive = false;
                     sl.conn = Some(new_conn);
@@ -1225,6 +1258,7 @@ impl RecordStream {
             if let TransportState::SeedLink(sl) = &mut self.transport
                 && let Some(rec) = sl.pending_records.pop_front()
             {
+                sl.backoff.reset();
                 sl.idle_deadline = None;
                 let ts = parse_header(&rec.envelope.record)
                     .ok()
@@ -1312,6 +1346,7 @@ impl RecordStream {
             match pkt_res {
                 Ok(RawPacket::End) => {
                     if let TransportState::SeedLink(sl) = &mut self.transport {
+                        sl.backoff.reset();
                         sl.conn = None;
                         sl.connecting = None;
                         sl.next_retry_at = None;
@@ -1325,17 +1360,38 @@ impl RecordStream {
                     if let TransportState::SeedLink(sl) = &mut self.transport {
                         sl.awaiting_keepalive = false;
                     }
-                    if let Some(rec) = raw_packet_to_record(raw)? {
-                        if let TransportState::SeedLink(sl) = &mut self.transport {
-                            sl.idle_deadline = None;
+                    let skip_meta = raw_packet_skip_meta(&raw);
+                    match raw_packet_to_record(raw) {
+                        Ok(Some(rec)) => {
+                            if let TransportState::SeedLink(sl) = &mut self.transport {
+                                sl.backoff.reset();
+                                sl.idle_deadline = None;
+                            }
+                            let ts = parse_header(&rec.envelope.record)
+                                .ok()
+                                .map(|h| h.start_time.to_string());
+                            let seq = rec.envelope.sequence;
+                            self.last_seq = Some(self.last_seq.map_or(seq, |cur| cur.max(seq)));
+                            self.session.record_packet(&rec.station_id, seq, ts);
+                            return Ok(Some(rec));
                         }
-                        let ts = parse_header(&rec.envelope.record)
-                            .ok()
-                            .map(|h| h.start_time.to_string());
-                        let seq = rec.envelope.sequence;
-                        self.last_seq = Some(self.last_seq.map_or(seq, |cur| cur.max(seq)));
-                        self.session.record_packet(&rec.station_id, seq, ts);
-                        return Ok(Some(rec));
+                        Ok(None) => {}
+                        Err(
+                            e @ (RecordStreamError::Mseed(_)
+                            | RecordStreamError::InvalidEnvelope(_)),
+                        ) => {
+                            if let Some(meta) = skip_meta {
+                                warn!(
+                                    error = %e,
+                                    seq = meta.seq,
+                                    station_id = ?meta.station_id,
+                                    payload_len = meta.payload_len,
+                                    "skipping corrupt miniSEED record on SeedLink stream"
+                                );
+                                self.advance_skipped_sequence(meta.seq, meta.station_id.as_deref());
+                            }
+                        }
+                        Err(e) => return Err(e),
                     }
                 }
                 Err(e)
@@ -1422,6 +1478,62 @@ impl RecordStream {
             );
             sl.next_retry_at = Some(tokio::time::Instant::now() + delay);
         }
+    }
+
+    fn advance_skipped_sequence(&mut self, seq: u64, station_id: Option<&str>) {
+        self.last_seq = Some(self.last_seq.map_or(seq, |cur| cur.max(seq)));
+        if let Some(sta) = station_id {
+            self.session.record_packet(sta, seq, None);
+        } else if self.session.handshake.streams.len() == 1
+            && !self.session.handshake.streams[0].is_wildcard()
+        {
+            let sole_sta = self.session.handshake.streams[0].station_id.clone();
+            self.session.record_packet(&sole_sta, seq, None);
+        }
+    }
+}
+
+struct SkippedPacketMeta {
+    seq: u64,
+    station_id: Option<String>,
+    payload_len: usize,
+}
+
+fn raw_packet_skip_meta(raw: &RawPacket) -> Option<SkippedPacketMeta> {
+    match raw {
+        RawPacket::V3Data { seq, payload } => Some(SkippedPacketMeta {
+            seq: u64::from(*seq),
+            station_id: None,
+            payload_len: payload.len(),
+        }),
+        RawPacket::V4Packet {
+            seq,
+            station_id,
+            payload,
+            ..
+        } => Some(SkippedPacketMeta {
+            seq: *seq,
+            station_id: (!station_id.is_empty()).then(|| station_id.clone()),
+            payload_len: payload.len(),
+        }),
+        RawPacket::V3Info { .. } | RawPacket::End => None,
+    }
+}
+
+fn finish_shm_backfill_if_trailing_end(shm: &mut ShmTransportState, last_seq: Option<u64>) {
+    if let Some(conn) = shm.backfill.conn.as_mut()
+        && conn.recv_buf.len() >= 3
+        && &conn.recv_buf[..3] == b"END"
+    {
+        conn.recv_buf.drain(..3);
+        let (recovered, duration_ms) = shm.backfill.finish_episode();
+        clear_stale_lookahead(shm, last_seq);
+        info!(
+            recovered,
+            duration_ms,
+            last_seq = ?last_seq,
+            "completed shm:// SeedLink backfill"
+        );
     }
 }
 
