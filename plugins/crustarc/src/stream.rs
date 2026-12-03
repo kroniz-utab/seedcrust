@@ -115,7 +115,7 @@ impl PurgeScheduler {
         }
 
         let interval = Duration::from_secs(config.purge_interval_secs.max(1));
-        self.next_sweep_at = Some(now + interval);
+        self.next_sweep_at = now.checked_add(interval);
 
         let mut targets = Vec::new();
         for target in config.purge_targets() {
