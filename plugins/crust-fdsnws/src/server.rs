@@ -61,6 +61,12 @@ impl Connected<IncomingStream<'_, TcpListener>> for PeerAddr {
     }
 }
 
+impl Connected<IncomingStream<'_, NoDelayTcpListener>> for PeerAddr {
+    fn connect_info(target: IncomingStream<'_, NoDelayTcpListener>) -> Self {
+        Self(*target.remote_addr())
+    }
+}
+
 impl Connected<IncomingStream<'_, TlsListener>> for PeerAddr {
     fn connect_info(target: IncomingStream<'_, TlsListener>) -> Self {
         Self(*target.remote_addr())
@@ -1231,6 +1237,41 @@ impl Listener for TlsListener {
     }
 }
 
+/// [`axum::serve::Listener`] wrapper around [`TcpListener`] that enables `TCP_NODELAY` on every
+/// accepted plaintext HTTP socket.
+pub struct NoDelayTcpListener(TcpListener);
+
+impl NoDelayTcpListener {
+    /// Wrap a bound [`TcpListener`] to set `TCP_NODELAY` on accepted connections.
+    pub fn new(listener: TcpListener) -> Self {
+        Self(listener)
+    }
+}
+
+impl Listener for NoDelayTcpListener {
+    type Io = TcpStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            match self.0.accept().await {
+                Ok((stream, addr)) => {
+                    let _ = stream.set_nodelay(true);
+                    return (stream, addr);
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "HTTP TCP accept error");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.0.local_addr()
+    }
+}
+
 /// Serve plaintext HTTP/1.1+HTTP/2 on a bound [`TcpListener`] until `shutdown_rx` becomes `true`.
 pub async fn serve_http(
     listener: TcpListener,
@@ -1246,7 +1287,7 @@ pub async fn serve_http(
         },
     );
     axum::serve(
-        listener,
+        NoDelayTcpListener::new(listener),
         app.into_make_service_with_connect_info::<PeerAddr>(),
     )
     .with_graceful_shutdown(async move {
@@ -1309,4 +1350,245 @@ impl futures_core::Stream for ChannelByteStream {
 /// Wrap a bounded byte-chunk receiver into a streaming [`Body`].
 pub fn streaming_body(rx: mpsc::Receiver<Result<axum::body::Bytes, std::io::Error>>) -> Body {
     Body::from_stream(ChannelByteStream { rx })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use crate::runtime::FdsnwsState;
+    use crate::station::cache::{
+        ChannelEntry, NetworkEntry, RestrictedStatus, StationCache, StationCacheData, StationEntry,
+    };
+    use crate::station::format::STATION_STREAM_CHUNK_BYTES;
+
+    async fn send_raw_http_request(addr: SocketAddr, req_bytes: &[u8]) -> (String, Vec<u8>) {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(req_bytes).await.unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.unwrap();
+        let split = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("HTTP response header separator");
+        let head = String::from_utf8(raw[..split].to_vec()).unwrap();
+        let body = raw[split + 4..].to_vec();
+        (head, body)
+    }
+
+    fn header_value(head: &str, name: &str) -> Option<String> {
+        let target = name.to_ascii_lowercase();
+        head.lines().skip(1).find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            (k.trim().to_ascii_lowercase() == target).then(|| v.trim().to_string())
+        })
+    }
+
+    fn decode_chunked(mut src: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let crlf = src
+                .windows(2)
+                .position(|w| w == b"\r\n")
+                .expect("chunk size CRLF");
+            let size_str = std::str::from_utf8(&src[..crlf])
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap()
+                .trim();
+            let size = usize::from_str_radix(size_str, 16).unwrap();
+            src = &src[crlf + 2..];
+            if size == 0 {
+                break;
+            }
+            out.extend_from_slice(&src[..size]);
+            src = &src[size + 2..];
+        }
+        out
+    }
+
+    fn build_station_test_cache(channel_count: usize) -> Arc<StationCache> {
+        let resp_xml = "<Response><InstrumentSensitivity><Value>1000</Value><Frequency>1</Frequency><InputUnits><Name>M/S</Name></InputUnits><OutputUnits><Name>COUNTS</Name></OutputUnits></InstrumentSensitivity></Response>".to_string();
+        let mut data = StationCacheData::empty();
+        data.built_at_ns = 1_700_000_000_000_000_000;
+        data.response_blobs.push(resp_xml);
+
+        let mut channels = Vec::with_capacity(channel_count);
+        for i in 0..channel_count {
+            let code = format!("BH{}", (b'A' + (i % 26) as u8) as char);
+            let loc = format!("{:02}", i / 26);
+            channels.push(ChannelEntry {
+                network: "IU".to_string(),
+                station: "ANMO".to_string(),
+                location: loc.clone(),
+                code: code.clone(),
+                latitude: 34.94591,
+                longitude: -106.4572,
+                elevation: 1820.0,
+                depth: 100.0,
+                azimuth: 0.0,
+                dip: -90.0,
+                sample_rate: 20.0,
+                sensor_description: "STS-1".to_string(),
+                updated_ns: 1_700_000_000_000_000_000,
+                restricted_status: RestrictedStatus::Open,
+                source_id: format!("FDSN:IU_ANMO_{loc}_{code}"),
+                response_blob_id: Some(0),
+                ..ChannelEntry::default()
+            });
+        }
+
+        let sta = StationEntry {
+            network: "IU".to_string(),
+            code: "ANMO".to_string(),
+            latitude: 34.94591,
+            longitude: -106.4572,
+            elevation: 1820.0,
+            has_coordinates: true,
+            site_name: "Albuquerque".to_string(),
+            updated_ns: 1_700_000_000_000_000_000,
+            restricted_status: RestrictedStatus::Open,
+            channels,
+            ..StationEntry::default()
+        };
+        data.networks.push(NetworkEntry {
+            code: "IU".to_string(),
+            description: Some("GSN".to_string()),
+            updated_ns: 1_700_000_000_000_000_000,
+            restricted_status: RestrictedStatus::Open,
+            stations: vec![sta],
+            ..NetworkEntry::default()
+        });
+        Arc::new(StationCache::from_data(data))
+    }
+
+    #[tokio::test]
+    async fn nodelay_tcp_listener_sets_nodelay_and_preserves_peer_addr() {
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bound_addr = tcp.local_addr().unwrap();
+        let mut listener = NoDelayTcpListener::new(tcp);
+
+        assert_eq!(listener.local_addr().unwrap(), bound_addr);
+
+        let client = TcpStream::connect(bound_addr).await.unwrap();
+        let client_addr = client.local_addr().unwrap();
+        let (accepted, peer) = Listener::accept(&mut listener).await;
+
+        assert_eq!(peer, client_addr);
+        assert!(accepted.nodelay().unwrap());
+    }
+
+    #[tokio::test]
+    async fn serve_http_uses_content_length_for_small_station_and_streams_large_with_peer_addr() {
+        let mut cfg = FdsnwsConfig::default();
+        cfg.http.trust_proxy_headers = true;
+        cfg.http.trusted_proxies = vec!["127.0.0.1/32".to_string()];
+        let state = FdsnwsState::with_station_cache(cfg, build_station_test_cache(1)).unwrap();
+
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let server_task = tokio::spawn(serve_http(tcp, Arc::clone(&state), shutdown_rx));
+
+        // 1. Small XML response -> Content-Length, no Transfer-Encoding: chunked, all FDSN headers preserved.
+        let (head_xml, body_xml) = send_raw_http_request(
+            addr,
+            b"GET /fdsnws/station/1/query?level=network&format=xml HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(head_xml.starts_with("HTTP/1.1 200 OK"), "{head_xml}");
+        assert!(body_xml.len() < STATION_STREAM_CHUNK_BYTES);
+        assert_eq!(
+            header_value(&head_xml, "content-length"),
+            Some(body_xml.len().to_string())
+        );
+        assert!(
+            header_value(&head_xml, "transfer-encoding").is_none(),
+            "{head_xml}"
+        );
+        assert_eq!(
+            header_value(&head_xml, "content-type").as_deref(),
+            Some("application/xml; charset=utf-8")
+        );
+        assert!(header_value(&head_xml, "content-disposition").is_some());
+        assert!(header_value(&head_xml, "last-modified").is_some());
+        assert!(header_value(&head_xml, "etag").is_some());
+
+        // 2. Small text response + HEAD request -> Content-Length without chunking.
+        let (head_txt, body_txt) = send_raw_http_request(
+            addr,
+            b"GET /fdsnws/station/1/query?level=network&format=text HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(head_txt.starts_with("HTTP/1.1 200 OK"), "{head_txt}");
+        assert_eq!(
+            header_value(&head_txt, "content-length"),
+            Some(body_txt.len().to_string())
+        );
+        assert!(
+            header_value(&head_txt, "transfer-encoding").is_none(),
+            "{head_txt}"
+        );
+        assert_eq!(
+            header_value(&head_txt, "content-type").as_deref(),
+            Some("text/plain; charset=utf-8")
+        );
+
+        let (head_only, head_only_body) = send_raw_http_request(
+            addr,
+            b"HEAD /fdsnws/station/1/query?level=network&format=text HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(head_only.starts_with("HTTP/1.1 200 OK"), "{head_only}");
+        assert!(head_only_body.is_empty());
+        assert_eq!(
+            header_value(&head_only, "content-length"),
+            Some(body_txt.len().to_string())
+        );
+        assert!(
+            header_value(&head_only, "transfer-encoding").is_none(),
+            "{head_only}"
+        );
+
+        // 3. Large XML response (>= 64 KiB) -> streaming fallback with Transfer-Encoding: chunked.
+        state.set_station_cache(Some(build_station_test_cache(200)));
+        let (head_large, body_large_raw) = send_raw_http_request(
+            addr,
+            b"GET /fdsnws/station/1/query?level=response&format=xml HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(head_large.starts_with("HTTP/1.1 200 OK"), "{head_large}");
+        assert_eq!(
+            header_value(&head_large, "transfer-encoding").as_deref(),
+            Some("chunked")
+        );
+        assert!(
+            header_value(&head_large, "content-length").is_none(),
+            "{head_large}"
+        );
+        let body_large = decode_chunked(&body_large_raw);
+        assert!(body_large.len() >= STATION_STREAM_CHUNK_BYTES);
+        assert!(String::from_utf8_lossy(&body_large).contains("</FDSNStationXML>"));
+
+        // 4. PeerAddr ConnectInfo extraction over NoDelayTcpListener enables trusted proxy resolution.
+        let (head_err, body_err) = send_raw_http_request(
+            addr,
+            b"GET /fdsnws/station/1/query?badparam=1 HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: proxy.example.edu\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            head_err.starts_with("HTTP/1.1 400 Bad Request"),
+            "{head_err}"
+        );
+        let err_text = String::from_utf8_lossy(&body_err);
+        assert!(
+            err_text.contains("https://proxy.example.edu/fdsnws/station/1/"),
+            "{err_text}"
+        );
+
+        let _ = shutdown_tx.send(true);
+        server_task.await.unwrap().unwrap();
+    }
 }

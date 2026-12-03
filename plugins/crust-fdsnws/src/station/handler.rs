@@ -27,7 +27,7 @@ use crate::server::{
 use crate::station::cache::{ChannelEntry, NetworkEntry, StationCacheData, StationEntry};
 use crate::station::format::{
     AvailabilitySpanItem, ChannelAvailability, MatchedChannel, MatchedNetwork, MatchedStation,
-    StationLevel, StationRenderOptions, spawn_station_stream,
+    StationLevel, StationRenderOptions, StationRenderOutput, render_or_stream_station,
 };
 
 const STATION_FORMATS: &[&str] = &["xml", "text"];
@@ -288,8 +288,18 @@ async fn execute_station_query(
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string());
     let disposition = format!("inline; filename=fdsnws-station_{created_str}.{ext}");
 
-    let rx = spawn_station_stream(Arc::clone(&cache), matched, opts);
-    let mut resp = Response::new(streaming_body(rx));
+    let body = match render_or_stream_station(Arc::clone(&cache), matched, opts) {
+        Ok(StationRenderOutput::Buffered(bytes)) => Body::from(bytes),
+        Ok(StationRenderOutput::Streaming(rx)) => streaming_body(rx),
+        Err(err) => {
+            return fdsn_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("failed to serialize station output: {err}"),
+                ctx,
+            );
+        }
+    };
+    let mut resp = Response::new(body);
     *resp.status_mut() = StatusCode::OK;
     resp.headers_mut()
         .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
