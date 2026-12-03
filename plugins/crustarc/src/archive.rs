@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 #[cfg(target_os = "linux")]
@@ -44,6 +44,39 @@ pub enum ArchiveLayout {
 pub struct ArchiveTarget {
     pub layout: ArchiveLayout,
     pub path: String,
+    pub retention_days: Option<u64>,
+}
+
+impl ArchiveTarget {
+    /// Returns `true` if `self` and `other` write to the same archive layout and path,
+    /// ignoring retention-only metadata changes.
+    pub fn same_writer_target(&self, other: &Self) -> bool {
+        self.layout == other.layout && self.path == other.path
+    }
+
+    /// Returns the base directory root for this archive target.
+    pub fn base_dir(&self) -> PathBuf {
+        match self.layout {
+            ArchiveLayout::Sds | ArchiveLayout::Bud | ArchiveLayout::Dlog => {
+                if self.path == "/" {
+                    PathBuf::from("/")
+                } else {
+                    let trimmed = self.path.trim_end_matches('/');
+                    if trimmed.is_empty() {
+                        PathBuf::from(".")
+                    } else {
+                        PathBuf::from(trimmed)
+                    }
+                }
+            }
+            ArchiveLayout::Custom => custom_template_base_dir(&self.path),
+        }
+    }
+}
+
+/// Returns `true` if two archive target slices describe identical writer layouts and paths.
+pub fn same_writer_targets(a: &[ArchiveTarget], b: &[ArchiveTarget]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.same_writer_target(y))
 }
 
 /// Overlap Filter (`-Fi[:overlap]` and `-Fc[:overlap]`) configuration.
@@ -942,22 +975,8 @@ impl ArchiveDataStream {
             .open(&resolved_path)?;
         Ok((resolved_path, file))
     }
-    fn archive_base_dir(&self) -> PathBuf {
-        match self.target.layout {
-            ArchiveLayout::Sds | ArchiveLayout::Bud | ArchiveLayout::Dlog => {
-                if self.target.path == "/" {
-                    PathBuf::from("/")
-                } else {
-                    let trimmed = self.target.path.trim_end_matches('/');
-                    if trimmed.is_empty() {
-                        PathBuf::from(".")
-                    } else {
-                        PathBuf::from(trimmed)
-                    }
-                }
-            }
-            ArchiveLayout::Custom => custom_template_base_dir(&self.target.path),
-        }
+    pub fn archive_base_dir(&self) -> PathBuf {
+        self.target.base_dir()
     }
 
     fn verify_path_containment(&self, path: &Path) -> Result<PathBuf, CrustArcError> {
@@ -1107,6 +1126,17 @@ impl ArchiveSet {
             .iter()
             .map(ArchiveDataStream::open_stream_count)
             .sum()
+    }
+
+    /// Snapshot all file paths currently held open across all archive targets.
+    pub fn open_file_paths(&self) -> HashSet<PathBuf> {
+        let mut paths = HashSet::with_capacity(self.open_stream_count());
+        for stream in &self.streams {
+            for group in stream.groups.values() {
+                paths.insert(group.path.clone());
+            }
+        }
+        paths
     }
 
     /// Effective proactive open-FD budget across all archive targets.
@@ -1677,6 +1707,7 @@ mod tests {
         let target = ArchiveTarget {
             layout: ArchiveLayout::Sds,
             path: dir.path().to_string_lossy().into_owned(),
+            retention_days: None,
         };
 
         // 1. Default 500 KiB capacity must not eagerly allocate 500 KiB for the first packet.
@@ -1707,6 +1738,7 @@ mod tests {
         let small_target = ArchiveTarget {
             layout: ArchiveLayout::Sds,
             path: small_dir.path().to_string_lossy().into_owned(),
+            retention_days: None,
         };
         let mut cap_stream =
             ArchiveDataStream::new(small_target, 1024, 300, OverlapFilterConfig::default());

@@ -1,6 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crust_plugin_sdk::{ScopeFilter, ScopeRule, ScopedStation, log_structured};
@@ -9,9 +10,10 @@ use tokio::sync::{Notify, mpsc};
 use tokio::time::{Instant as TokioInstant, MissedTickBehavior};
 use tracing::{info, warn};
 
-use crate::archive::ArchiveSet;
+use crate::archive::{ArchiveLayout, ArchiveSet};
 use crate::config::{ArchiverRunConfig, SyncMode};
 use crate::error::CrustArcError;
+use crate::retention::{PurgeReport, purge_archive_target, utc_today_yday};
 
 /// Wall-clock tick cadence for idle-FD eviction, idle tail flush, and bounded crash-sync intervals.
 const MAINTENANCE_TICK_INTERVAL: Duration = Duration::from_millis(500);
@@ -88,6 +90,175 @@ fn normalize_station_id(raw: &str) -> String {
     raw.replace('.', "_")
 }
 
+struct InFlightPurge {
+    cancel: Arc<AtomicBool>,
+    handle: tokio::task::JoinHandle<Vec<PurgeReport>>,
+}
+
+#[derive(Default)]
+struct PurgeScheduler {
+    in_flight: Option<InFlightPurge>,
+    next_sweep_at: Option<TokioInstant>,
+    pending_immediate_sweep: bool,
+    warned_custom_targets: HashSet<PathBuf>,
+}
+
+impl PurgeScheduler {
+    fn spawn_sweep(
+        &mut self,
+        config: &ArchiverRunConfig,
+        archives: &ArchiveSet,
+        now: TokioInstant,
+    ) {
+        if self.in_flight.is_some() || !config.has_retention_enabled() {
+            return;
+        }
+
+        let interval = Duration::from_secs(config.purge_interval_secs.max(1));
+        self.next_sweep_at = Some(now + interval);
+
+        let mut targets = Vec::new();
+        for target in config.purge_targets() {
+            if target.layout == ArchiveLayout::Custom {
+                if self.warned_custom_targets.insert(target.base_dir.clone()) {
+                    warn!(
+                        archive_path = %target.base_dir.display(),
+                        "archive retention does not support Custom layout; skipping target"
+                    );
+                }
+                continue;
+            }
+            targets.push(target);
+        }
+
+        if targets.is_empty() {
+            return;
+        }
+
+        let open_paths = archives.open_file_paths();
+        let today_utc = utc_today_yday();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = Arc::clone(&cancel);
+
+        let handle = tokio::task::spawn_blocking(move || {
+            let mut reports = Vec::with_capacity(targets.len());
+            for target in &targets {
+                if cancel_worker.load(Ordering::Relaxed) {
+                    break;
+                }
+                reports.push(purge_archive_target(
+                    target,
+                    today_utc,
+                    &open_paths,
+                    &cancel_worker,
+                ));
+            }
+            reports
+        });
+
+        self.in_flight = Some(InFlightPurge { cancel, handle });
+    }
+
+    fn on_in_flight_finished(
+        &mut self,
+        join_res: Result<Vec<PurgeReport>, tokio::task::JoinError>,
+        config: &ArchiverRunConfig,
+        archives: &ArchiveSet,
+        now: TokioInstant,
+    ) {
+        self.in_flight = None;
+        if let Err(err) = join_res {
+            warn!(error = %err, "archive retention sweep task failed");
+        }
+        if self.pending_immediate_sweep {
+            self.pending_immediate_sweep = false;
+            if config.has_retention_enabled() {
+                self.spawn_sweep(config, archives, now);
+            }
+        }
+    }
+
+    fn on_maintenance_tick(
+        &mut self,
+        config: &ArchiverRunConfig,
+        archives: &ArchiveSet,
+        now: TokioInstant,
+    ) {
+        if !config.has_retention_enabled() || self.in_flight.is_some() {
+            return;
+        }
+        if self.pending_immediate_sweep {
+            self.pending_immediate_sweep = false;
+            self.spawn_sweep(config, archives, now);
+            return;
+        }
+        if let Some(due_at) = self.next_sweep_at
+            && now >= due_at
+        {
+            self.spawn_sweep(config, archives, now);
+        }
+    }
+
+    fn cancel_in_flight(&self) {
+        if let Some(active) = &self.in_flight {
+            active.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn on_reload(
+        &mut self,
+        writer_targets_changed: bool,
+        new_cfg: &ArchiverRunConfig,
+        archives: &ArchiveSet,
+        now: TokioInstant,
+    ) {
+        self.cancel_in_flight();
+        if writer_targets_changed {
+            self.warned_custom_targets.clear();
+        } else {
+            let active_custom: HashSet<PathBuf> = new_cfg
+                .purge_targets()
+                .into_iter()
+                .filter(|t| t.layout == ArchiveLayout::Custom)
+                .map(|t| t.base_dir)
+                .collect();
+            self.warned_custom_targets
+                .retain(|p| active_custom.contains(p));
+        }
+
+        if new_cfg.has_retention_enabled() {
+            if self.in_flight.is_some() {
+                self.pending_immediate_sweep = true;
+                self.next_sweep_at = None;
+            } else {
+                self.pending_immediate_sweep = false;
+                self.spawn_sweep(new_cfg, archives, now);
+            }
+        } else {
+            self.pending_immediate_sweep = false;
+            self.next_sweep_at = None;
+        }
+    }
+
+    async fn cancel_and_wait(&mut self) {
+        if let Some(active) = self.in_flight.take() {
+            active.cancel.store(true, Ordering::Relaxed);
+            if let Err(err) = active.handle.await {
+                warn!(error = %err, "archive retention sweep task failed during shutdown");
+            }
+        }
+    }
+}
+
+async fn wait_in_flight_purge(
+    in_flight: &mut Option<InFlightPurge>,
+) -> Result<Vec<PurgeReport>, tokio::task::JoinError> {
+    match in_flight {
+        Some(active) => (&mut active.handle).await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Statistics returned when an archiving run finishes cleanly.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ArchiverSummary {
@@ -141,6 +312,11 @@ pub async fn run_archiver(
         MAINTENANCE_TICK_INTERVAL,
     );
     maintenance_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
+    let mut purge_scheduler = PurgeScheduler::default();
+    if config.has_retention_enabled() {
+        purge_scheduler.spawn_sweep(&config, &archives, start_now);
+    }
 
     loop {
         tokio::select! {
@@ -198,6 +374,7 @@ pub async fn run_archiver(
                         }
                     }
                     DaemonControlEvent::Reload(new_cfg) => {
+                        purge_scheduler.cancel_in_flight();
                         if let Err(err) = flush_and_save_state(
                             &mut archives,
                             &stream,
@@ -213,8 +390,10 @@ pub async fn run_archiver(
 
                         let endpoint_changed = config.stream_config.endpoint != new_cfg.stream_config.endpoint
                             || config.stream_config.streams != new_cfg.stream_config.streams;
+                        let writer_targets_changed =
+                            !crate::archive::same_writer_targets(&config.archives, &new_cfg.archives);
                         visibility.update_tags(&new_cfg);
-                        if config.archives != new_cfg.archives
+                        if writer_targets_changed
                             || config.buffer_blocks != new_cfg.buffer_blocks
                             || config.idle_timeout_secs != new_cfg.idle_timeout_secs
                             || config.max_open_files != new_cfg.max_open_files
@@ -242,9 +421,23 @@ pub async fn run_archiver(
                                 }
                             }
                         }
+                        purge_scheduler.on_reload(
+                            writer_targets_changed,
+                            &config,
+                            &archives,
+                            TokioInstant::now(),
+                        );
                         log_structured("INFO", "crustarc", "reloaded configuration");
                     }
                 }
+            }
+            join_res = wait_in_flight_purge(&mut purge_scheduler.in_flight) => {
+                purge_scheduler.on_in_flight_finished(
+                    join_res,
+                    &config,
+                    &archives,
+                    TokioInstant::now(),
+                );
             }
             _ = maintenance_tick.tick() => {
                 if let Err(err) = archives.close_idle_at(std::time::Instant::now()) {
@@ -284,6 +477,7 @@ pub async fn run_archiver(
                     has_uncheckpointed_data = false;
                     last_checkpoint_at = now;
                 }
+                purge_scheduler.on_maintenance_tick(&config, &archives, now);
             }
             next_res = stream.next_record() => {
                 match next_res {
@@ -396,6 +590,8 @@ pub async fn run_archiver(
             }
         }
     }
+
+    purge_scheduler.cancel_and_wait().await;
 
     // Strict durability ordering on shutdown (including error exit):
     // flush + sync all open archive buffers -> close -> atomic State File save.

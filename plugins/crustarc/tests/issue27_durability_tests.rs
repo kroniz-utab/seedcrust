@@ -21,8 +21,8 @@ use crustarc::archive::{
 };
 use crustarc::cli::{CliMode, parse_args};
 use crustarc::config::{
-    ArchiverRunConfig, CrustArcTomlConfig, DEFAULT_IDLE_FLUSH_SECS, DEFAULT_STATE_INTERVAL,
-    DEFAULT_SYNC_INTERVAL_SECS, SyncMode,
+    ArchiverRunConfig, CrustArcTomlConfig, DEFAULT_IDLE_FLUSH_SECS, DEFAULT_PURGE_INTERVAL_SECS,
+    DEFAULT_RETENTION_DAYS, DEFAULT_STATE_INTERVAL, DEFAULT_SYNC_INTERVAL_SECS, SyncMode,
 };
 use crustarc::stream::{DaemonControlEvent, run_archiver};
 
@@ -66,6 +66,7 @@ fn regression_clean_fds_are_skipped_during_flush_all_sync() {
     let target = ArchiveTarget {
         layout: ArchiveLayout::Sds,
         path: dir.path().to_string_lossy().into_owned(),
+        retention_days: None,
     };
     let mut ds = ArchiveDataStream::new(target, 4096, 300, OverlapFilterConfig::default());
     let t0 = Instant::now();
@@ -113,6 +114,7 @@ fn regression_clean_fds_are_skipped_during_flush_all_sync() {
         vec![ArchiveTarget {
             layout: ArchiveLayout::Sds,
             path: direct_dir.path().to_string_lossy().into_owned(),
+            retention_days: None,
         }],
         0,
         300,
@@ -147,10 +149,12 @@ fn regression_two_phase_flush_writes_all_buffers_before_any_sync() {
             ArchiveTarget {
                 layout: ArchiveLayout::Sds,
                 path: sds_dir.to_string_lossy().into_owned(),
+                retention_days: None,
             },
             ArchiveTarget {
                 layout: ArchiveLayout::Bud,
                 path: bud_dir.to_string_lossy().into_owned(),
+                retention_days: None,
             },
         ],
         10,
@@ -354,7 +358,10 @@ async fn regression_wall_clock_sync_interval_bounds_durability_under_trickle() {
         archives: vec![ArchiveTarget {
             layout: ArchiveLayout::Sds,
             path: sds_dir.to_string_lossy().into_owned(),
+            retention_days: None,
         }],
+        retention_days: DEFAULT_RETENTION_DAYS,
+        purge_interval_secs: DEFAULT_PURGE_INTERVAL_SECS,
         buffer_blocks: 100,
         idle_timeout_secs: 300,
         max_open_files: None,
@@ -412,6 +419,7 @@ fn regression_archive_set_close_idle_at_evicts_and_flushes_dirty_fds() {
         vec![ArchiveTarget {
             layout: ArchiveLayout::Sds,
             path: dir.path().to_string_lossy().into_owned(),
+            retention_days: None,
         }],
         100,
         1,
@@ -464,7 +472,10 @@ async fn regression_wall_clock_close_idle_evicts_fds_without_100_packets() {
         archives: vec![ArchiveTarget {
             layout: ArchiveLayout::Sds,
             path: sds_dir.to_string_lossy().into_owned(),
+            retention_days: None,
         }],
+        retention_days: DEFAULT_RETENTION_DAYS,
+        purge_interval_secs: DEFAULT_PURGE_INTERVAL_SECS,
         buffer_blocks: 100,
         idle_timeout_secs: 1,
         max_open_files: None,
@@ -548,7 +559,10 @@ async fn regression_stream_error_exit_flushes_buffers_and_saves_state() {
         archives: vec![ArchiveTarget {
             layout: ArchiveLayout::Sds,
             path: sds_dir.to_string_lossy().into_owned(),
+            retention_days: None,
         }],
+        retention_days: DEFAULT_RETENTION_DAYS,
+        purge_interval_secs: DEFAULT_PURGE_INTERVAL_SECS,
         buffer_blocks: 100,
         idle_timeout_secs: 300,
         max_open_files: None,
@@ -646,7 +660,10 @@ async fn regression_biased_shutdown_not_starved_by_continuous_packets() {
         archives: vec![ArchiveTarget {
             layout: ArchiveLayout::Sds,
             path: sds_dir.to_string_lossy().into_owned(),
+            retention_days: None,
         }],
+        retention_days: DEFAULT_RETENTION_DAYS,
+        purge_interval_secs: DEFAULT_PURGE_INTERVAL_SECS,
         buffer_blocks: 100,
         idle_timeout_secs: 300,
         max_open_files: None,

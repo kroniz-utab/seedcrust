@@ -30,6 +30,10 @@ pub const DEFAULT_STATE_INTERVAL: u64 = 2000;
 pub const DEFAULT_SYNC_INTERVAL_SECS: u64 = 10;
 /// Default wall-clock quiet period in seconds before flushing tail buffers and saving state (`0` disables).
 pub const DEFAULT_IDLE_FLUSH_SECS: u64 = 2;
+/// Default UTC calendar-day archive retention (`0` = unlimited/disabled).
+pub const DEFAULT_RETENTION_DAYS: u64 = 0;
+/// Default periodic purge sweep cadence in seconds when retention is enabled.
+pub const DEFAULT_PURGE_INTERVAL_SECS: u64 = 3600;
 
 /// Archive write-sync durability mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -87,6 +91,8 @@ impl SignatureMode {
 pub struct ArchiveEntryToml {
     pub layout: ArchiveLayout,
     pub path: String,
+    #[serde(default)]
+    pub retention_days: Option<u64>,
 }
 
 /// Layered CrustComP TOML configuration model for `crustarc` (`defaults.toml` + overrides).
@@ -119,6 +125,8 @@ pub struct CrustArcTomlConfig {
     pub selectors: String,
     pub streams: Vec<String>,
     pub signature_mode: String,
+    pub retention_days: u64,
+    pub purge_interval_secs: u64,
     pub archives: Vec<ArchiveEntryToml>,
 }
 
@@ -151,9 +159,12 @@ impl Default for CrustArcTomlConfig {
             selectors: String::new(),
             streams: Vec::new(),
             signature_mode: "ignore".to_string(),
+            retention_days: DEFAULT_RETENTION_DAYS,
+            purge_interval_secs: DEFAULT_PURGE_INTERVAL_SECS,
             archives: vec![ArchiveEntryToml {
                 layout: ArchiveLayout::Sds,
                 path: "var/data/archive".to_string(),
+                retention_days: None,
             }],
         }
     }
@@ -164,6 +175,8 @@ impl Default for CrustArcTomlConfig {
 pub struct ArchiverRunConfig {
     pub stream_config: RecordStreamConfig,
     pub archives: Vec<ArchiveTarget>,
+    pub retention_days: u64,
+    pub purge_interval_secs: u64,
     pub buffer_blocks: usize,
     pub idle_timeout_secs: i64,
     pub max_open_files: Option<usize>,
@@ -259,6 +272,7 @@ impl ArchiverRunConfig {
                 path: resolve_rel(root, &entry.path)
                     .to_string_lossy()
                     .into_owned(),
+                retention_days: entry.retention_days,
             })
             .collect();
 
@@ -281,9 +295,11 @@ impl ArchiverRunConfig {
             }
         }
 
-        Ok(Self {
+        let run_cfg = Self {
             stream_config,
             archives,
+            retention_days: cfg.retention_days,
+            purge_interval_secs: cfg.purge_interval_secs,
             buffer_blocks: cfg.buffer_blocks,
             idle_timeout_secs: cfg.idle_timeout_secs,
             max_open_files: cfg.max_open_files,
@@ -301,7 +317,42 @@ impl ArchiverRunConfig {
             print_packets: 0,
             station_tags,
             default_tags: resolved_cfg.tags().to_vec(),
-        })
+        };
+
+        if run_cfg.has_retention_enabled() && run_cfg.purge_interval_secs == 0 {
+            return Err(CrustArcError::Config(
+                "purge_interval_secs must be >= 1 when retention is enabled".into(),
+            ));
+        }
+
+        Ok(run_cfg)
+    }
+
+    /// Returns the effective retention window in UTC days for `target`.
+    pub fn effective_retention_days(&self, target: &ArchiveTarget) -> u64 {
+        target.retention_days.unwrap_or(self.retention_days)
+    }
+
+    /// Returns `true` if at least one configured archive target has retention enabled (`> 0`).
+    pub fn has_retention_enabled(&self) -> bool {
+        self.archives
+            .iter()
+            .any(|t| self.effective_retention_days(t) > 0)
+    }
+
+    /// Builds [`PurgeTarget`](crate::retention::PurgeTarget) entries for all targets with active retention.
+    pub fn purge_targets(&self) -> Vec<crate::retention::PurgeTarget> {
+        self.archives
+            .iter()
+            .filter_map(|target| {
+                let effective_days = self.effective_retention_days(target);
+                (effective_days > 0).then(|| crate::retention::PurgeTarget {
+                    layout: target.layout.clone(),
+                    base_dir: target.base_dir(),
+                    policy: crate::retention::RetentionPolicy::new(effective_days),
+                })
+            })
+            .collect()
     }
 }
 

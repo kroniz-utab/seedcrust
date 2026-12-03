@@ -17,7 +17,10 @@ use tokio::sync::{Notify, mpsc};
 
 use crustarc::archive::{ArchiveLayout, ArchiveTarget, OverlapFilterConfig};
 use crustarc::cli::{CliMode, parse_args};
-use crustarc::config::{ArchiverRunConfig, CrustArcTomlConfig, SyncMode, resolve_shm_path};
+use crustarc::config::{
+    ArchiverRunConfig, CrustArcTomlConfig, DEFAULT_PURGE_INTERVAL_SECS, DEFAULT_RETENTION_DAYS,
+    SyncMode, resolve_shm_path,
+};
 use crustarc::stream::{DaemonControlEvent, run_archiver};
 
 fn build_ms2(net: &str, sta: &str, seq_tag: i32, sec: u8) -> Vec<u8> {
@@ -103,7 +106,10 @@ async fn regression_periodic_sync_eliminates_state_interval_100_write_amplificat
         archives: vec![ArchiveTarget {
             layout: ArchiveLayout::Sds,
             path: sds_dir.to_string_lossy().into_owned(),
+            retention_days: None,
         }],
+        retention_days: DEFAULT_RETENTION_DAYS,
+        purge_interval_secs: DEFAULT_PURGE_INTERVAL_SECS,
         buffer_blocks: 100,
         idle_timeout_secs: 300,
         max_open_files: None,
@@ -191,7 +197,10 @@ async fn regression_periodic_mode_preserves_strict_state_after_sync_ordering() {
         archives: vec![ArchiveTarget {
             layout: ArchiveLayout::Sds,
             path: sds_dir.to_string_lossy().into_owned(),
+            retention_days: None,
         }],
+        retention_days: DEFAULT_RETENTION_DAYS,
+        purge_interval_secs: DEFAULT_PURGE_INTERVAL_SECS,
         buffer_blocks: 100,
         idle_timeout_secs: 300,
         max_open_files: None,
@@ -317,7 +326,10 @@ async fn regression_sync_mode_parsing_and_buffered_strict_modes() {
             archives: vec![ArchiveTarget {
                 layout: ArchiveLayout::Sds,
                 path: sds_strict.to_string_lossy().into_owned(),
+                retention_days: None,
             }],
+            retention_days: DEFAULT_RETENTION_DAYS,
+            purge_interval_secs: DEFAULT_PURGE_INTERVAL_SECS,
             buffer_blocks: 100,
             idle_timeout_secs: 300,
             max_open_files: None,
@@ -380,7 +392,10 @@ async fn regression_sync_mode_parsing_and_buffered_strict_modes() {
             archives: vec![ArchiveTarget {
                 layout: ArchiveLayout::Sds,
                 path: sds_buf.to_string_lossy().into_owned(),
+                retention_days: None,
             }],
+            retention_days: DEFAULT_RETENTION_DAYS,
+            purge_interval_secs: DEFAULT_PURGE_INTERVAL_SECS,
             buffer_blocks: 100,
             idle_timeout_secs: 300,
             max_open_files: None,
