@@ -181,7 +181,8 @@ All fields below are verified directly from `plugins/crust-fdsnws/src/config.rs`
 | `limits.dataselect_max_bytes` | `integer` (`u64`) | `>= 1` | `536870912` (`512 MiB`) | `536870912` | **Optional** | Yes | Maximum estimated/emitted waveform bytes per `dataselect` response (`413`). |
 | `limits.dataselect_stream_chunk_bytes` | `integer` (`usize`) | `>= 512` | `65536` (`64 KiB`) | `65536` | **Optional** | Yes | Stream buffer flush chunk size in bytes for `dataselect` (`< 512` fails validation). |
 | `limits.max_concurrent_dataselect` | `integer` (`usize`) | `>= 1` | `32` | `32` | **Optional** | Yes | Concurrent `dataselect` stream semaphore permits (`503` + `Retry-After` when saturated). Changing value allocates a new semaphore. |
-| `limits.retry_after_secs` | `integer` (`u64`) | `>= 0` (emits `.max(1)` in HTTP header) | `5` | `5` | **Optional** | Yes | `Retry-After` seconds header returned alongside HTTP `503` on dataselect concurrency saturation. |
+| `limits.max_concurrent_station` | `integer` (`usize`) | `>= 1` | `8` | `8` | **Optional** | Yes | Concurrent `station` streaming (`>= 64 KiB`) semaphore permits (`503` + `Retry-After` when saturated; `< 64 KiB` buffered responses bypass it). Changing value allocates a new semaphore. |
+| `limits.retry_after_secs` | `integer` (`u64`) | `>= 0` (emits `.max(1)` in HTTP header) | `5` | `5` | **Optional** | Yes | `Retry-After` seconds header returned alongside HTTP `503` on dataselect or station concurrency saturation. |
 | `limits.station_max_objects` | `integer` (`usize`) | `>= 0` (`0` = unlimited) | `1000000` | `1000000` | **Optional** | Yes | Max matched station/channel objects in `fdsnws-station` before `413 Payload Too Large`. |
 | `limits.event_max_results` | `integer` (`usize`) | `>= 0` (`0` = unlimited) | `100000` | `100000` | **Optional** | Yes | Max events returned (or requested via `limit`) on `fdsnws-event` before `413 Payload Too Large`. |
 
@@ -231,7 +232,7 @@ All fields below are verified directly from `plugins/crust-fdsnws/src/config.rs`
 | :--- | :--- |
 | `listenAddress` / `port` | `[http].bind` (`"IP:port"`, e.g. `"0.0.0.0:8080"`) |
 | `useSSL` / `listenAddressSSL` / `portSSL` / `sslCertificate` / `sslPrivateKey` | `[tls].enabled`, `tls.bind`, `tls.cert_path`, `tls.key_path` (`http2 = true`) |
-| `connections` | `[limits].max_concurrent_dataselect` (active concurrency semaphore + `503 Retry-After`) |
+| `connections` | `[limits].max_concurrent_dataselect` / `max_concurrent_station` (active concurrency semaphores + `503 Retry-After`) |
 | `agencyID` | `[services].agency_id` |
 | `serveDataSelect` / `serveStation` / `serveEvent` / `serveAvailability` | `[services].{dataselect,station,event,availability}` |
 | `allowRestricted` | `[services].{station,availability}_includerestricted_default` + `[auth].restricted_stations` |
@@ -359,6 +360,7 @@ dataselect_max_post_lines = 10000
 dataselect_max_bytes = 536870912
 dataselect_stream_chunk_bytes = 65536
 max_concurrent_dataselect = 32
+max_concurrent_station = 8
 retry_after_secs = 5
 station_max_objects = 1000000
 event_max_results = 100000
