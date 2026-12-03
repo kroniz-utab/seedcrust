@@ -114,6 +114,10 @@ _Avoid_: Event repository, catalog service
 The two-tier `rkyv` cache (`var/cache/crust-fdsnws/station-cache.rkyv`) combining Tier 1 channel/station filter metadata with a Tier 2 SHA-256 content-addressed StationXML 1.2 `<Response>` XML pool.
 _Avoid_: Inventory mirror, XML DOM cache
 
+**Span Snapshot**:
+The bounded in-memory copy of the `AvailabilityIndexDriver` `spans` that answers `fdsnws-availability` and station availability joins; always on for SQLite, opt-in for PostgreSQL and MySQL/MariaDB, and never used by `fdsnws-dataselect`.
+_Avoid_: Availability cache, extent cache, DA cache
+
 **Hot-Cold Stitching**:
 Seamless boundary joining in `fdsnws-dataselect` between archived miniSEED records indexed by `AvailabilityIndexDriver` and recent live packets from `seedcrust` via `RecordStream` (`slink://`/`slinks://`/`shm://`), deduplicating overlaps in favor of archival records.
 _Avoid_: Live splicing, dual-read hack

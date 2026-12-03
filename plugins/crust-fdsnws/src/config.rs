@@ -185,6 +185,12 @@ impl FdsnwsConfig {
                 reason: "must be >= 1".to_string(),
             });
         }
+        if self.limits.max_concurrent_station == 0 {
+            return Err(ConfigValidationError::InvalidLimit {
+                field: "max_concurrent_station",
+                reason: "must be >= 1".to_string(),
+            });
+        }
 
         if self.index.subindex_secs == 0 {
             return Err(ConfigValidationError::InvalidIndex {
@@ -484,6 +490,8 @@ pub struct IndexConfig {
     pub sweep_interval_secs: u64,
     pub watch_enabled: bool,
     pub read_pool_size: u32,
+    pub span_cache_max_rows: usize,
+    pub span_cache_external_backends: bool,
 }
 
 impl Default for IndexConfig {
@@ -494,6 +502,8 @@ impl Default for IndexConfig {
             sweep_interval_secs: 60,
             watch_enabled: true,
             read_pool_size: 8,
+            span_cache_max_rows: 250_000,
+            span_cache_external_backends: false,
         }
     }
 }
@@ -591,6 +601,7 @@ pub struct LimitsConfig {
     pub dataselect_max_bytes: u64,
     pub dataselect_stream_chunk_bytes: usize,
     pub max_concurrent_dataselect: usize,
+    pub max_concurrent_station: usize,
     pub retry_after_secs: u64,
     pub station_max_objects: usize,
     pub event_max_results: usize,
@@ -605,6 +616,7 @@ impl Default for LimitsConfig {
             dataselect_max_bytes: 512 * 1024 * 1024,
             dataselect_stream_chunk_bytes: 65_536,
             max_concurrent_dataselect: 32,
+            max_concurrent_station: 8,
             retry_after_secs: 5,
             station_max_objects: 1_000_000,
             event_max_results: 100_000,
@@ -790,10 +802,22 @@ prometheus_enabled = true
         assert_eq!(cfg.logging.level, "debug");
         assert_eq!(cfg.http.public_base_url, "https://fdsn.example.org/");
         assert!(cfg.metrics.prometheus_enabled);
+        assert_eq!(cfg.limits.max_concurrent_station, 8);
     }
 
     #[test]
     fn validation_catches_invalid_bounds_and_tls_requirements() {
+        let mut cfg = FdsnwsConfig::default();
+        assert_eq!(cfg.limits.max_concurrent_station, 8);
+        cfg.limits.max_concurrent_station = 0;
+        assert!(matches!(
+            cfg.validate(),
+            Err(ConfigValidationError::InvalidLimit {
+                field: "max_concurrent_station",
+                ..
+            })
+        ));
+
         let mut cfg = FdsnwsConfig::default();
         cfg.http.enabled = false;
         cfg.tls.enabled = false;
