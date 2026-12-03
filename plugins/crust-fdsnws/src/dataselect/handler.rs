@@ -2,9 +2,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use axum::body::{Body, Bytes};
-use axum::http::header::{
-    ACCEPT, CONTENT_DISPOSITION, CONTENT_TYPE, HeaderMap, HeaderValue, RETRY_AFTER,
-};
+use axum::http::header::{ACCEPT, CONTENT_DISPOSITION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use axum::http::{Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use crust_auth::AuthIdentity;
@@ -23,7 +21,10 @@ use crate::dataselect::{
     DataselectFormat, RecordDeduplicator, append_formatted_record, build_dataselect_selections,
     record_time_bounds, resolve_dataselect_qualities,
 };
-use crate::error::{ErrorContext, current_utc_nstime, fdsn_error_response, fdsn_nodata_response};
+use crate::error::{
+    ErrorContext, current_utc_nstime, fdsn_error_response, fdsn_nodata_response,
+    fdsn_service_unavailable_response,
+};
 use crate::request::{RequestOptions, ServiceKind};
 use crate::runtime::{FdsnwsRuntimeSnapshot, SharedState};
 use crate::server::{
@@ -315,18 +316,14 @@ async fn execute_dataselect(
         Ok(p) => p,
         Err(_) => {
             let retry_after = snap.config.limits.retry_after_secs.max(1);
-            let mut resp = fdsn_error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
+            return fdsn_service_unavailable_response(
+                retry_after,
                 &format!(
                     "maximum concurrent dataselect requests ({}) reached; retry after {retry_after}s",
                     snap.config.limits.max_concurrent_dataselect
                 ),
                 ctx,
             );
-            if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
-                resp.headers_mut().insert(RETRY_AFTER, val);
-            }
-            return resp;
         }
     };
 

@@ -284,7 +284,10 @@ pub trait AvailabilityIndexDriver: Send + Sync + fmt::Debug {
         active_root_ids: &HashSet<i64>,
     ) -> BoxFuture<'_, Result<u64, IndexError>>;
 
-    /// Query matching `spans` rows ordered by `(network, station, location, channel, start_ns, end_ns)`.
+    /// Return the total number of rows in `spans`.
+    fn count_spans(&self) -> BoxFuture<'_, Result<u64, IndexError>>;
+
+    /// Query matching `spans` rows ordered by `(network, station, location, channel, start_ns, end_ns, quality, sample_rate)`.
     fn query_spans(&self, query: &SpanQuery) -> BoxFuture<'_, Result<Vec<SpanRecord>, IndexError>>;
 
     /// Query matching `sections` joined with `archive_files` for Wave F3 byte-range seeking.

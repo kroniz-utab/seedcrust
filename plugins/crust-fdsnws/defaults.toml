@@ -44,6 +44,8 @@ subindex_secs = 3600
 sweep_interval_secs = 60
 watch_enabled = true
 read_pool_size = 8
+span_cache_max_rows = 250000
+span_cache_external_backends = false
 
 [realtime]
 enabled = true
@@ -104,6 +106,7 @@ dataselect_max_post_lines = 10000
 dataselect_max_bytes = 536870912
 dataselect_stream_chunk_bytes = 65536
 max_concurrent_dataselect = 32
+max_concurrent_station = 8
 retry_after_secs = 5
 station_max_objects = 1000000
 event_max_results = 100000

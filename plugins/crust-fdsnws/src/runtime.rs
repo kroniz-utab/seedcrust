@@ -26,8 +26,9 @@ use crate::event::{
     resolve_database_url, spawn_quakeml_ingest_task,
 };
 use crate::index::{
-    AvailabilityIndexDriver, IndexError, ResolvedArchiveRoot, ScanReport,
-    SqlAvailabilityIndexDriver, reconcile_all_archives, spawn_availability_indexer,
+    AvailabilityIndexDriver, AvailabilitySpanCache, IndexError, ResolvedArchiveRoot, ScanReport,
+    SqlAvailabilityIndexDriver, reconcile_all_archives, span_cache_allowed_for_backend,
+    spawn_availability_indexer,
 };
 use crate::server::{build_tls_acceptor, install_rustls_ring_provider, serve_http, serve_tls};
 use crate::station::tier2::{load_startup_station_cache, try_load_tier2_from_context};
@@ -135,7 +136,7 @@ impl VisibilityState {
 }
 
 /// Atomic lock-free snapshot of active config, visibility, authenticator, event driver, index driver,
-/// archive base directory, dataselect concurrency limiter, optional hot waveform cache,
+/// archive base directory, dataselect and station concurrency limiters, optional hot waveform cache,
 /// and station inventory cache.
 #[derive(Clone)]
 pub struct FdsnwsRuntimeSnapshot {
@@ -146,8 +147,10 @@ pub struct FdsnwsRuntimeSnapshot {
     pub availability_index: Option<Arc<dyn AvailabilityIndexDriver>>,
     pub base_dir: Option<PathBuf>,
     pub dataselect_semaphore: Arc<Semaphore>,
+    pub station_semaphore: Arc<Semaphore>,
     pub hot_cache: Option<Arc<HotWaveformCache>>,
     pub station_cache: Option<Arc<StationCache>>,
+    pub span_cache: Option<Arc<AvailabilitySpanCache>>,
 }
 
 impl fmt::Debug for FdsnwsRuntimeSnapshot {
@@ -166,6 +169,10 @@ impl fmt::Debug for FdsnwsRuntimeSnapshot {
                 "dataselect_semaphore_permits",
                 &self.dataselect_semaphore.available_permits(),
             )
+            .field(
+                "station_semaphore_permits",
+                &self.station_semaphore.available_permits(),
+            )
             .field("hot_cache_len", &self.hot_cache.as_ref().map(|c| c.len()))
             .field(
                 "station_cache",
@@ -173,6 +180,14 @@ impl fmt::Debug for FdsnwsRuntimeSnapshot {
                     .station_cache
                     .as_ref()
                     .map(|c| c.snapshot().networks.len()),
+            )
+            .field(
+                "span_cache_len",
+                &self
+                    .span_cache
+                    .as_ref()
+                    .and_then(|c| c.snapshot())
+                    .map(|s| s.len()),
             )
             .finish()
     }
@@ -241,6 +256,8 @@ impl FdsnwsState {
         let dataselect_semaphore = Arc::new(Semaphore::new(
             config.limits.max_concurrent_dataselect.max(1),
         ));
+        let station_semaphore =
+            Arc::new(Semaphore::new(config.limits.max_concurrent_station.max(1)));
         Ok(Arc::new(Self {
             snapshot: ArcSwap::from_pointee(FdsnwsRuntimeSnapshot {
                 config,
@@ -250,8 +267,10 @@ impl FdsnwsState {
                 availability_index,
                 base_dir,
                 dataselect_semaphore,
+                station_semaphore,
                 hot_cache: None,
                 station_cache,
+                span_cache: None,
             }),
             requests_total: AtomicU64::new(0),
             errors_total: AtomicU64::new(0),
@@ -299,6 +318,11 @@ impl FdsnwsState {
         self.update_snapshot(|s| s.station_cache = station_cache.clone());
     }
 
+    /// Atomically attach or clear the active [`AvailabilitySpanCache`].
+    pub fn set_span_cache(&self, span_cache: Option<Arc<AvailabilitySpanCache>>) {
+        self.update_snapshot(|s| s.span_cache = span_cache.clone());
+    }
+
     /// Atomically replace the active [`FdsnwsConfig`] and rebuilt [`Authenticator`] while
     /// preserving current visibility rules, event driver, attached index driver, base
     /// directory, and station cache, and syncing [`HotWaveformCache`] retention/clearing across
@@ -324,6 +348,23 @@ impl FdsnwsState {
                 current.dataselect_semaphore = Arc::new(Semaphore::new(
                     config.limits.max_concurrent_dataselect.max(1),
                 ));
+            }
+            if config.limits.max_concurrent_station != current.config.limits.max_concurrent_station
+            {
+                current.station_semaphore =
+                    Arc::new(Semaphore::new(config.limits.max_concurrent_station.max(1)));
+            }
+            if let Some(span_cache) = current.span_cache.as_ref() {
+                let backend_allowed = current.availability_index.as_ref().is_some_and(|d| {
+                    span_cache_allowed_for_backend(d.backend_name(), &config.index)
+                });
+                if !backend_allowed || config.index.span_cache_max_rows == 0 {
+                    span_cache.clear();
+                } else if let Some(existing) = span_cache.snapshot()
+                    && existing.len() > config.index.span_cache_max_rows
+                {
+                    span_cache.clear();
+                }
             }
             current.config = config.clone();
             current.authenticator = authenticator.clone();
@@ -662,6 +703,8 @@ pub fn run_fdsnws_with_root(
         ))?;
         let driver: Arc<dyn AvailabilityIndexDriver> = Arc::new(driver_impl);
         state.set_availability_index(Some(Arc::clone(&driver)));
+        let span_cache = Arc::new(AvailabilitySpanCache::new());
+        state.set_span_cache(Some(span_cache));
         let _guard = rt.enter();
         handles.push(spawn_availability_indexer(
             plugin_name.to_string(),
@@ -1185,5 +1228,34 @@ mod tests {
         );
         assert_eq!(fallback_cache.snapshot().counts(), (1, 1, 1));
         assert!(cache_path.is_file());
+    }
+
+    #[test]
+    fn station_semaphore_initializes_and_reloads_only_when_limit_changes() {
+        let state = FdsnwsState::new(FdsnwsConfig::default()).unwrap();
+        let snap1 = state.snapshot();
+        assert_eq!(snap1.station_semaphore.available_permits(), 8);
+        assert!(format!("{snap1:?}").contains("station_semaphore_permits: 8"));
+
+        // Unchanged max_concurrent_station keeps the existing Semaphore Arc.
+        let mut same_cfg = snap1.config.clone();
+        same_cfg.limits.retry_after_secs = 9;
+        state.update_config(same_cfg).unwrap();
+        let snap2 = state.snapshot();
+        assert!(Arc::ptr_eq(
+            &snap1.station_semaphore,
+            &snap2.station_semaphore
+        ));
+
+        // Changed max_concurrent_station replaces the Semaphore with the new capacity.
+        let mut changed_cfg = snap2.config.clone();
+        changed_cfg.limits.max_concurrent_station = 3;
+        state.update_config(changed_cfg).unwrap();
+        let snap3 = state.snapshot();
+        assert!(!Arc::ptr_eq(
+            &snap2.station_semaphore,
+            &snap3.station_semaphore
+        ));
+        assert_eq!(snap3.station_semaphore.available_permits(), 3);
     }
 }

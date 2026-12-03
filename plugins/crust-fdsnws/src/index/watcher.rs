@@ -14,6 +14,7 @@ use crate::index::scanner::{
     ResolvedArchiveRoot, index_single_file, reconcile_all_archives_with_shutdown,
     reconcile_archive_root_with_shutdown, should_skip_rel_path,
 };
+use crate::index::span_cache::AvailabilitySpanCache;
 use crate::runtime::SharedState;
 
 const WATCH_CHANNEL_CAPACITY: usize = 1024;
@@ -35,6 +36,7 @@ pub fn spawn_availability_indexer(
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let span_cache = ensure_span_cache(&state);
         let (mut roots, mut subindex_secs, mut sweep_secs, mut watch_enabled) =
             read_index_settings(&state, base_dir.as_deref());
 
@@ -71,6 +73,7 @@ pub fn spawn_availability_indexer(
                 }
             }
             let _ = driver.checkpoint().await;
+            refresh_span_cache(&state, &driver, &span_cache, &plugin_name).await;
         }
 
         let (mut event_tx, mut event_rx) = mpsc::channel::<PathBuf>(WATCH_CHANNEL_CAPACITY);
@@ -113,7 +116,7 @@ pub fn spawn_availability_indexer(
                 _ = tokio::time::sleep_until(sleep_target), if flush_deadline.is_some() => {
                     first_pending_at = None;
                     flush_deadline = None;
-                    flush_pending_events(
+                    if flush_pending_events(
                         &driver,
                         &roots,
                         &mut pending_paths,
@@ -124,7 +127,10 @@ pub fn spawn_availability_indexer(
                         &plugin_name,
                         &shutdown_rx,
                     )
-                    .await;
+                    .await
+                    {
+                        refresh_span_cache(&state, &driver, &span_cache, &plugin_name).await;
+                    }
                 }
                 res = reload_rx.changed() => {
                     if res.is_err() {
@@ -176,6 +182,7 @@ pub fn spawn_availability_indexer(
                         );
                     }
                     let _ = driver.checkpoint().await;
+                    refresh_span_cache(&state, &driver, &span_cache, &plugin_name).await;
                 }
                 maybe_path = event_rx.recv() => {
                     if let Some(p) = maybe_path {
@@ -185,7 +192,7 @@ pub fn spawn_availability_indexer(
                         if force_now {
                             first_pending_at = None;
                             flush_deadline = None;
-                            flush_pending_events(
+                            if flush_pending_events(
                                 &driver,
                                 &roots,
                                 &mut pending_paths,
@@ -196,7 +203,10 @@ pub fn spawn_availability_indexer(
                                 &plugin_name,
                                 &shutdown_rx,
                             )
-                            .await;
+                            .await
+                            {
+                                refresh_span_cache(&state, &driver, &span_cache, &plugin_name).await;
+                            }
                         }
                     }
                 }
@@ -226,6 +236,7 @@ pub fn spawn_availability_indexer(
                             );
                         }
                         let _ = driver.checkpoint().await;
+                        refresh_span_cache(&state, &driver, &span_cache, &plugin_name).await;
                     }
                 }
             }
@@ -252,6 +263,34 @@ fn arm_flush_deadline(
     *flush_deadline = Some(next_debounce.min(max_deadline));
 }
 
+fn ensure_span_cache(state: &SharedState) -> Arc<AvailabilitySpanCache> {
+    if let Some(existing) = state.snapshot().span_cache.clone() {
+        return existing;
+    }
+    let cache = Arc::new(AvailabilitySpanCache::new());
+    state.set_span_cache(Some(Arc::clone(&cache)));
+    cache
+}
+
+async fn refresh_span_cache(
+    state: &SharedState,
+    driver: &Arc<dyn AvailabilityIndexDriver>,
+    span_cache: &AvailabilitySpanCache,
+    plugin_name: &str,
+) {
+    let index_cfg = state.snapshot().config.index.clone();
+    if let Err(err) = span_cache
+        .refresh(driver.as_ref(), &index_cfg, plugin_name)
+        .await
+    {
+        log_structured(
+            "WARN",
+            plugin_name,
+            &format!("availability Span Snapshot refresh failed: {err}"),
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn flush_pending_events(
     driver: &Arc<dyn AvailabilityIndexDriver>,
@@ -263,7 +302,7 @@ async fn flush_pending_events(
     subindex_secs: u64,
     plugin_name: &str,
     shutdown_rx: &watch::Receiver<bool>,
-) {
+) -> bool {
     let overflowed = overflow_flag.swap(false, Ordering::AcqRel);
     let batch: Vec<PathBuf> = pending_paths.drain().collect();
 
@@ -274,17 +313,24 @@ async fn flush_pending_events(
     };
 
     if overflowed {
-        if let Err(err) =
-            reconcile_all_archives_with_shutdown(driver, roots, subindex_secs, Some(shutdown_rx))
-                .await
+        return match reconcile_all_archives_with_shutdown(
+            driver,
+            roots,
+            subindex_secs,
+            Some(shutdown_rx),
+        )
+        .await
         {
-            log_structured(
-                "WARN",
-                plugin_name,
-                &format!("availability overflow reconciliation failed: {err}"),
-            );
-        }
-        return;
+            Ok(rep) => rep.files_appended > 0 || rep.files_reindexed > 0 || rep.files_deleted > 0,
+            Err(err) => {
+                log_structured(
+                    "WARN",
+                    plugin_name,
+                    &format!("availability overflow reconciliation failed: {err}"),
+                );
+                false
+            }
+        };
     }
 
     process_changed_paths(
@@ -298,7 +344,7 @@ async fn flush_pending_events(
         plugin_name,
         shutdown_rx,
     )
-    .await;
+    .await
 }
 
 fn read_index_settings(
@@ -482,10 +528,13 @@ async fn process_changed_paths(
     subindex_secs: u64,
     plugin_name: &str,
     shutdown_rx: &watch::Receiver<bool>,
-) {
+) -> bool {
+    use crate::index::scanner::SingleFileOutcome;
+
+    let mut mutated = false;
     for path in paths {
         if *shutdown_rx.borrow() {
-            return;
+            return mutated;
         }
         let Some(root) = roots.iter().find(|r| path.starts_with(&r.root_path)) else {
             continue;
@@ -504,15 +553,23 @@ async fn process_changed_paths(
             Ok(meta) if meta.is_dir() => {
                 roots_needing_full_sweep.insert(root.root_id);
             }
-            Ok(_) => {
-                if let Err(err) = index_single_file(driver, root, path, subindex_secs).await {
+            Ok(_) => match index_single_file(driver, root, path, subindex_secs).await {
+                Ok(
+                    SingleFileOutcome::IndexedFull
+                    | SingleFileOutcome::Appended
+                    | SingleFileOutcome::Removed,
+                ) => {
+                    mutated = true;
+                }
+                Ok(SingleFileOutcome::Unchanged | SingleFileOutcome::EmptyOrNonMseed) => {}
+                Err(err) => {
                     log_structured(
                         "WARN",
                         plugin_name,
                         &format!("incremental index error for '{}': {err}", path.display()),
                     );
                 }
-            }
+            },
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 let Ok(rel) = path.strip_prefix(&root.root_path) else {
                     continue;
@@ -536,6 +593,8 @@ async fn process_changed_paths(
                                     path.display()
                                 ),
                             );
+                        } else {
+                            mutated = true;
                         }
                     }
                     Ok(None) => {
@@ -563,21 +622,34 @@ async fn process_changed_paths(
 
     for root_id in roots_needing_full_sweep {
         if *shutdown_rx.borrow() {
-            return;
+            return mutated;
         }
-        if let Some(root) = roots.iter().find(|r| r.root_id == root_id)
-            && let Err(err) =
-                reconcile_archive_root_with_shutdown(driver, root, subindex_secs, Some(shutdown_rx))
-                    .await
-        {
-            log_structured(
-                "WARN",
-                plugin_name,
-                &format!(
-                    "directory reconciliation failed for archive root '{}': {err}",
-                    root.name
-                ),
-            );
+        if let Some(root) = roots.iter().find(|r| r.root_id == root_id) {
+            match reconcile_archive_root_with_shutdown(
+                driver,
+                root,
+                subindex_secs,
+                Some(shutdown_rx),
+            )
+            .await
+            {
+                Ok(rep) => {
+                    if rep.files_appended > 0 || rep.files_reindexed > 0 || rep.files_deleted > 0 {
+                        mutated = true;
+                    }
+                }
+                Err(err) => {
+                    log_structured(
+                        "WARN",
+                        plugin_name,
+                        &format!(
+                            "directory reconciliation failed for archive root '{}': {err}",
+                            root.name
+                        ),
+                    );
+                }
+            }
         }
     }
+    mutated
 }
