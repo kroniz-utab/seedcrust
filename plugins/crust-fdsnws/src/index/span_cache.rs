@@ -229,6 +229,7 @@ fn matches_time_and_quality(
 #[derive(Debug)]
 pub struct AvailabilitySpanCache {
     snapshot: ArcSwap<Option<Arc<SpanSnapshot>>>,
+    drop_warn_state: std::sync::atomic::AtomicU8,
 }
 
 impl Default for AvailabilitySpanCache {
@@ -238,10 +239,15 @@ impl Default for AvailabilitySpanCache {
 }
 
 impl AvailabilitySpanCache {
+    const DROP_WARN_NONE: u8 = 0;
+    const DROP_WARN_OVER_CAP: u8 = 1;
+    const DROP_WARN_OVERSIZED_CODE: u8 = 2;
+
     /// Construct an empty [`AvailabilitySpanCache`] (unpopulated until first refresh).
     pub fn new() -> Self {
         Self {
             snapshot: ArcSwap::from_pointee(None),
+            drop_warn_state: std::sync::atomic::AtomicU8::new(Self::DROP_WARN_NONE),
         }
     }
 
@@ -253,6 +259,16 @@ impl AvailabilitySpanCache {
     /// Clear the active snapshot immediately (`None`).
     pub fn clear(&self) {
         self.snapshot.store(Arc::new(None));
+        self.drop_warn_state
+            .store(Self::DROP_WARN_NONE, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Drop the active snapshot and return `true` when `state` is a new drop condition.
+    fn drop_for_condition(&self, state: u8) -> bool {
+        self.snapshot.store(Arc::new(None));
+        self.drop_warn_state
+            .swap(state, std::sync::atomic::Ordering::AcqRel)
+            != state
     }
 
     /// Refresh the snapshot from `driver` according to `[index]` settings.
@@ -272,44 +288,49 @@ impl AvailabilitySpanCache {
         let count = driver.count_spans().await?;
         let cap = u64::try_from(cfg.span_cache_max_rows).unwrap_or(u64::MAX);
         if count > cap {
-            self.clear();
-            log_structured(
-                "WARN",
-                plugin_name,
-                &format!(
-                    "availability spans row count ({count}) exceeds span_cache_max_rows ({}); dropping Span Snapshot and falling back to SQL",
-                    cfg.span_cache_max_rows
-                ),
-            );
+            if self.drop_for_condition(Self::DROP_WARN_OVER_CAP) {
+                log_structured(
+                    "WARN",
+                    plugin_name,
+                    &format!(
+                        "availability spans row count ({count}) exceeds span_cache_max_rows ({}); dropping Span Snapshot and falling back to SQL",
+                        cfg.span_cache_max_rows
+                    ),
+                );
+            }
             return Ok(());
         }
 
         let rows = driver.query_spans(&SpanQuery::default()).await?;
         if rows.len() > cfg.span_cache_max_rows {
-            self.clear();
-            log_structured(
-                "WARN",
-                plugin_name,
-                &format!(
-                    "availability spans row count ({}) exceeded span_cache_max_rows ({}) during snapshot load; dropping Span Snapshot and falling back to SQL",
-                    rows.len(),
-                    cfg.span_cache_max_rows
-                ),
-            );
+            if self.drop_for_condition(Self::DROP_WARN_OVER_CAP) {
+                log_structured(
+                    "WARN",
+                    plugin_name,
+                    &format!(
+                        "availability spans row count ({}) exceeded span_cache_max_rows ({}) during snapshot load; dropping Span Snapshot and falling back to SQL",
+                        rows.len(),
+                        cfg.span_cache_max_rows
+                    ),
+                );
+            }
             return Ok(());
         }
 
         match SpanSnapshot::from_records(&rows) {
             Some(snap) => {
                 self.snapshot.store(Arc::new(Some(Arc::new(snap))));
+                self.drop_warn_state
+                    .store(Self::DROP_WARN_NONE, std::sync::atomic::Ordering::Release);
             }
             None => {
-                self.clear();
-                log_structured(
-                    "WARN",
-                    plugin_name,
-                    "availability spans contain SEED code exceeding inline Span Snapshot capacity; dropping Span Snapshot and falling back to SQL",
-                );
+                if self.drop_for_condition(Self::DROP_WARN_OVERSIZED_CODE) {
+                    log_structured(
+                        "WARN",
+                        plugin_name,
+                        "availability spans contain SEED code exceeding inline Span Snapshot capacity; dropping Span Snapshot and falling back to SQL",
+                    );
+                }
             }
         }
         Ok(())
@@ -845,5 +866,226 @@ mod tests {
                 .unwrap();
             assert_eq!(driver.query_calls.load(Ordering::SeqCst), 3);
         }
+    }
+
+    async fn run_warn_once_refresh_sequence() {
+        let driver = seed_sqlite_fixture().await;
+        let cache = AvailabilitySpanCache::new();
+
+        let over_cap = IndexConfig {
+            span_cache_max_rows: 5,
+            ..Default::default()
+        };
+
+        let exact_cap = IndexConfig {
+            span_cache_max_rows: 6,
+            ..Default::default()
+        };
+
+        let disabled = IndexConfig {
+            span_cache_max_rows: 0,
+            ..Default::default()
+        };
+
+        // Phase 1: 5 refreshes while over cap -> 1 WARN.
+        for _ in 0..5 {
+            cache
+                .refresh(&driver, &over_cap, "crust-fdsnws")
+                .await
+                .unwrap();
+            assert!(cache.snapshot().is_none());
+        }
+        println!("__PHASE_1_END__");
+
+        // Phase 2: raise cap -> refresh succeeds -> 0 WARNs.
+        cache
+            .refresh(&driver, &exact_cap, "crust-fdsnws")
+            .await
+            .unwrap();
+        assert_eq!(cache.snapshot().unwrap().len(), 6);
+        println!("__PHASE_2_END__");
+
+        // Phase 3: lower cap again -> 2 refreshes -> 1 WARN (2 total).
+        for _ in 0..2 {
+            cache
+                .refresh(&driver, &over_cap, "crust-fdsnws")
+                .await
+                .unwrap();
+            assert!(cache.snapshot().is_none());
+        }
+        println!("__PHASE_3_END__");
+
+        // Phase 4: disable cache (clears condition), then re-enable while still over cap -> 1 WARN.
+        cache
+            .refresh(&driver, &disabled, "crust-fdsnws")
+            .await
+            .unwrap();
+        assert!(cache.snapshot().is_none());
+        for _ in 0..2 {
+            cache
+                .refresh(&driver, &over_cap, "crust-fdsnws")
+                .await
+                .unwrap();
+            assert!(cache.snapshot().is_none());
+        }
+        println!("__PHASE_4_END__");
+
+        // Phase 5: raise cap, seed oversized SEED code -> 3 refreshes -> 1 oversized WARN.
+        let oversized_station = "S".repeat(64);
+        let oversized_file = NewArchiveFile {
+            root_id: 1,
+            rel_path: "2024/IU/OVERSIZED/BHZ.D".to_string(),
+            size_bytes: 512,
+            mtime_ns: 200,
+            inode: 202,
+            scanned_ns: 200,
+        };
+        driver
+            .replace_file_index(
+                oversized_file.clone(),
+                vec![NewSection {
+                    network: "IU".to_string(),
+                    station: oversized_station.clone(),
+                    location: "00".to_string(),
+                    channel: "BHZ".to_string(),
+                    quality: "D".to_string(),
+                    sample_rate: 20.0,
+                    format_version: 2,
+                    start_ns: 100,
+                    end_ns: 200,
+                    byte_offset: 0,
+                    byte_len: 512,
+                    timeindex_blob: None,
+                    updated_ns: 200,
+                    spans: vec![NewSpan {
+                        network: "IU".to_string(),
+                        station: oversized_station,
+                        location: "00".to_string(),
+                        channel: "BHZ".to_string(),
+                        quality: "D".to_string(),
+                        sample_rate: 20.0,
+                        start_ns: 100,
+                        end_ns: 200,
+                        updated_ns: 200,
+                    }],
+                }],
+            )
+            .await
+            .unwrap();
+
+        for _ in 0..3 {
+            cache
+                .refresh(&driver, &IndexConfig::default(), "crust-fdsnws")
+                .await
+                .unwrap();
+            assert!(cache.snapshot().is_none());
+        }
+        println!("__PHASE_5_END__");
+    }
+
+    fn collect_warn_messages(segment: &str) -> Vec<String> {
+        segment
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|val| val.get("level").and_then(|v| v.as_str()) == Some("WARN"))
+            .filter_map(|val| {
+                val.get("msg")
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn refresh_warns_once_per_drop_condition_until_cleared() {
+        const CHILD_ENV: &str = "CRUST_FDSNWS_SPAN_CACHE_WARN_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(run_warn_once_refresh_sequence());
+            return;
+        }
+
+        let exe = std::env::current_exe().unwrap();
+        let output = std::process::Command::new(exe)
+            .env(CHILD_ENV, "1")
+            .args([
+                "index::span_cache::tests::refresh_warns_once_per_drop_condition_until_cleared",
+                "--exact",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child test failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("1 passed"),
+            "expected child test to execute: {stdout}"
+        );
+
+        let (p1, rest) = stdout
+            .split_once("__PHASE_1_END__")
+            .expect("phase 1 marker missing");
+        let (p2, rest) = rest
+            .split_once("__PHASE_2_END__")
+            .expect("phase 2 marker missing");
+        let (p3, rest) = rest
+            .split_once("__PHASE_3_END__")
+            .expect("phase 3 marker missing");
+        let (p4, rest) = rest
+            .split_once("__PHASE_4_END__")
+            .expect("phase 4 marker missing");
+        let (p5, _) = rest
+            .split_once("__PHASE_5_END__")
+            .expect("phase 5 marker missing");
+
+        let w1 = collect_warn_messages(p1);
+        let w2 = collect_warn_messages(p2);
+        let w3 = collect_warn_messages(p3);
+        let w4 = collect_warn_messages(p4);
+        let w5 = collect_warn_messages(p5);
+
+        assert_eq!(
+            w1.iter()
+                .filter(|m| m.contains("exceeds span_cache_max_rows"))
+                .count(),
+            1,
+            "expected 1 over-cap WARN across 5 refreshes in phase 1, got: {w1:?}"
+        );
+        assert!(w2.is_empty(), "expected 0 WARNs in phase 2, got: {w2:?}");
+        assert_eq!(
+            w3.iter()
+                .filter(|m| m.contains("exceeds span_cache_max_rows"))
+                .count(),
+            1,
+            "expected 1 over-cap WARN after recovery and re-exceeding in phase 3, got: {w3:?}"
+        );
+        let total_cap_warns_p1_to_p3 = w1
+            .iter()
+            .chain(w3.iter())
+            .filter(|m| m.contains("exceeds span_cache_max_rows"))
+            .count();
+        assert_eq!(total_cap_warns_p1_to_p3, 2);
+
+        assert_eq!(
+            w4.iter()
+                .filter(|m| m.contains("exceeds span_cache_max_rows"))
+                .count(),
+            1,
+            "expected 1 over-cap WARN after disabling and re-enabling in phase 4, got: {w4:?}"
+        );
+        assert_eq!(
+            w5.iter()
+                .filter(|m| m.contains("exceeding inline Span Snapshot capacity"))
+                .count(),
+            1,
+            "expected 1 oversized SEED code WARN across 3 refreshes in phase 5, got: {w5:?}"
+        );
     }
 }
