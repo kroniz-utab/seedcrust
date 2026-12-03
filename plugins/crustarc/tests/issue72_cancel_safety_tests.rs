@@ -15,7 +15,9 @@ use crust_slink_proto::{
     HelloResponse, ProtocolVersion, ServerAction, ServerSession, StreamConfig, V4Frame,
 };
 use crustarc::archive::{ArchiveLayout, ArchiveTarget, OverlapFilterConfig};
-use crustarc::config::{ArchiverRunConfig, SyncMode};
+use crustarc::config::{
+    ArchiverRunConfig, DEFAULT_PURGE_INTERVAL_SECS, DEFAULT_RETENTION_DAYS, SyncMode,
+};
 use crustarc::stream::{DaemonControlEvent, run_archiver};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -49,7 +51,10 @@ fn build_archiver_cfg(
         archives: vec![ArchiveTarget {
             layout: ArchiveLayout::Sds,
             path: sds_dir.to_string_lossy().into_owned(),
+            retention_days: None,
         }],
+        retention_days: DEFAULT_RETENTION_DAYS,
+        purge_interval_secs: DEFAULT_PURGE_INTERVAL_SECS,
         buffer_blocks: 0,
         idle_timeout_secs: 300,
         max_open_files: None,

@@ -133,18 +133,22 @@ fn differential_sds_bud_dlog_and_custom_layouts_match_slarchive() {
         ArchiveTarget {
             layout: ArchiveLayout::Sds,
             path: sds_dir.to_string_lossy().into_owned(),
+            retention_days: None,
         },
         ArchiveTarget {
             layout: ArchiveLayout::Bud,
             path: bud_dir.to_string_lossy().into_owned(),
+            retention_days: None,
         },
         ArchiveTarget {
             layout: ArchiveLayout::Dlog,
             path: dlog_dir.to_string_lossy().into_owned(),
+            retention_days: None,
         },
         ArchiveTarget {
             layout: ArchiveLayout::Custom,
             path: custom_tmpl,
+            retention_days: None,
         },
     ];
 
@@ -252,6 +256,7 @@ fn differential_non_defining_glob_resurrection_and_escapes() {
             vec![ArchiveTarget {
                 layout: ArchiveLayout::Dlog,
                 path: dlog_dir.to_string_lossy().into_owned(),
+                retention_days: None,
             }],
             0,
             300,
@@ -272,6 +277,7 @@ fn differential_non_defining_glob_resurrection_and_escapes() {
             vec![ArchiveTarget {
                 layout: ArchiveLayout::Dlog,
                 path: dlog_dir.to_string_lossy().into_owned(),
+                retention_days: None,
             }],
             0,
             300,
@@ -334,6 +340,7 @@ fn differential_overlap_filters_fi_and_fc() {
             vec![ArchiveTarget {
                 layout: ArchiveLayout::Sds,
                 path: sds_dir.to_string_lossy().into_owned(),
+                retention_days: None,
             }],
             0,
             300,
@@ -364,6 +371,7 @@ fn differential_overlap_filters_fi_and_fc() {
             vec![ArchiveTarget {
                 layout: ArchiveLayout::Sds,
                 path: sds_dir.to_string_lossy().into_owned(),
+                retention_days: None,
             }],
             0,
             300,
@@ -386,6 +394,7 @@ fn differential_write_buffering_and_idle_fd_halving_eviction() {
     let target = ArchiveTarget {
         layout: ArchiveLayout::Sds,
         path: dir.path().to_string_lossy().into_owned(),
+        retention_days: None,
     };
 
     // Buffer size = 2 * 512 = 1024 bytes; first 2 records stay buffered in RAM until 3rd forces flush
@@ -459,6 +468,7 @@ fn differential_miniseed_v3_layout_and_cli_parsing_parity() {
         vec![ArchiveTarget {
             layout: ArchiveLayout::Sds,
             path: dir.path().to_string_lossy().into_owned(),
+            retention_days: None,
         }],
         0,
         300,
@@ -479,7 +489,8 @@ fn differential_miniseed_v3_layout_and_cli_parsing_parity() {
         expand_layout_template(
             &ArchiveTarget {
                 layout: ArchiveLayout::Sds,
-                path: "/tmp/sds/".into()
+                path: "/tmp/sds/".into(),
+                retention_days: None,
             },
             &parse_header(&ms3).unwrap()
         ),
@@ -638,6 +649,7 @@ fn regression_rejects_source_id_path_traversal_and_glob_injection() {
             vec![ArchiveTarget {
                 layout: ArchiveLayout::Dlog,
                 path: dlog_dir.to_string_lossy().into_owned(),
+                retention_days: None,
             }],
             0,
             300,
@@ -682,18 +694,22 @@ fn regression_rejects_source_id_path_traversal_and_glob_injection() {
         ArchiveTarget {
             layout: ArchiveLayout::Sds,
             path: sds_dir.to_string_lossy().into_owned(),
+            retention_days: None,
         },
         ArchiveTarget {
             layout: ArchiveLayout::Bud,
             path: bud_dir.to_string_lossy().into_owned(),
+            retention_days: None,
         },
         ArchiveTarget {
             layout: ArchiveLayout::Dlog,
             path: dlog_dir.to_string_lossy().into_owned(),
+            retention_days: None,
         },
         ArchiveTarget {
             layout: ArchiveLayout::Custom,
             path: custom_tmpl,
+            retention_days: None,
         },
     ];
 
@@ -738,6 +754,7 @@ fn regression_rejects_source_id_path_traversal_and_glob_injection() {
         vec![ArchiveTarget {
             layout: ArchiveLayout::Custom,
             path: format!("{}/%Y/../escaped_%n_%s.mseed", custom_dir.display()),
+            retention_days: None,
         }],
         0,
         300,
@@ -762,6 +779,7 @@ fn regression_rejects_source_id_path_traversal_and_glob_injection() {
             vec![ArchiveTarget {
                 layout: ArchiveLayout::Sds,
                 path: sds_dir.to_string_lossy().into_owned(),
+                retention_days: None,
             }],
             0,
             300,
@@ -818,6 +836,7 @@ fn regression_fi_initial_overlap_works_across_variable_length_v3_records() {
             vec![ArchiveTarget {
                 layout: ArchiveLayout::Sds,
                 path: sds_dir.to_string_lossy().into_owned(),
+                retention_days: None,
             }],
             0,
             300,
@@ -859,6 +878,7 @@ fn regression_fi_initial_overlap_works_across_variable_length_v3_records() {
             vec![ArchiveTarget {
                 layout: ArchiveLayout::Sds,
                 path: sds_dir.to_string_lossy().into_owned(),
+                retention_days: None,
             }],
             0,
             300,
@@ -908,6 +928,7 @@ fn regression_relative_dlog_and_dot_slash_dlog_reopen_on_restart() {
                 vec![ArchiveTarget {
                     layout: ArchiveLayout::Dlog,
                     path: rel_base.to_string(),
+                    retention_days: None,
                 }],
                 0,
                 300,
@@ -921,6 +942,7 @@ fn regression_relative_dlog_and_dot_slash_dlog_reopen_on_restart() {
                 vec![ArchiveTarget {
                     layout: ArchiveLayout::Dlog,
                     path: rel_base.to_string(),
+                    retention_days: None,
                 }],
                 0,
                 300,
