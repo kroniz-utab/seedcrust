@@ -2413,3 +2413,163 @@ async fn span_snapshot_lifecycle_mutations_sweep_and_reload_transitions() {
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test]
+async fn span_snapshot_supports_max_fdsn_source_id_code_lengths() {
+    use crust_fdsnws::index::query_spans_cached;
+    use std::sync::atomic::Ordering;
+
+    let tmp = TempDir::new().unwrap();
+    let archive_dir = tmp.path().join("var/data/archive");
+    fs::create_dir_all(&archive_dir).unwrap();
+
+    let cfg = FdsnwsConfig {
+        archives: vec![ArchiveConfig {
+            name: "default".to_string(),
+            layout: "sds".to_string(),
+            path: "var/data/archive".to_string(),
+            template: String::new(),
+        }],
+        index: IndexConfig {
+            database_url: "sqlite://var/data/crust-fdsnws/availability.db".to_string(),
+            subindex_secs: 3600,
+            sweep_interval_secs: 1,
+            watch_enabled: false,
+            read_pool_size: 2,
+            ..IndexConfig::default()
+        },
+        ..Default::default()
+    };
+
+    // Normal miniSEED v2 file.
+    let v2_bytes = make_mseed_v2_records(
+        "IU",
+        "ANMO",
+        "00",
+        "BHZ",
+        'D',
+        "2024-02-01T00:00:00Z",
+        10.0,
+        100,
+    );
+    write_sds_file(
+        &archive_dir,
+        "IU",
+        "ANMO",
+        "00",
+        "BHZ",
+        "2024",
+        "032",
+        &v2_bytes,
+    );
+
+    // Valid miniSEED v3 record at FDSN Source Identifiers v1.0 maxima:
+    // network = 8 chars, location = 8 chars, channel (band_source_subsource) = 9 chars.
+    let long_sid = SourceId::parse("FDSN:ABCDEFGH_STA_LOCLOC12_A_XYZ_ABC").unwrap();
+    let start = NsTime::parse_str("2024-02-01T00:00:00Z").unwrap();
+    let mut opts = PackOptions::new(long_sid, start, 20.0);
+    opts.encoding = Encoding::Int32;
+    opts.record_len = 4096;
+    opts.extra_json = Some(json!({ "FDSN": { "DataQuality": "D" } }));
+    let samples: Vec<i32> = (0..40).map(|i| i * 2).collect();
+    let (recs, packed) = pack_v3(&opts, SampleSlice::I32(&samples)).unwrap();
+    assert_eq!(packed, 40);
+    let v3_bytes: Vec<u8> = recs.into_iter().flatten().collect();
+    write_sds_file(
+        &archive_dir,
+        "ABCDEFGH",
+        "STA",
+        "LOCLOC12",
+        "A_XYZ_ABC",
+        "2024",
+        "032",
+        &v3_bytes,
+    );
+
+    let inner = SqlAvailabilityIndexDriver::connect(&cfg.index, Some(tmp.path()))
+        .await
+        .unwrap();
+    let counting = Arc::new(CountingSqliteDriver {
+        inner,
+        query_spans_calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let driver: Arc<dyn AvailabilityIndexDriver> = counting.clone();
+    let state =
+        FdsnwsState::with_archive_base_dir(cfg, Arc::clone(&driver), tmp.path().to_path_buf())
+            .unwrap();
+    let (_reload_tx, reload_rx) = watch::channel(0u64);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let handle = spawn_availability_indexer(
+        "crust-fdsnws".to_string(),
+        Some(tmp.path().to_path_buf()),
+        Arc::clone(&state),
+        Arc::clone(&driver),
+        reload_rx,
+        shutdown_rx,
+    );
+
+    let mut ready = false;
+    for _ in 0..80 {
+        if state
+            .snapshot()
+            .span_cache
+            .as_ref()
+            .and_then(|c| c.snapshot())
+            .is_some_and(|s| !s.is_empty())
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        ready,
+        "startup reconciliation must populate Span Snapshot when archive contains max-length FDSN Source IDs"
+    );
+
+    let calls_before = counting.query_spans_calls.load(Ordering::SeqCst);
+    let cached_rows = query_spans_cached(
+        &state.snapshot(),
+        driver.as_ref(),
+        &SpanQuery {
+            exact_networks: Some(vec!["ABCDEFGH".to_string()]),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(cached_rows.len(), 1);
+    assert_eq!(cached_rows[0].network, "ABCDEFGH");
+    assert_eq!(cached_rows[0].station, "STA");
+    assert_eq!(cached_rows[0].location, "LOCLOC12");
+    assert_eq!(cached_rows[0].channel, "A_XYZ_ABC");
+
+    let app = build_router(
+        Arc::clone(&state),
+        ListenerContext {
+            scheme: "http",
+            local_addr: "127.0.0.1:8080".parse().unwrap(),
+        },
+    );
+    let (status, body) = http_get_text(
+        &app,
+        "/fdsnws/availability/1/query?net=ABCDEFGH&sta=STA&loc=LOCLOC12",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("ABCDEFGH"));
+    assert!(body.contains("LOCLOC12"));
+    assert!(body.contains("A_XYZ_ABC"));
+    assert_eq!(
+        counting.query_spans_calls.load(Ordering::SeqCst),
+        calls_before,
+        "availability query must be served from Span Snapshot without SQL queries"
+    );
+
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(3), handle)
+        .await
+        .unwrap()
+        .unwrap();
+}
