@@ -14,7 +14,7 @@ pub struct SpanSnapshot {
     spans: Vec<CachedSpan>,
 }
 
-/// Compact inline representation of a `SpanRecord` row (~80 B/row, zero heap strings).
+/// Compact inline representation of a `SpanRecord` row (88 B/row, zero heap strings).
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct CachedSpan {
     span_id: i64,
@@ -23,10 +23,10 @@ struct CachedSpan {
     start_ns: i64,
     end_ns: i64,
     updated_ns: i64,
-    network: InlineCode<4>,
+    network: InlineCode<8>,
     station: InlineCode<8>,
-    location: InlineCode<4>,
-    channel: InlineCode<6>,
+    location: InlineCode<8>,
+    channel: InlineCode<9>,
     quality: InlineCode<2>,
 }
 
@@ -576,7 +576,7 @@ mod tests {
 
     #[test]
     fn cached_span_is_compact_inline_value() {
-        assert!(std::mem::size_of::<CachedSpan>() <= 80);
+        assert!(std::mem::size_of::<CachedSpan>() <= 88);
     }
 
     #[tokio::test]
