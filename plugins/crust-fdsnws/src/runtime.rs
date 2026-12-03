@@ -26,8 +26,9 @@ use crate::event::{
     resolve_database_url, spawn_quakeml_ingest_task,
 };
 use crate::index::{
-    AvailabilityIndexDriver, IndexError, ResolvedArchiveRoot, ScanReport,
-    SqlAvailabilityIndexDriver, reconcile_all_archives, spawn_availability_indexer,
+    AvailabilityIndexDriver, AvailabilitySpanCache, IndexError, ResolvedArchiveRoot, ScanReport,
+    SqlAvailabilityIndexDriver, reconcile_all_archives, span_cache_allowed_for_backend,
+    spawn_availability_indexer,
 };
 use crate::server::{build_tls_acceptor, install_rustls_ring_provider, serve_http, serve_tls};
 use crate::station::tier2::{load_startup_station_cache, try_load_tier2_from_context};
@@ -149,6 +150,7 @@ pub struct FdsnwsRuntimeSnapshot {
     pub station_semaphore: Arc<Semaphore>,
     pub hot_cache: Option<Arc<HotWaveformCache>>,
     pub station_cache: Option<Arc<StationCache>>,
+    pub span_cache: Option<Arc<AvailabilitySpanCache>>,
 }
 
 impl fmt::Debug for FdsnwsRuntimeSnapshot {
@@ -178,6 +180,14 @@ impl fmt::Debug for FdsnwsRuntimeSnapshot {
                     .station_cache
                     .as_ref()
                     .map(|c| c.snapshot().networks.len()),
+            )
+            .field(
+                "span_cache_len",
+                &self
+                    .span_cache
+                    .as_ref()
+                    .and_then(|c| c.snapshot())
+                    .map(|s| s.len()),
             )
             .finish()
     }
@@ -260,6 +270,7 @@ impl FdsnwsState {
                 station_semaphore,
                 hot_cache: None,
                 station_cache,
+                span_cache: None,
             }),
             requests_total: AtomicU64::new(0),
             errors_total: AtomicU64::new(0),
@@ -307,6 +318,11 @@ impl FdsnwsState {
         self.update_snapshot(|s| s.station_cache = station_cache.clone());
     }
 
+    /// Atomically attach or clear the active [`AvailabilitySpanCache`].
+    pub fn set_span_cache(&self, span_cache: Option<Arc<AvailabilitySpanCache>>) {
+        self.update_snapshot(|s| s.span_cache = span_cache.clone());
+    }
+
     /// Atomically replace the active [`FdsnwsConfig`] and rebuilt [`Authenticator`] while
     /// preserving current visibility rules, event driver, attached index driver, base
     /// directory, and station cache, and syncing [`HotWaveformCache`] retention/clearing across
@@ -337,6 +353,18 @@ impl FdsnwsState {
             {
                 current.station_semaphore =
                     Arc::new(Semaphore::new(config.limits.max_concurrent_station.max(1)));
+            }
+            if let Some(span_cache) = current.span_cache.as_ref() {
+                let backend_allowed = current.availability_index.as_ref().is_some_and(|d| {
+                    span_cache_allowed_for_backend(d.backend_name(), &config.index)
+                });
+                if !backend_allowed || config.index.span_cache_max_rows == 0 {
+                    span_cache.clear();
+                } else if let Some(existing) = span_cache.snapshot()
+                    && existing.len() > config.index.span_cache_max_rows
+                {
+                    span_cache.clear();
+                }
             }
             current.config = config.clone();
             current.authenticator = authenticator.clone();
@@ -675,6 +703,8 @@ pub fn run_fdsnws_with_root(
         ))?;
         let driver: Arc<dyn AvailabilityIndexDriver> = Arc::new(driver_impl);
         state.set_availability_index(Some(Arc::clone(&driver)));
+        let span_cache = Arc::new(AvailabilitySpanCache::new());
+        state.set_span_cache(Some(span_cache));
         let _guard = rt.enter();
         handles.push(spawn_availability_indexer(
             plugin_name.to_string(),

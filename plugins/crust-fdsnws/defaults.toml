@@ -44,6 +44,8 @@ subindex_secs = 3600
 sweep_interval_secs = 60
 watch_enabled = true
 read_pool_size = 8
+span_cache_max_rows = 250000
+span_cache_external_backends = false
 
 [realtime]
 enabled = true

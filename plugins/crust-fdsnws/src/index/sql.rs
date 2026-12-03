@@ -388,6 +388,29 @@ impl AvailabilityIndexDriver for SqlAvailabilityIndexDriver {
         })
     }
 
+    fn count_spans(&self) -> BoxFuture<'_, Result<u64, IndexError>> {
+        Box::pin(async move {
+            let count: i64 = match &self.backend {
+                SqlBackend::Sqlite { reader, .. } => {
+                    sqlx::query_scalar("SELECT COUNT(*) FROM spans")
+                        .fetch_one(reader)
+                        .await?
+                }
+                SqlBackend::Postgres(pool) => {
+                    sqlx::query_scalar("SELECT COUNT(*) FROM spans")
+                        .fetch_one(pool)
+                        .await?
+                }
+                SqlBackend::Mysql(pool) => {
+                    sqlx::query_scalar("SELECT COUNT(*) FROM spans")
+                        .fetch_one(pool)
+                        .await?
+                }
+            };
+            Ok(u64::try_from(count).unwrap_or(0))
+        })
+    }
+
     fn query_spans(&self, query: &SpanQuery) -> BoxFuture<'_, Result<Vec<SpanRecord>, IndexError>> {
         let query = query.clone();
         Box::pin(async move {
