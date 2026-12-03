@@ -116,7 +116,7 @@ pub fn spawn_availability_indexer(
                 _ = tokio::time::sleep_until(sleep_target), if flush_deadline.is_some() => {
                     first_pending_at = None;
                     flush_deadline = None;
-                    if flush_pending_events(
+                    flush_pending_events(
                         &driver,
                         &roots,
                         &mut pending_paths,
@@ -127,10 +127,7 @@ pub fn spawn_availability_indexer(
                         &plugin_name,
                         &shutdown_rx,
                     )
-                    .await
-                    {
-                        refresh_span_cache(&state, &driver, &span_cache, &plugin_name).await;
-                    }
+                    .await;
                 }
                 res = reload_rx.changed() => {
                     if res.is_err() {
@@ -192,7 +189,7 @@ pub fn spawn_availability_indexer(
                         if force_now {
                             first_pending_at = None;
                             flush_deadline = None;
-                            if flush_pending_events(
+                            flush_pending_events(
                                 &driver,
                                 &roots,
                                 &mut pending_paths,
@@ -203,10 +200,7 @@ pub fn spawn_availability_indexer(
                                 &plugin_name,
                                 &shutdown_rx,
                             )
-                            .await
-                            {
-                                refresh_span_cache(&state, &driver, &span_cache, &plugin_name).await;
-                            }
+                            .await;
                         }
                     }
                 }
@@ -302,7 +296,7 @@ async fn flush_pending_events(
     subindex_secs: u64,
     plugin_name: &str,
     shutdown_rx: &watch::Receiver<bool>,
-) -> bool {
+) {
     let overflowed = overflow_flag.swap(false, Ordering::AcqRel);
     let batch: Vec<PathBuf> = pending_paths.drain().collect();
 
@@ -313,24 +307,17 @@ async fn flush_pending_events(
     };
 
     if overflowed {
-        return match reconcile_all_archives_with_shutdown(
-            driver,
-            roots,
-            subindex_secs,
-            Some(shutdown_rx),
-        )
-        .await
+        if let Err(err) =
+            reconcile_all_archives_with_shutdown(driver, roots, subindex_secs, Some(shutdown_rx))
+                .await
         {
-            Ok(rep) => rep.files_appended > 0 || rep.files_reindexed > 0 || rep.files_deleted > 0,
-            Err(err) => {
-                log_structured(
-                    "WARN",
-                    plugin_name,
-                    &format!("availability overflow reconciliation failed: {err}"),
-                );
-                false
-            }
-        };
+            log_structured(
+                "WARN",
+                plugin_name,
+                &format!("availability overflow reconciliation failed: {err}"),
+            );
+        }
+        return;
     }
 
     process_changed_paths(
@@ -344,7 +331,7 @@ async fn flush_pending_events(
         plugin_name,
         shutdown_rx,
     )
-    .await
+    .await;
 }
 
 fn read_index_settings(
@@ -528,13 +515,10 @@ async fn process_changed_paths(
     subindex_secs: u64,
     plugin_name: &str,
     shutdown_rx: &watch::Receiver<bool>,
-) -> bool {
-    use crate::index::scanner::SingleFileOutcome;
-
-    let mut mutated = false;
+) {
     for path in paths {
         if *shutdown_rx.borrow() {
-            return mutated;
+            return;
         }
         let Some(root) = roots.iter().find(|r| path.starts_with(&r.root_path)) else {
             continue;
@@ -553,23 +537,15 @@ async fn process_changed_paths(
             Ok(meta) if meta.is_dir() => {
                 roots_needing_full_sweep.insert(root.root_id);
             }
-            Ok(_) => match index_single_file(driver, root, path, subindex_secs).await {
-                Ok(
-                    SingleFileOutcome::IndexedFull
-                    | SingleFileOutcome::Appended
-                    | SingleFileOutcome::Removed,
-                ) => {
-                    mutated = true;
-                }
-                Ok(SingleFileOutcome::Unchanged | SingleFileOutcome::EmptyOrNonMseed) => {}
-                Err(err) => {
+            Ok(_) => {
+                if let Err(err) = index_single_file(driver, root, path, subindex_secs).await {
                     log_structured(
                         "WARN",
                         plugin_name,
                         &format!("incremental index error for '{}': {err}", path.display()),
                     );
                 }
-            },
+            }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 let Ok(rel) = path.strip_prefix(&root.root_path) else {
                     continue;
@@ -593,8 +569,6 @@ async fn process_changed_paths(
                                     path.display()
                                 ),
                             );
-                        } else {
-                            mutated = true;
                         }
                     }
                     Ok(None) => {
@@ -622,34 +596,21 @@ async fn process_changed_paths(
 
     for root_id in roots_needing_full_sweep {
         if *shutdown_rx.borrow() {
-            return mutated;
+            return;
         }
-        if let Some(root) = roots.iter().find(|r| r.root_id == root_id) {
-            match reconcile_archive_root_with_shutdown(
-                driver,
-                root,
-                subindex_secs,
-                Some(shutdown_rx),
-            )
-            .await
-            {
-                Ok(rep) => {
-                    if rep.files_appended > 0 || rep.files_reindexed > 0 || rep.files_deleted > 0 {
-                        mutated = true;
-                    }
-                }
-                Err(err) => {
-                    log_structured(
-                        "WARN",
-                        plugin_name,
-                        &format!(
-                            "directory reconciliation failed for archive root '{}': {err}",
-                            root.name
-                        ),
-                    );
-                }
-            }
+        if let Some(root) = roots.iter().find(|r| r.root_id == root_id)
+            && let Err(err) =
+                reconcile_archive_root_with_shutdown(driver, root, subindex_secs, Some(shutdown_rx))
+                    .await
+        {
+            log_structured(
+                "WARN",
+                plugin_name,
+                &format!(
+                    "directory reconciliation failed for archive root '{}': {err}",
+                    root.name
+                ),
+            );
         }
     }
-    mutated
 }
