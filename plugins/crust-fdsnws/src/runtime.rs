@@ -30,6 +30,7 @@ use crate::index::{
     SqlAvailabilityIndexDriver, reconcile_all_archives, spawn_availability_indexer,
 };
 use crate::server::{build_tls_acceptor, install_rustls_ring_provider, serve_http, serve_tls};
+use crate::station::tier2::{load_startup_station_cache, try_load_tier2_from_context};
 use crate::station::{StationCache, StationError, spawn_station_cache_watcher};
 
 const DEFAULT_PLUGIN_NAME: &str = "crust-fdsnws";
@@ -618,6 +619,13 @@ pub fn run_fdsnws_with_root(
     init_daemon_tracing(log_level.as_deref());
     cfg.validate()?;
 
+    let startup_tier2 = if cfg.services.station {
+        let inventory_dir = resolve_root_path(&root, &cfg.inventory.inventory_dir);
+        Some(try_load_tier2_from_context(&ctx, &inventory_dir))
+    } else {
+        None
+    };
+
     let state = FdsnwsState::new(cfg.clone())?;
     state.set_base_dir(Some(root.path().to_path_buf()));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -684,19 +692,8 @@ pub fn run_fdsnws_with_root(
     if cfg.services.station {
         let inventory_dir = resolve_root_path(&root, &cfg.inventory.inventory_dir);
         let cache_path = resolve_root_path(&root, &cfg.inventory.cache_path);
-        let station_cache = match StationCache::load_or_build(&inventory_dir, &cache_path) {
-            Ok(cache) => Arc::new(cache),
-            Err(err) => {
-                log_structured(
-                    "WARN",
-                    plugin_name,
-                    &format!(
-                        "failed to load/build StationCache on startup: {err}; starting with empty cache"
-                    ),
-                );
-                Arc::new(StationCache::with_paths(inventory_dir, cache_path))
-            }
-        };
+        let station_cache =
+            load_startup_station_cache(plugin_name, inventory_dir, cache_path, startup_tier2);
         state.set_station_cache(Some(Arc::clone(&station_cache)));
         let _guard = rt.enter();
         handles.push(spawn_station_cache_watcher(
@@ -1103,5 +1100,90 @@ mod tests {
         // Invalid --set override and invalid config validation fail
         assert!(run_station_sync(Some(root.path()), &["bad-override".to_string()]).is_err());
         assert!(run_station_sync(Some(root.path()), &["http.enabled=false".to_string()]).is_err());
+    }
+
+    #[test]
+    fn startup_station_loader_uses_tier2_without_writing_cache_and_falls_back_when_stale() {
+        use std::time::{Duration, SystemTime};
+
+        use crust_config::init_root;
+        use crust_inventory::sync_response_inventory;
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let root = CrustRoot::from_path(dir.path()).unwrap();
+        init_root(&root).unwrap();
+        fs::create_dir_all(root.plugins_dir().join("crust-fdsnws")).unwrap();
+        fs::write(
+            root.plugins_dir().join("crust-fdsnws/plugin.toml"),
+            "name = \"crust-fdsnws\"\n",
+        )
+        .unwrap();
+
+        let xml_path = root.inventory_dir().join("iu.xml");
+        fs::write(
+            &xml_path,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1" schemaVersion="1.2">
+  <Source>Test</Source>
+  <Created>2024-06-01T00:00:00Z</Created>
+  <Network code="IU" startDate="1988-01-01T00:00:00Z">
+    <Station code="ANMO" startDate="1990-01-01T00:00:00Z">
+      <Latitude>34.95</Latitude><Longitude>-106.46</Longitude><Elevation>1820.0</Elevation>
+      <Site><Name>Albuquerque</Name></Site>
+      <Channel code="BHZ" locationCode="00" startDate="2010-01-01T00:00:00Z">
+        <Latitude>34.95</Latitude><Longitude>-106.46</Longitude><Elevation>1820.0</Elevation>
+        <Depth>100.0</Depth><Azimuth>0.0</Azimuth><Dip>-90.0</Dip><SampleRate>20.0</SampleRate>
+      </Channel>
+    </Station>
+  </Network>
+</FDSNStationXML>
+"#,
+        )
+        .unwrap();
+
+        let report = sync_response_inventory(&root).unwrap();
+        let base_time = SystemTime::now() - Duration::from_secs(10);
+        fs::File::open(&xml_path)
+            .unwrap()
+            .set_modified(base_time)
+            .unwrap();
+        fs::File::open(&report.cache_path)
+            .unwrap()
+            .set_modified(base_time + Duration::from_secs(2))
+            .unwrap();
+
+        let ctx = PluginContext::load_with_root(root.clone(), DEFAULT_PLUGIN_NAME).unwrap();
+        let cfg = FdsnwsConfig::default();
+        let inv_dir = resolve_root_path(&root, &cfg.inventory.inventory_dir);
+        let cache_path = resolve_root_path(&root, &cfg.inventory.cache_path);
+
+        // 1. Fresh Tier 2 loads without creating station-cache.rkyv.
+        let outcome = try_load_tier2_from_context(&ctx, &inv_dir);
+        let cache = load_startup_station_cache(
+            DEFAULT_PLUGIN_NAME,
+            inv_dir.clone(),
+            cache_path.clone(),
+            Some(outcome),
+        );
+        assert_eq!(cache.snapshot().counts(), (1, 1, 1));
+        assert!(!cache_path.exists());
+        assert_eq!(cache.inventory_dir(), Some(inv_dir.as_path()));
+        assert_eq!(cache.cache_path(), Some(cache_path.as_path()));
+
+        // 2. Stale Tier 2 falls back to load_or_build() and persists station-cache.rkyv.
+        fs::File::open(&xml_path)
+            .unwrap()
+            .set_modified(base_time + Duration::from_secs(10))
+            .unwrap();
+        let stale_outcome = try_load_tier2_from_context(&ctx, &inv_dir);
+        let fallback_cache = load_startup_station_cache(
+            DEFAULT_PLUGIN_NAME,
+            inv_dir,
+            cache_path.clone(),
+            Some(stale_outcome),
+        );
+        assert_eq!(fallback_cache.snapshot().counts(), (1, 1, 1));
+        assert!(cache_path.is_file());
     }
 }

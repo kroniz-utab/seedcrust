@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use crate::error::current_utc_nstime;
 use crate::station::cache::{StationCacheData, StationError, system_time_to_ns};
 
-pub(crate) use xml_util::{BaseNodeAttrsRef, push_base_node_attrs};
+pub(crate) use xml_util::{
+    BaseNodeAttrsRef, derive_channel_source_id, parse_optional_time_ns, push_base_node_attrs,
+};
 pub use xml_util::{format_iso_trimmed, format_stationxml_time};
 
 /// Maximum permitted raw inventory file size (256 MiB) to guard against OOM on corrupt files.
