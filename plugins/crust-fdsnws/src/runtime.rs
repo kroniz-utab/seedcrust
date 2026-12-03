@@ -26,7 +26,8 @@ use crate::event::{
     resolve_database_url, spawn_quakeml_ingest_task,
 };
 use crate::index::{
-    AvailabilityIndexDriver, IndexError, SqlAvailabilityIndexDriver, spawn_availability_indexer,
+    AvailabilityIndexDriver, IndexError, ResolvedArchiveRoot, ScanReport,
+    SqlAvailabilityIndexDriver, reconcile_all_archives, spawn_availability_indexer,
 };
 use crate::server::{build_tls_acceptor, install_rustls_ring_provider, serve_http, serve_tls};
 use crate::station::{StationCache, StationError, spawn_station_cache_watcher};
@@ -461,12 +462,10 @@ fn resolve_root_path(root: &CrustRoot, raw: &str) -> PathBuf {
     }
 }
 
-/// Run the offline `crust-fdsnws event import <path>` CLI command against `[events].database_url`.
-pub fn run_event_import(
+fn resolve_offline_config(
     root_override: Option<&Path>,
     overrides: &[String],
-    import_path: &Path,
-) -> Result<ImportStats, RuntimeError> {
+) -> Result<(CrustRoot, FdsnwsConfig), RuntimeError> {
     install_rustls_ring_provider();
     let plugin_name = resolve_plugin_name();
     let root = CrustRoot::resolve(root_override)?;
@@ -477,6 +476,16 @@ pub fn run_event_import(
     let req = ResolveRequest::new(&plugin_name).with_overrides(parsed);
     let resolved = resolve_config(&root, &req)?;
     let cfg: FdsnwsConfig = resolved.deserialize()?;
+    Ok((root, cfg))
+}
+
+/// Run the offline `crust-fdsnws event import <path>` CLI command against `[events].database_url`.
+pub fn run_event_import(
+    root_override: Option<&Path>,
+    overrides: &[String],
+    import_path: &Path,
+) -> Result<ImportStats, RuntimeError> {
+    let (root, cfg) = resolve_offline_config(root_override, overrides)?;
     let db_url = resolve_database_url(root.path(), &cfg.events.database_url);
 
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -487,6 +496,90 @@ pub fn run_event_import(
         import_quakeml_path(&driver, import_path, &cfg.events).await
     })?;
     Ok(stats)
+}
+
+/// Run the offline `crust-fdsnws index sync` CLI command against configured `[[archives]]`
+/// and `[index].database_url`.
+pub fn run_index_sync(
+    root_override: Option<&Path>,
+    overrides: &[String],
+) -> Result<ScanReport, RuntimeError> {
+    let (root, cfg) = resolve_offline_config(root_override, overrides)?;
+    cfg.validate()?;
+    let roots = ResolvedArchiveRoot::from_configs(&cfg.archives, Some(root.path()));
+    let default_archive_path = resolve_root_path(&root, "var/data/archive");
+    for r in &roots {
+        match fs::symlink_metadata(&r.root_path) {
+            Ok(_) => {
+                fs::read_dir(&r.root_path).map_err(|e| {
+                    std::io::Error::new(e.kind(), format!("{}: {e}", r.root_path.display()))
+                })?;
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && cfg.archives.len() == 1
+                    && r.name == "default"
+                    && r.root_path == default_archive_path => {}
+            Err(e) => {
+                return Err(std::io::Error::new(
+                    e.kind(),
+                    format!("{}: {e}", r.root_path.display()),
+                )
+                .into());
+            }
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let report = rt.block_on(async {
+        let driver_impl =
+            SqlAvailabilityIndexDriver::connect(&cfg.index, Some(root.path())).await?;
+        let driver: Arc<dyn AvailabilityIndexDriver> = Arc::new(driver_impl);
+        let report = reconcile_all_archives(&driver, &roots, cfg.index.subindex_secs).await?;
+        driver.checkpoint().await?;
+        Ok::<ScanReport, IndexError>(report)
+    })?;
+    Ok(report)
+}
+
+/// Summary statistics returned by the offline `crust-fdsnws station sync` CLI command.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StationSyncStats {
+    pub networks: usize,
+    pub stations: usize,
+    pub channels: usize,
+    pub unique_responses: usize,
+}
+
+/// Run the offline `crust-fdsnws station sync` CLI command to pre-build `[inventory].cache_path`
+/// from `[inventory].inventory_dir`.
+pub fn run_station_sync(
+    root_override: Option<&Path>,
+    overrides: &[String],
+) -> Result<StationSyncStats, RuntimeError> {
+    let (root, cfg) = resolve_offline_config(root_override, overrides)?;
+    cfg.validate()?;
+    let inventory_dir = resolve_root_path(&root, &cfg.inventory.inventory_dir);
+    let cache_path = resolve_root_path(&root, &cfg.inventory.cache_path);
+
+    if let Err(source) = fs::read_dir(&inventory_dir) {
+        return Err(RuntimeError::Station(StationError::Io {
+            path: inventory_dir,
+            source,
+        }));
+    }
+
+    let data = StationCache::build_from_dir(&inventory_dir)?;
+    StationCache::save_atomic(&cache_path, &data)?;
+    let (networks, stations, channels) = data.counts();
+    Ok(StationSyncStats {
+        networks,
+        stations,
+        channels,
+        unique_responses: data.response_blobs.len(),
+    })
 }
 
 /// Run the full `crust-fdsnws` daemon using optional `--root` and `--set KEY=VALUE` overrides.
@@ -746,5 +839,269 @@ mod tests {
         assert!(!*shutdown_rx.borrow());
         hooks.on_shutdown();
         assert!(*shutdown_rx.borrow());
+    }
+
+    fn make_test_root() -> (tempfile::TempDir, CrustRoot) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = CrustRoot::from_path(dir.path()).unwrap();
+        crust_config::init_root(&root).unwrap();
+        (dir, root)
+    }
+
+    fn write_sds_mseed_file(archive_dir: &Path) {
+        use crust_mseed::{Encoding, NsTime, PackOptions, SampleSlice, SourceId, pack_v2};
+
+        let sid = SourceId::from_nslc("IU", "ANMO", "00", "BHZ").unwrap();
+        let start = NsTime::parse_str("2024-06-01T00:00:00Z").unwrap();
+        let mut opts = PackOptions::new(sid, start, 20.0);
+        opts.encoding = Encoding::Int32;
+        opts.record_len = 512;
+        let samples: Vec<i32> = (0..100).collect();
+        let (recs, packed) = pack_v2(&opts, SampleSlice::I32(&samples)).unwrap();
+        assert_eq!(packed, 100);
+        let mut bytes = Vec::new();
+        for mut rec in recs {
+            rec[6] = b'D';
+            bytes.extend_from_slice(&rec);
+        }
+
+        let sds_file = archive_dir.join("2024/IU/ANMO/BHZ.D/IU.ANMO.00.BHZ.D.2024.153");
+        fs::create_dir_all(sds_file.parent().unwrap()).unwrap();
+        fs::write(&sds_file, bytes).unwrap();
+    }
+
+    #[test]
+    fn run_index_sync_reconciles_sds_archive_is_idempotent_and_creates_no_socket() {
+        let (_dir, root) = make_test_root();
+        let archive_dir = root.path().join("var/data/archive");
+        write_sds_mseed_file(&archive_dir);
+
+        let first = run_index_sync(Some(root.path()), &[]).unwrap();
+        assert_eq!(first.files_seen, 1);
+        assert_eq!(first.files_reindexed, 1);
+        assert_eq!(first.files_skipped_unchanged, 0);
+        assert_eq!(first.files_appended, 0);
+        assert_eq!(first.files_deleted, 0);
+
+        let db_path = root.path().join("var/data/crust-fdsnws/availability.db");
+        assert!(db_path.is_file());
+        assert!(!root.var_run_dir().join("crust-fdsnws.sock").exists());
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let spans_first = rt.block_on(async {
+            let mut cfg = FdsnwsConfig::default();
+            cfg.index.database_url = format!("sqlite://{}", db_path.display());
+            let driver = SqlAvailabilityIndexDriver::connect(&cfg.index, Some(root.path()))
+                .await
+                .unwrap();
+            driver
+                .query_spans(&crate::index::SpanQuery::default())
+                .await
+                .unwrap()
+        });
+        assert_eq!(spans_first.len(), 1);
+        assert_eq!(spans_first[0].network, "IU");
+        assert_eq!(spans_first[0].station, "ANMO");
+
+        let second = run_index_sync(Some(root.path()), &[]).unwrap();
+        assert_eq!(second.files_seen, 1);
+        assert_eq!(second.files_skipped_unchanged, 1);
+        assert_eq!(second.files_appended, 0);
+        assert_eq!(second.files_reindexed, 0);
+        assert_eq!(second.files_deleted, 0);
+
+        let spans_second = rt.block_on(async {
+            let mut cfg = FdsnwsConfig::default();
+            cfg.index.database_url = format!("sqlite://{}", db_path.display());
+            let driver = SqlAvailabilityIndexDriver::connect(&cfg.index, Some(root.path()))
+                .await
+                .unwrap();
+            driver
+                .query_spans(&crate::index::SpanQuery::default())
+                .await
+                .unwrap()
+        });
+        assert_eq!(spans_first, spans_second);
+    }
+
+    #[test]
+    fn run_index_sync_honors_set_override_and_allows_absent_default_archive() {
+        let (_dir, root) = make_test_root();
+        let archive_dir = root.path().join("var/data/archive");
+        assert!(!archive_dir.exists());
+
+        let custom_db = root.path().join("custom/availability.db");
+        let overrides = vec![format!(
+            "index.database_url=sqlite://{}",
+            custom_db.display()
+        )];
+
+        let report = run_index_sync(Some(root.path()), &overrides).unwrap();
+        assert_eq!(report, ScanReport::default());
+        assert!(custom_db.is_file());
+    }
+
+    #[test]
+    fn run_index_sync_rejects_unreadable_targets_and_invalid_config() {
+        // 1. Regular file at default archive path
+        let (_dir1, root1) = make_test_root();
+        let archive_file = root1.path().join("var/data/archive");
+        fs::create_dir_all(archive_file.parent().unwrap()).unwrap();
+        fs::write(&archive_file, b"not a directory").unwrap();
+        assert!(run_index_sync(Some(root1.path()), &[]).is_err());
+
+        // 2. Broken symlink at default archive path
+        #[cfg(unix)]
+        {
+            let (_dir2, root2) = make_test_root();
+            let archive_link = root2.path().join("var/data/archive");
+            fs::create_dir_all(archive_link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(root2.path().join("does-not-exist"), &archive_link).unwrap();
+            assert!(run_index_sync(Some(root2.path()), &[]).is_err());
+        }
+
+        // 3. Explicit non-default archive pointing to missing directory
+        let (_dir3, root3) = make_test_root();
+        fs::write(
+            root3.etc_plugins_dir().join("crust-fdsnws.toml"),
+            "[[archives]]\nname = \"custom\"\nlayout = \"sds\"\npath = \"var/data/missing-archive\"\n",
+        )
+        .unwrap();
+        assert!(run_index_sync(Some(root3.path()), &[]).is_err());
+
+        // 4. Invalid --set syntax, invalid config validation, and invalid database_url
+        assert!(run_index_sync(Some(root1.path()), &["not-a-kv".to_string()]).is_err());
+        let (_dir4, root4) = make_test_root();
+        assert!(
+            run_index_sync(Some(root4.path()), &["index.subindex_secs=0".to_string()]).is_err()
+        );
+        assert!(
+            run_index_sync(
+                Some(root4.path()),
+                &["index.database_url=unsupported://bad".to_string()]
+            )
+            .is_err()
+        );
+    }
+
+    const SAMPLE_STATIONXML_WITH_RESPONSE: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1" schemaVersion="1.2">
+  <Source>TestNet</Source>
+  <Created>2024-06-01T00:00:00Z</Created>
+  <Network code="IU" startDate="1988-01-01T00:00:00Z">
+    <Station code="ANMO" startDate="1990-01-01T00:00:00Z">
+      <Latitude>34.94591</Latitude>
+      <Longitude>-106.4572</Longitude>
+      <Elevation>1820.0</Elevation>
+      <Site><Name>Albuquerque, NM, USA</Name></Site>
+      <Channel code="BHZ" locationCode="00" startDate="2010-01-01T00:00:00Z">
+        <Latitude>34.94591</Latitude>
+        <Longitude>-106.4572</Longitude>
+        <Elevation>1820.0</Elevation>
+        <Depth>100.0</Depth>
+        <SampleRate>20.0</SampleRate>
+        <Response>
+          <InstrumentSensitivity>
+            <Value>3.27e9</Value>
+            <Frequency>0.02</Frequency>
+            <InputUnits><Name>M/S</Name></InputUnits>
+            <OutputUnits><Name>COUNTS</Name></OutputUnits>
+          </InstrumentSensitivity>
+        </Response>
+      </Channel>
+    </Station>
+  </Network>
+</FDSNStationXML>"#;
+
+    #[test]
+    fn run_station_sync_builds_cache_and_load_or_build_reuses_without_reparse() {
+        let (_dir, root) = make_test_root();
+        let inv_dir = root.path().join("etc/inventory");
+        fs::write(inv_dir.join("iu_anmo.xml"), SAMPLE_STATIONXML_WITH_RESPONSE).unwrap();
+
+        let stats1 = run_station_sync(Some(root.path()), &[]).unwrap();
+        assert_eq!(
+            stats1,
+            StationSyncStats {
+                networks: 1,
+                stations: 1,
+                channels: 1,
+                unique_responses: 1,
+            }
+        );
+        let cache_path = root
+            .path()
+            .join("var/cache/crust-fdsnws/station-cache.rkyv");
+        assert!(cache_path.is_file());
+        assert!(!root.var_run_dir().join("crust-fdsnws.sock").exists());
+
+        let etag1 = StationCache::load_from_file(&cache_path)
+            .unwrap()
+            .content_etag;
+
+        let stats2 = run_station_sync(Some(root.path()), &[]).unwrap();
+        assert_eq!(stats2, stats1);
+        let snap2 = StationCache::load_from_file(&cache_path).unwrap();
+        assert_eq!(snap2.content_etag, etag1);
+
+        let loaded = StationCache::load_or_build(&inv_dir, &cache_path).unwrap();
+        assert_eq!(loaded.snapshot().built_at_ns, snap2.built_at_ns);
+    }
+
+    #[test]
+    fn run_station_sync_honors_set_overrides_and_rejects_invalid_targets() {
+        let (_dir, root) = make_test_root();
+        let custom_inv = root.path().join("custom-inv");
+        fs::create_dir_all(&custom_inv).unwrap();
+        fs::write(custom_inv.join("net.xml"), SAMPLE_STATIONXML_WITH_RESPONSE).unwrap();
+        let custom_cache = root.path().join("custom-cache/station.rkyv");
+
+        let overrides = vec![
+            format!("inventory.inventory_dir={}", custom_inv.display()),
+            format!("inventory.cache_path={}", custom_cache.display()),
+        ];
+        let stats = run_station_sync(Some(root.path()), &overrides).unwrap();
+        assert_eq!(stats.channels, 1);
+        assert!(custom_cache.is_file());
+
+        // Missing inventory_dir fails
+        let missing_inv = root.path().join("no-such-inventory");
+        assert!(
+            run_station_sync(
+                Some(root.path()),
+                &[format!("inventory.inventory_dir={}", missing_inv.display())]
+            )
+            .is_err()
+        );
+
+        // Regular file as inventory_dir fails
+        let file_inv = root.path().join("inv-file.xml");
+        fs::write(&file_inv, b"not a dir").unwrap();
+        assert!(
+            run_station_sync(
+                Some(root.path()),
+                &[format!("inventory.inventory_dir={}", file_inv.display())]
+            )
+            .is_err()
+        );
+
+        // Unwritable cache_path (parent is a regular file) fails
+        let blocking_file = root.path().join("blocking-parent");
+        fs::write(&blocking_file, b"file").unwrap();
+        let bad_cache = blocking_file.join("station-cache.rkyv");
+        assert!(
+            run_station_sync(
+                Some(root.path()),
+                &[format!("inventory.cache_path={}", bad_cache.display())]
+            )
+            .is_err()
+        );
+
+        // Invalid --set override and invalid config validation fail
+        assert!(run_station_sync(Some(root.path()), &["bad-override".to_string()]).is_err());
+        assert!(run_station_sync(Some(root.path()), &["http.enabled=false".to_string()]).is_err());
     }
 }
