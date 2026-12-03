@@ -1591,4 +1591,89 @@ mod tests {
         let _ = shutdown_tx.send(true);
         server_task.await.unwrap().unwrap();
     }
+
+    #[tokio::test]
+    async fn serve_http_enforces_station_concurrency_limit_only_on_streaming_responses() {
+        let mut cfg = FdsnwsConfig::default();
+        cfg.limits.max_concurrent_station = 1;
+        cfg.limits.retry_after_secs = 7;
+        let state = FdsnwsState::with_station_cache(cfg, build_station_test_cache(4000)).unwrap();
+
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let server_task = tokio::spawn(serve_http(tcp, Arc::clone(&state), shutdown_rx));
+
+        // 1. Start a large streaming request with a tiny TCP receive buffer and do not drain the
+        // body, forcing backpressure through hyper into the bounded mpsc(4) channel.
+        let sock1 = tokio::net::TcpSocket::new_v4().unwrap();
+        let _ = sock1.set_recv_buffer_size(4096);
+        let mut stream1 = sock1.connect(addr).await.unwrap();
+        stream1
+            .write_all(
+                b"GET /fdsnws/station/1/query?level=response&format=xml HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut peek_buf = vec![0u8; 4096];
+        let header_end = loop {
+            let n = stream1.peek(&mut peek_buf).await.unwrap();
+            assert!(n > 0, "stream1 closed before sending headers");
+            if let Some(pos) = peek_buf[..n].windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        };
+        let mut head1_buf = vec![0u8; header_end];
+        stream1.read_exact(&mut head1_buf).await.unwrap();
+        let head1 = String::from_utf8(head1_buf).unwrap();
+        assert!(head1.starts_with("HTTP/1.1 200 OK"), "{head1}");
+        assert_eq!(state.snapshot().station_semaphore.available_permits(), 0);
+
+        // 2. While stream1 holds the single permit, a second large request gets 503 + Retry-After: 7.
+        let (head_503, body_503) = send_raw_http_request(
+            addr,
+            b"GET /fdsnws/station/1/query?level=response&format=xml HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            head_503.starts_with("HTTP/1.1 503 Service Unavailable"),
+            "{head_503}"
+        );
+        assert_eq!(header_value(&head_503, "retry-after").as_deref(), Some("7"));
+        let err_503 = String::from_utf8_lossy(&body_503);
+        assert!(
+            err_503.contains("maximum concurrent station streams (1) reached"),
+            "{err_503}"
+        );
+
+        // 3. A small (< 64 KiB) request bypasses the semaphore and still returns 200 OK.
+        let (head_small, body_small) = send_raw_http_request(
+            addr,
+            b"GET /fdsnws/station/1/query?level=network&format=text HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(head_small.starts_with("HTTP/1.1 200 OK"), "{head_small}");
+        assert!(body_small.len() < STATION_STREAM_CHUNK_BYTES);
+
+        // 4. Drain stream1 to completion; permit is released and a subsequent large request succeeds.
+        let mut raw_body1 = Vec::new();
+        stream1.read_to_end(&mut raw_body1).await.unwrap();
+        let body1 = decode_chunked(&raw_body1);
+        assert!(body1.len() >= STATION_STREAM_CHUNK_BYTES);
+        assert!(String::from_utf8_lossy(&body1).contains("</FDSNStationXML>"));
+
+        let (head_after, raw_after) = send_raw_http_request(
+            addr,
+            b"GET /fdsnws/station/1/query?level=response&format=xml HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(head_after.starts_with("HTTP/1.1 200 OK"), "{head_after}");
+        let body_after = decode_chunked(&raw_after);
+        assert!(body_after.len() >= STATION_STREAM_CHUNK_BYTES);
+        assert!(String::from_utf8_lossy(&body_after).contains("</FDSNStationXML>"));
+
+        let _ = shutdown_tx.send(true);
+        server_task.await.unwrap().unwrap();
+    }
 }

@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use crate::auth::{authenticate_optional, is_station_accessible};
 use crate::error::{
     ErrorContext, current_utc_nstime, fdsn_error_response, fdsn_nodata_response,
-    sanitize_empty_status_headers,
+    fdsn_service_unavailable_response, sanitize_empty_status_headers,
 };
 use crate::index::{AvailabilityIndexDriver, SpanQuery, SpanRecord, jitter_ns_for_sample_rate};
 use crate::request::{ChannelFilter, RequestOptions, ServiceKind, TimeFilter};
@@ -288,9 +288,25 @@ async fn execute_station_query(
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string());
     let disposition = format!("inline; filename=fdsnws-station_{created_str}.{ext}");
 
-    let body = match render_or_stream_station(Arc::clone(&cache), matched, opts) {
+    let body = match render_or_stream_station(
+        Arc::clone(&cache),
+        matched,
+        opts,
+        &snap.station_semaphore,
+    ) {
         Ok(StationRenderOutput::Buffered(bytes)) => Body::from(bytes),
         Ok(StationRenderOutput::Streaming(rx)) => streaming_body(rx),
+        Ok(StationRenderOutput::Saturated) => {
+            let retry_after = snap.config.limits.retry_after_secs.max(1);
+            return fdsn_service_unavailable_response(
+                retry_after,
+                &format!(
+                    "maximum concurrent station streams ({}) reached; retry after {retry_after}s",
+                    snap.config.limits.max_concurrent_station
+                ),
+                ctx,
+            );
+        }
         Err(err) => {
             return fdsn_error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,

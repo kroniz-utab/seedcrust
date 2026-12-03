@@ -104,6 +104,7 @@ dataselect_max_post_lines = 10000
 dataselect_max_bytes = 536870912
 dataselect_stream_chunk_bytes = 65536
 max_concurrent_dataselect = 32
+max_concurrent_station = 8
 retry_after_secs = 5
 station_max_objects = 1000000
 event_max_results = 100000

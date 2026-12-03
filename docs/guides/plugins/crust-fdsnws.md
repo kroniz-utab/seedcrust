@@ -116,7 +116,7 @@ Under normal operation `crustcompd` launches `crust-fdsnws` automatically as an 
       - `channel`: `#Network|Station|Location|Channel|Latitude|Longitude|Elevation|Depth|Azimuth|Dip|SensorDescription|Scale|ScaleFrequency|ScaleUnits|SampleRate|StartTime|EndTime`
   - `includeavailability=true` / `matchtimeseries=true` require `[services].availability = true` (`400` otherwise), execute a pre-stream read from `AvailabilityIndexDriver`, filter/merge spans, and inject StationXML 1.2 `<DataAvailability>` (`<Extent>`/`<Span>`).
   - Emits `ETag`, `Last-Modified`, and `Content-Disposition: inline; filename=fdsnws-station_<UTC>.<xml|txt>`. When `[inventory].conditional_requests = true` on `GET`/`HEAD`, matching `If-None-Match` or `If-Modified-Since` returns `304 Not Modified` (empty `nodata` `204`/`404` always takes precedence over `304`).
-  - Enforces `[limits].station_max_objects` (`1_000_000` default -> `413`).
+  - Enforces `[limits].station_max_objects` (`1_000_000` default -> `413`). Responses `< 64 KiB` serialize synchronously into memory (`Content-Length`) without taking a concurrency permit; responses `>= 64 KiB` stream over a 4-chunk (`256 KiB`) bounded channel gated by `[limits].max_concurrent_station` (`8` default -> `503 Service Unavailable` with `Retry-After: [limits].retry_after_secs` when saturated).
 
 ---
 
@@ -174,7 +174,7 @@ Powered by the shared `#![forbid(unsafe_code)]` `crates/crust-auth` library:
 | Configuration / State | Live Reload (`crustcomp reload`)? | Behavior & Caveats |
 | :--- | :---: | :--- |
 | `[http].public_base_url`, `trust_proxy_headers`, `trusted_proxies`, `cors_allowed_origins`, `compression_enabled` | **Yes** | Immediately read from active `ArcSwap` snapshot |
-| `[services].*`, `[limits].*`, `[realtime].*`, `[auth].*`, `[metrics].prometheus_enabled` | **Yes** | Rebuilds `Authenticator`, resizes `dataselect_semaphore` on concurrency change, updates `HotWaveformCache` (`0 <-> >0`), syncs WADL/OpenAPI |
+| `[services].*`, `[limits].*`, `[realtime].*`, `[auth].*`, `[metrics].prometheus_enabled` | **Yes** | Rebuilds `Authenticator`, resizes `dataselect_semaphore` and `station_semaphore` on concurrency change, updates `HotWaveformCache` (`0 <-> >0`), syncs WADL/OpenAPI |
 | `[[archives]]`, `[index].subindex_secs`, `sweep_interval_secs`, `watch_enabled` | **Yes** | Reconfigures `notify` watches and runs incremental archive reconciliation *(only if indexer started at boot)* |
 | `[inventory].*` (`inventory_dir`, `cache_path`, `watch_enabled`, `coordinate_precision`, `conditional_requests`) | **Yes** | Updates watcher and triggers blocking `StationCache` rebuild *(only if station watcher started at boot)* |
 | `[events].hide_comments`, `hide_station_magnitudes`, `default_catalog`, `default_contributor` | **Yes** | Applied immediately on next sweep and query |
