@@ -1052,6 +1052,7 @@ async fn station_availability_join_matchtimeseries_and_includeavailability() {
         sweep_interval_secs: 60,
         watch_enabled: false,
         read_pool_size: 4,
+        ..IndexConfig::default()
     };
     let driver_impl = SqlAvailabilityIndexDriver::connect(&index_cfg, None)
         .await
@@ -1115,6 +1116,172 @@ async fn station_availability_join_matchtimeseries_and_includeavailability() {
     assert!(xml.contains("<Extent start=\"2024-03-01T00:00:00Z\""));
     assert!(xml.contains("<Span start=\"2024-03-01T00:00:00Z\""));
     assert!(xml.contains("numberSegments=\"1\""));
+}
+
+#[tokio::test]
+async fn station_availability_join_serves_from_span_snapshot_without_sql() {
+    use crust_fdsnws::index::{
+        AvailabilitySpanCache, BoxFuture, IndexError, SpanQuery, SpanRecord,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct SpyDriver {
+        inner: SqlAvailabilityIndexDriver,
+        query_calls: AtomicUsize,
+    }
+
+    impl AvailabilityIndexDriver for SpyDriver {
+        fn backend_name(&self) -> &'static str {
+            self.inner.backend_name()
+        }
+        fn ensure_schema(&self) -> BoxFuture<'_, Result<(), IndexError>> {
+            self.inner.ensure_schema()
+        }
+        fn list_files_for_root(
+            &self,
+            root_id: i64,
+        ) -> BoxFuture<'_, Result<Vec<crust_fdsnws::index::ArchiveFileRecord>, IndexError>>
+        {
+            self.inner.list_files_for_root(root_id)
+        }
+        fn get_file_state(
+            &self,
+            root_id: i64,
+            rel_path: &str,
+        ) -> BoxFuture<'_, Result<Option<crust_fdsnws::index::FileIndexState>, IndexError>>
+        {
+            self.inner.get_file_state(root_id, rel_path)
+        }
+        fn replace_file_index(
+            &self,
+            file: crust_fdsnws::index::NewArchiveFile,
+            sections: Vec<crust_fdsnws::index::NewSection>,
+        ) -> BoxFuture<'_, Result<i64, IndexError>> {
+            self.inner.replace_file_index(file, sections)
+        }
+        fn append_file_index(
+            &self,
+            update: crust_fdsnws::index::AppendFileUpdate,
+        ) -> BoxFuture<'_, Result<(), IndexError>> {
+            self.inner.append_file_index(update)
+        }
+        fn delete_file(&self, file_id: i64) -> BoxFuture<'_, Result<(), IndexError>> {
+            self.inner.delete_file(file_id)
+        }
+        fn delete_files_not_in(
+            &self,
+            root_id: i64,
+            present_rel_paths: &std::collections::HashSet<String>,
+        ) -> BoxFuture<'_, Result<u64, IndexError>> {
+            self.inner.delete_files_not_in(root_id, present_rel_paths)
+        }
+        fn delete_roots_not_in(
+            &self,
+            active_root_ids: &std::collections::HashSet<i64>,
+        ) -> BoxFuture<'_, Result<u64, IndexError>> {
+            self.inner.delete_roots_not_in(active_root_ids)
+        }
+        fn count_spans(&self) -> BoxFuture<'_, Result<u64, IndexError>> {
+            self.inner.count_spans()
+        }
+        fn query_spans(
+            &self,
+            query: &SpanQuery,
+        ) -> BoxFuture<'_, Result<Vec<SpanRecord>, IndexError>> {
+            self.query_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.query_spans(query)
+        }
+        fn query_sections(
+            &self,
+            query: &SpanQuery,
+        ) -> BoxFuture<'_, Result<Vec<crust_fdsnws::index::SectionWithFile>, IndexError>> {
+            self.inner.query_sections(query)
+        }
+        fn checkpoint(&self) -> BoxFuture<'_, Result<(), IndexError>> {
+            self.inner.checkpoint()
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let archive_dir = tmp.path().join("archive");
+    fs::create_dir_all(&archive_dir).unwrap();
+
+    let sid = SourceId::from_nslc("IU", "ANMO", "00", "BHZ").unwrap();
+    let start = NsTime::parse_str("2024-03-01T00:00:00Z").unwrap();
+    let mut opts = PackOptions::new(sid, start, 20.0);
+    opts.encoding = Encoding::Int32;
+    opts.record_len = 512;
+    let samples: Vec<i32> = (0..200).collect();
+    let (recs, _) = pack_v2(&opts, SampleSlice::I32(&samples)).unwrap();
+    let mseed_bytes: Vec<u8> = recs.into_iter().flatten().collect();
+
+    let sds_dir = archive_dir.join("2024/IU/ANMO/BHZ.D");
+    fs::create_dir_all(&sds_dir).unwrap();
+    fs::write(sds_dir.join("IU.ANMO.00.BHZ.D.2024.061"), &mseed_bytes).unwrap();
+
+    let driver_impl = SqlAvailabilityIndexDriver::connect_in_memory()
+        .await
+        .unwrap();
+    let spy = Arc::new(SpyDriver {
+        inner: driver_impl,
+        query_calls: AtomicUsize::new(0),
+    });
+    let driver: Arc<dyn AvailabilityIndexDriver> = spy.clone();
+    let root = ResolvedArchiveRoot {
+        root_id: 0,
+        name: "default".to_string(),
+        layout: "sds".to_string(),
+        root_path: archive_dir,
+        template: String::new(),
+    };
+    reconcile_archive_root(&driver, &root, 3600).await.unwrap();
+
+    let (app, _, state) = setup_station_app(|_| {}).await;
+    let span_cache = Arc::new(AvailabilitySpanCache::new());
+    span_cache
+        .refresh(driver.as_ref(), &IndexConfig::default(), "crust-fdsnws")
+        .await
+        .unwrap();
+    state.set_availability_index(Some(driver));
+    state.set_span_cache(Some(Arc::clone(&span_cache)));
+
+    let calls_before = spy.query_calls.load(Ordering::SeqCst);
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/fdsnws/station/1/query?net=IU&sta=ANMO&loc=00&cha=BHZ&level=channel&includeavailability=true&matchtimeseries=true")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let cached_xml = read_body_string(resp.into_body()).await;
+    assert!(cached_xml.contains("<DataAvailability>"));
+    assert_eq!(
+        spy.query_calls.load(Ordering::SeqCst),
+        calls_before,
+        "station/1 availability join must read from Span Snapshot without SQL"
+    );
+
+    // Clearing Span Snapshot falls back transparently to SQL with identical availability output.
+    span_cache.clear();
+    let resp_sql = app
+        .oneshot(
+            Request::builder()
+                .uri("/fdsnws/station/1/query?net=IU&sta=ANMO&loc=00&cha=BHZ&level=channel&includeavailability=true&matchtimeseries=true")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_sql.status(), StatusCode::OK);
+    let sql_xml = read_body_string(resp_sql.into_body()).await;
+    assert_eq!(spy.query_calls.load(Ordering::SeqCst), calls_before + 1);
+    assert!(sql_xml.contains("<Extent start=\"2024-03-01T00:00:00Z\""));
+    assert!(sql_xml.contains("<Span start=\"2024-03-01T00:00:00Z\""));
 }
 
 #[tokio::test]
@@ -1838,6 +2005,7 @@ async fn station_level_scoped_updatedafter_and_parent_includeavailability() {
         sweep_interval_secs: 60,
         watch_enabled: false,
         read_pool_size: 4,
+        ..IndexConfig::default()
     };
     let driver_impl = SqlAvailabilityIndexDriver::connect(&index_cfg, None)
         .await

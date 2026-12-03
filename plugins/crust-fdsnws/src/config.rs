@@ -484,6 +484,8 @@ pub struct IndexConfig {
     pub sweep_interval_secs: u64,
     pub watch_enabled: bool,
     pub read_pool_size: u32,
+    pub span_cache_max_rows: usize,
+    pub span_cache_external_backends: bool,
 }
 
 impl Default for IndexConfig {
@@ -494,6 +496,8 @@ impl Default for IndexConfig {
             sweep_interval_secs: 60,
             watch_enabled: true,
             read_pool_size: 8,
+            span_cache_max_rows: 250_000,
+            span_cache_external_backends: false,
         }
     }
 }

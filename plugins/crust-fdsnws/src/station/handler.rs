@@ -18,7 +18,9 @@ use crate::error::{
     ErrorContext, current_utc_nstime, fdsn_error_response, fdsn_nodata_response,
     sanitize_empty_status_headers,
 };
-use crate::index::{AvailabilityIndexDriver, SpanQuery, SpanRecord, jitter_ns_for_sample_rate};
+use crate::index::{
+    AvailabilityIndexDriver, SpanQuery, SpanRecord, jitter_ns_for_sample_rate, query_spans_cached,
+};
 use crate::request::{ChannelFilter, RequestOptions, ServiceKind, TimeFilter};
 use crate::runtime::{FdsnwsRuntimeSnapshot, SharedState};
 use crate::server::{
@@ -200,16 +202,18 @@ async fn execute_station_query(
     // Pre-stream SQL availability join when includeavailability=true or matchtimeseries=true.
     let spans_map: Option<SpansByChannel> = if include_availability || match_timeseries {
         match snap.availability_index.as_ref() {
-            Some(driver) => match fetch_availability_spans(driver.as_ref(), &selections).await {
-                Ok(map) => Some(map),
-                Err(err) => {
-                    return fdsn_error_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        &format!("availability index query failed: {err}"),
-                        ctx,
-                    );
+            Some(driver) => {
+                match fetch_availability_spans(snap, driver.as_ref(), &selections).await {
+                    Ok(map) => Some(map),
+                    Err(err) => {
+                        return fdsn_error_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            &format!("availability index query failed: {err}"),
+                            ctx,
+                        );
+                    }
                 }
-            },
+            }
             None => Some(BTreeMap::new()),
         }
     } else {
@@ -337,6 +341,7 @@ fn build_selections(ro: &RequestOptions) -> Vec<StationSelection<'_>> {
 }
 
 async fn fetch_availability_spans(
+    snap: &FdsnwsRuntimeSnapshot,
     driver: &dyn AvailabilityIndexDriver,
     selections: &[StationSelection<'_>],
 ) -> Result<SpansByChannel, crate::index::IndexError> {
@@ -373,7 +378,7 @@ async fn fetch_availability_spans(
         exact_networks,
         exact_stations,
     };
-    let rows = driver.query_spans(&query).await?;
+    let rows = query_spans_cached(snap, driver, &query).await?;
     let mut map: SpansByChannel = BTreeMap::new();
     for row in rows {
         let loc = if row.location == "--" {

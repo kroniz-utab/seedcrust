@@ -230,6 +230,7 @@ async fn setup_indexed_state(
         sweep_interval_secs: 60,
         watch_enabled: false,
         read_pool_size: 4,
+        ..IndexConfig::default()
     };
 
     let driver_impl = SqlAvailabilityIndexDriver::connect(&cfg.index, Some(dir.path()))

@@ -89,6 +89,8 @@ All fields below are verified directly from `plugins/crust-fdsnws/src/config.rs`
 | `index.sweep_interval_secs` | `integer` (`u64`) | `>= 0` (`0` disables periodic sweep) | `60` | `60` | **Optional** | Yes | Fallback reconciliation sweep + SQLite `PASSIVE` WAL checkpoint interval in seconds. |
 | `index.watch_enabled` | `bool` | `true` \| `false` | `true` | `true` | **Optional** | Yes | Enables debounced recursive `notify` filesystem watching over `[[archives]]`. |
 | `index.read_pool_size` | `integer` (`u32`) | `>= 1` | `8` | `8` | **Optional** | No (Restart) | Max SQL connections in read pool (`0` fails validation). Applied once at SQL pool creation. |
+| `index.span_cache_max_rows` | `integer` (`usize`) | `>= 0` (`0` disables) | `250000` | `250000` | **Optional** | Yes | Maximum `spans` rows held in the in-memory **Span Snapshot** (`ArcSwap`). If `spans` exceeds this cap (or a SEED code exceeds inline capacity), the snapshot is cleared (`WARN`) and reads fall back to SQL. Reloading `0` clears immediately. |
+| `index.span_cache_external_backends` | `bool` | `true` \| `false` | `false` | `false` | **Optional** | Yes | Opt-in **Span Snapshot** caching for PostgreSQL and MySQL/MariaDB (`sqlite` is cached whenever `span_cache_max_rows > 0`). External-writer changes become visible within at most `[index].sweep_interval_secs` (`60s` default); leave `false` to preserve ADR-0008 live multi-writer reads. |
 
 ---
 
