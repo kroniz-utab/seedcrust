@@ -96,7 +96,7 @@ impl EventOrderBy {
 }
 
 /// Structured query parameters passed to [`EventDriver::query_events`].
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct EventQuery {
     pub event_ids: Vec<String>,
     pub start_time_ns: Option<i64>,
@@ -117,6 +117,35 @@ pub struct EventQuery {
     pub offset: u64,
     /// Upper bound enforced by `[limits].event_max_results` (`0` disables cap).
     pub max_results: usize,
+    /// Whether to select and populate `EventRecord::quakeml_event_xml`.
+    /// Defaults to `true` so direct `EventDriver` callers and QuakeML XML queries receive full XML;
+    /// `fdsnws-event` sets this to `false` for `format=text` and `format=geojson`.
+    pub include_xml: bool,
+}
+
+impl Default for EventQuery {
+    fn default() -> Self {
+        Self {
+            event_ids: Vec::new(),
+            start_time_ns: None,
+            end_time_ns: None,
+            geo: None,
+            min_depth_km: None,
+            max_depth_km: None,
+            min_magnitude: None,
+            max_magnitude: None,
+            magnitude_type: None,
+            event_types: Vec::new(),
+            catalogs: Vec::new(),
+            contributors: Vec::new(),
+            updated_after_ns: None,
+            order_by: EventOrderBy::default(),
+            limit: None,
+            offset: 0,
+            max_results: 0,
+            include_xml: true,
+        }
+    }
 }
 
 /// Internal async seismic event catalog trait (`EventDriver`, ADR-0010).
@@ -230,5 +259,20 @@ pub fn expand_event_types(requested: &[String]) -> (bool, Vec<String>) {
 fn push_unique(vec: &mut Vec<String>, val: &str) {
     if !vec.iter().any(|existing| existing == val) {
         vec.push(val.to_string());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_query_default_sets_include_xml_true() {
+        let query = EventQuery::default();
+        assert!(query.include_xml);
+        assert!(query.event_ids.is_empty());
+        assert_eq!(query.order_by, EventOrderBy::TimeDesc);
+        assert_eq!(query.offset, 0);
+        assert_eq!(query.max_results, 0);
     }
 }
