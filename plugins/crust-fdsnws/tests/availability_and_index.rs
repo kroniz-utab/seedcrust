@@ -2150,7 +2150,7 @@ async fn span_snapshot_lifecycle_mutations_sweep_and_reload_transitions() {
         "HTTP availability requests must be served from Span Snapshot without SQL queries"
     );
 
-    // 2. Add a second file -> watcher flush refreshes Span Snapshot.
+    // 2. Add a second file -> watcher indexes it and the next periodic sweep refreshes Span Snapshot.
     let bytes2 = make_mseed_v2_records(
         "IU",
         "HRV",
@@ -2185,11 +2185,14 @@ async fn span_snapshot_lifecycle_mutations_sweep_and_reload_transitions() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(saw_hrv, "watcher file add must refresh Span Snapshot");
+    assert!(
+        saw_hrv,
+        "next sweep must refresh Span Snapshot after watcher file add"
+    );
     let (_, hrv_body) = http_get_text(&app, "/fdsnws/availability/1/query?sta=HRV").await;
     assert!(hrv_body.contains("HRV"));
 
-    // 3. Append to first file -> watcher flush refreshes Span Snapshot with extended end time.
+    // 3. Append to first file -> watcher indexes it and the next periodic sweep refreshes Span Snapshot with extended end time.
     let append_bytes = make_mseed_v2_records(
         "IU",
         "ANMO",
@@ -2216,10 +2219,10 @@ async fn span_snapshot_lifecycle_mutations_sweep_and_reload_transitions() {
     }
     assert!(
         saw_extended,
-        "watcher file append must refresh Span Snapshot"
+        "next sweep must refresh Span Snapshot after watcher file append"
     );
 
-    // 4. Delete second file -> watcher flush refreshes Span Snapshot.
+    // 4. Delete second file -> watcher prunes it and the next periodic sweep refreshes Span Snapshot.
     fs::remove_file(&file2).unwrap();
     let mut hrv_removed = false;
     for _ in 0..80 {
@@ -2232,7 +2235,7 @@ async fn span_snapshot_lifecycle_mutations_sweep_and_reload_transitions() {
     }
     assert!(
         hrv_removed,
-        "watcher file delete must refresh Span Snapshot"
+        "next sweep must refresh Span Snapshot after watcher file delete"
     );
 
     // 5. External writer (DB update matching file1's stat so sweep sees 0 mutations) ->
@@ -2409,6 +2412,528 @@ async fn span_snapshot_lifecycle_mutations_sweep_and_reload_transitions() {
 
     let _ = shutdown_tx.send(true);
     tokio::time::timeout(Duration::from_secs(3), handle)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn span_snapshot_live_appends_skip_per_flush_reload_and_refresh_on_sweep() {
+    use std::sync::atomic::Ordering;
+
+    let tmp = TempDir::new().unwrap();
+    let archive_dir = tmp.path().join("var/data/archive");
+    fs::create_dir_all(&archive_dir).unwrap();
+
+    let cfg = FdsnwsConfig {
+        archives: vec![ArchiveConfig {
+            name: "default".to_string(),
+            layout: "sds".to_string(),
+            path: "var/data/archive".to_string(),
+            template: String::new(),
+        }],
+        index: IndexConfig {
+            database_url: "sqlite://var/data/crust-fdsnws/availability.db".to_string(),
+            subindex_secs: 3600,
+            sweep_interval_secs: 3600,
+            watch_enabled: true,
+            read_pool_size: 2,
+            ..IndexConfig::default()
+        },
+        ..Default::default()
+    };
+
+    let bytes0 = make_mseed_v2_records(
+        "IU",
+        "ANMO",
+        "00",
+        "BHZ",
+        'D',
+        "2024-02-01T00:00:00Z",
+        10.0,
+        100,
+    );
+    let file1 = write_sds_file(
+        &archive_dir,
+        "IU",
+        "ANMO",
+        "00",
+        "BHZ",
+        "2024",
+        "032",
+        &bytes0,
+    );
+
+    let inner = SqlAvailabilityIndexDriver::connect(&cfg.index, Some(tmp.path()))
+        .await
+        .unwrap();
+    let counting = Arc::new(CountingSqliteDriver {
+        inner,
+        query_spans_calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let driver: Arc<dyn AvailabilityIndexDriver> = counting.clone();
+    let state = FdsnwsState::with_archive_base_dir(
+        cfg.clone(),
+        Arc::clone(&driver),
+        tmp.path().to_path_buf(),
+    )
+    .unwrap();
+    let (reload_tx, reload_rx) = watch::channel(0u64);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let handle = spawn_availability_indexer(
+        "crust-fdsnws".to_string(),
+        Some(tmp.path().to_path_buf()),
+        Arc::clone(&state),
+        Arc::clone(&driver),
+        reload_rx,
+        shutdown_rx,
+    );
+
+    let mut ready = false;
+    for _ in 0..200 {
+        if state
+            .snapshot()
+            .span_cache
+            .as_ref()
+            .and_then(|c| c.snapshot())
+            .is_some_and(|s| !s.is_empty())
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(ready, "startup reconciliation must populate Span Snapshot");
+
+    // Allow the notify watcher task to attach before starting live appends.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let reloads_after_startup = counting.query_spans_calls.load(Ordering::SeqCst);
+
+    // Append 10 chunks (~300 ms apart, ~3 s total) to a live SDS file while sweep_interval_secs = 3600.
+    for i in 1..=10u64 {
+        let start_iso = format!("2024-02-01T00:{:02}:{:02}Z", (i * 10) / 60, (i * 10) % 60);
+        let chunk = make_mseed_v2_records("IU", "ANMO", "00", "BHZ", 'D', &start_iso, 10.0, 100);
+        let mut f = OpenOptions::new().append(true).open(&file1).unwrap();
+        f.write_all(&chunk).unwrap();
+        f.sync_all().unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+
+    // Confirm the watcher actually indexed all 10 appends into SQLite without triggering snapshot reloads.
+    let expected_after_10_ns = NsTime::parse_str("2024-02-01T00:01:49Z").unwrap().0;
+    let mut sql_caught_up = false;
+    for _ in 0..200 {
+        let spans = counting
+            .inner
+            .query_spans(&SpanQuery::default())
+            .await
+            .unwrap();
+        if spans.iter().any(|s| s.end_ns >= expected_after_10_ns) {
+            sql_caught_up = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        sql_caught_up,
+        "watcher must still index live appends into SQLite"
+    );
+    // Give any trailing debounced watcher flush time to finish before asserting zero reloads.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let reloads_during_appends =
+        counting.query_spans_calls.load(Ordering::SeqCst) - reloads_after_startup;
+    assert_eq!(
+        reloads_during_appends, 0,
+        "live appends between sweeps must cause 0 full query_spans reloads (got {reloads_during_appends})"
+    );
+
+    // Switch sweep_interval_secs to 1 s via reload, then append one more chunk and verify the sweep refreshes Span Snapshot.
+    let mut sweep_cfg = cfg.clone();
+    sweep_cfg.index.sweep_interval_secs = 1;
+    state.update_config(sweep_cfg).unwrap();
+    reload_tx.send(1).unwrap();
+
+    let mut reloaded = false;
+    for _ in 0..200 {
+        if counting.query_spans_calls.load(Ordering::SeqCst) > reloads_after_startup {
+            reloaded = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(reloaded, "config reload must refresh Span Snapshot");
+
+    let chunk11 = make_mseed_v2_records(
+        "IU",
+        "ANMO",
+        "00",
+        "BHZ",
+        'D',
+        "2024-02-01T00:01:50Z",
+        10.0,
+        100,
+    );
+    {
+        let mut f = OpenOptions::new().append(true).open(&file1).unwrap();
+        f.write_all(&chunk11).unwrap();
+        f.sync_all().unwrap();
+    }
+
+    let expected_after_11_ns = NsTime::parse_str("2024-02-01T00:01:59Z").unwrap().0;
+    let mut sweep_refreshed = false;
+    for _ in 0..200 {
+        if let Some(snap) = state
+            .snapshot()
+            .span_cache
+            .as_ref()
+            .and_then(|c| c.snapshot())
+        {
+            let spans = snap.query(&SpanQuery::default());
+            if spans.iter().any(|s| s.end_ns >= expected_after_11_ns) {
+                sweep_refreshed = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        sweep_refreshed,
+        "1s periodic sweep must refresh Span Snapshot so newly appended data appears"
+    );
+
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn span_snapshot_supports_max_fdsn_source_id_code_lengths() {
+    use crust_fdsnws::index::query_spans_cached;
+    use std::sync::atomic::Ordering;
+
+    let tmp = TempDir::new().unwrap();
+    let archive_dir = tmp.path().join("var/data/archive");
+    fs::create_dir_all(&archive_dir).unwrap();
+
+    let cfg = FdsnwsConfig {
+        archives: vec![ArchiveConfig {
+            name: "default".to_string(),
+            layout: "sds".to_string(),
+            path: "var/data/archive".to_string(),
+            template: String::new(),
+        }],
+        index: IndexConfig {
+            database_url: "sqlite://var/data/crust-fdsnws/availability.db".to_string(),
+            subindex_secs: 3600,
+            sweep_interval_secs: 1,
+            watch_enabled: false,
+            read_pool_size: 2,
+            ..IndexConfig::default()
+        },
+        ..Default::default()
+    };
+
+    // Normal miniSEED v2 file.
+    let v2_bytes = make_mseed_v2_records(
+        "IU",
+        "ANMO",
+        "00",
+        "BHZ",
+        'D',
+        "2024-02-01T00:00:00Z",
+        10.0,
+        100,
+    );
+    write_sds_file(
+        &archive_dir,
+        "IU",
+        "ANMO",
+        "00",
+        "BHZ",
+        "2024",
+        "032",
+        &v2_bytes,
+    );
+
+    // Valid miniSEED v3 record at FDSN Source Identifiers v1.0 maxima:
+    // network = 8 chars, location = 8 chars, channel (band_source_subsource) = 9 chars.
+    let long_sid = SourceId::parse("FDSN:ABCDEFGH_STA_LOCLOC12_A_XYZ_ABC").unwrap();
+    let start = NsTime::parse_str("2024-02-01T00:00:00Z").unwrap();
+    let mut opts = PackOptions::new(long_sid, start, 20.0);
+    opts.encoding = Encoding::Int32;
+    opts.record_len = 4096;
+    opts.extra_json = Some(json!({ "FDSN": { "DataQuality": "D" } }));
+    let samples: Vec<i32> = (0..40).map(|i| i * 2).collect();
+    let (recs, packed) = pack_v3(&opts, SampleSlice::I32(&samples)).unwrap();
+    assert_eq!(packed, 40);
+    let v3_bytes: Vec<u8> = recs.into_iter().flatten().collect();
+    write_sds_file(
+        &archive_dir,
+        "ABCDEFGH",
+        "STA",
+        "LOCLOC12",
+        "A_XYZ_ABC",
+        "2024",
+        "032",
+        &v3_bytes,
+    );
+
+    let inner = SqlAvailabilityIndexDriver::connect(&cfg.index, Some(tmp.path()))
+        .await
+        .unwrap();
+    let counting = Arc::new(CountingSqliteDriver {
+        inner,
+        query_spans_calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let driver: Arc<dyn AvailabilityIndexDriver> = counting.clone();
+    let state =
+        FdsnwsState::with_archive_base_dir(cfg, Arc::clone(&driver), tmp.path().to_path_buf())
+            .unwrap();
+    let (_reload_tx, reload_rx) = watch::channel(0u64);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let handle = spawn_availability_indexer(
+        "crust-fdsnws".to_string(),
+        Some(tmp.path().to_path_buf()),
+        Arc::clone(&state),
+        Arc::clone(&driver),
+        reload_rx,
+        shutdown_rx,
+    );
+
+    let mut ready = false;
+    for _ in 0..80 {
+        if state
+            .snapshot()
+            .span_cache
+            .as_ref()
+            .and_then(|c| c.snapshot())
+            .is_some_and(|s| !s.is_empty())
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        ready,
+        "startup reconciliation must populate Span Snapshot when archive contains max-length FDSN Source IDs"
+    );
+
+    let calls_before = counting.query_spans_calls.load(Ordering::SeqCst);
+    let cached_rows = query_spans_cached(
+        &state.snapshot(),
+        driver.as_ref(),
+        &SpanQuery {
+            exact_networks: Some(vec!["ABCDEFGH".to_string()]),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(cached_rows.len(), 1);
+    assert_eq!(cached_rows[0].network, "ABCDEFGH");
+    assert_eq!(cached_rows[0].station, "STA");
+    assert_eq!(cached_rows[0].location, "LOCLOC12");
+    assert_eq!(cached_rows[0].channel, "A_XYZ_ABC");
+
+    let app = build_router(
+        Arc::clone(&state),
+        ListenerContext {
+            scheme: "http",
+            local_addr: "127.0.0.1:8080".parse().unwrap(),
+        },
+    );
+    let (status, body) = http_get_text(
+        &app,
+        "/fdsnws/availability/1/query?net=ABCDEFGH&sta=STA&loc=LOCLOC12",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("ABCDEFGH"));
+    assert!(body.contains("LOCLOC12"));
+    assert!(body.contains("A_XYZ_ABC"));
+    assert_eq!(
+        counting.query_spans_calls.load(Ordering::SeqCst),
+        calls_before,
+        "availability query must be served from Span Snapshot without SQL queries"
+    );
+
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(3), handle)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn span_snapshot_sweep_zero_refreshes_live_appends() {
+    use crust_fdsnws::index::watcher::SWEEP_ZERO_REFRESH_MS;
+    use std::sync::atomic::Ordering;
+
+    struct ResetSweepZeroRefresh(u64);
+    impl Drop for ResetSweepZeroRefresh {
+        fn drop(&mut self) {
+            SWEEP_ZERO_REFRESH_MS.store(self.0, Ordering::SeqCst);
+        }
+    }
+
+    let prev_ms = SWEEP_ZERO_REFRESH_MS.swap(500, Ordering::SeqCst);
+    let _reset = ResetSweepZeroRefresh(prev_ms);
+    assert_eq!(prev_ms, IndexConfig::default().sweep_interval_secs * 1000);
+
+    let tmp = TempDir::new().unwrap();
+    let archive_dir = tmp.path().join("var/data/archive");
+    fs::create_dir_all(&archive_dir).unwrap();
+
+    let cfg = FdsnwsConfig {
+        archives: vec![ArchiveConfig {
+            name: "default".to_string(),
+            layout: "sds".to_string(),
+            path: "var/data/archive".to_string(),
+            template: String::new(),
+        }],
+        index: IndexConfig {
+            database_url: "sqlite://var/data/crust-fdsnws/availability.db".to_string(),
+            subindex_secs: 3600,
+            sweep_interval_secs: 0,
+            watch_enabled: true,
+            read_pool_size: 2,
+            ..IndexConfig::default()
+        },
+        ..Default::default()
+    };
+
+    let bytes0 = make_mseed_v2_records(
+        "IU",
+        "ANMO",
+        "00",
+        "BHZ",
+        'D',
+        "2024-02-01T00:00:00Z",
+        10.0,
+        100,
+    );
+    let file1 = write_sds_file(
+        &archive_dir,
+        "IU",
+        "ANMO",
+        "00",
+        "BHZ",
+        "2024",
+        "032",
+        &bytes0,
+    );
+
+    let inner = SqlAvailabilityIndexDriver::connect(&cfg.index, Some(tmp.path()))
+        .await
+        .unwrap();
+    let counting = Arc::new(CountingSqliteDriver {
+        inner,
+        query_spans_calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let driver: Arc<dyn AvailabilityIndexDriver> = counting.clone();
+    let state = FdsnwsState::with_archive_base_dir(
+        cfg.clone(),
+        Arc::clone(&driver),
+        tmp.path().to_path_buf(),
+    )
+    .unwrap();
+    let (_reload_tx, reload_rx) = watch::channel(0u64);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let handle = spawn_availability_indexer(
+        "crust-fdsnws".to_string(),
+        Some(tmp.path().to_path_buf()),
+        Arc::clone(&state),
+        Arc::clone(&driver),
+        reload_rx,
+        shutdown_rx,
+    );
+
+    let mut ready = false;
+    for _ in 0..200 {
+        if state
+            .snapshot()
+            .span_cache
+            .as_ref()
+            .and_then(|c| c.snapshot())
+            .is_some_and(|s| !s.is_empty())
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(ready, "startup reconciliation must populate Span Snapshot");
+
+    // Allow the notify watcher task to attach before appending.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let reloads_after_startup = counting.query_spans_calls.load(Ordering::SeqCst);
+
+    let chunk1 = make_mseed_v2_records(
+        "IU",
+        "ANMO",
+        "00",
+        "BHZ",
+        'D',
+        "2024-02-01T00:00:10Z",
+        10.0,
+        100,
+    );
+    {
+        let mut f = OpenOptions::new().append(true).open(&file1).unwrap();
+        f.write_all(&chunk1).unwrap();
+        f.sync_all().unwrap();
+    }
+
+    let expected_end_ns = NsTime::parse_str("2024-02-01T00:00:19Z").unwrap().0;
+    let mut sql_caught_up = false;
+    for _ in 0..200 {
+        let spans = counting
+            .inner
+            .query_spans(&SpanQuery::default())
+            .await
+            .unwrap();
+        if spans.iter().any(|s| s.end_ns >= expected_end_ns) {
+            sql_caught_up = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(sql_caught_up, "watcher must index live append into SQLite");
+
+    let mut refreshed = false;
+    for _ in 0..60 {
+        if let Some(snap) = state
+            .snapshot()
+            .span_cache
+            .as_ref()
+            .and_then(|c| c.snapshot())
+        {
+            let spans = snap.query(&SpanQuery::default());
+            if spans.iter().any(|s| s.end_ns >= expected_end_ns) {
+                refreshed = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        refreshed,
+        "sweep_interval_secs = 0 must still refresh Span Snapshot on bounded cadence"
+    );
+    assert!(
+        counting.query_spans_calls.load(Ordering::SeqCst) > reloads_after_startup,
+        "sweep_interval_secs = 0 refresh cadence must reload Span Snapshot"
+    );
+
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(5), handle)
         .await
         .unwrap()
         .unwrap();
