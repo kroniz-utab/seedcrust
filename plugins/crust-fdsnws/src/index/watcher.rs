@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use crust_plugin_sdk::log_structured;
@@ -21,6 +21,10 @@ const WATCH_CHANNEL_CAPACITY: usize = 1024;
 const WATCH_DEBOUNCE_MS: u64 = 200;
 const WATCH_MAX_COALESCE_MS: u64 = 1000;
 const WATCH_MAX_BATCH_SIZE: usize = 512;
+
+/// Override for tests only: Span Snapshot refresh cadence (ms) when `sweep_interval_secs = 0`.
+#[doc(hidden)]
+pub static SWEEP_ZERO_REFRESH_MS: AtomicU64 = AtomicU64::new(60_000);
 
 /// Spawn the non-blocking background archive indexer task combining:
 /// 1. Immediate startup reconciliation (never blocks HTTP/TLS socket bind),
@@ -230,8 +234,9 @@ pub fn spawn_availability_indexer(
                             );
                         }
                         let _ = driver.checkpoint().await;
-                        refresh_span_cache(&state, &driver, &span_cache, &plugin_name).await;
                     }
+                    // Keep Span Snapshot bounded-staleness refresh running even when sweep_secs == 0.
+                    refresh_span_cache(&state, &driver, &span_cache, &plugin_name).await;
                 }
             }
         }
@@ -348,7 +353,7 @@ fn read_index_settings(
 
 fn make_sweep_interval(sweep_secs: u64) -> tokio::time::Interval {
     let dur = if sweep_secs == 0 {
-        Duration::from_secs(3600)
+        Duration::from_millis(SWEEP_ZERO_REFRESH_MS.load(Ordering::Acquire).max(1))
     } else {
         Duration::from_secs(sweep_secs)
     };
