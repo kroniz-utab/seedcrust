@@ -273,6 +273,23 @@ pub async fn run_tls_listener(
     }
 }
 
+/// Ring sequence numbers skipped when `cursor` is older than the ring's `oldest`.
+fn ring_skipped(cursor: u64, oldest: u64) -> Option<u64> {
+    (cursor < oldest).then(|| oldest - cursor)
+}
+
+/// Add `skipped` to the process-wide counter for `kind`; returns the new total.
+fn record_ring_loss(kind: &'static str, skipped: u64) -> u64 {
+    static REQUEST_OLDER: AtomicU64 = AtomicU64::new(0);
+    static LAPPED: AtomicU64 = AtomicU64::new(0);
+    let c = if kind == "client_lapped" {
+        &LAPPED
+    } else {
+        &REQUEST_OLDER
+    };
+    c.fetch_add(skipped, Ordering::Relaxed) + skipped
+}
+
 #[derive(Debug, Clone)]
 struct ActiveSlotRuntime {
     slot: ServerStationSlot,
@@ -525,7 +542,7 @@ async fn handle_client_stream<S>(
                         if session_sole_station_revoked(&session, &state.scope) {
                             return;
                         }
-                        let (slots, snap_end) = init_active_slots(&session, &state.ring);
+                        let (slots, snap_end) = init_active_slots(&session, &state.ring, peer);
                         active_slots = slots;
                         fetch_only_mode = fetch_only;
                         fetch_snapshot_end = snap_end;
@@ -554,6 +571,7 @@ async fn handle_client_stream<S>(
                 &session,
                 &mut active_slots,
                 &state.ring,
+                peer,
                 &state.scope,
                 &cur_snap.auth,
                 identity.as_ref(),
@@ -743,6 +761,7 @@ fn parse_window_time(raw: Option<&String>) -> Option<NsTime> {
 fn init_active_slots(
     session: &ServerSession,
     ring: &Arc<RwLock<RingBuffer>>,
+    peer: SocketAddr,
 ) -> (Vec<ActiveSlotRuntime>, u64) {
     let guard = match ring.read() {
         Ok(g) => g,
@@ -758,7 +777,24 @@ fn init_active_slots(
         let cursor_seq = match slot.start_seq {
             Some(SL_ALL_DATA_SEQUENCE) => oldest_seq,
             Some(n) => match session.protocol {
-                ProtocolVersion::V4_0 => n.max(oldest_seq),
+                ProtocolVersion::V4_0 => {
+                    if let Some(skipped) = ring_skipped(n, oldest_seq) {
+                        let total = record_ring_loss("request_older_than_ring", skipped);
+                        tracing::warn!(
+                            kind = "request_older_than_ring",
+                            skipped,
+                            total,
+                            peer = %peer,
+                            station = %slot.station_pattern,
+                            requested_seq = n,
+                            oldest_seq,
+                            protocol = "v4",
+                            "ring_loss"
+                        );
+                    }
+                    n.max(oldest_seq)
+                }
+                // v3 sequence numbers wrap, so a miss is ambiguous: no loss event there.
                 ProtocolVersion::V3_1 => guard.resolve_v3_start_seq(n as u32),
             },
             None => {
@@ -793,6 +829,7 @@ async fn drain_matching_packets<S>(
     session: &ServerSession,
     slots: &mut [ActiveSlotRuntime],
     ring: &Arc<RwLock<RingBuffer>>,
+    peer: SocketAddr,
     scope: &ScopeState,
     auth: &Authenticator,
     identity: Option<&AuthIdentity>,
@@ -827,12 +864,32 @@ where
         return Ok(DrainResult::Finished);
     };
 
-    let (packets, next_cursor, current_head): (Vec<RingPacket>, u64, u64) = {
+    let (packets, next_cursor, current_head, oldest): (Vec<RingPacket>, u64, u64, Option<u64>) = {
         let guard = ring.read().map_err(|_| ())?;
         let head = guard.next_seq();
+        let oldest = guard.oldest_seq();
         let (pkts, next_c) = guard.read_from(min_cursor, STREAM_BATCH_LIMIT);
-        (pkts, next_c, head)
+        (pkts, next_c, head, oldest)
     };
+
+    // One event per session per lap (keyed on the shared min cursor, not per slot, so a
+    // 1,000-station session doesn't log or count the same gap 1,000 times). read_from moves
+    // every cursor past `oldest` below, so it fires once per lapping event.
+    // `skipped` counts ring packets for all stations: an upper bound for this client's selection.
+    if let Some(skipped) = oldest.and_then(|o| ring_skipped(min_cursor, o)) {
+        let total = record_ring_loss("client_lapped", skipped);
+        tracing::warn!(
+            kind = "client_lapped",
+            skipped,
+            total,
+            peer = %peer,
+            slots = slots.len(),
+            cursor_seq = min_cursor,
+            oldest_seq = oldest.unwrap_or_default(),
+            protocol = ?session.protocol,
+            "ring_loss"
+        );
+    }
 
     if packets.is_empty() {
         if fetch_only {
@@ -948,5 +1005,23 @@ where
         Ok(DrainResult::MorePending)
     } else {
         Ok(DrainResult::CaughtUp)
+    }
+}
+
+#[cfg(test)]
+mod ring_loss_tests {
+    use super::*;
+
+    #[test]
+    fn ring_skipped_detects_only_older_cursors() {
+        assert_eq!(ring_skipped(5, 10), Some(5));
+        assert_eq!(ring_skipped(10, 10), None);
+        assert_eq!(ring_skipped(11, 10), None);
+    }
+
+    #[test]
+    fn record_ring_loss_accumulates_per_kind() {
+        let a = record_ring_loss("client_lapped", 3);
+        assert_eq!(record_ring_loss("client_lapped", 4), a + 4);
     }
 }
