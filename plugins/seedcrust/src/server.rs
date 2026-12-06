@@ -778,7 +778,17 @@ fn init_active_slots(
             Some(SL_ALL_DATA_SEQUENCE) => oldest_seq,
             Some(n) => match session.protocol {
                 ProtocolVersion::V4_0 => {
-                    if let Some(skipped) = ring_skipped(n, oldest_seq) {
+                    // Per-station resumes (crustarc) often carry an old seq for a quiet station: only
+                    // report when that station really had packets evicted at or after `n`.
+                    let lost = ring_skipped(n, oldest_seq).and_then(|all| {
+                        let pat = &slot.station_pattern;
+                        if pat.contains(['*', '?']) {
+                            Some(all)
+                        } else {
+                            guard.evicted_since(pat, n)
+                        }
+                    });
+                    if let Some(skipped) = lost {
                         let total = record_ring_loss("request_older_than_ring", skipped);
                         tracing::warn!(
                             kind = "request_older_than_ring",

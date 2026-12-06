@@ -756,3 +756,21 @@ fn wrapped_ringbuffer_graceful_shutdown_persists_clean_header_and_fast_recovers(
     let seqs: Vec<u64> = pkts.iter().map(|p| p.seq).collect();
     assert_eq!(seqs, (oldest..=total as u64).collect::<Vec<u64>>());
 }
+
+#[test]
+fn evicted_since_reports_only_real_station_loss() {
+    let dir = TempDir::new().unwrap();
+    let mut rb = RingBuffer::open_or_create(dir.path().join("ring.bin"), 16 * 1024).unwrap();
+    for i in 1..=45i32 {
+        rb.append(&build_ms2("XX", "TEST", "BHZ", i)).unwrap();
+    }
+    let oldest = rb.oldest_seq().unwrap();
+    assert!(oldest > 1, "expected wraparound eviction");
+    // A station that never had packets evicted is not loss, however old its resume seq.
+    assert_eq!(rb.evicted_since("ZZ_QUIET", 1), None);
+    // Resuming at or after the ring's oldest packet loses nothing.
+    assert_eq!(rb.evicted_since("XX_TEST", oldest), None);
+    // Resuming from seq 1 lost every evicted packet: oldest - 1 of them.
+    assert_eq!(rb.evicted_since("XX_TEST", 1), Some(oldest - 1));
+    assert_eq!(rb.evicted_since("XX_TEST", oldest - 1), Some(1));
+}
