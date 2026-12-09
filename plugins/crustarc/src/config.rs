@@ -26,6 +26,8 @@ pub const DEFAULT_RECONNECT_DELAY_SECS: u64 = 30;
 pub const DEFAULT_NETWORK_TIMEOUT_SECS: u64 = 600;
 /// Default periodic State File interval in packets in daemon mode.
 pub const DEFAULT_STATE_INTERVAL: u64 = 2000;
+/// Reader -> writer queue depth: ~110 s at the observed 1,200 rec/s, <= ~90 MiB when full.
+pub const DEFAULT_QUEUE_RECORDS: usize = 131_072;
 /// Default wall-clock sync/checkpoint ceiling in seconds while streaming (`0` disables).
 pub const DEFAULT_SYNC_INTERVAL_SECS: u64 = 10;
 /// Default wall-clock quiet period in seconds before flushing tail buffers and saving state (`0` disables).
@@ -115,6 +117,7 @@ pub struct CrustArcTomlConfig {
     pub buffer_blocks: usize,
     pub idle_timeout_secs: i64,
     pub max_open_files: Option<usize>,
+    pub queue_records: usize,
     pub network_timeout_secs: u64,
     pub reconnect_delay_secs: u64,
     pub keepalive_secs: u64,
@@ -149,6 +152,7 @@ impl Default for CrustArcTomlConfig {
             buffer_blocks: DEFAULT_BUFFER_BLOCKS,
             idle_timeout_secs: DEFAULT_IDLE_TIMEOUT_SECS,
             max_open_files: None,
+            queue_records: DEFAULT_QUEUE_RECORDS,
             network_timeout_secs: DEFAULT_NETWORK_TIMEOUT_SECS,
             reconnect_delay_secs: DEFAULT_RECONNECT_DELAY_SECS,
             keepalive_secs: 0,
@@ -180,6 +184,8 @@ pub struct ArchiverRunConfig {
     pub buffer_blocks: usize,
     pub idle_timeout_secs: i64,
     pub max_open_files: Option<usize>,
+    /// Capacity of the queue between the stream reader task and the archive writer.
+    pub queue_records: usize,
     pub overlap: OverlapFilterConfig,
     pub state_file: Option<PathBuf>,
     pub state_format: StateFileFormat,
@@ -211,6 +217,9 @@ impl ArchiverRunConfig {
 
         if cfg.max_open_files == Some(0) {
             return Err(CrustArcError::Config("max_open_files must be >= 1".into()));
+        }
+        if cfg.queue_records == 0 {
+            return Err(CrustArcError::Config("queue_records must be >= 1".into()));
         }
         let _ = SignatureMode::parse(&cfg.signature_mode)?;
 
@@ -304,6 +313,7 @@ impl ArchiverRunConfig {
             buffer_blocks: cfg.buffer_blocks,
             idle_timeout_secs: cfg.idle_timeout_secs,
             max_open_files: cfg.max_open_files,
+            queue_records: cfg.queue_records,
             overlap: OverlapFilterConfig {
                 initial_overlap_secs: cfg.initial_overlap_secs,
                 continuous_overlap_secs: cfg.continuous_overlap_secs,

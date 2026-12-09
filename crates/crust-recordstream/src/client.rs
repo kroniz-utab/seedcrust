@@ -521,24 +521,44 @@ impl RecordStream {
         items
     }
 
+    /// Checkpoint entries for wildcard stream configs, which carry no per-packet progress.
+    pub fn wildcard_state_entries(&self) -> Vec<StateEntry> {
+        self.session
+            .handshake
+            .streams
+            .iter()
+            .filter(|st| st.is_wildcard())
+            .map(|st| StateEntry {
+                station_id: st.station_id.clone(),
+                sequence: st
+                    .last_seq
+                    .filter(|&s| s != SL_UNSET_SEQUENCE && s != SL_ALL_DATA_SEQUENCE),
+                timestamp: st.last_timestamp.clone(),
+            })
+            .collect()
+    }
+
+    /// Checkpoint entry for one station as of the last record this stream returned for it.
+    pub fn progress_entry(&self, station_id: &str) -> Option<StateEntry> {
+        self.session.progress.get(station_id).map(|p| StateEntry {
+            station_id: p.station_id.clone(),
+            sequence: Some(p.last_seq),
+            timestamp: p.last_timestamp.clone(),
+        })
+    }
+
+    /// Last known server ring identity, if any.
+    pub fn ring_epoch(&self) -> Option<&str> {
+        self.ring_epoch.as_deref()
+    }
+
     /// Export current per-stream progress as a [`StateFile`] and write it atomically to `path`.
     pub fn save_state(
         &self,
         path: impl AsRef<Path>,
         format: StateFileFormat,
     ) -> Result<(), RecordStreamError> {
-        let mut entries = Vec::new();
-        for st in &self.session.handshake.streams {
-            if st.is_wildcard() {
-                entries.push(StateEntry {
-                    station_id: st.station_id.clone(),
-                    sequence: st
-                        .last_seq
-                        .filter(|&s| s != SL_UNSET_SEQUENCE && s != SL_ALL_DATA_SEQUENCE),
-                    timestamp: st.last_timestamp.clone(),
-                });
-            }
-        }
+        let mut entries = self.wildcard_state_entries();
         for prog in self.stream_progress() {
             entries.push(StateEntry {
                 station_id: prog.station_id,

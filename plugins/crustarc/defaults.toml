@@ -44,6 +44,10 @@ idle_timeout_secs = 300
 # Optional proactive open-FD cap across all archive targets (defaults safely below RLIMIT_NOFILE)
 # max_open_files = 3840
 
+# Records the stream reader may queue ahead of the archive writer (>= 1). When full the reader
+# blocks; the ring still holds the data. Worst case ~700 B per record (131072 ~= 90 MiB).
+queue_records = 131072
+
 # Network reconnect & I/O timeouts in seconds (-nt / -nd / -k)
 network_timeout_secs = 600
 reconnect_delay_secs = 30

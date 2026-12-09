@@ -392,6 +392,7 @@ fn parse_standalone_args(args: &[String]) -> Result<CliMode, CrustArcError> {
         buffer_blocks,
         idle_timeout_secs,
         max_open_files,
+        queue_records: crate::config::DEFAULT_QUEUE_RECORDS,
         overlap: OverlapFilterConfig {
             initial_overlap_secs,
             continuous_overlap_secs,
