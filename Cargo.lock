@@ -505,8 +505,6 @@ dependencies = [
  "libc",
  "memmap2",
  "rustls",
- "rustls-pemfile",
- "rustls-pki-types",
  "serde",
  "serde_json",
  "tempfile",
@@ -563,6 +561,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "toml",
 ]
 
 [[package]]
