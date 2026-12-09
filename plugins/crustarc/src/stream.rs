@@ -17,6 +17,20 @@ use crate::config::{ArchiverRunConfig, SyncMode};
 use crate::error::CrustArcError;
 use crate::retention::{PurgeReport, purge_archive_target, utc_today_yday};
 
+/// At least two workers so the reader never starves behind the archive writer's blocking I/O.
+fn worker_threads_for(cpus: usize) -> usize {
+    cpus.max(2)
+}
+
+/// Multi-thread runtime shared by the daemon and standalone entry points.
+pub fn build_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads_for(cpus))
+        .enable_all()
+        .build()
+}
+
 /// Wall-clock tick cadence for idle-FD eviction, idle tail flush, and bounded crash-sync intervals.
 const MAINTENANCE_TICK_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -966,6 +980,12 @@ async fn wait_for_termination_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_keeps_two_workers_on_a_single_cpu_host() {
+        assert_eq!(worker_threads_for(1), 2);
+        assert_eq!(worker_threads_for(8), 8);
+    }
 
     #[test]
     fn ring_reset_checkpoints_wildcards_at_zero_not_none() {

@@ -95,9 +95,7 @@ pub fn run_daemon(
     };
     init_daemon_tracing(log_level.as_deref());
 
-    let tokio_rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
+    let tokio_rt = crate::stream::build_runtime()?;
 
     let (tx, rx) = mpsc::unbounded_channel();
     let shutdown = Arc::new(Notify::new());
