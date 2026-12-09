@@ -789,6 +789,8 @@ fn init_active_slots(
         let cursor_seq = match slot.start_seq {
             Some(SL_ALL_DATA_SEQUENCE) => oldest_seq,
             Some(n) => match session.protocol {
+                // Past the ring head (ring was reset): replay from oldest instead of waiting silently.
+                ProtocolVersion::V4_0 if n > next_seq => oldest_seq,
                 ProtocolVersion::V4_0 => {
                     // Per-station resumes (crustarc) often carry an old seq for a quiet station: only
                     // report when that station really had packets evicted at or after `n`.

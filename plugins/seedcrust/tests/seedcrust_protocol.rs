@@ -1952,3 +1952,69 @@ async fn issue69_seedcrust_processes_info_and_bye_during_ringbuffer_burst() {
 
     svc.shutdown().await;
 }
+
+/// Ring with 3 records (seq 1-3); send `DATA <start>` over v4 and collect the packet seqs
+/// that arrive before the `wait` deadline.
+async fn v4_data_seqs(start: u64, wait: Duration) -> Vec<u64> {
+    let dir = TempDir::new().unwrap();
+    let root = crust_config::CrustRoot::from_path(dir.path()).unwrap();
+    crust_config::init_root(&root).unwrap();
+    let mut cfg = SeedcrustConfig::default();
+    cfg.server.bind_addr = "127.0.0.1".into();
+    cfg.server.port = 0;
+    cfg.server.io_timeout_secs = 5;
+    cfg.ringbuffer.size_bytes = 256 * 1024;
+    cfg.shm.enabled = false;
+    let svc = SeedcrustService::start(cfg, &root, None).await.unwrap();
+    for tag in 1..=3 {
+        svc.pipeline
+            .ingest_record(&make_ms2("XX", "S0", "BHZ", tag))
+            .unwrap();
+    }
+    let mut tcp = TcpStream::connect(svc.tcp_addr).await.unwrap();
+    let cmd = format!("SLPROTO 4.0\r\nSTATION XX_S0\r\nDATA {start}\r\nEND\r\n");
+    tcp.write_all(cmd.as_bytes()).await.unwrap();
+
+    let mut seqs = Vec::new();
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        let Ok(Ok(n)) = tokio::time::timeout_at(deadline, tcp.read(&mut tmp)).await else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        while buf.starts_with(b"OK\r\n") {
+            buf.drain(..4);
+        }
+        while let Ok(Some((frame, used))) = V4Frame::try_decode(&buf) {
+            buf.drain(..used);
+            if let V4Frame::Packet { seq, .. } = frame {
+                seqs.push(seq);
+            }
+        }
+    }
+    svc.shutdown().await;
+    seqs
+}
+
+#[tokio::test]
+async fn v4_data_past_next_seq_falls_back_to_oldest() {
+    let seqs = v4_data_seqs(999_999, Duration::from_secs(1)).await;
+    assert_eq!(seqs, vec![1, 2, 3]);
+}
+
+#[tokio::test]
+async fn v4_data_inside_ring_resumes_at_sequence() {
+    let seqs = v4_data_seqs(2, Duration::from_millis(500)).await;
+    assert_eq!(seqs, vec![2, 3]);
+}
+
+#[tokio::test]
+async fn v4_data_equal_next_seq_waits_for_new_data() {
+    // next_seq is 4: nothing to send yet.
+    assert!(v4_data_seqs(4, Duration::from_millis(300)).await.is_empty());
+}
