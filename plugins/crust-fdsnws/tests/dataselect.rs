@@ -2467,6 +2467,39 @@ async fn hot_tail_timeout_returns_503_retry_after_before_headers() {
     assert!(resp.headers().get(CONTENT_DISPOSITION).is_none());
 }
 
+/// A SeedLink error (here a TLS setup failure after the TCP probe passed) must not degrade to a
+/// 200 with cold data only.
+#[tokio::test]
+async fn hot_tail_stream_error_returns_503_retry_after_not_cold_only_200() {
+    let dir = TempDir::new().unwrap();
+    let (seedlink_url, _server) = spawn_stalled_seedlink_server().await;
+    let mut cfg = FdsnwsConfig::default();
+    cfg.realtime.enabled = true;
+    cfg.realtime.seedlink_url = seedlink_url.replace("slink://", "slinks://");
+    cfg.realtime.tls_ca_file = dir.path().join("missing-ca.pem").display().to_string();
+    cfg.realtime.io_timeout_secs = 5;
+    cfg.limits.retry_after_secs = 9;
+    let (state, _) = setup_indexed_state(&dir, cfg).await;
+    let app = build_router(Arc::clone(&state), ListenerContext::default());
+
+    let now = current_utc_nstime();
+    let sec_align = (now.as_nanos() / 1_000_000_000) * 1_000_000_000;
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri(hot_dataselect_uri(
+                    NsTime(sec_align - 60_000_000_000),
+                    NsTime(sec_align),
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(resp.headers().get("retry-after").unwrap(), "9");
+}
+
 /// Cold archive and an identical hot copy: the pre-send estimate counts the hot copy as 0 (it is
 /// deduplicated), so the stream must agree and not abort for counting it again.
 #[tokio::test]

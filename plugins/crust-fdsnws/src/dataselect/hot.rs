@@ -251,6 +251,8 @@ impl HotWaveformCache {
 pub enum HotTailError {
     /// The SeedLink hot-tail query did not finish within `realtime.io_timeout_secs`.
     TimedOut,
+    /// The SeedLink stream failed (protocol/TLS/config error); records collected so far are discarded.
+    Unavailable,
     /// Collected hot data exceeded `dataselect_max_bytes`; collection stopped early.
     TooLarge,
 }
@@ -649,9 +651,12 @@ pub async fn fetch_seedlink_time_tail(
             tracing::warn!(
                 endpoint = %addr,
                 error = %err,
-                "SeedLink hot-tail TIME query failed; serving available cold archive data"
+                "SeedLink hot-tail TIME query failed"
             );
-            Vec::new()
+            return HotQueryResult {
+                incomplete: Some(HotTailError::Unavailable),
+                ..Default::default()
+            };
         }
         Err(_) => {
             tracing::warn!(

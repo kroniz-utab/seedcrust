@@ -301,11 +301,16 @@ fn hot_tail_error_response(
     ctx: &ErrorContext,
 ) -> Response {
     match err {
-        HotTailError::TimedOut => {
+        HotTailError::TimedOut | HotTailError::Unavailable => {
             let retry_after = snap.config.limits.retry_after_secs.max(1);
+            let what = if err == HotTailError::TimedOut {
+                "timed out"
+            } else {
+                "failed"
+            };
             fdsn_service_unavailable_response(
                 retry_after,
-                &format!("real-time data source timed out; retry after {retry_after}s"),
+                &format!("real-time data source {what}; retry after {retry_after}s"),
                 ctx,
             )
         }
