@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{Ordering, fence};
@@ -29,6 +29,8 @@ pub enum RingError {
         #[source]
         source: io::Error,
     },
+    #[error("ringbuffer {path} is already locked by another seedcrust process")]
+    Locked { path: PathBuf },
     #[error("invalid ringbuffer configuration: {0}")]
     InvalidConfig(String),
     #[error("miniSEED error: {0}")]
@@ -150,6 +152,16 @@ impl RingBuffer {
                 path: path.clone(),
                 source,
             })?;
+
+        // Single writer: take the lock before any set_len/header write so a losing second
+        // instance cannot reformat a live ring. Held as long as `_file`.
+        file.try_lock().map_err(|e| match e {
+            TryLockError::WouldBlock => RingError::Locked { path: path.clone() },
+            TryLockError::Error(source) => RingError::Io {
+                path: path.clone(),
+                source,
+            },
+        })?;
 
         let existing_len = file
             .metadata()

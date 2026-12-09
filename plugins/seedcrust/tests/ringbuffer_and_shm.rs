@@ -774,3 +774,35 @@ fn evicted_since_reports_only_real_station_loss() {
     assert_eq!(rb.evicted_since("XX_TEST", 1), Some(oldest - 1));
     assert_eq!(rb.evicted_since("XX_TEST", oldest - 1), Some(1));
 }
+
+#[test]
+fn second_open_of_locked_ring_fails_fast() {
+    let dir = TempDir::new().unwrap();
+    let ring_path = dir.path().join("ring.bin");
+    let a = RingBuffer::open_or_create(&ring_path, 64 * 1024).unwrap();
+    let err = RingBuffer::open_or_create(&ring_path, 64 * 1024)
+        .err()
+        .expect("second open must fail")
+        .to_string();
+    assert!(err.contains("already locked"), "{err}");
+    assert!(err.contains("ring.bin"), "{err}");
+    drop(a);
+    RingBuffer::open_or_create(&ring_path, 64 * 1024).unwrap();
+}
+
+#[test]
+fn second_shm_egress_on_same_path_fails_without_replacing_file() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = TempDir::new().unwrap();
+    let shm_path = dir.path().join("w.shm");
+    let a = seedcrust::shm::ShmEgress::create(&shm_path, 4, 4352).unwrap();
+    let ino = std::fs::metadata(&shm_path).unwrap().ino();
+    let err = seedcrust::shm::ShmEgress::create(&shm_path, 4, 4352)
+        .err()
+        .expect("second create must fail")
+        .to_string();
+    assert!(err.contains("already locked"), "{err}");
+    assert_eq!(std::fs::metadata(&shm_path).unwrap().ino(), ino);
+    drop(a);
+    seedcrust::shm::ShmEgress::create(&shm_path, 4, 4352).unwrap();
+}

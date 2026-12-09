@@ -1,3 +1,4 @@
+use std::fs::{File, OpenOptions, TryLockError};
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -11,6 +12,8 @@ use crate::ringbuffer::{RingBuffer, RingError, RingPacket};
 /// Non-blocking SPMC `shm://` waveform publisher wrapping [`crust_ipc::ShmRingWriter`].
 pub struct ShmEgress {
     writer: Mutex<ShmRingWriter>,
+    /// Lock on `<path>.lock`; the SHM file itself is replaced by rename in `create`, so it can't carry the lock.
+    _lock: File,
 }
 
 impl ShmEgress {
@@ -19,9 +22,26 @@ impl ShmEgress {
         slot_count: u32,
         slot_data_capacity: u32,
     ) -> Result<Self, IpcError> {
+        let path = path.as_ref();
+        let mut lock_path = path.as_os_str().to_owned();
+        lock_path.push(".lock");
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        lock.try_lock().map_err(|e| match e {
+            TryLockError::WouldBlock => IpcError::Io(std::io::Error::other(format!(
+                "shm {} is already locked by another seedcrust process",
+                path.display()
+            ))),
+            TryLockError::Error(err) => IpcError::Io(err),
+        })?;
         let writer = ShmRingWriter::create(path, slot_count, slot_data_capacity)?;
         Ok(Self {
             writer: Mutex::new(writer),
+            _lock: lock,
         })
     }
 
