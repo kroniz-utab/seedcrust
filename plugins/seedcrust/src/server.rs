@@ -11,7 +11,7 @@ use crust_plugin_sdk::log_structured;
 use crust_slink_proto::{
     Command, CrossVersionEncoder, HelloResponse, ProtocolVersion, SL_ALL_DATA_SEQUENCE,
     ServerAction, ServerPhase, ServerReply, ServerSession, ServerStationSlot, V4ErrorCode, V4Frame,
-    chunk_v3_info_xml, try_read_command_line,
+    chunk_v3_info_xml, glob_match, try_read_command_line,
 };
 use rustls::ServerConfig as RustlsServerConfig;
 use rustls_pki_types::CertificateDer;
@@ -64,6 +64,7 @@ pub struct SeedcrustRuntimeSnapshot {
     pub single_station: Option<String>,
     pub io_timeout: Duration,
     pub max_connections: usize,
+    pub max_station_slots: usize,
     pub auth: Authenticator,
 }
 
@@ -86,6 +87,7 @@ impl SeedcrustRuntimeSnapshot {
             single_station,
             io_timeout: Duration::from_secs(cfg.server.io_timeout_secs.max(1)),
             max_connections: cfg.server.max_connections.max(1),
+            max_station_slots: cfg.server.max_station_slots,
             auth,
         })
     }
@@ -327,7 +329,8 @@ async fn handle_client_stream<S>(
         Err(_) => return,
     };
 
-    let mut session = ServerSession::new(snapshot.auth.require_auth());
+    let mut session =
+        ServerSession::new(snapshot.auth.require_auth()).with_max_slots(snapshot.max_station_slots);
     if let Some(single) = &snapshot.single_station {
         session = session.with_single_station(single.clone());
     }
@@ -951,51 +954,51 @@ where
         let station_visible = scope.is_station_visible(&pkt.station_id)
             && auth.allows_station(identity, &pkt.station_id);
 
-        for s in slots.iter_mut() {
-            if s.finished {
-                continue;
+        // Prior-match exclusion: the first slot whose pattern matches claims the station (even
+        // if finished or its selectors reject), so only that slot may deliver this packet.
+        let Some(s) = slots
+            .iter_mut()
+            .find(|s| glob_match(&pkt.station_id, &s.slot.station_pattern))
+        else {
+            continue;
+        };
+        if s.finished {
+            continue;
+        }
+        let slot_is_fetch = fetch_only || s.slot.fetch_mode;
+        if slot_is_fetch && pkt.seq >= fetch_snapshot_end {
+            s.finished = true;
+            continue;
+        }
+        if pkt.seq < s.cursor_seq || !station_visible {
+            continue;
+        }
+        if !s
+            .slot
+            .matches(&pkt.station_id, &pkt.source_id, pkt.data_type)
+        {
+            continue;
+        }
+        if let Some(t0) = s.start_time
+            && pkt.end_time < t0
+        {
+            continue;
+        }
+        if let Some(t1) = s.end_time
+            && pkt.start_time > t1
+        {
+            if !slot_is_fetch {
+                s.saw_past_end = true;
             }
-            let slot_is_fetch = fetch_only || s.slot.fetch_mode;
-            if slot_is_fetch && pkt.seq >= fetch_snapshot_end {
-                s.finished = true;
-                continue;
-            }
-            if pkt.seq < s.cursor_seq {
-                continue;
-            }
+            continue;
+        }
 
-            if !station_visible {
-                continue;
+        if let Ok(frames) =
+            CrossVersionEncoder::encode(session.protocol, pkt.seq, &pkt.station_id, &pkt.raw)
+        {
+            for frame in frames {
+                write_all_timed(stream, &frame.bytes, io_timeout).await?;
             }
-            if !s
-                .slot
-                .matches(&pkt.station_id, &pkt.source_id, pkt.data_type)
-            {
-                continue;
-            }
-            if let Some(t0) = s.start_time
-                && pkt.end_time < t0
-            {
-                continue;
-            }
-            if let Some(t1) = s.end_time
-                && pkt.start_time > t1
-            {
-                if !slot_is_fetch {
-                    s.saw_past_end = true;
-                }
-                continue;
-            }
-
-            if let Ok(frames) =
-                CrossVersionEncoder::encode(session.protocol, pkt.seq, &pkt.station_id, &pkt.raw)
-            {
-                for frame in frames {
-                    write_all_timed(stream, &frame.bytes, io_timeout).await?;
-                }
-            }
-            // Prior-match exclusion: at most one slot delivers a given packet.
-            break;
         }
     }
 

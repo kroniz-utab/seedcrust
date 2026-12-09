@@ -263,7 +263,6 @@ fn server_single_station_prior_exclusion_and_select_negation() {
     let sid_b_z = SourceId::parse("FDSN:XX_B_00_B_H_Z").unwrap();
     assert!(srv.slots[0].matches("XX_A", &sid_a_z, 'D'));
     assert!(!srv.slots[0].matches("XX_A", &sid_a_n, 'D'));
-    assert!(!srv.slots[1].matches("XX_A", &sid_a_n, 'D'));
     assert!(srv.slots[1].matches("XX_B", &sid_b_z, 'D'));
     assert!(srv.matches_packet("XX_A", &sid_a_z, 'D'));
     assert!(!srv.matches_packet("XX_A", &sid_a_n, 'D'));
@@ -634,4 +633,72 @@ fn issue68_v3_try_decode_resyncs_not_miniseed_frame_followed_by_sl_slinfo_and_en
     assert_eq!(V3Frame::try_decode(&isolated).unwrap(), None);
     let oversized_garbage = make_v3_raw(9, &vec![b'Z'; 70_000]);
     assert!(V3Frame::try_decode(&oversized_garbage).is_err());
+}
+
+#[test]
+fn station_beyond_max_slots_returns_error_and_session_stays_usable() {
+    let mut srv = ServerSession::new(false).with_max_slots(3);
+    for sta in ["XX_A", "XX_B", "XX_C"] {
+        let actions = srv.handle_command(&format!("STATION {sta}\r\n"));
+        assert!(matches!(
+            actions[0],
+            ServerAction::SendReply(ServerReply::Ok { .. })
+        ));
+        srv.handle_command("DATA\r\n");
+    }
+    let actions = srv.handle_command("STATION XX_D\r\n");
+    assert!(matches!(
+        actions[0],
+        ServerAction::SendReply(ServerReply::Error { .. })
+    ));
+    // The rejected STATION must not flush or replace the pending slot, so repeated attempts
+    // cannot grow the slot list past the cap.
+    for _ in 0..5 {
+        srv.handle_command("STATION XX_D\r\n");
+        srv.handle_command("SELECT 00_B_H_Z\r\n");
+    }
+    let actions = srv.handle_command("END\r\n");
+    assert_eq!(
+        actions,
+        vec![ServerAction::StartTransfer { fetch_only: false }]
+    );
+    assert_eq!(srv.slots.len(), 3);
+
+    // 0 = unlimited.
+    let mut open = ServerSession::new(false).with_max_slots(0);
+    for i in 0..50 {
+        open.handle_command(&format!("STATION XX_S{i}\r\n"));
+    }
+    open.handle_command("END\r\n");
+    assert_eq!(open.slots.len(), 50);
+}
+
+#[test]
+fn v3_command_line_over_255_bytes_is_rejected() {
+    let long = format!("STATION {} XX\r\n", "A".repeat(300));
+    for proto in [Some(ProtocolVersion::V3_1), None] {
+        assert!(matches!(
+            Command::parse(&long, proto),
+            Err(crust_slink_proto::ProtoError::CommandTooLong { .. })
+        ));
+    }
+    let mut srv = ServerSession::new(false);
+    assert!(matches!(
+        srv.handle_command(&long)[0],
+        ServerAction::SendReply(ServerReply::Error { .. })
+    ));
+}
+
+#[test]
+fn prior_pattern_claims_station_even_when_selectors_reject() {
+    let mut srv = ServerSession::new(false);
+    srv.handle_command("SLPROTO 4.0\r\n");
+    srv.handle_command("STATION XX_A\r\n");
+    srv.handle_command("SELECT 00_B_H_Z\r\n");
+    srv.handle_command("STATION XX_*\r\n");
+    srv.handle_command("END\r\n");
+    let sid_a_n = SourceId::parse("FDSN:XX_A_00_B_H_N").unwrap();
+    let sid_b_n = SourceId::parse("FDSN:XX_B_00_B_H_N").unwrap();
+    assert!(!srv.matches_packet("XX_A", &sid_a_n, 'D'));
+    assert!(srv.matches_packet("XX_B", &sid_b_n, 'D'));
 }

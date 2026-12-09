@@ -20,6 +20,8 @@ require_auth = false
 single_station = ""
 max_connections = 1024
 io_timeout_secs = 30
+# Max STATION slots per client session (0 = unlimited).
+max_station_slots = 10000
 
 [auth]
 users = []

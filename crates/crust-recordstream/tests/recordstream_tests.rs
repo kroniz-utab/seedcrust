@@ -2043,33 +2043,23 @@ async fn review_mf1_wildcard_with_statefile_backfills_newly_seen_station() {
                                 }
                                 ServerAction::StartTransfer { .. } => {
                                     for (seq, sta, raw) in &recs {
-                                        for slot in &session.slots {
-                                            let excluded = slot
-                                                .excluded_patterns
-                                                .iter()
-                                                .any(|p| crust_slink_proto::glob_match(sta, p));
-                                            if !excluded
-                                                && crust_slink_proto::glob_match(
-                                                    sta,
-                                                    &slot.station_pattern,
-                                                )
+                                        // First slot whose pattern matches claims the station.
+                                        if let Some(slot) = session.slots.iter().find(|slot| {
+                                            crust_slink_proto::glob_match(
+                                                sta,
+                                                &slot.station_pattern,
+                                            )
+                                        }) {
+                                            // Mirror seedcrust: bare DATA (start_seq == None) starts at head -> 0 records.
+                                            if let Some(start) = slot.start_seq
+                                                && *seq >= start
                                             {
-                                                // Mirror seedcrust: bare DATA (start_seq == None) starts at head -> 0 records.
-                                                if let Some(start) = slot.start_seq
-                                                    && *seq >= start
-                                                {
-                                                    let bytes = V4Frame::mseed_data(
-                                                        3,
-                                                        *seq,
-                                                        sta,
-                                                        raw.clone(),
-                                                    )
-                                                    .unwrap()
-                                                    .encode()
-                                                    .unwrap();
-                                                    let _ = stream.write_all(&bytes).await;
-                                                }
-                                                break;
+                                                let bytes =
+                                                    V4Frame::mseed_data(3, *seq, sta, raw.clone())
+                                                        .unwrap()
+                                                        .encode()
+                                                        .unwrap();
+                                                let _ = stream.write_all(&bytes).await;
                                             }
                                         }
                                     }

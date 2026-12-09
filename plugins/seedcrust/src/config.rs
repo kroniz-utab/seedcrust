@@ -101,6 +101,8 @@ pub struct ServerConfig {
     pub single_station: String,
     pub max_connections: usize,
     pub io_timeout_secs: u64,
+    /// Max `STATION` slots per client session (`0` = unlimited).
+    pub max_station_slots: usize,
 }
 
 impl Default for ServerConfig {
@@ -119,6 +121,7 @@ impl Default for ServerConfig {
             single_station: String::new(),
             max_connections: 1024,
             io_timeout_secs: 30,
+            max_station_slots: 10_000,
         }
     }
 }

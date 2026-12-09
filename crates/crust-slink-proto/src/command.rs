@@ -109,11 +109,12 @@ pub enum Command {
 impl Command {
     /// Parse a single SeedLink command line (with or without trailing `\r\n`, `\r`, `\n`).
     ///
-    /// When `proto` is `Some(ProtocolVersion::V4_0)`, enforces the 255-byte line length limit
-    /// (when line includes terminator) and v4-only command legality; when `Some(V3_1)`, enforces
-    /// v3-only command legality.
+    /// Enforces the 255-byte line length limit (line includes terminator) for every protocol
+    /// version. When `proto` is `Some(ProtocolVersion::V4_0)`, enforces v4-only command legality;
+    /// when `Some(V3_1)`, enforces v3-only command legality.
     pub fn parse(raw_line: &str, proto: Option<ProtocolVersion>) -> Result<Self, ProtoError> {
-        if proto == Some(ProtocolVersion::V4_0) && raw_line.len() > V4_MAX_COMMAND_LEN {
+        // v3 lines are capped too (a v3 client cannot send more than the v4 limit either).
+        if raw_line.len() > V4_MAX_COMMAND_LEN {
             return Err(ProtoError::CommandTooLong {
                 len: raw_line.len(),
                 max: V4_MAX_COMMAND_LEN,
