@@ -124,7 +124,8 @@ async fn spawn_mock_seedlink_server(
     v3_only: bool,
     tls_acceptor: Option<TlsAcceptor>,
 ) -> (u16, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
-    spawn_mock_seedlink_server_with_epoch(stored, require_auth, v3_only, tls_acceptor, None).await
+    spawn_mock_seedlink_server_with_epoch(stored, require_auth, v3_only, tls_acceptor, None, 0)
+        .await
 }
 
 async fn spawn_mock_seedlink_server_with_epoch(
@@ -133,6 +134,8 @@ async fn spawn_mock_seedlink_server_with_epoch(
     v3_only: bool,
     tls_acceptor: Option<TlsAcceptor>,
     ring_epoch: Option<&'static str>,
+    // The first N connections are dropped right after accept (an unreachable server).
+    fail_first_conns: usize,
 ) -> (u16, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -144,6 +147,9 @@ async fn spawn_mock_seedlink_server_with_epoch(
             let idx = conn_count_bg.fetch_add(1, Ordering::SeqCst) + 1;
             let stored = stored.clone();
             let tls_acc = tls_acceptor.clone();
+            if idx <= fail_first_conns {
+                continue;
+            }
             tokio::spawn(async move {
                 enum Io {
                     Plain(tokio::net::TcpStream),
@@ -4492,6 +4498,19 @@ async fn epoch_fixture(
     server_epoch: Option<&'static str>,
     last_seq: u64,
 ) -> (RecordStream, tokio::task::JoinHandle<()>, Arc<AtomicUsize>) {
+    epoch_fixture_with(dir, "XX_TEST", 0, state_epoch, server_epoch, last_seq).await
+}
+
+/// As [`epoch_fixture`], with a chosen stream `station_id` and a server that drops its first
+/// `fail_first_conns` connections.
+async fn epoch_fixture_with(
+    dir: &TempDir,
+    station_id: &str,
+    fail_first_conns: usize,
+    state_epoch: Option<&str>,
+    server_epoch: Option<&'static str>,
+    last_seq: u64,
+) -> (RecordStream, tokio::task::JoinHandle<()>, Arc<AtomicUsize>) {
     let shm_path = dir.path().join("epoch.shm");
     let mut writer = ShmRingWriter::create(&shm_path, 16, 4352).unwrap();
     let mut records = Vec::new();
@@ -4507,21 +4526,30 @@ async fn epoch_fixture(
             .unwrap();
         records.push((seq, "XX_TEST".to_string(), raw));
     }
-    let (port, conns, srv) =
-        spawn_mock_seedlink_server_with_epoch(records, None, false, None, server_epoch).await;
+    let (port, conns, srv) = spawn_mock_seedlink_server_with_epoch(
+        records,
+        None,
+        false,
+        None,
+        server_epoch,
+        fail_first_conns,
+    )
+    .await;
     let mut cfg = RecordStreamConfig::new(
         StreamEndpoint::Shm {
             path: shm_path,
             backfill: Some(Box::new(SeedLinkEndpoint::plaintext("127.0.0.1", port))),
         },
         vec![StreamConfig {
-            station_id: "XX_TEST".into(),
+            station_id: station_id.into(),
             selectors: vec!["00_B_H_Z".into()],
             last_seq: None,
             last_timestamp: None,
         }],
     );
     cfg.check_ring_epoch = true;
+    // A failed probe is retried after one backoff step; keep that short for the tests.
+    cfg.backoff.initial = Duration::from_millis(50);
     let mut rs = RecordStream::connect(cfg).await.unwrap();
     let mut state = StateFile::new(vec![StateEntry {
         station_id: "XX_TEST".into(),
@@ -4579,6 +4607,57 @@ async fn ring_reset_epoch_change_resumes_from_oldest_and_warns() {
     let (saved, _) = StateFile::load(&state_path).unwrap().unwrap();
     assert_eq!(saved.ring_epoch.as_deref(), Some("e2e2e2e2e2e2e2e2"));
     assert_eq!(saved.entries[0].sequence, Some(5));
+    srv.abort();
+}
+
+#[tokio::test]
+async fn ring_reset_keeps_wildcard_checkpoint_at_zero_so_a_restart_backfills() {
+    let dir = TempDir::new().unwrap();
+    let (mut rs, srv, _conns) = epoch_fixture_with(
+        &dir,
+        "*",
+        0,
+        Some("e1e1e1e1e1e1e1e1"),
+        Some("e2e2e2e2e2e2e2e2"),
+        5_000_000,
+    )
+    .await;
+    let rec = tokio::time::timeout(Duration::from_secs(2), rs.next_record())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec.envelope.sequence, 1);
+
+    // `None` here would restart with no backfill and lose what the new ring still holds.
+    let wild = rs.wildcard_state_entries();
+    assert_eq!(wild.len(), 1);
+    assert_eq!(wild[0].sequence, Some(0));
+    srv.abort();
+}
+
+#[tokio::test]
+async fn failed_epoch_probe_is_retried_instead_of_forgotten() {
+    let dir = TempDir::new().unwrap();
+    // The first connection (the probe) is dropped; the second one answers with a new epoch.
+    let (mut rs, srv, _conns) = epoch_fixture_with(
+        &dir,
+        "XX_TEST",
+        1,
+        Some("e1e1e1e1e1e1e1e1"),
+        Some("e2e2e2e2e2e2e2e2"),
+        5_000_000,
+    )
+    .await;
+    // Without a retry the new ring's frames (seq <= 5_000_000) are dropped as already seen.
+    for expected in 1..=5u64 {
+        let rec = tokio::time::timeout(Duration::from_secs(2), rs.next_record())
+            .await
+            .expect("the epoch probe must be retried after a failure")
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec.envelope.sequence, expected);
+    }
     srv.abort();
 }
 

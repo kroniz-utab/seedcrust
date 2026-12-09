@@ -274,6 +274,8 @@ struct ShmTransportState {
     shm_synced: bool,
     last_seen_shm_seq: Option<u64>,
     epoch_probe_due: bool,
+    /// Set after a failed probe so an unreachable server is retried once per backoff step, not per poll.
+    epoch_probe_retry_at: Option<tokio::time::Instant>,
 }
 
 struct SeedLinkTransportState {
@@ -337,6 +339,7 @@ impl RecordStream {
                         shm_synced: false,
                         last_seen_shm_seq: None,
                         epoch_probe_due: config.check_ring_epoch && backfill.is_some(),
+                        epoch_probe_retry_at: None,
                     })),
                     config,
                     session,
@@ -362,6 +365,7 @@ impl RecordStream {
                             shm_synced: false,
                             last_seen_shm_seq: None,
                             epoch_probe_due: config.check_ring_epoch,
+                            epoch_probe_retry_at: None,
                         })),
                         config,
                         session,
@@ -530,9 +534,12 @@ impl RecordStream {
             .filter(|st| st.is_wildcard())
             .map(|st| StateEntry {
                 station_id: st.station_id.clone(),
+                // `ALL` (e.g. after a ring reset) is saved as `0` = "nothing seen": `None` would
+                // restart without a backfill and skip what the SHM window no longer holds.
                 sequence: st
                     .last_seq
-                    .filter(|&s| s != SL_UNSET_SEQUENCE && s != SL_ALL_DATA_SEQUENCE),
+                    .filter(|&s| s != SL_UNSET_SEQUENCE)
+                    .map(|s| if s == SL_ALL_DATA_SEQUENCE { 0 } else { s }),
                 timestamp: st.last_timestamp.clone(),
             })
             .collect()
@@ -811,12 +818,27 @@ impl RecordStream {
             // 0. Ring identity check. The flag is cleared only after the probe completes, so a
             // cancelled `select!` branch simply probes again on the next call.
             let probe_ep = match &self.transport {
-                TransportState::Shm(shm) if shm.epoch_probe_due => shm.backfill_endpoint.clone(),
+                TransportState::Shm(shm)
+                    if shm.epoch_probe_due
+                        && shm
+                            .epoch_probe_retry_at
+                            .is_none_or(|t| tokio::time::Instant::now() >= t) =>
+                {
+                    shm.backfill_endpoint.clone()
+                }
                 _ => None,
             };
             if let Some(ep) = probe_ep {
-                let server_epoch = fetch_ring_epoch(&self.config, ep).await;
-                self.adopt_server_epoch(server_epoch);
+                match fetch_ring_epoch(&self.config, ep).await {
+                    Ok(server_epoch) => self.adopt_server_epoch(server_epoch),
+                    // Unreachable: the flag stays set, so the new ring is not judged by the old watermark for good.
+                    Err(()) => {
+                        let retry_at = tokio::time::Instant::now() + self.config.backoff.initial;
+                        if let TransportState::Shm(shm) = &mut self.transport {
+                            shm.epoch_probe_retry_at = Some(retry_at);
+                        }
+                    }
+                }
             }
 
             // 1. Lazily stream one backfill record at a time (O(1) RAM, cancel-safe across select!).
@@ -1036,10 +1058,11 @@ impl RecordStream {
     /// Compare the server's ring epoch with the checkpointed one. A mismatch means the ring was
     /// recreated: its sequences restart at 1, so every watermark is meaningless. Drop them and
     /// backfill from the oldest packet instead of silently discarding the new ring as "already seen".
-    /// An unknown server epoch (old server, probe failure) keeps the seq-regression heuristic.
+    /// A reachable server that advertises no epoch keeps the seq-regression heuristic.
     fn adopt_server_epoch(&mut self, server_epoch: Option<String>) {
         if let TransportState::Shm(shm) = &mut self.transport {
             shm.epoch_probe_due = false;
+            shm.epoch_probe_retry_at = None;
         }
         let Some(new) = server_epoch else { return };
         let Some(old) = self.ring_epoch.replace(new.clone()) else {
@@ -2311,23 +2334,23 @@ const SEQ_REGRESSION_THRESHOLD: u64 = 1_000_000;
 const RING_EPOCH_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const SEQ_REGRESSION_WARN_INTERVAL: Duration = Duration::from_secs(60);
 
-/// Ask the server for its ring identity via `INFO ID`. `None` when unreachable or not advertised.
+/// Ask the server for its ring identity via `INFO ID`. `Err` when unreachable (retry later),
+/// `Ok(None)` when it answered without an epoch.
 async fn fetch_ring_epoch(
     config: &RecordStreamConfig,
     endpoint: SeedLinkEndpoint,
-) -> Option<String> {
+) -> Result<Option<String>, ()> {
     // Short bound: SHM reading is paused while probing, so a mute server must not stall it for `io_timeout`.
     let limit = config.io_timeout.min(RING_EPOCH_PROBE_TIMEOUT);
     let mut cfg = config.clone();
     cfg.endpoint = StreamEndpoint::SeedLink(endpoint);
     tokio::time::timeout(limit, async {
-        let mut probe = RecordStream::connect_info_only(cfg).await.ok()?;
-        let body = probe.request_info(InfoLevel::Id).await.ok()?;
-        parse_ring_epoch(&body)
+        let mut probe = RecordStream::connect_info_only(cfg).await.map_err(drop)?;
+        let body = probe.request_info(InfoLevel::Id).await.map_err(drop)?;
+        Ok(parse_ring_epoch(&body))
     })
     .await
-    .ok()
-    .flatten()
+    .unwrap_or(Err(()))
 }
 
 /// Extracts `"ring_epoch":"<hex>"` from the v4 `INFO ID` JSON (no JSON dependency for one field).

@@ -341,7 +341,7 @@ impl Checkpoint {
         {
             self.progress.clear();
             for w in &mut self.wildcards {
-                w.sequence = None;
+                w.sequence = Some(0);
                 w.timestamp = None;
             }
         }
@@ -960,5 +960,30 @@ async fn wait_for_termination_signal() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ring_reset_checkpoints_wildcards_at_zero_not_none() {
+        let wild = |seq| StateEntry {
+            station_id: "*".into(),
+            sequence: seq,
+            timestamp: Some("t".into()),
+        };
+        let mut cp = Checkpoint {
+            wildcards: vec![wild(Some(500))],
+            progress: BTreeMap::from([("XX_A".to_string(), wild(Some(500)))]),
+            ring_epoch: Some("e1".into()),
+        };
+        cp.adopt_epoch("e2".into());
+        // `None` would make a restart skip the backfill of the new ring.
+        assert_eq!(cp.wildcards[0].sequence, Some(0));
+        assert_eq!(cp.wildcards[0].timestamp, None);
+        assert!(cp.progress.is_empty());
+        assert_eq!(cp.ring_epoch.as_deref(), Some("e2"));
     }
 }
