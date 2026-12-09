@@ -41,6 +41,10 @@ pub trait Driver: Send + Sync {
         tx: mpsc::Sender<IngestedPacket>,
     ) -> DriverFuture<'_, Result<(), DriverError>>;
     fn stop(&mut self) -> DriverFuture<'_, Result<(), DriverError>>;
+    /// `false` once the driver's task has ended on its own (crashed or gave up).
+    fn is_running(&self) -> bool {
+        true
+    }
 }
 
 /// Orchestrates all enabled acquisition Drivers feeding a bounded channel into [`IngestPipeline`].
@@ -146,7 +150,11 @@ impl DriverManager {
         // Restarting drops in-flight data and resets driver state; skip it when nothing changed
         // (e.g. only `[auth]` was edited). `channel_capacity` also counts: it needs a new manager
         // to take effect anyway, so equality on the whole struct is the simple, safe test.
-        if self.applied.as_ref() == Some(&config.drivers) {
+        // A driver whose task has ended is restarted regardless; edited files the config only
+        // points at (e.g. `ca_cert_file`) need a real restart.
+        if self.applied.as_ref() == Some(&config.drivers)
+            && self.drivers.iter().all(|d| d.is_running())
+        {
             return Ok(());
         }
         self.applied = None;
@@ -179,3 +187,46 @@ impl DriverManager {
 }
 
 pub type SharedDriverManager = Arc<Mutex<DriverManager>>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct DeadDriver(Arc<AtomicBool>);
+
+    impl Driver for DeadDriver {
+        fn name(&self) -> &str {
+            "dead"
+        }
+        fn start(
+            &mut self,
+            _: mpsc::Sender<IngestedPacket>,
+        ) -> DriverFuture<'_, Result<(), DriverError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn stop(&mut self) -> DriverFuture<'_, Result<(), DriverError>> {
+            self.0.store(true, Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        }
+        fn is_running(&self) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn reload_with_unchanged_config_still_replaces_a_finished_driver() {
+        let config = SeedcrustConfig::default();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let (tx, _rx) = mpsc::channel(1);
+        let mut mgr = DriverManager {
+            tx,
+            drivers: vec![Box::new(DeadDriver(Arc::clone(&stopped)))],
+            ingest_task: None,
+            shutdown_tx: watch::channel(false).0,
+            applied: Some(config.drivers.clone()),
+        };
+        mgr.reload(&config).await.unwrap();
+        assert!(stopped.load(Ordering::SeqCst), "dead driver was kept");
+    }
+}
