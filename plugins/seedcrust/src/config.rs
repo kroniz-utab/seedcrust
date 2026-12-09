@@ -166,7 +166,7 @@ impl Default for ShmConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DriversConfig {
     pub channel_capacity: usize,
@@ -188,7 +188,7 @@ impl Default for DriversConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ChainDriverConfig {
     pub name: String,
@@ -230,7 +230,7 @@ impl Default for ChainDriverConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MseedScanDriverConfig {
     pub name: String,
@@ -268,7 +268,7 @@ impl Default for MseedScanDriverConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MseedFifoDriverConfig {
     pub name: String,
@@ -290,7 +290,7 @@ impl Default for MseedFifoDriverConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LegacyPipeDriverConfig {
     pub name: String,

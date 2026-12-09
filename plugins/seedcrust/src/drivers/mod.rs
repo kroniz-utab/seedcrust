@@ -12,7 +12,7 @@ use thiserror::Error;
 use tokio::sync::{Mutex, mpsc, watch};
 use tokio::task::JoinHandle;
 
-use crate::config::SeedcrustConfig;
+use crate::config::{DriversConfig, SeedcrustConfig};
 use crate::shm::IngestPipeline;
 
 pub type DriverFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -49,6 +49,8 @@ pub struct DriverManager {
     drivers: Vec<Box<dyn Driver>>,
     ingest_task: Option<JoinHandle<()>>,
     shutdown_tx: watch::Sender<bool>,
+    /// Driver config the running `drivers` were started from (`None` after a failed respawn).
+    applied: Option<DriversConfig>,
 }
 
 impl DriverManager {
@@ -95,8 +97,10 @@ impl DriverManager {
             drivers: Vec::new(),
             ingest_task: Some(ingest_task),
             shutdown_tx,
+            applied: None,
         };
         mgr.spawn_configured_drivers(config).await?;
+        mgr.applied = Some(config.drivers.clone());
         Ok(mgr)
     }
 
@@ -139,8 +143,17 @@ impl DriverManager {
     }
 
     pub async fn reload(&mut self, config: &SeedcrustConfig) -> Result<(), DriverError> {
+        // Restarting drops in-flight data and resets driver state; skip it when nothing changed
+        // (e.g. only `[auth]` was edited). `channel_capacity` also counts: it needs a new manager
+        // to take effect anyway, so equality on the whole struct is the simple, safe test.
+        if self.applied.as_ref() == Some(&config.drivers) {
+            return Ok(());
+        }
+        self.applied = None;
         self.stop_drivers().await;
-        self.spawn_configured_drivers(config).await
+        self.spawn_configured_drivers(config).await?;
+        self.applied = Some(config.drivers.clone());
+        Ok(())
     }
 
     pub async fn stop(&mut self) {

@@ -617,3 +617,103 @@ async fn mseedscan_driver_ingests_record_larger_than_scan_chunk() {
 
     drv.stop().await.unwrap();
 }
+
+/// Service with one `legacy_pipe` driver whose child records its PID in `pid_file` then sleeps.
+async fn start_pid_driver_service(
+    dir: &TempDir,
+    sleep_secs: u32,
+) -> (SeedcrustService, SeedcrustConfig, std::path::PathBuf) {
+    let root = crust_config::CrustRoot::from_path(dir.path()).unwrap();
+    crust_config::init_root(&root).unwrap();
+    let pid_file = dir.path().join("driver.pid");
+    let mut cfg = SeedcrustConfig::default();
+    cfg.server.bind_addr = "127.0.0.1".into();
+    cfg.server.port = 0;
+    cfg.ringbuffer.size_bytes = 64 * 1024;
+    cfg.shm.enabled = false;
+    cfg.drivers.legacy_pipe = vec![pid_driver_config(&pid_file, sleep_secs)];
+    let svc = SeedcrustService::start(cfg.clone(), &root, None)
+        .await
+        .unwrap();
+    (svc, cfg, pid_file)
+}
+
+fn pid_driver_config(pid_file: &std::path::Path, sleep_secs: u32) -> LegacyPipeDriverConfig {
+    LegacyPipeDriverConfig {
+        name: "pid".into(),
+        enabled: true,
+        command: "/bin/sh".into(),
+        args: vec![
+            "-c".into(),
+            format!(
+                "echo $$ > '{}'; exec sleep {sleep_secs}",
+                pid_file.display()
+            ),
+        ],
+        append_plugin_name: false,
+        restart_delay_ms: 100,
+        shutdown_timeout_ms: 500,
+    }
+}
+
+async fn read_pid(pid_file: &std::path::Path) -> u32 {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(s) = fs::read_to_string(pid_file)
+            && let Ok(pid) = s.trim().parse()
+        {
+            return pid;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "driver pid file never appeared"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn pid_alive(pid: u32) -> bool {
+    std::path::Path::new(&format!("/proc/{pid}")).exists()
+}
+
+#[tokio::test]
+async fn reload_with_only_auth_change_keeps_drivers_running() {
+    let _fd_guard = FD_LOCK.read().await;
+    let dir = TempDir::new().unwrap();
+    let (svc, cfg, pid_file) = start_pid_driver_service(&dir, 600).await;
+    let pid = read_pid(&pid_file).await;
+
+    let mut next = cfg.clone();
+    next.server.organization = "Reloaded".into();
+    next.server.require_auth = true;
+    svc.reload(&next, None).await.unwrap();
+    // A restart would have rewritten the pid file within restart_delay_ms.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    assert_eq!(read_pid(&pid_file).await, pid, "driver was restarted");
+    assert!(pid_alive(pid), "driver process was killed");
+    svc.shutdown().await;
+}
+
+#[tokio::test]
+async fn reload_with_changed_driver_config_restarts_drivers() {
+    let _fd_guard = FD_LOCK.read().await;
+    let dir = TempDir::new().unwrap();
+    let (svc, cfg, pid_file) = start_pid_driver_service(&dir, 600).await;
+    let pid = read_pid(&pid_file).await;
+
+    let mut next = cfg.clone();
+    next.drivers.legacy_pipe = vec![pid_driver_config(&pid_file, 601)];
+    svc.reload(&next, None).await.unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while read_pid(&pid_file).await == pid {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "driver was not restarted"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!pid_alive(pid), "old driver process still running");
+    svc.shutdown().await;
+}
