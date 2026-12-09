@@ -278,6 +278,16 @@ fn ring_skipped(cursor: u64, oldest: u64) -> Option<u64> {
     (cursor < oldest).then(|| oldest - cursor)
 }
 
+/// `client_lapped` gap, ignoring the first drain: init clamps quiet stations to `oldest`, so one
+/// append before that drain evicts a packet the client never owned (false positive, #115).
+fn client_lapped_skipped(cursor: u64, oldest: u64, first_drain: bool) -> Option<u64> {
+    if first_drain {
+        None
+    } else {
+        ring_skipped(cursor, oldest)
+    }
+}
+
 /// Add `skipped` to the process-wide counter for `kind`; returns the new total.
 fn record_ring_loss(kind: &'static str, skipped: u64) -> u64 {
     static REQUEST_OLDER: AtomicU64 = AtomicU64::new(0);
@@ -298,6 +308,8 @@ struct ActiveSlotRuntime {
     end_time: Option<NsTime>,
     saw_past_end: bool,
     finished: bool,
+    /// True until the first drain has run the `client_lapped` check.
+    fresh: bool,
 }
 
 async fn handle_client_stream<S>(
@@ -822,6 +834,7 @@ fn init_active_slots(
             end_time,
             saw_past_end: false,
             finished: false,
+            fresh: true,
         });
     }
     (slots, next_seq)
@@ -886,7 +899,9 @@ where
     // 1,000-station session doesn't log or count the same gap 1,000 times). read_from moves
     // every cursor past `oldest` below, so it fires once per lapping event.
     // `skipped` counts ring packets for all stations: an upper bound for this client's selection.
-    if let Some(skipped) = oldest.and_then(|o| ring_skipped(min_cursor, o)) {
+    let first_drain = slots.iter().any(|s| s.fresh);
+    slots.iter_mut().for_each(|s| s.fresh = false);
+    if let Some(skipped) = oldest.and_then(|o| client_lapped_skipped(min_cursor, o, first_drain)) {
         let total = record_ring_loss("client_lapped", skipped);
         tracing::warn!(
             kind = "client_lapped",
@@ -1027,6 +1042,15 @@ mod ring_loss_tests {
         assert_eq!(ring_skipped(5, 10), Some(5));
         assert_eq!(ring_skipped(10, 10), None);
         assert_eq!(ring_skipped(11, 10), None);
+    }
+
+    #[test]
+    fn client_lapped_not_reported_for_clamp_then_evict_race() {
+        // init clamps the cursor to oldest (10); one append evicts it before the first drain.
+        assert_eq!(client_lapped_skipped(10, 11, true), None);
+        // after the first drain, a real lap is still reported
+        assert_eq!(client_lapped_skipped(10, 11, false), Some(1));
+        assert_eq!(client_lapped_skipped(11, 11, false), None);
     }
 
     #[test]
