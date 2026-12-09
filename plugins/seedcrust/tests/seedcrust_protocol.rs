@@ -989,6 +989,10 @@ async fn bounded_non_fetch_window_emits_end_only_once() {
         }
     };
     assert_eq!(info_json["organization"], "SeedCrust");
+    assert_eq!(
+        info_json["ring_epoch"],
+        format!("{:016x}", svc.ring.read().unwrap().epoch())
+    );
     assert!(
         !post_buf.starts_with(b"END"),
         "unexpected trailing END bytes: {post_buf:?}"

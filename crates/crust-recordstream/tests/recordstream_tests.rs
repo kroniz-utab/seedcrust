@@ -124,6 +124,16 @@ async fn spawn_mock_seedlink_server(
     v3_only: bool,
     tls_acceptor: Option<TlsAcceptor>,
 ) -> (u16, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    spawn_mock_seedlink_server_with_epoch(stored, require_auth, v3_only, tls_acceptor, None).await
+}
+
+async fn spawn_mock_seedlink_server_with_epoch(
+    stored: Vec<(u64, String, Vec<u8>)>,
+    require_auth: Option<&'static str>,
+    v3_only: bool,
+    tls_acceptor: Option<TlsAcceptor>,
+    ring_epoch: Option<&'static str>,
+) -> (u16, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let conn_count = Arc::new(AtomicUsize::new(0));
@@ -226,8 +236,11 @@ async fn spawn_mock_seedlink_server(
                                         }
                                     }
                                     ProtocolVersion::V4_0 => {
+                                        let epoch_field = ring_epoch
+                                            .map(|e| format!(",\"ring_epoch\":\"{e}\""))
+                                            .unwrap_or_default();
                                         let json = format!(
-                                            "{{\"software\":\"mock/1.0\",\"organization\":\"Test\",\"item\":\"{level}\"}}"
+                                            "{{\"software\":\"mock/1.0\",\"organization\":\"Test\",\"item\":\"{level}\"{epoch_field}}}"
                                         );
                                         let frame = V4Frame::json_info(1, json.into_bytes());
                                         let _ = io.write_all(&frame.encode().unwrap()).await;
@@ -4447,5 +4460,173 @@ async fn issue69_request_info_enforces_overall_io_timeout_deadline() {
         "expected Io(TimedOut), got {res:?} in {elapsed:?}"
     );
     assert!(elapsed < Duration::from_millis(800), "elapsed {elapsed:?}");
+    srv.abort();
+}
+
+/// `tracing` WARN/INFO lines captured for the lifetime of the returned guard.
+#[derive(Clone, Default)]
+struct LogBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuf {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+    type Writer = LogBuf;
+    fn make_writer(&'a self) -> LogBuf {
+        self.clone()
+    }
+}
+
+/// New-ring SHM holding seq 1..=5 plus a mock server (seq 1..=5) advertising `server_epoch`;
+/// the checkpoint says `state_epoch` / `last_seq`. Returns the stream before any record is read.
+async fn epoch_fixture(
+    dir: &TempDir,
+    state_epoch: Option<&str>,
+    server_epoch: Option<&'static str>,
+    last_seq: u64,
+) -> (RecordStream, tokio::task::JoinHandle<()>, Arc<AtomicUsize>) {
+    let shm_path = dir.path().join("epoch.shm");
+    let mut writer = ShmRingWriter::create(&shm_path, 16, 4352).unwrap();
+    let mut records = Vec::new();
+    for seq in 1..=5u64 {
+        let raw = build_ms3("FDSN:XX_TEST_00_B_H_Z", seq as i32);
+        writer
+            .write_frame(
+                &WaveformEnvelope::from_mseed_record(seq, raw.clone())
+                    .unwrap()
+                    .to_ipc_frame()
+                    .unwrap(),
+            )
+            .unwrap();
+        records.push((seq, "XX_TEST".to_string(), raw));
+    }
+    let (port, conns, srv) =
+        spawn_mock_seedlink_server_with_epoch(records, None, false, None, server_epoch).await;
+    let mut cfg = RecordStreamConfig::new(
+        StreamEndpoint::Shm {
+            path: shm_path,
+            backfill: Some(Box::new(SeedLinkEndpoint::plaintext("127.0.0.1", port))),
+        },
+        vec![StreamConfig {
+            station_id: "XX_TEST".into(),
+            selectors: vec!["00_B_H_Z".into()],
+            last_seq: None,
+            last_timestamp: None,
+        }],
+    );
+    cfg.check_ring_epoch = true;
+    let mut rs = RecordStream::connect(cfg).await.unwrap();
+    let mut state = StateFile::new(vec![StateEntry {
+        station_id: "XX_TEST".into(),
+        sequence: Some(last_seq),
+        timestamp: None,
+    }]);
+    state.ring_epoch = state_epoch.map(str::to_string);
+    rs.apply_state_file(&state);
+    (rs, srv, conns)
+}
+
+#[tokio::test]
+async fn ring_reset_epoch_change_resumes_from_oldest_and_warns() {
+    let logs = LogBuf::default();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+    let dir = TempDir::new().unwrap();
+    let (mut rs, srv, _conns) = epoch_fixture(
+        &dir,
+        Some("e1e1e1e1e1e1e1e1"),
+        Some("e2e2e2e2e2e2e2e2"),
+        5_000_000,
+    )
+    .await;
+
+    // Without the epoch check every new-ring frame (seq <= 5_000_000) would be dropped as already seen.
+    for expected in 1..=5u64 {
+        let rec = tokio::time::timeout(Duration::from_secs(2), rs.next_record())
+            .await
+            .expect("records of the recreated ring must not be dropped")
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec.envelope.sequence, expected);
+    }
+    assert_eq!(rs.last_sequence(), Some(5));
+
+    let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    let line = text
+        .lines()
+        .find(|l| l.contains("ring_reset"))
+        .expect("WARN ring_loss kind=ring_reset");
+    assert!(
+        line.contains("WARN")
+            && line.contains("e1e1e1e1e1e1e1e1")
+            && line.contains("e2e2e2e2e2e2e2e2")
+    );
+
+    // The new epoch is checkpointed with the new watermark.
+    let state_path = dir.path().join("out.state");
+    rs.save_state(&state_path, StateFileFormat::V2).unwrap();
+    let (saved, _) = StateFile::load(&state_path).unwrap().unwrap();
+    assert_eq!(saved.ring_epoch.as_deref(), Some("e2e2e2e2e2e2e2e2"));
+    assert_eq!(saved.entries[0].sequence, Some(5));
+    srv.abort();
+}
+
+#[tokio::test]
+async fn unchanged_epoch_resumes_normally() {
+    let dir = TempDir::new().unwrap();
+    let (mut rs, srv, conns) =
+        epoch_fixture(&dir, Some("e1e1e1e1e1e1e1e1"), Some("e1e1e1e1e1e1e1e1"), 3).await;
+    let rec = tokio::time::timeout(Duration::from_secs(2), rs.next_record())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!((rec.origin, rec.envelope.sequence), (StreamOrigin::Shm, 4));
+    assert_eq!(rs.backfill_events(), 0);
+    assert_eq!(
+        conns.load(Ordering::SeqCst),
+        1,
+        "only the INFO probe connects"
+    );
+    srv.abort();
+}
+
+#[tokio::test]
+async fn missing_epochs_fall_back_without_reset_and_are_learned() {
+    // Old state file (no epoch) and old server (no ring_epoch): behave exactly as before.
+    let dir = TempDir::new().unwrap();
+    let (mut rs, srv, _) = epoch_fixture(&dir, None, None, 3).await;
+    let rec = tokio::time::timeout(Duration::from_secs(2), rs.next_record())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec.envelope.sequence, 4);
+    srv.abort();
+
+    // Old state file, new server: the epoch is adopted without a reset.
+    let dir = TempDir::new().unwrap();
+    let (mut rs, srv, _) = epoch_fixture(&dir, None, Some("e2e2e2e2e2e2e2e2"), 3).await;
+    let rec = tokio::time::timeout(Duration::from_secs(2), rs.next_record())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec.envelope.sequence, 4);
+    let state_path = dir.path().join("out.state");
+    rs.save_state(&state_path, StateFileFormat::V2).unwrap();
+    let (saved, _) = StateFile::load(&state_path).unwrap().unwrap();
+    assert_eq!(saved.ring_epoch.as_deref(), Some("e2e2e2e2e2e2e2e2"));
     srv.abort();
 }

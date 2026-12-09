@@ -130,9 +130,23 @@ async fn spawn_mock_seedlink_server(
                                         let _ = io.write_all(b"END").await;
                                     }
                                 }
-                                ServerAction::VerifyAuth(_)
-                                | ServerAction::SendInfo { .. }
-                                | ServerAction::SendCat => {}
+                                ServerAction::SendInfo { .. } => {
+                                    // The ring-epoch probe sends INFO ID before backfilling.
+                                    let json = br#"{"software":"mock","organization":"CrustTest"}"#;
+                                    if session.protocol == ProtocolVersion::V4_0
+                                        && io
+                                            .write_all(
+                                                &V4Frame::json_info(1, json.to_vec())
+                                                    .encode()
+                                                    .unwrap(),
+                                            )
+                                            .await
+                                            .is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                                ServerAction::VerifyAuth(_) | ServerAction::SendCat => {}
                                 ServerAction::Close => return,
                             }
                         }

@@ -176,6 +176,11 @@ pub fn build_v4_info_json(
     obj.insert("software".to_string(), json!(meta.software));
     obj.insert("organization".to_string(), json!(meta.organization));
     obj.insert("started".to_string(), json!(meta.started_iso));
+    // Additive: lets clients detect a recreated ring (sequence space restart); old clients ignore it.
+    obj.insert(
+        "ring_epoch".to_string(),
+        json!(format!("{:016x}", ring.epoch())),
+    );
 
     if matches!(level, InfoLevel::Capabilities | InfoLevel::All) {
         obj.insert("capabilities".to_string(), json!(meta.capabilities));
