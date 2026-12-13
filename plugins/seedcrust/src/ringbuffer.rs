@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self};
 use std::path::{Path, PathBuf};
@@ -112,6 +112,8 @@ pub struct RingBuffer {
     entries: VecDeque<RingIndexEntry>,
     stations: BTreeMap<String, StationRingStats>,
     stream_windows: BTreeMap<StreamWindowKey, StreamWindow>,
+    /// Per station: (last evicted seq, packets evicted since start). One entry per station; feeds ring-loss reporting only.
+    evicted: HashMap<String, (u64, u64)>,
     recovered_from_scan: bool,
 }
 
@@ -186,6 +188,7 @@ impl RingBuffer {
                 entries: VecDeque::new(),
                 stations: BTreeMap::new(),
                 stream_windows: BTreeMap::new(),
+                evicted: HashMap::new(),
                 recovered_from_scan: false,
             };
             rb.write_header_bytes(FLAG_DIRTY);
@@ -224,6 +227,7 @@ impl RingBuffer {
             entries: VecDeque::new(),
             stations: BTreeMap::new(),
             stream_windows: BTreeMap::new(),
+            evicted: HashMap::new(),
             recovered_from_scan: false,
         };
 
@@ -245,6 +249,14 @@ impl RingBuffer {
 
     pub fn next_seq(&self) -> u64 {
         self.next_seq
+    }
+
+    /// Upper bound of `station`'s packets at or after `from_seq` that the ring has already evicted.
+    /// `None` when none were evicted (nothing lost), so a quiet station resuming from an old seq is not loss.
+    /// shortcut: not persisted, so evictions before a seedcrust restart are not seen; fine for monitoring.
+    pub fn evicted_since(&self, station: &str, from_seq: u64) -> Option<u64> {
+        let &(last_seq, count) = self.evicted.get(station)?;
+        (last_seq >= from_seq).then(|| count.min(last_seq - from_seq + 1))
     }
 
     pub fn oldest_seq(&self) -> Option<u64> {
@@ -886,6 +898,13 @@ impl RingBuffer {
     }
 
     fn evict_station_entry(&mut self, entry: &RingIndexEntry) {
+        match self.evicted.get_mut(&entry.station_id) {
+            Some(e) => *e = (entry.seq, e.1 + 1),
+            None => {
+                self.evicted
+                    .insert(entry.station_id.clone(), (entry.seq, 1));
+            }
+        }
         let loc = entry.source_id.location().to_string();
         let cha = entry.source_id.channel_code();
         let wkey = (

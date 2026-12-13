@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crust_ipc::{ReadOutcome, ShmRingReader};
@@ -208,6 +209,7 @@ struct ShmBackfillState {
     started_at: Option<tokio::time::Instant>,
     recovered: u64,
     start_seq: Option<u64>,
+    gap_checked: bool,
 }
 
 impl ShmBackfillState {
@@ -221,6 +223,7 @@ impl ShmBackfillState {
             next_retry_at: None,
             started_at: None,
             recovered: 0,
+            gap_checked: false,
             start_seq: None,
         }
     }
@@ -235,6 +238,7 @@ impl ShmBackfillState {
         self.started_at = Some(tokio::time::Instant::now());
         self.recovered = 0;
         self.start_seq = start_seq;
+        self.gap_checked = false;
     }
 
     fn finish_episode(&mut self) -> (u64, u128) {
@@ -863,7 +867,7 @@ impl RecordStream {
                                                 shm.lookahead = Some(env);
                                                 initiate_backfill = true;
                                             } else {
-                                                debug!(
+                                                info!(
                                                     missed = total_missed,
                                                     last_seq = ?self.last_seq,
                                                     shm_seq = env.sequence,
@@ -940,13 +944,18 @@ impl RecordStream {
                     );
                     let station_id =
                         format!("{}_{}", env.source_id.network(), env.source_id.station());
-                    let already_seen = self
+                    let last_known = self
                         .session
                         .progress
                         .get(&station_id)
                         .map(|p| p.last_seq)
-                        .or(self.last_seq)
-                        .is_some_and(|last| env.sequence <= last);
+                        .or(self.last_seq);
+                    let already_seen = last_known.is_some_and(|last| env.sequence <= last);
+                    if let Some(last) = last_known
+                        && is_seq_regression(env.sequence, last)
+                    {
+                        note_seq_regressed(&station_id, env.sequence, last, "shm");
+                    }
                     if !already_seen {
                         let (data_type, ts) = parse_header_meta(&env.record);
                         if shm.filter.matches(&station_id, &env.source_id, data_type) {
@@ -1223,11 +1232,46 @@ impl RecordStream {
                 let Some(resolved_seq) =
                     resolve_backfill_sequence(conn_proto, rec.envelope.sequence, station_ref)
                 else {
+                    // v3 sequences wrap, so only v4 drops can be classified as a ring reset.
+                    if conn_proto == ProtocolVersion::V4_0
+                        && let Some(last) = station_ref
+                        && is_seq_regression(rec.envelope.sequence, last)
+                    {
+                        note_seq_regressed(
+                            &rec.station_id,
+                            rec.envelope.sequence,
+                            last,
+                            "backfill",
+                        );
+                    }
                     if let TransportState::Shm(shm) = &mut self.transport {
                         finish_shm_backfill_if_trailing_end(shm, self.last_seq);
                     }
                     return Ok(None);
                 };
+
+                if let TransportState::Shm(shm) = &mut self.transport
+                    && !shm.backfill.gap_checked
+                {
+                    shm.backfill.gap_checked = true;
+                    if conn_proto == ProtocolVersion::V4_0
+                        && is_plain_wildcard(&self.config.streams)
+                        && let Some(resume) = shm.backfill.start_seq
+                        && let Some(skipped) = backfill_gap_skipped(resume, resolved_seq)
+                    {
+                        let total = record_ring_loss("backfill_gap", skipped);
+                        warn!(
+                            kind = "backfill_gap",
+                            skipped,
+                            total,
+                            resume_seq = resume,
+                            first_seq = resolved_seq,
+                            station_id = %rec.station_id,
+                            protocol = "v4",
+                            "ring_loss"
+                        );
+                    }
+                }
 
                 if !matches {
                     if let TransportState::Shm(shm) = &mut self.transport {
@@ -2169,6 +2213,74 @@ fn open_shm_reader(
     Ok(reader.with_overrun_headroom(headroom))
 }
 
+/// Normal SHM/backfill overlap drops are small; a drop this far below `last_seq` means the ring was reset.
+const SEQ_REGRESSION_THRESHOLD: u64 = 1_000_000;
+const SEQ_REGRESSION_WARN_INTERVAL: Duration = Duration::from_secs(60);
+
+fn record_ring_loss(kind: &'static str, skipped: u64) -> u64 {
+    static BACKFILL_GAP: AtomicU64 = AtomicU64::new(0);
+    static SEQ_REGRESSED: AtomicU64 = AtomicU64::new(0);
+    let c = if kind == "backfill_gap" {
+        &BACKFILL_GAP
+    } else {
+        &SEQ_REGRESSED
+    };
+    c.fetch_add(skipped, Ordering::Relaxed) + skipped
+}
+
+fn is_seq_regression(seq: u64, last: u64) -> bool {
+    seq <= last && last - seq >= SEQ_REGRESSION_THRESHOLD
+}
+
+/// Single wildcard stream without selectors (the default crustarc setup, see `build_backfill_handshake`).
+fn is_plain_wildcard(streams: &[StreamConfig]) -> bool {
+    streams.is_empty()
+        || (streams.len() == 1 && streams[0].is_wildcard() && streams[0].selectors.is_empty())
+}
+
+fn backfill_gap_skipped(resume: u64, first_seq: u64) -> Option<u64> {
+    (first_seq > resume.saturating_add(1)).then(|| first_seq - (resume + 1))
+}
+
+/// Counts every regressed drop; releases the count at most once per interval.
+#[derive(Default)]
+struct SeqRegressLimiter {
+    pending: u64,
+    last_warn: Option<std::time::Instant>,
+}
+
+impl SeqRegressLimiter {
+    fn note(&mut self, now: std::time::Instant) -> Option<u64> {
+        self.pending += 1;
+        if self
+            .last_warn
+            .is_some_and(|t| now.duration_since(t) < SEQ_REGRESSION_WARN_INTERVAL)
+        {
+            return None;
+        }
+        self.last_warn = Some(now);
+        Some(std::mem::take(&mut self.pending))
+    }
+}
+
+fn note_seq_regressed(station_id: &str, seq: u64, last_seq: u64, path: &'static str) {
+    static LIMITER: Mutex<SeqRegressLimiter> = Mutex::new(SeqRegressLimiter {
+        pending: 0,
+        last_warn: None,
+    });
+    let skipped = match LIMITER.lock() {
+        Ok(mut l) => l.note(std::time::Instant::now()),
+        Err(_) => return,
+    };
+    if let Some(skipped) = skipped {
+        let total = record_ring_loss("seq_regressed", skipped);
+        warn!(
+            kind = "seq_regressed",
+            skipped, total, station_id, seq, last_seq, path, "ring_loss"
+        );
+    }
+}
+
 fn clear_stale_lookahead(shm: &mut ShmTransportState, last_seq: Option<u64>) {
     if let (Some(last), Some(env)) = (last_seq, shm.lookahead.as_ref())
         && env.sequence <= last
@@ -2180,6 +2292,26 @@ fn clear_stale_lookahead(shm: &mut ShmTransportState, last_seq: Option<u64>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seq_regression_threshold_and_rate_limit() {
+        assert!(!is_seq_regression(5, 10));
+        assert!(!is_seq_regression(11, 10));
+        assert!(is_seq_regression(1, 1 + SEQ_REGRESSION_THRESHOLD));
+        let t0 = std::time::Instant::now();
+        let mut l = SeqRegressLimiter::default();
+        assert_eq!(l.note(t0), Some(1));
+        assert_eq!(l.note(t0 + Duration::from_secs(1)), None);
+        assert_eq!(l.note(t0 + Duration::from_secs(59)), None);
+        assert_eq!(l.note(t0 + Duration::from_secs(61)), Some(3));
+    }
+
+    #[test]
+    fn backfill_gap_detection() {
+        assert_eq!(backfill_gap_skipped(10, 11), None);
+        assert_eq!(backfill_gap_skipped(10, 15), Some(4));
+        assert!(is_plain_wildcard(&[]));
+    }
 
     #[tokio::test]
     async fn read_crlf_line_rejects_oversized_line_with_protocol_error() {
