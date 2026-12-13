@@ -429,15 +429,17 @@ impl RingBuffer {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_next_seq(&mut self, seq: u64) {
+        self.next_seq = seq;
+    }
+
     /// Resolve a SeedLink v3 24-bit wire sequence number to the corresponding 64-bit [`Sequence`](u64)
     /// inside the ringbuffer window.
     pub fn resolve_v3_start_seq(&self, req_v3_seq: u32) -> u64 {
         let Some(oldest) = self.entries.front().map(|e| e.seq) else {
             return self.next_seq;
         };
-        if req_v3_seq == 0 {
-            return oldest;
-        }
         if v3_wire_seq(self.next_seq) == req_v3_seq {
             return self.next_seq;
         }
@@ -1111,13 +1113,13 @@ mod tests {
         // Buffer holds: 0x00FF_FFFE, 0x00FF_FFFF, 0x0100_0000, 0x0100_0001; next_seq = 0x0100_0002
         assert_eq!(rb.resolve_v3_start_seq(0x00FF_FFFE), 0x00FF_FFFE);
         assert_eq!(rb.resolve_v3_start_seq(0x00FF_FFFF), 0x00FF_FFFF);
-        assert_eq!(rb.resolve_v3_start_seq(0x0000_0000), 0x00FF_FFFE);
+        assert_eq!(rb.resolve_v3_start_seq(0x0000_0000), 0x0100_0000);
         assert_eq!(rb.resolve_v3_start_seq(0x0000_0001), 0x0100_0001);
         assert_eq!(rb.resolve_v3_start_seq(0x0000_0002), 0x0100_0002);
     }
 
     #[test]
-    fn resolve_v3_start_seq_zero_returns_oldest_with_wrapped_sequence_present() {
+    fn resolve_v3_start_seq_zero_resumes_at_wrap_point() {
         let dir = TempDir::new().unwrap();
         let mut rb =
             RingBuffer::open_or_create(dir.path().join("wrap_zero.bin"), 32 * 1024).unwrap();
@@ -1134,23 +1136,18 @@ mod tests {
             .pop()
             .unwrap();
 
-        // Buffer holds 0x00FF_FFFE, 0x00FF_FFFF; next_seq == 0x0100_0000 (v3_wire_seq == 0).
+        // Ring holds 0x00FF_FFFE only: nothing has wire seq 0 yet, so fall back to oldest.
         rb.append(&rec).unwrap();
-        rb.append(&rec).unwrap();
-        assert_eq!(
-            rb.resolve_v3_start_seq(0),
-            0x00FF_FFFE,
-            "v3 seq 0 must return oldest even when next_seq wraps to 0x0100_0000"
-        );
+        assert_eq!(rb.resolve_v3_start_seq(0), 0x00FF_FFFE);
 
-        // Buffer now also holds wrapped 0x0100_0000 and 0x0100_0001; next_seq == 0x0100_0002.
+        // next_seq == 0x0100_0000: a client that got FFFFFF is caught up, not due a replay.
+        rb.append(&rec).unwrap();
+        assert_eq!(rb.resolve_v3_start_seq(0), 0x0100_0000);
+
+        // Ring now spans the wrap: resume at the post-wrap packet.
         rb.append(&rec).unwrap();
         rb.append(&rec).unwrap();
-        assert_eq!(
-            rb.resolve_v3_start_seq(0),
-            0x00FF_FFFE,
-            "v3 seq 0 must return oldest instead of matching wrapped 0x0100_0000"
-        );
+        assert_eq!(rb.resolve_v3_start_seq(0), 0x0100_0000);
     }
 
     #[test]

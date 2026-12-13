@@ -821,6 +821,8 @@ fn init_active_slots(
                     }
                     n.max(oldest_seq)
                 }
+                // A time window filters for itself: skipping to the wrap point would drop older data.
+                ProtocolVersion::V3_1 if n == 0 && start_time.is_some() => oldest_seq,
                 // v3 sequence numbers wrap, so a miss is ambiguous: no loss event there.
                 ProtocolVersion::V3_1 => guard.resolve_v3_start_seq(n as u32),
             },
@@ -1041,6 +1043,38 @@ where
 #[cfg(test)]
 mod ring_loss_tests {
     use super::*;
+
+    #[test]
+    fn v3_time_window_with_seq_zero_still_starts_at_oldest_across_a_wrap() {
+        use crust_mseed::{Encoding, NsTime, PackOptions, SampleSlice, SourceId, pack_v2};
+        let dir = tempfile::tempdir().unwrap();
+        let mut rb = RingBuffer::open_or_create(dir.path().join("w.bin"), 32 * 1024).unwrap();
+        rb.set_next_seq(0x00FF_FFFF);
+        let sid = SourceId::from_nslc("XX", "WRAP", "00", "BHZ").unwrap();
+        let t = NsTime::from_ymd_hms_ns(2024, 1, 1, 0, 0, 0, 0).unwrap();
+        let mut opts = PackOptions::new(sid, t, 100.0);
+        opts.encoding = Encoding::Steim2;
+        opts.record_len = 512;
+        let rec = pack_v2(&opts, SampleSlice::I32(&[1, 2, 3]))
+            .unwrap()
+            .0
+            .pop()
+            .unwrap();
+        rb.append(&rec).unwrap();
+        rb.append(&rec).unwrap();
+        let ring = Arc::new(RwLock::new(rb));
+        let peer: SocketAddr = "127.0.0.1:1".parse().unwrap();
+
+        let start = |data: &str| {
+            let mut session = ServerSession::new(false);
+            session.handle_command("STATION WRAP XX");
+            session.handle_command(data);
+            session.handle_command("END");
+            init_active_slots(&session, &ring, peer).0[0].cursor_seq
+        };
+        assert_eq!(start("DATA 000000"), 0x0100_0000);
+        assert_eq!(start("DATA 000000 2024,01,01,00,00,00"), 0x00FF_FFFF);
+    }
 
     #[test]
     fn ring_skipped_detects_only_older_cursors() {
