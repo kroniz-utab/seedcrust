@@ -974,9 +974,6 @@ where
             return Ok(DrainResult::Finished);
         }
 
-        let station_visible = scope.is_station_visible(&pkt.station_id)
-            && auth.allows_station(identity, &pkt.station_id);
-
         // Prior-match exclusion: the first slot whose pattern matches claims the station (even
         // if finished or its selectors reject), so only that slot may deliver this packet.
         let Some(idx) = claiming_slot(slot_claims, slots, &pkt.station_id) else {
@@ -991,7 +988,14 @@ where
             s.finished = true;
             continue;
         }
-        if pkt.seq < s.cursor_seq || !station_visible {
+        if pkt.seq < s.cursor_seq {
+            continue;
+        }
+        // Checked after the cursor: visibility is a linear inventory lookup, too slow for every
+        // packet of a full-ring scan.
+        if !scope.is_station_visible(&pkt.station_id)
+            || !auth.allows_station(identity, &pkt.station_id)
+        {
             continue;
         }
         if !s
