@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::BufReader;
 use std::net::SocketAddr;
@@ -290,6 +290,23 @@ fn client_lapped_skipped(cursor: u64, oldest: u64, first_drain: bool) -> Option<
     }
 }
 
+/// Index of the first slot whose pattern matches `station`, cached per session: slots are fixed
+/// for a transfer, and a glob over every slot for every packet made full-ring scans CPU-bound.
+fn claiming_slot(
+    claims: &mut HashMap<String, Option<usize>>,
+    slots: &[ActiveSlotRuntime],
+    station: &str,
+) -> Option<usize> {
+    if let Some(c) = claims.get(station) {
+        return *c;
+    }
+    let c = slots
+        .iter()
+        .position(|s| glob_match(station, &s.slot.station_pattern));
+    claims.insert(station.to_string(), c);
+    c
+}
+
 /// Add `skipped` to the process-wide counter for `kind`; returns the new total.
 fn record_ring_loss(kind: &'static str, skipped: u64) -> u64 {
     static REQUEST_OLDER: AtomicU64 = AtomicU64::new(0);
@@ -348,6 +365,7 @@ async fn handle_client_stream<S>(
     let mut scope_rx = state.scope.subscribe();
 
     let mut active_slots: Vec<ActiveSlotRuntime> = Vec::new();
+    let mut slot_claims: HashMap<String, Option<usize>> = HashMap::new();
     let mut fetch_only_mode = false;
     let mut fetch_snapshot_end: u64 = 0;
     let mut transfer_finished = false;
@@ -559,6 +577,7 @@ async fn handle_client_stream<S>(
                         }
                         let (slots, snap_end) = init_active_slots(&session, &state.ring, peer);
                         active_slots = slots;
+                        slot_claims.clear();
                         fetch_only_mode = fetch_only;
                         fetch_snapshot_end = snap_end;
                         transfer_finished = false;
@@ -585,6 +604,7 @@ async fn handle_client_stream<S>(
                 &mut stream,
                 &session,
                 &mut active_slots,
+                &mut slot_claims,
                 &state.ring,
                 peer,
                 &state.scope,
@@ -858,6 +878,7 @@ async fn drain_matching_packets<S>(
     stream: &mut S,
     session: &ServerSession,
     slots: &mut [ActiveSlotRuntime],
+    slot_claims: &mut HashMap<String, Option<usize>>,
     ring: &Arc<RwLock<RingBuffer>>,
     peer: SocketAddr,
     scope: &ScopeState,
@@ -958,12 +979,10 @@ where
 
         // Prior-match exclusion: the first slot whose pattern matches claims the station (even
         // if finished or its selectors reject), so only that slot may deliver this packet.
-        let Some(s) = slots
-            .iter_mut()
-            .find(|s| glob_match(&pkt.station_id, &s.slot.station_pattern))
-        else {
+        let Some(idx) = claiming_slot(slot_claims, slots, &pkt.station_id) else {
             continue;
         };
+        let s = &mut slots[idx];
         if s.finished {
             continue;
         }
@@ -1043,6 +1062,36 @@ where
 #[cfg(test)]
 mod ring_loss_tests {
     use super::*;
+
+    #[test]
+    fn claiming_slot_picks_first_matching_pattern_and_caches_it() {
+        let mut session = ServerSession::new(false);
+        for cmd in [
+            "STATION AB XX",
+            "STATION * XX",
+            "STATION AB XX",
+            "DATA",
+            "END",
+        ] {
+            session.handle_command(cmd);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let ring = Arc::new(RwLock::new(
+            RingBuffer::open_or_create(dir.path().join("c.bin"), 32 * 1024).unwrap(),
+        ));
+        let peer: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let (mut slots, _) = init_active_slots(&session, &ring, peer);
+        assert_eq!(slots.len(), 3);
+        let mut claims = HashMap::new();
+
+        assert_eq!(claiming_slot(&mut claims, &slots, "XX_AB"), Some(0));
+        assert_eq!(claiming_slot(&mut claims, &slots, "XX_CD"), Some(1));
+        assert_eq!(claiming_slot(&mut claims, &slots, "YY_CD"), None);
+        // Cached: answers stay the same even if the slots were changed underneath.
+        slots.clear();
+        assert_eq!(claiming_slot(&mut claims, &slots, "XX_AB"), Some(0));
+        assert_eq!(claims.len(), 3);
+    }
 
     #[test]
     fn v3_time_window_with_seq_zero_still_starts_at_oldest_across_a_wrap() {
