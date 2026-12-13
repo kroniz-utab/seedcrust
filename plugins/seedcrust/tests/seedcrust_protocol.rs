@@ -989,6 +989,10 @@ async fn bounded_non_fetch_window_emits_end_only_once() {
         }
     };
     assert_eq!(info_json["organization"], "SeedCrust");
+    assert_eq!(
+        info_json["ring_epoch"],
+        format!("{:016x}", svc.ring.read().unwrap().epoch())
+    );
     assert!(
         !post_buf.starts_with(b"END"),
         "unexpected trailing END bytes: {post_buf:?}"
@@ -1950,5 +1954,167 @@ async fn issue69_seedcrust_processes_info_and_bye_during_ringbuffer_burst() {
         "BYE should preempt remaining 3000-frame burst mid-drain, got total_data_frames={total_data_frames}"
     );
 
+    svc.shutdown().await;
+}
+
+/// Ring with 3 records (seq 1-3); send `DATA <start>` over v4 and collect the packet seqs
+/// that arrive before the `wait` deadline.
+async fn v4_data_seqs(start: u64, wait: Duration) -> Vec<u64> {
+    let dir = TempDir::new().unwrap();
+    let root = crust_config::CrustRoot::from_path(dir.path()).unwrap();
+    crust_config::init_root(&root).unwrap();
+    let mut cfg = SeedcrustConfig::default();
+    cfg.server.bind_addr = "127.0.0.1".into();
+    cfg.server.port = 0;
+    cfg.server.io_timeout_secs = 5;
+    cfg.ringbuffer.size_bytes = 256 * 1024;
+    cfg.shm.enabled = false;
+    let svc = SeedcrustService::start(cfg, &root, None).await.unwrap();
+    for tag in 1..=3 {
+        svc.pipeline
+            .ingest_record(&make_ms2("XX", "S0", "BHZ", tag))
+            .unwrap();
+    }
+    let mut tcp = TcpStream::connect(svc.tcp_addr).await.unwrap();
+    let cmd = format!("SLPROTO 4.0\r\nSTATION XX_S0\r\nDATA {start}\r\nEND\r\n");
+    tcp.write_all(cmd.as_bytes()).await.unwrap();
+
+    let mut seqs = Vec::new();
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        let Ok(Ok(n)) = tokio::time::timeout_at(deadline, tcp.read(&mut tmp)).await else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        while buf.starts_with(b"OK\r\n") {
+            buf.drain(..4);
+        }
+        while let Ok(Some((frame, used))) = V4Frame::try_decode(&buf) {
+            buf.drain(..used);
+            if let V4Frame::Packet { seq, .. } = frame {
+                seqs.push(seq);
+            }
+        }
+    }
+    svc.shutdown().await;
+    seqs
+}
+
+#[tokio::test]
+async fn v4_data_past_next_seq_falls_back_to_oldest() {
+    let seqs = v4_data_seqs(999_999, Duration::from_secs(1)).await;
+    assert_eq!(seqs, vec![1, 2, 3]);
+}
+
+#[tokio::test]
+async fn v4_data_inside_ring_resumes_at_sequence() {
+    let seqs = v4_data_seqs(2, Duration::from_millis(500)).await;
+    assert_eq!(seqs, vec![2, 3]);
+}
+
+#[tokio::test]
+async fn v4_data_equal_next_seq_waits_for_new_data() {
+    // next_seq is 4: nothing to send yet.
+    assert!(v4_data_seqs(4, Duration::from_millis(300)).await.is_empty());
+}
+
+async fn start_slot_test_service(
+    root: &crust_config::CrustRoot,
+    max_station_slots: usize,
+) -> SeedcrustService {
+    let mut cfg = SeedcrustConfig::default();
+    cfg.server.bind_addr = "127.0.0.1".into();
+    cfg.server.port = 0;
+    cfg.server.max_station_slots = max_station_slots;
+    cfg.ringbuffer.size_bytes = 4 * 1024 * 1024;
+    cfg.shm.enabled = false;
+    SeedcrustService::start(cfg, root, None).await.unwrap()
+}
+
+/// K8: a real network has ~1,147 stations; the default cap (10,000) must not get in the way
+/// and the per-station exclusion bookkeeping must not be quadratic.
+#[tokio::test]
+async fn session_with_1147_stations_is_accepted_and_streams_last_station() {
+    const N: usize = 1147;
+    let dir = TempDir::new().unwrap();
+    let root = crust_config::CrustRoot::from_path(dir.path()).unwrap();
+    crust_config::init_root(&root).unwrap();
+    let svc =
+        start_slot_test_service(&root, SeedcrustConfig::default().server.max_station_slots).await;
+    let name = |i: usize| format!("A{i:04}");
+    for i in 0..N {
+        svc.pipeline
+            .ingest_record(&make_ms2("XX", &name(i), "BHZ", i as i32 + 1))
+            .unwrap();
+    }
+
+    let started = std::time::Instant::now();
+    let mut tcp = TcpStream::connect(svc.tcp_addr).await.unwrap();
+    let mut cmd = String::new();
+    for i in 0..N {
+        cmd.push_str(&format!("STATION {} XX\r\nFETCH 000000\r\n", name(i)));
+    }
+    cmd.push_str("END\r\n");
+    tcp.write_all(cmd.as_bytes()).await.unwrap();
+    let resp = read_until_end_within(&mut tcp, Duration::from_secs(10)).await;
+    let mut rem = resp.as_slice();
+    for _ in 0..(N * 2) {
+        rem = rem.strip_prefix(b"OK\r\n").expect("every command gets OK");
+    }
+    let mut seqs = Vec::new();
+    while let Some((frame, used)) = V3Frame::try_decode(rem).unwrap() {
+        rem = &rem[used..];
+        match frame {
+            V3Frame::Data { seq, .. } => seqs.push(seq),
+            V3Frame::End => break,
+            other => panic!("unexpected v3 frame: {other:?}"),
+        }
+    }
+    assert_eq!(seqs, (1..=N as u32).collect::<Vec<_>>());
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "1,147-station session took {:?}",
+        started.elapsed()
+    );
+    svc.shutdown().await;
+}
+
+#[tokio::test]
+async fn max_station_slots_config_rejects_extra_station_and_session_stays_usable() {
+    let dir = TempDir::new().unwrap();
+    let root = crust_config::CrustRoot::from_path(dir.path()).unwrap();
+    crust_config::init_root(&root).unwrap();
+    let svc = start_slot_test_service(&root, 2).await;
+    for sta in ["S1", "S2", "S3"] {
+        svc.pipeline
+            .ingest_record(&make_ms2("XX", sta, "BHZ", 1))
+            .unwrap();
+    }
+
+    let mut tcp = TcpStream::connect(svc.tcp_addr).await.unwrap();
+    tcp.write_all(
+        b"STATION S1 XX\r\nFETCH 000000\r\nSTATION S2 XX\r\nFETCH 000000\r\nSTATION S3 XX\r\n",
+    )
+    .await
+    .unwrap();
+    let mut buf = Vec::new();
+    while !String::from_utf8_lossy(&buf).contains("ERROR") {
+        let mut chunk = [0u8; 256];
+        let n = tokio::time::timeout(Duration::from_secs(2), tcp.read(&mut chunk))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n > 0, "connection closed before ERROR");
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    assert!(buf.starts_with(b"OK\r\nOK\r\nOK\r\nOK\r\nERROR"));
+    tcp.write_all(b"END\r\n").await.unwrap();
+    let rest = read_until_end_within(&mut tcp, Duration::from_secs(2)).await;
+    assert!(rest.ends_with(b"END"));
     svc.shutdown().await;
 }

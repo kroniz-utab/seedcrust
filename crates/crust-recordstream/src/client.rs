@@ -80,6 +80,10 @@ pub struct RecordStreamConfig {
     pub max_info_pending_records: usize,
     /// Maximum interleaved waveform payload bytes buffered during `request_info()`.
     pub max_info_pending_bytes: usize,
+    /// `shm://` with a backfill endpoint: ask the server for its ring identity (`INFO ID`
+    /// `ring_epoch`) at start and after every SHM overrun. A changed epoch means the ring was
+    /// recreated, so checkpoints are discarded and the stream resumes from the oldest packet.
+    pub check_ring_epoch: bool,
 }
 
 impl RecordStreamConfig {
@@ -100,6 +104,7 @@ impl RecordStreamConfig {
             shm_overrun_headroom: None,
             max_info_pending_records: DEFAULT_MAX_INFO_PENDING_RECORDS,
             max_info_pending_bytes: DEFAULT_MAX_INFO_PENDING_BYTES,
+            check_ring_epoch: false,
         }
     }
 }
@@ -268,6 +273,9 @@ struct ShmTransportState {
     lookahead: Option<WaveformEnvelope>,
     shm_synced: bool,
     last_seen_shm_seq: Option<u64>,
+    epoch_probe_due: bool,
+    /// Set after a failed probe so an unreachable server is retried once per backoff step, not per poll.
+    epoch_probe_retry_at: Option<tokio::time::Instant>,
 }
 
 struct SeedLinkTransportState {
@@ -294,6 +302,8 @@ pub struct RecordStream {
     transport: TransportState,
     last_seq: Option<u64>,
     backfill_events: u64,
+    /// Last known server ring identity (opaque string); persisted in the state file.
+    ring_epoch: Option<String>,
 }
 
 impl RecordStream {
@@ -328,11 +338,14 @@ impl RecordStream {
                         lookahead: None,
                         shm_synced: false,
                         last_seen_shm_seq: None,
+                        epoch_probe_due: config.check_ring_epoch && backfill.is_some(),
+                        epoch_probe_retry_at: None,
                     })),
                     config,
                     session,
                     last_seq: initial_last_seq,
                     backfill_events: 0,
+                    ring_epoch: None,
                 })
             }
             StreamEndpoint::Auto { shm_path, remote } => {
@@ -351,11 +364,14 @@ impl RecordStream {
                             lookahead: None,
                             shm_synced: false,
                             last_seen_shm_seq: None,
+                            epoch_probe_due: config.check_ring_epoch,
+                            epoch_probe_retry_at: None,
                         })),
                         config,
                         session,
                         last_seq: initial_last_seq,
                         backfill_events: 0,
+                        ring_epoch: None,
                     });
                 }
 
@@ -381,6 +397,7 @@ impl RecordStream {
                     session,
                     last_seq: initial_last_seq,
                     backfill_events: 0,
+                    ring_epoch: None,
                 };
                 stream.ensure_seedlink_connected(None).await?;
                 Ok(stream)
@@ -402,6 +419,7 @@ impl RecordStream {
                     session,
                     last_seq: initial_last_seq,
                     backfill_events: 0,
+                    ring_epoch: None,
                 };
                 stream.ensure_seedlink_connected(None).await?;
                 Ok(stream)
@@ -452,6 +470,7 @@ impl RecordStream {
             })),
             last_seq: None,
             backfill_events: 0,
+            ring_epoch: None,
         })
     }
 
@@ -506,24 +525,47 @@ impl RecordStream {
         items
     }
 
+    /// Checkpoint entries for wildcard stream configs, which carry no per-packet progress.
+    pub fn wildcard_state_entries(&self) -> Vec<StateEntry> {
+        self.session
+            .handshake
+            .streams
+            .iter()
+            .filter(|st| st.is_wildcard())
+            .map(|st| StateEntry {
+                station_id: st.station_id.clone(),
+                // `ALL` (e.g. after a ring reset) is saved as `0` = "nothing seen": `None` would
+                // restart without a backfill and skip what the SHM window no longer holds.
+                sequence: st
+                    .last_seq
+                    .filter(|&s| s != SL_UNSET_SEQUENCE)
+                    .map(|s| if s == SL_ALL_DATA_SEQUENCE { 0 } else { s }),
+                timestamp: st.last_timestamp.clone(),
+            })
+            .collect()
+    }
+
+    /// Checkpoint entry for one station as of the last record this stream returned for it.
+    pub fn progress_entry(&self, station_id: &str) -> Option<StateEntry> {
+        self.session.progress.get(station_id).map(|p| StateEntry {
+            station_id: p.station_id.clone(),
+            sequence: Some(p.last_seq),
+            timestamp: p.last_timestamp.clone(),
+        })
+    }
+
+    /// Last known server ring identity, if any.
+    pub fn ring_epoch(&self) -> Option<&str> {
+        self.ring_epoch.as_deref()
+    }
+
     /// Export current per-stream progress as a [`StateFile`] and write it atomically to `path`.
     pub fn save_state(
         &self,
         path: impl AsRef<Path>,
         format: StateFileFormat,
     ) -> Result<(), RecordStreamError> {
-        let mut entries = Vec::new();
-        for st in &self.session.handshake.streams {
-            if st.is_wildcard() {
-                entries.push(StateEntry {
-                    station_id: st.station_id.clone(),
-                    sequence: st
-                        .last_seq
-                        .filter(|&s| s != SL_UNSET_SEQUENCE && s != SL_ALL_DATA_SEQUENCE),
-                    timestamp: st.last_timestamp.clone(),
-                });
-            }
-        }
+        let mut entries = self.wildcard_state_entries();
         for prog in self.stream_progress() {
             entries.push(StateEntry {
                 station_id: prog.station_id,
@@ -531,11 +573,16 @@ impl RecordStream {
                 timestamp: prog.last_timestamp,
             });
         }
-        StateFile::new(entries).write_atomic(path, format)
+        let mut state = StateFile::new(entries);
+        state.ring_epoch = self.ring_epoch.clone();
+        state.write_atomic(path, format)
     }
 
     /// Apply previously recovered [`StateFile`] checkpoints to the stream configurations.
     pub fn apply_state_file(&mut self, state: &StateFile) {
+        if state.ring_epoch.is_some() {
+            self.ring_epoch = state.ring_epoch.clone();
+        }
         for entry in &state.entries {
             let mut matched = self.session.handshake.streams.is_empty();
             if let Some(st) = self
@@ -768,6 +815,32 @@ impl RecordStream {
         let io_timeout = self.config.io_timeout;
 
         loop {
+            // 0. Ring identity check. The flag is cleared only after the probe completes, so a
+            // cancelled `select!` branch simply probes again on the next call.
+            let probe_ep = match &self.transport {
+                TransportState::Shm(shm)
+                    if shm.epoch_probe_due
+                        && shm
+                            .epoch_probe_retry_at
+                            .is_none_or(|t| tokio::time::Instant::now() >= t) =>
+                {
+                    shm.backfill_endpoint.clone()
+                }
+                _ => None,
+            };
+            if let Some(ep) = probe_ep {
+                match fetch_ring_epoch(&self.config, ep).await {
+                    Ok(server_epoch) => self.adopt_server_epoch(server_epoch),
+                    // Unreachable: the flag stays set, so the new ring is not judged by the old watermark for good.
+                    Err(()) => {
+                        let retry_at = tokio::time::Instant::now() + self.config.backoff.initial;
+                        if let TransportState::Shm(shm) = &mut self.transport {
+                            shm.epoch_probe_retry_at = Some(retry_at);
+                        }
+                    }
+                }
+            }
+
             // 1. Lazily stream one backfill record at a time (O(1) RAM, cancel-safe across select!).
             let backfill_pending = match &self.transport {
                 TransportState::Shm(shm) => shm.backfill.pending,
@@ -845,6 +918,9 @@ impl RecordStream {
                             None
                         }
                         ReadOutcome::OverrunGap { missed } => {
+                            // A recreated ring reattaches as an overrun; re-verify its identity.
+                            shm.epoch_probe_due =
+                                self.config.check_ring_epoch && shm.backfill_endpoint.is_some();
                             let watermark =
                                 self.last_seq.into_iter().chain(shm.last_seen_shm_seq).max();
                             let mut initiate_backfill = false;
@@ -976,6 +1052,46 @@ impl RecordStream {
             if should_sleep {
                 tokio::time::sleep(poll_interval).await;
             }
+        }
+    }
+
+    /// Compare the server's ring epoch with the checkpointed one. A mismatch means the ring was
+    /// recreated: its sequences restart at 1, so every watermark is meaningless. Drop them and
+    /// backfill from the oldest packet instead of silently discarding the new ring as "already seen".
+    /// A reachable server that advertises no epoch keeps the seq-regression heuristic.
+    fn adopt_server_epoch(&mut self, server_epoch: Option<String>) {
+        if let TransportState::Shm(shm) = &mut self.transport {
+            shm.epoch_probe_due = false;
+            shm.epoch_probe_retry_at = None;
+        }
+        let Some(new) = server_epoch else { return };
+        let Some(old) = self.ring_epoch.replace(new.clone()) else {
+            return;
+        };
+        if old == new {
+            return;
+        }
+        warn!(
+            kind = "ring_reset",
+            old_epoch = %old,
+            new_epoch = %new,
+            last_seq = ?self.last_seq,
+            "ring_loss"
+        );
+        self.last_seq = None;
+        self.session.progress.clear();
+        for st in self
+            .config
+            .streams
+            .iter_mut()
+            .chain(self.session.handshake.streams.iter_mut())
+        {
+            st.last_seq = Some(SL_ALL_DATA_SEQUENCE);
+            st.last_timestamp = None;
+        }
+        if let TransportState::Shm(shm) = &mut self.transport {
+            shm.last_seen_shm_seq = None;
+            shm.backfill.start_episode(None);
         }
     }
 
@@ -2215,7 +2331,42 @@ fn open_shm_reader(
 
 /// Normal SHM/backfill overlap drops are small; a drop this far below `last_seq` means the ring was reset.
 const SEQ_REGRESSION_THRESHOLD: u64 = 1_000_000;
+const RING_EPOCH_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const SEQ_REGRESSION_WARN_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Ask the server for its ring identity via `INFO ID`. `Err` when unreachable (retry later),
+/// `Ok(None)` when it answered without an epoch.
+async fn fetch_ring_epoch(
+    config: &RecordStreamConfig,
+    endpoint: SeedLinkEndpoint,
+) -> Result<Option<String>, ()> {
+    // Short bound: SHM reading is paused while probing, so a mute server must not stall it for `io_timeout`.
+    let limit = config.io_timeout.min(RING_EPOCH_PROBE_TIMEOUT);
+    let mut cfg = config.clone();
+    cfg.endpoint = StreamEndpoint::SeedLink(endpoint);
+    tokio::time::timeout(limit, async {
+        let mut probe = RecordStream::connect_info_only(cfg).await.map_err(drop)?;
+        let body = probe.request_info(InfoLevel::Id).await.map_err(drop)?;
+        Ok(parse_ring_epoch(&body))
+    })
+    .await
+    .unwrap_or(Err(()))
+}
+
+/// Extracts `"ring_epoch":"<hex>"` from the v4 `INFO ID` JSON (no JSON dependency for one field).
+fn parse_ring_epoch(body: &[u8]) -> Option<String> {
+    let rest = std::str::from_utf8(body)
+        .ok()?
+        .split_once("\"ring_epoch\"")?
+        .1
+        .trim_start()
+        .strip_prefix(':')?
+        .trim_start()
+        .strip_prefix('"')?;
+    let epoch = rest.split('"').next()?;
+    (!epoch.is_empty() && epoch.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .then(|| epoch.to_string())
+}
 
 fn record_ring_loss(kind: &'static str, skipped: u64) -> u64 {
     static BACKFILL_GAP: AtomicU64 = AtomicU64::new(0);
@@ -2292,6 +2443,14 @@ fn clear_stale_lookahead(shm: &mut ShmTransportState, last_seq: Option<u64>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_ring_epoch_reads_info_id_json() {
+        let body = br#"{"software":"x","ring_epoch": "00ab12cd34ef5678","started":"t"}"#;
+        assert_eq!(parse_ring_epoch(body).as_deref(), Some("00ab12cd34ef5678"));
+        assert_eq!(parse_ring_epoch(br#"{"software":"x"}"#), None);
+        assert_eq!(parse_ring_epoch(br#"{"ring_epoch":""}"#), None);
+    }
 
     #[test]
     fn seq_regression_threshold_and_rate_limit() {

@@ -1,11 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use crust_plugin_sdk::{ScopeFilter, ScopeRule, ScopedStation, log_structured};
-use crust_recordstream::{RecordStream, StateFile, StateFileFormat};
+use crust_recordstream::{
+    RecordStream, RecordStreamError, StateEntry, StateFile, StateFileFormat, StreamRecord,
+};
 use tokio::sync::{Notify, mpsc};
 use tokio::time::{Instant as TokioInstant, MissedTickBehavior};
 use tracing::{info, warn};
@@ -14,6 +16,20 @@ use crate::archive::{ArchiveLayout, ArchiveSet};
 use crate::config::{ArchiverRunConfig, SyncMode};
 use crate::error::CrustArcError;
 use crate::retention::{PurgeReport, purge_archive_target, utc_today_yday};
+
+/// At least two workers so the reader never starves behind the archive writer's blocking I/O.
+fn worker_threads_for(cpus: usize) -> usize {
+    cpus.max(2)
+}
+
+/// Multi-thread runtime shared by the daemon and standalone entry points.
+pub fn build_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads_for(cpus))
+        .enable_all()
+        .build()
+}
 
 /// Wall-clock tick cadence for idle-FD eviction, idle tail flush, and bounded crash-sync intervals.
 const MAINTENANCE_TICK_INTERVAL: Duration = Duration::from_millis(500);
@@ -267,6 +283,218 @@ pub struct ArchiverSummary {
     pub backfill_events: u64,
 }
 
+/// A reader that waits this long on a full queue counts one `reader_blocked` event and warns once.
+const QUEUE_BLOCK_WARN_AFTER: Duration = Duration::from_secs(1);
+
+/// Reader -> writer queue item. The queue is ordered, so END or an error arrives after every
+/// record that was read before it.
+// `Record` is the hot variant; boxing it would cost an allocation per record.
+#[allow(clippy::large_enum_variant)]
+enum Queued {
+    Record {
+        rec: StreamRecord,
+        /// The stream's own checkpoint entry for this record's station, as of this record.
+        progress: Option<StateEntry>,
+    },
+    /// The stream adopted a different server ring epoch (checkpoints must be reset on mismatch).
+    Epoch(String),
+    End,
+    Err(RecordStreamError),
+    /// The reader obeyed `Reader::stop`; nothing follows.
+    Stopped,
+}
+
+/// Process-wide count of reader blocks longer than `QUEUE_BLOCK_WARN_AFTER` (nothing is dropped).
+static READER_BLOCKED_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// See `READER_BLOCKED_TOTAL`.
+pub fn reader_blocked_total() -> u64 {
+    READER_BLOCKED_TOTAL.load(Ordering::Relaxed)
+}
+
+#[derive(Default)]
+struct ReaderStats {
+    backfill_events: AtomicU64,
+}
+
+/// Checkpoint built only from records the writer has consumed. The reader runs ahead of the
+/// archive writer, so `RecordStream::save_state` would name records that are queued but not yet
+/// archived; a crash would then skip them (ADR-0005: flush buffers, then state).
+struct Checkpoint {
+    wildcards: Vec<StateEntry>,
+    progress: BTreeMap<String, StateEntry>,
+    ring_epoch: Option<String>,
+}
+
+impl Checkpoint {
+    fn from_stream(stream: &RecordStream) -> Self {
+        Self {
+            wildcards: stream.wildcard_state_entries(),
+            progress: stream
+                .stream_progress()
+                .into_iter()
+                .map(|p| {
+                    let e = StateEntry {
+                        station_id: p.station_id.clone(),
+                        sequence: Some(p.last_seq),
+                        timestamp: p.last_timestamp,
+                    };
+                    (p.station_id, e)
+                })
+                .collect(),
+            ring_epoch: stream.ring_epoch().map(str::to_owned),
+        }
+    }
+
+    /// Mirrors `RecordStream::adopt_server_epoch`: a changed epoch drops every watermark.
+    fn adopt_epoch(&mut self, new: String) {
+        if self
+            .ring_epoch
+            .replace(new.clone())
+            .is_some_and(|old| old != new)
+        {
+            self.progress.clear();
+            for w in &mut self.wildcards {
+                w.sequence = Some(0);
+                w.timestamp = None;
+            }
+        }
+    }
+
+    fn save(&self, path: &Path, format: StateFileFormat) -> Result<(), CrustArcError> {
+        let mut state = StateFile::new(
+            self.wildcards
+                .iter()
+                .chain(self.progress.values())
+                .cloned()
+                .collect(),
+        );
+        state.ring_epoch = self.ring_epoch.clone();
+        Ok(state.write_atomic(path, format)?)
+    }
+}
+
+struct Reader {
+    rx: mpsc::Receiver<Queued>,
+    task: tokio::task::JoinHandle<()>,
+    stats: Arc<ReaderStats>,
+    stop: Arc<Notify>,
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Move `stream` into its own task feeding a bounded queue. The reader keeps draining SHM / the
+/// socket while the writer is busy; when the queue is full it blocks (the ring is the backstop).
+fn spawn_reader(stream: RecordStream, queue_records: usize) -> (Checkpoint, Reader) {
+    let checkpoint = Checkpoint::from_stream(&stream);
+    let (tx, rx) = mpsc::channel(queue_records.max(1));
+    let stats = Arc::new(ReaderStats::default());
+    let stop = Arc::new(Notify::new());
+    let task = tokio::spawn(read_loop(
+        stream,
+        tx,
+        Arc::clone(&stats),
+        Arc::clone(&stop),
+        queue_records,
+    ));
+    (
+        checkpoint,
+        Reader {
+            rx,
+            task,
+            stats,
+            stop,
+        },
+    )
+}
+
+async fn read_loop(
+    mut stream: RecordStream,
+    tx: mpsc::Sender<Queued>,
+    stats: Arc<ReaderStats>,
+    stop: Arc<Notify>,
+    queue_records: usize,
+) {
+    let mut epoch = stream.ring_epoch().map(str::to_owned);
+    loop {
+        let res = tokio::select! {
+            biased;
+            _ = stop.notified() => {
+                enqueue(&tx, Queued::Stopped, queue_records).await;
+                return;
+            }
+            res = stream.next_record() => res,
+        };
+        stats
+            .backfill_events
+            .store(stream.backfill_events(), Ordering::Relaxed);
+        let item = match res {
+            Ok(Some(rec)) => {
+                // The epoch probe runs inside `next_record`, before the record it precedes.
+                if let Some(new) = stream.ring_epoch()
+                    && epoch.as_deref() != Some(new)
+                {
+                    epoch = Some(new.to_owned());
+                    if !enqueue(&tx, Queued::Epoch(new.to_owned()), queue_records).await {
+                        return;
+                    }
+                }
+                let progress = stream.progress_entry(&rec.station_id);
+                Queued::Record { rec, progress }
+            }
+            Ok(None) => Queued::End,
+            Err(e) => Queued::Err(e),
+        };
+        let last = !matches!(item, Queued::Record { .. });
+        if !enqueue(&tx, item, queue_records).await || last {
+            return;
+        }
+    }
+}
+
+/// `false` when the writer is gone. Blocks while the queue is full; one WARN per blocked episode.
+async fn enqueue(tx: &mpsc::Sender<Queued>, item: Queued, queue_records: usize) -> bool {
+    let permit = match tx.try_reserve() {
+        Ok(p) => p,
+        Err(mpsc::error::TrySendError::Closed(())) => return false,
+        Err(mpsc::error::TrySendError::Full(())) => {
+            let since = TokioInstant::now();
+            let mut warned = false;
+            let permit = loop {
+                match tokio::time::timeout(QUEUE_BLOCK_WARN_AFTER, tx.reserve()).await {
+                    Ok(Ok(p)) => break p,
+                    Ok(Err(_)) => return false,
+                    Err(_) if !warned => {
+                        warned = true;
+                        let total = READER_BLOCKED_TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
+                        // Blocking loses nothing: the ring still holds what we are not reading.
+                        warn!(
+                            kind = "reader_blocked",
+                            queue_records,
+                            total,
+                            "archive writer is slow; reader blocked on a full queue"
+                        );
+                    }
+                    Err(_) => {}
+                }
+            };
+            if warned {
+                info!(
+                    blocked_secs = since.elapsed().as_secs_f64(),
+                    "archive queue has room again; reader resumed"
+                );
+            }
+            permit
+        }
+    };
+    permit.send(item);
+    true
+}
+
 /// Run the standalone CLI archiver until `END` (dial-up/fetch) or `SIGINT`/`SIGTERM`.
 pub async fn run_standalone(config: ArchiverRunConfig) -> Result<ArchiverSummary, CrustArcError> {
     let shutdown = Arc::new(Notify::new());
@@ -297,7 +525,8 @@ pub async fn run_archiver(
     .with_max_open_files(config.max_open_files);
     let mut visibility = StationVisibility::from_config(&config);
 
-    let mut stream = connect_with_state(&config).await?;
+    let (mut checkpoint, mut reader) =
+        spawn_reader(connect_with_state(&config).await?, config.queue_records);
     let mut summary = ArchiverSummary::default();
     let mut interval_packets: u64 = 0;
     let start_now = TokioInstant::now();
@@ -377,7 +606,7 @@ pub async fn run_archiver(
                         purge_scheduler.cancel_in_flight();
                         if let Err(err) = flush_and_save_state(
                             &mut archives,
-                            &stream,
+                            &checkpoint,
                             config.state_file.as_deref(),
                             config.state_format,
                         ) {
@@ -413,13 +642,9 @@ pub async fn run_archiver(
                         }
                         config = *new_cfg;
                         if endpoint_changed {
-                            match connect_with_state(&config).await {
-                                Ok(new_stream) => stream = new_stream,
-                                Err(err) => {
-                                    loop_err = Some(err);
-                                    break;
-                                }
-                            }
+                            // Let the old reader finish what it queued; the writer reconnects from
+                            // the resulting checkpoint when `Queued::Stopped` arrives.
+                            reader.stop.notify_one();
                         }
                         purge_scheduler.on_reload(
                             writer_targets_changed,
@@ -458,13 +683,13 @@ pub async fn run_archiver(
                     let res = match config.sync_mode {
                         SyncMode::Periodic | SyncMode::Strict => flush_and_save_state(
                             &mut archives,
-                            &stream,
+                            &checkpoint,
                             config.state_file.as_deref(),
                             config.state_format,
                         ),
                         SyncMode::Buffered => flush_buffered_and_save_state(
                             &mut archives,
-                            &stream,
+                            &checkpoint,
                             config.state_file.as_deref(),
                             config.state_format,
                         ),
@@ -479,18 +704,49 @@ pub async fn run_archiver(
                 }
                 purge_scheduler.on_maintenance_tick(&config, &archives, now);
             }
-            next_res = stream.next_record() => {
+            next_res = reader.rx.recv() => {
                 match next_res {
-                    Err(err) => {
+                    None => {
+                        loop_err = Some(CrustArcError::Config("stream reader task ended unexpectedly".into()));
+                        break;
+                    }
+                    Some(Queued::Epoch(new)) => checkpoint.adopt_epoch(new),
+                    Some(Queued::Stopped) => {
+                        // Endpoint changed on reload: everything the old reader queued is archived,
+                        // so checkpoint it and reconnect from there (no loss, no replay).
+                        if let Err(err) = flush_and_save_state(
+                            &mut archives,
+                            &checkpoint,
+                            config.state_file.as_deref(),
+                            config.state_format,
+                        ) {
+                            loop_err = Some(err);
+                            break;
+                        }
+                        summary.backfill_events += reader.stats.backfill_events.load(Ordering::Relaxed);
+                        match connect_with_state(&config).await {
+                            Ok(new_stream) => {
+                                (checkpoint, reader) = spawn_reader(new_stream, config.queue_records);
+                            }
+                            Err(err) => {
+                                loop_err = Some(err);
+                                break;
+                            }
+                        }
+                        interval_packets = 0;
+                        has_uncheckpointed_data = false;
+                        last_checkpoint_at = TokioInstant::now();
+                    }
+                    Some(Queued::Err(err)) => {
                         warn!(error = %err, "record stream error; flushing archives before exit");
                         loop_err = Some(err.into());
                         break;
                     }
-                    Ok(None) => {
+                    Some(Queued::End) => {
                         info!("stream reached END");
                         break;
                     }
-                    Ok(Some(rec)) => {
+                    Some(Queued::Record { rec, progress }) => {
                         let now = TokioInstant::now();
                         if !has_uncheckpointed_data && !archives.has_pending_data() {
                             last_checkpoint_at = now;
@@ -529,6 +785,11 @@ pub async fn run_archiver(
                             }
                         }
 
+                        // Only now, with the record archived (or filtered out), may a checkpoint name it.
+                        if let Some(entry) = progress {
+                            checkpoint.progress.insert(entry.station_id.clone(), entry);
+                        }
+
                         if config.state_file.is_some() && config.state_interval > 0 {
                             interval_packets += 1;
                             if interval_packets >= config.state_interval {
@@ -537,7 +798,7 @@ pub async fn run_archiver(
                                     SyncMode::Strict => {
                                         if let Err(err) = flush_and_save_state(
                                             &mut archives,
-                                            &stream,
+                                            &checkpoint,
                                             config.state_file.as_deref(),
                                             config.state_format,
                                         ) {
@@ -550,7 +811,7 @@ pub async fn run_archiver(
                                     SyncMode::Buffered => {
                                         if let Err(err) = flush_buffered_and_save_state(
                                             &mut archives,
-                                            &stream,
+                                            &checkpoint,
                                             config.state_file.as_deref(),
                                             config.state_format,
                                         ) {
@@ -568,7 +829,7 @@ pub async fn run_archiver(
                                         if sync_due {
                                             if let Err(err) = flush_and_save_state(
                                                 &mut archives,
-                                                &stream,
+                                                &checkpoint,
                                                 config.state_file.as_deref(),
                                                 config.state_format,
                                             ) {
@@ -598,9 +859,7 @@ pub async fn run_archiver(
     let shutdown_res = archives.shutdown();
     let state_res: Result<(), CrustArcError> = if shutdown_res.is_ok() && save_state_on_exit {
         if let Some(state_path) = config.state_file.as_deref() {
-            stream
-                .save_state(state_path, config.state_format)
-                .map_err(CrustArcError::from)
+            checkpoint.save(state_path, config.state_format)
         } else {
             Ok(())
         }
@@ -620,7 +879,7 @@ pub async fn run_archiver(
 
     shutdown_res?;
     state_res?;
-    summary.backfill_events = stream.backfill_events();
+    summary.backfill_events += reader.stats.backfill_events.load(Ordering::Relaxed);
 
     Ok(summary)
 }
@@ -659,28 +918,28 @@ async fn connect_with_state(config: &ArchiverRunConfig) -> Result<RecordStream, 
 /// Strictly ordered durability flush:
 /// 1. Write & 3-phase `sync_data` all buffered archive records to disk.
 /// 2. Atomically persist State File (`.tmp` -> `write` -> `flush` -> `fsync` -> `rename`).
-pub fn flush_and_save_state(
+fn flush_and_save_state(
     archives: &mut ArchiveSet,
-    stream: &RecordStream,
+    checkpoint: &Checkpoint,
     state_file: Option<&Path>,
     state_format: StateFileFormat,
 ) -> Result<(), CrustArcError> {
     archives.flush_all(true)?;
     if let Some(path) = state_file {
-        stream.save_state(path, state_format)?;
+        checkpoint.save(path, state_format)?;
     }
     Ok(())
 }
 
 fn flush_buffered_and_save_state(
     archives: &mut ArchiveSet,
-    stream: &RecordStream,
+    checkpoint: &Checkpoint,
     state_file: Option<&Path>,
     state_format: StateFileFormat,
 ) -> Result<(), CrustArcError> {
     archives.flush_buffers()?;
     if let Some(path) = state_file {
-        stream.save_state(path, state_format)?;
+        checkpoint.save(path, state_format)?;
     }
     Ok(())
 }
@@ -715,5 +974,36 @@ async fn wait_for_termination_signal() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_keeps_two_workers_on_a_single_cpu_host() {
+        assert_eq!(worker_threads_for(1), 2);
+        assert_eq!(worker_threads_for(8), 8);
+    }
+
+    #[test]
+    fn ring_reset_checkpoints_wildcards_at_zero_not_none() {
+        let wild = |seq| StateEntry {
+            station_id: "*".into(),
+            sequence: seq,
+            timestamp: Some("t".into()),
+        };
+        let mut cp = Checkpoint {
+            wildcards: vec![wild(Some(500))],
+            progress: BTreeMap::from([("XX_A".to_string(), wild(Some(500)))]),
+            ring_epoch: Some("e1".into()),
+        };
+        cp.adopt_epoch("e2".into());
+        // `None` would make a restart skip the backfill of the new ring.
+        assert_eq!(cp.wildcards[0].sequence, Some(0));
+        assert_eq!(cp.wildcards[0].timestamp, None);
+        assert!(cp.progress.is_empty());
+        assert_eq!(cp.ring_epoch.as_deref(), Some("e2"));
     }
 }

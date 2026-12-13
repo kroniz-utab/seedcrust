@@ -140,6 +140,10 @@ impl Driver for ChainDriver {
         })
     }
 
+    fn is_running(&self) -> bool {
+        self.task.as_ref().is_some_and(|t| !t.is_finished())
+    }
+
     fn stop(&mut self) -> DriverFuture<'_, Result<(), DriverError>> {
         Box::pin(async move {
             if let Some(tx) = self.stop_tx.take() {

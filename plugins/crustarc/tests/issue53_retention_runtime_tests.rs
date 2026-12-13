@@ -95,6 +95,7 @@ fn build_shm_config(
         buffer_blocks: 0,
         idle_timeout_secs: 300,
         max_open_files: None,
+        queue_records: crustarc::config::DEFAULT_QUEUE_RECORDS,
         overlap: OverlapFilterConfig::default(),
         state_file,
         state_format: StateFileFormat::V2,

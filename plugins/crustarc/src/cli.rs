@@ -370,6 +370,7 @@ fn parse_standalone_args(args: &[String]) -> Result<CliMode, CrustArcError> {
 
     let mut stream_config = RecordStreamConfig::new(endpoint, streams);
     stream_config.user_agent = format!("crustarc/{}", env!("CARGO_PKG_VERSION"));
+    stream_config.check_ring_epoch = true;
     stream_config.dialup = dialup;
     stream_config.batch_mode = batch_mode;
     stream_config.start_time = start_time;
@@ -391,6 +392,7 @@ fn parse_standalone_args(args: &[String]) -> Result<CliMode, CrustArcError> {
         buffer_blocks,
         idle_timeout_secs,
         max_open_files,
+        queue_records: crate::config::DEFAULT_QUEUE_RECORDS,
         overlap: OverlapFilterConfig {
             initial_overlap_secs,
             continuous_overlap_secs,

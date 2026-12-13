@@ -361,25 +361,15 @@ pub struct ServerStationSlot {
     pub start_time: Option<String>,
     pub end_time: Option<String>,
     pub fetch_mode: bool,
-    /// Stations claimed by prior slots (for v4 prior-match exclusion semantics).
-    pub excluded_patterns: Vec<String>,
 }
 
 impl ServerStationSlot {
-    /// Check whether a candidate `(station_id, source_id, data_type)` matches this slot
-    /// while respecting prior-match exclusion.
+    /// Check whether a candidate `(station_id, source_id, data_type)` matches this slot's own
+    /// pattern and selectors. Prior-match exclusion is the caller's job: only the first slot
+    /// whose pattern matches the station may deliver (see [`ServerSession::matches_packet`]).
     pub fn matches(&self, station_id: &str, sid: &SourceId, data_type: char) -> bool {
-        if !glob_match(station_id, &self.station_pattern) {
-            return false;
-        }
-        if self
-            .excluded_patterns
-            .iter()
-            .any(|prior| glob_match(station_id, prior))
-        {
-            return false;
-        }
-        selectors_match(&self.selectors, sid, data_type)
+        glob_match(station_id, &self.station_pattern)
+            && selectors_match(&self.selectors, sid, data_type)
     }
 }
 
@@ -419,7 +409,8 @@ pub struct ServerSession {
     pub single_station_default: Option<String>,
     pub slots: Vec<ServerStationSlot>,
     current_slot: Option<ServerStationSlot>,
-    prior_patterns: Vec<String>,
+    /// Max `STATION` slots per session (`0` = unlimited).
+    max_slots: usize,
     has_station_cmd: bool,
 }
 
@@ -437,9 +428,15 @@ impl ServerSession {
             single_station_default: None,
             slots: Vec::new(),
             current_slot: None,
-            prior_patterns: Vec::new(),
+            max_slots: 0,
             has_station_cmd: false,
         }
+    }
+
+    /// Cap the number of `STATION` slots per session (`0` = unlimited).
+    pub fn with_max_slots(mut self, max_slots: usize) -> Self {
+        self.max_slots = max_slots;
+        self
     }
 
     /// Set the implicit station ID used if a v3 client enters single-station mode
@@ -558,6 +555,15 @@ impl ServerSession {
                         extended: None,
                     })];
                 }
+                // Checked before flushing so a rejected STATION leaves the pending slot alone.
+                if self.max_slots != 0
+                    && self.slots.len() + usize::from(self.current_slot.is_some()) >= self.max_slots
+                {
+                    return self.maybe_batch_err(
+                        V4ErrorCode::Limit,
+                        format!("too many STATION slots (max {})", self.max_slots),
+                    );
+                }
                 self.has_station_cmd = true;
                 self.flush_current_slot();
                 let pat = arg.to_station_id();
@@ -568,7 +574,6 @@ impl ServerSession {
                     start_time: None,
                     end_time: None,
                     fetch_mode: false,
-                    excluded_patterns: self.prior_patterns.clone(),
                 });
                 self.maybe_batch_ok()
             }
@@ -712,11 +717,13 @@ impl ServerSession {
     }
 
     /// Evaluate whether a packet for `station_id` + `SourceId` + `data_type` matches any
-    /// configured subscription slot (applying prior-match exclusion automatically).
+    /// configured subscription slot. Prior-match exclusion: the first slot whose station
+    /// pattern matches claims the station, even when its selectors then reject the packet.
     pub fn matches_packet(&self, station_id: &str, sid: &SourceId, data_type: char) -> bool {
         self.slots
             .iter()
-            .any(|slot| slot.matches(station_id, sid, data_type))
+            .find(|slot| glob_match(station_id, &slot.station_pattern))
+            .is_some_and(|slot| slot.matches(station_id, sid, data_type))
     }
 
     fn ensure_current_slot(&mut self) -> &mut ServerStationSlot {
@@ -724,7 +731,6 @@ impl ServerSession {
             .single_station_default
             .clone()
             .unwrap_or_else(|| "*".to_string());
-        let prior = self.prior_patterns.clone();
         self.current_slot.get_or_insert_with(|| ServerStationSlot {
             station_pattern: pat,
             selectors: Vec::new(),
@@ -732,13 +738,11 @@ impl ServerSession {
             start_time: None,
             end_time: None,
             fetch_mode: false,
-            excluded_patterns: prior,
         })
     }
 
     fn flush_current_slot(&mut self) {
         if let Some(slot) = self.current_slot.take() {
-            self.prior_patterns.push(slot.station_pattern.clone());
             self.slots.push(slot);
         }
     }

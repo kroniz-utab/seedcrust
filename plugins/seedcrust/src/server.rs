@@ -11,7 +11,7 @@ use crust_plugin_sdk::log_structured;
 use crust_slink_proto::{
     Command, CrossVersionEncoder, HelloResponse, ProtocolVersion, SL_ALL_DATA_SEQUENCE,
     ServerAction, ServerPhase, ServerReply, ServerSession, ServerStationSlot, V4ErrorCode, V4Frame,
-    chunk_v3_info_xml, try_read_command_line,
+    chunk_v3_info_xml, glob_match, try_read_command_line,
 };
 use rustls::ServerConfig as RustlsServerConfig;
 use rustls_pki_types::CertificateDer;
@@ -64,6 +64,7 @@ pub struct SeedcrustRuntimeSnapshot {
     pub single_station: Option<String>,
     pub io_timeout: Duration,
     pub max_connections: usize,
+    pub max_station_slots: usize,
     pub auth: Authenticator,
 }
 
@@ -86,6 +87,7 @@ impl SeedcrustRuntimeSnapshot {
             single_station,
             io_timeout: Duration::from_secs(cfg.server.io_timeout_secs.max(1)),
             max_connections: cfg.server.max_connections.max(1),
+            max_station_slots: cfg.server.max_station_slots,
             auth,
         })
     }
@@ -278,6 +280,16 @@ fn ring_skipped(cursor: u64, oldest: u64) -> Option<u64> {
     (cursor < oldest).then(|| oldest - cursor)
 }
 
+/// `client_lapped` gap, ignoring the first drain: init clamps quiet stations to `oldest`, so one
+/// append before that drain evicts a packet the client never owned (false positive, #115).
+fn client_lapped_skipped(cursor: u64, oldest: u64, first_drain: bool) -> Option<u64> {
+    if first_drain {
+        None
+    } else {
+        ring_skipped(cursor, oldest)
+    }
+}
+
 /// Add `skipped` to the process-wide counter for `kind`; returns the new total.
 fn record_ring_loss(kind: &'static str, skipped: u64) -> u64 {
     static REQUEST_OLDER: AtomicU64 = AtomicU64::new(0);
@@ -298,6 +310,8 @@ struct ActiveSlotRuntime {
     end_time: Option<NsTime>,
     saw_past_end: bool,
     finished: bool,
+    /// True until the first drain has run the `client_lapped` check.
+    fresh: bool,
 }
 
 async fn handle_client_stream<S>(
@@ -315,7 +329,8 @@ async fn handle_client_stream<S>(
         Err(_) => return,
     };
 
-    let mut session = ServerSession::new(snapshot.auth.require_auth());
+    let mut session =
+        ServerSession::new(snapshot.auth.require_auth()).with_max_slots(snapshot.max_station_slots);
     if let Some(single) = &snapshot.single_station {
         session = session.with_single_station(single.clone());
     }
@@ -777,6 +792,8 @@ fn init_active_slots(
         let cursor_seq = match slot.start_seq {
             Some(SL_ALL_DATA_SEQUENCE) => oldest_seq,
             Some(n) => match session.protocol {
+                // Past the ring head (ring was reset): replay from oldest instead of waiting silently.
+                ProtocolVersion::V4_0 if n > next_seq => oldest_seq,
                 ProtocolVersion::V4_0 => {
                     // Per-station resumes (crustarc) often carry an old seq for a quiet station: only
                     // report when that station really had packets evicted at or after `n`.
@@ -804,6 +821,8 @@ fn init_active_slots(
                     }
                     n.max(oldest_seq)
                 }
+                // A time window filters for itself: skipping to the wrap point would drop older data.
+                ProtocolVersion::V3_1 if n == 0 && start_time.is_some() => oldest_seq,
                 // v3 sequence numbers wrap, so a miss is ambiguous: no loss event there.
                 ProtocolVersion::V3_1 => guard.resolve_v3_start_seq(n as u32),
             },
@@ -822,6 +841,7 @@ fn init_active_slots(
             end_time,
             saw_past_end: false,
             finished: false,
+            fresh: true,
         });
     }
     (slots, next_seq)
@@ -886,7 +906,9 @@ where
     // 1,000-station session doesn't log or count the same gap 1,000 times). read_from moves
     // every cursor past `oldest` below, so it fires once per lapping event.
     // `skipped` counts ring packets for all stations: an upper bound for this client's selection.
-    if let Some(skipped) = oldest.and_then(|o| ring_skipped(min_cursor, o)) {
+    let first_drain = slots.iter().any(|s| s.fresh);
+    slots.iter_mut().for_each(|s| s.fresh = false);
+    if let Some(skipped) = oldest.and_then(|o| client_lapped_skipped(min_cursor, o, first_drain)) {
         let total = record_ring_loss("client_lapped", skipped);
         tracing::warn!(
             kind = "client_lapped",
@@ -934,51 +956,51 @@ where
         let station_visible = scope.is_station_visible(&pkt.station_id)
             && auth.allows_station(identity, &pkt.station_id);
 
-        for s in slots.iter_mut() {
-            if s.finished {
-                continue;
+        // Prior-match exclusion: the first slot whose pattern matches claims the station (even
+        // if finished or its selectors reject), so only that slot may deliver this packet.
+        let Some(s) = slots
+            .iter_mut()
+            .find(|s| glob_match(&pkt.station_id, &s.slot.station_pattern))
+        else {
+            continue;
+        };
+        if s.finished {
+            continue;
+        }
+        let slot_is_fetch = fetch_only || s.slot.fetch_mode;
+        if slot_is_fetch && pkt.seq >= fetch_snapshot_end {
+            s.finished = true;
+            continue;
+        }
+        if pkt.seq < s.cursor_seq || !station_visible {
+            continue;
+        }
+        if !s
+            .slot
+            .matches(&pkt.station_id, &pkt.source_id, pkt.data_type)
+        {
+            continue;
+        }
+        if let Some(t0) = s.start_time
+            && pkt.end_time < t0
+        {
+            continue;
+        }
+        if let Some(t1) = s.end_time
+            && pkt.start_time > t1
+        {
+            if !slot_is_fetch {
+                s.saw_past_end = true;
             }
-            let slot_is_fetch = fetch_only || s.slot.fetch_mode;
-            if slot_is_fetch && pkt.seq >= fetch_snapshot_end {
-                s.finished = true;
-                continue;
-            }
-            if pkt.seq < s.cursor_seq {
-                continue;
-            }
+            continue;
+        }
 
-            if !station_visible {
-                continue;
+        if let Ok(frames) =
+            CrossVersionEncoder::encode(session.protocol, pkt.seq, &pkt.station_id, &pkt.raw)
+        {
+            for frame in frames {
+                write_all_timed(stream, &frame.bytes, io_timeout).await?;
             }
-            if !s
-                .slot
-                .matches(&pkt.station_id, &pkt.source_id, pkt.data_type)
-            {
-                continue;
-            }
-            if let Some(t0) = s.start_time
-                && pkt.end_time < t0
-            {
-                continue;
-            }
-            if let Some(t1) = s.end_time
-                && pkt.start_time > t1
-            {
-                if !slot_is_fetch {
-                    s.saw_past_end = true;
-                }
-                continue;
-            }
-
-            if let Ok(frames) =
-                CrossVersionEncoder::encode(session.protocol, pkt.seq, &pkt.station_id, &pkt.raw)
-            {
-                for frame in frames {
-                    write_all_timed(stream, &frame.bytes, io_timeout).await?;
-                }
-            }
-            // Prior-match exclusion: at most one slot delivers a given packet.
-            break;
         }
     }
 
@@ -1023,10 +1045,51 @@ mod ring_loss_tests {
     use super::*;
 
     #[test]
+    fn v3_time_window_with_seq_zero_still_starts_at_oldest_across_a_wrap() {
+        use crust_mseed::{Encoding, NsTime, PackOptions, SampleSlice, SourceId, pack_v2};
+        let dir = tempfile::tempdir().unwrap();
+        let mut rb = RingBuffer::open_or_create(dir.path().join("w.bin"), 32 * 1024).unwrap();
+        rb.set_next_seq(0x00FF_FFFF);
+        let sid = SourceId::from_nslc("XX", "WRAP", "00", "BHZ").unwrap();
+        let t = NsTime::from_ymd_hms_ns(2024, 1, 1, 0, 0, 0, 0).unwrap();
+        let mut opts = PackOptions::new(sid, t, 100.0);
+        opts.encoding = Encoding::Steim2;
+        opts.record_len = 512;
+        let rec = pack_v2(&opts, SampleSlice::I32(&[1, 2, 3]))
+            .unwrap()
+            .0
+            .pop()
+            .unwrap();
+        rb.append(&rec).unwrap();
+        rb.append(&rec).unwrap();
+        let ring = Arc::new(RwLock::new(rb));
+        let peer: SocketAddr = "127.0.0.1:1".parse().unwrap();
+
+        let start = |data: &str| {
+            let mut session = ServerSession::new(false);
+            session.handle_command("STATION WRAP XX");
+            session.handle_command(data);
+            session.handle_command("END");
+            init_active_slots(&session, &ring, peer).0[0].cursor_seq
+        };
+        assert_eq!(start("DATA 000000"), 0x0100_0000);
+        assert_eq!(start("DATA 000000 2024,01,01,00,00,00"), 0x00FF_FFFF);
+    }
+
+    #[test]
     fn ring_skipped_detects_only_older_cursors() {
         assert_eq!(ring_skipped(5, 10), Some(5));
         assert_eq!(ring_skipped(10, 10), None);
         assert_eq!(ring_skipped(11, 10), None);
+    }
+
+    #[test]
+    fn client_lapped_not_reported_for_clamp_then_evict_race() {
+        // init clamps the cursor to oldest (10); one append evicts it before the first drain.
+        assert_eq!(client_lapped_skipped(10, 11, true), None);
+        // after the first drain, a real lap is still reported
+        assert_eq!(client_lapped_skipped(10, 11, false), Some(1));
+        assert_eq!(client_lapped_skipped(11, 11, false), None);
     }
 
     #[test]

@@ -174,7 +174,9 @@ pub fn compute_hot_window(
                 (None, None) => default_lookback,
             }
         } else {
-            sel.start_ns.unwrap_or(default_lookback)
+            // Bound wildcard selections like exact ones: older data comes from the cold archive.
+            sel.start_ns
+                .map_or(default_lookback, |s| s.max(default_lookback))
         };
 
         if sel_hot_start > sel_end {
@@ -696,19 +698,19 @@ pub fn estimate_hot_record_bytes(rec: &HotWaveformRecord, target_format: Datasel
     }
 }
 
-/// Estimate bytes contributed by hot records that are not wholly covered by an accessible cold
-/// span (avoiding double-counting overlapping cold+hot packets before deduplication).
-pub fn estimate_non_overlapping_hot_bytes(
+/// Per-record output byte estimate for `hot_records`: `0` for records wholly covered by an
+/// accessible cold span (they are deduplicated, so cold+hot overlap is not counted twice).
+pub fn estimate_non_overlapping_hot_record_bytes(
     hot_records: &[HotWaveformRecord],
     cold_spans: &[SpanRecord],
     snap: &FdsnwsRuntimeSnapshot,
     identity: Option<&AuthIdentity>,
     target_format: DataselectFormat,
-) -> u64 {
+) -> Vec<u64> {
     hot_records
         .iter()
-        .filter(|rec| {
-            !cold_spans.iter().any(|sp| {
+        .map(|rec| {
+            let covered = cold_spans.iter().any(|sp| {
                 sp.network == rec.network
                     && sp.station == rec.station
                     && sp.location == rec.location
@@ -717,10 +719,14 @@ pub fn estimate_non_overlapping_hot_bytes(
                     && rec.end_ns <= sp.end_ns
                     && snap.visibility.allows(&sp.network, &sp.station, &[])
                     && is_station_accessible(snap, identity, &sp.network, &sp.station, &[])
-            })
+            });
+            if covered {
+                0
+            } else {
+                estimate_hot_record_bytes(rec, target_format)
+            }
         })
-        .map(|rec| estimate_hot_record_bytes(rec, target_format))
-        .fold(0u64, u64::saturating_add)
+        .collect()
 }
 
 fn build_dataselect_span_query(

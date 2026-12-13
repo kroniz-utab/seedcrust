@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{Ordering, fence};
@@ -13,6 +13,9 @@ const RING_MAGIC: [u8; 8] = *b"SCRING01";
 const RING_VERSION: u32 = 1;
 const RING_HEADER_SIZE: usize = 4096;
 const SLOT_HEADER_SIZE: usize = 40;
+// Ring identity lives outside the v1 header CRC (0..56) so old binaries ignore it and old rings
+// without it still pass the clean-header check.
+const EPOCH_OFFSET: usize = 64;
 
 const FLAG_DIRTY: u32 = 0;
 const FLAG_CLEAN: u32 = 1;
@@ -29,6 +32,8 @@ pub enum RingError {
         #[source]
         source: io::Error,
     },
+    #[error("ringbuffer {path} is already locked by another seedcrust process")]
+    Locked { path: PathBuf },
     #[error("invalid ringbuffer configuration: {0}")]
     InvalidConfig(String),
     #[error("miniSEED error: {0}")]
@@ -115,6 +120,7 @@ pub struct RingBuffer {
     /// Per station: (last evicted seq, packets evicted since start). One entry per station; feeds ring-loss reporting only.
     evicted: HashMap<String, (u64, u64)>,
     recovered_from_scan: bool,
+    epoch: u64,
 }
 
 impl RingBuffer {
@@ -150,6 +156,16 @@ impl RingBuffer {
                 path: path.clone(),
                 source,
             })?;
+
+        // Single writer: take the lock before any set_len/header write so a losing second
+        // instance cannot reformat a live ring. Held as long as `_file`.
+        file.try_lock().map_err(|e| match e {
+            TryLockError::WouldBlock => RingError::Locked { path: path.clone() },
+            TryLockError::Error(source) => RingError::Io {
+                path: path.clone(),
+                source,
+            },
+        })?;
 
         let existing_len = file
             .metadata()
@@ -190,7 +206,9 @@ impl RingBuffer {
                 stream_windows: BTreeMap::new(),
                 evicted: HashMap::new(),
                 recovered_from_scan: false,
+                epoch: new_epoch(),
             };
+            rb.write_epoch_bytes();
             rb.write_header_bytes(FLAG_DIRTY);
             rb.mmap
                 .flush_async_range(0, 64)
@@ -229,6 +247,7 @@ impl RingBuffer {
             stream_windows: BTreeMap::new(),
             evicted: HashMap::new(),
             recovered_from_scan: false,
+            epoch: 0,
         };
 
         rb.load_or_recover()?;
@@ -237,6 +256,11 @@ impl RingBuffer {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Identity of this ring's sequence space; changes whenever `next_seq` restarts at 1.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
     }
 
     pub fn recovered_from_scan(&self) -> bool {
@@ -405,15 +429,17 @@ impl RingBuffer {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_next_seq(&mut self, seq: u64) {
+        self.next_seq = seq;
+    }
+
     /// Resolve a SeedLink v3 24-bit wire sequence number to the corresponding 64-bit [`Sequence`](u64)
     /// inside the ringbuffer window.
     pub fn resolve_v3_start_seq(&self, req_v3_seq: u32) -> u64 {
         let Some(oldest) = self.entries.front().map(|e| e.seq) else {
             return self.next_seq;
         };
-        if req_v3_seq == 0 {
-            return oldest;
-        }
         if v3_wire_seq(self.next_seq) == req_v3_seq {
             return self.next_seq;
         }
@@ -565,7 +591,30 @@ impl RingBuffer {
             })
     }
 
+    fn read_epoch_bytes(&self) -> Option<u64> {
+        let raw: [u8; 8] = self.mmap[EPOCH_OFFSET..EPOCH_OFFSET + 8].try_into().ok()?;
+        let stored_crc = u32::from_le_bytes(
+            self.mmap[EPOCH_OFFSET + 8..EPOCH_OFFSET + 12]
+                .try_into()
+                .ok()?,
+        );
+        let epoch = u64::from_le_bytes(raw);
+        (epoch != 0 && crc32c(&raw, 0) == stored_crc).then_some(epoch)
+    }
+
+    fn write_epoch_bytes(&mut self) {
+        let raw = self.epoch.to_le_bytes();
+        self.mmap[EPOCH_OFFSET..EPOCH_OFFSET + 8].copy_from_slice(&raw);
+        self.mmap[EPOCH_OFFSET + 8..EPOCH_OFFSET + 12]
+            .copy_from_slice(&crc32c(&raw, 0).to_le_bytes());
+    }
+
     fn load_or_recover(&mut self) -> Result<(), RingError> {
+        let stored_epoch = self.read_epoch_bytes();
+        self.epoch = stored_epoch.unwrap_or_else(new_epoch);
+        if stored_epoch.is_none() {
+            self.write_epoch_bytes();
+        }
         let valid_clean_header = self.try_read_clean_header();
         if let Some((hdr_cap, write_pos, oldest_pos, next_seq, generation)) = valid_clean_header
             && hdr_cap == self.data_capacity
@@ -584,6 +633,11 @@ impl RingBuffer {
 
         // Crash recovery or resized file: scan the entire data region and rebuild indices.
         self.scan_recover()?;
+        if self.next_seq == 1 {
+            // No packet survived: sequences restart at 1, so clients must not trust old watermarks.
+            self.epoch = new_epoch();
+            self.write_epoch_bytes();
+        }
         self.recovered_from_scan = true;
         self.last_flushed_write_pos = self.write_pos;
         self.header_is_clean = false;
@@ -1016,6 +1070,20 @@ fn update_station_stats(stations: &mut BTreeMap<String, StationRingStats>, entry
     stream.packet_count = stream.packet_count.saturating_add(1);
 }
 
+/// Random non-zero ring identity. `RandomState` is seeded from the OS, so no RNG dependency is needed;
+/// the clock and pid are mixed in as a fallback for platforms where it is weak.
+fn new_epoch() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u32(std::process::id());
+    h.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos()),
+    );
+    h.finish().max(1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1045,13 +1113,13 @@ mod tests {
         // Buffer holds: 0x00FF_FFFE, 0x00FF_FFFF, 0x0100_0000, 0x0100_0001; next_seq = 0x0100_0002
         assert_eq!(rb.resolve_v3_start_seq(0x00FF_FFFE), 0x00FF_FFFE);
         assert_eq!(rb.resolve_v3_start_seq(0x00FF_FFFF), 0x00FF_FFFF);
-        assert_eq!(rb.resolve_v3_start_seq(0x0000_0000), 0x00FF_FFFE);
+        assert_eq!(rb.resolve_v3_start_seq(0x0000_0000), 0x0100_0000);
         assert_eq!(rb.resolve_v3_start_seq(0x0000_0001), 0x0100_0001);
         assert_eq!(rb.resolve_v3_start_seq(0x0000_0002), 0x0100_0002);
     }
 
     #[test]
-    fn resolve_v3_start_seq_zero_returns_oldest_with_wrapped_sequence_present() {
+    fn resolve_v3_start_seq_zero_resumes_at_wrap_point() {
         let dir = TempDir::new().unwrap();
         let mut rb =
             RingBuffer::open_or_create(dir.path().join("wrap_zero.bin"), 32 * 1024).unwrap();
@@ -1068,23 +1136,18 @@ mod tests {
             .pop()
             .unwrap();
 
-        // Buffer holds 0x00FF_FFFE, 0x00FF_FFFF; next_seq == 0x0100_0000 (v3_wire_seq == 0).
+        // Ring holds 0x00FF_FFFE only: nothing has wire seq 0 yet, so fall back to oldest.
         rb.append(&rec).unwrap();
-        rb.append(&rec).unwrap();
-        assert_eq!(
-            rb.resolve_v3_start_seq(0),
-            0x00FF_FFFE,
-            "v3 seq 0 must return oldest even when next_seq wraps to 0x0100_0000"
-        );
+        assert_eq!(rb.resolve_v3_start_seq(0), 0x00FF_FFFE);
 
-        // Buffer now also holds wrapped 0x0100_0000 and 0x0100_0001; next_seq == 0x0100_0002.
+        // next_seq == 0x0100_0000: a client that got FFFFFF is caught up, not due a replay.
+        rb.append(&rec).unwrap();
+        assert_eq!(rb.resolve_v3_start_seq(0), 0x0100_0000);
+
+        // Ring now spans the wrap: resume at the post-wrap packet.
         rb.append(&rec).unwrap();
         rb.append(&rec).unwrap();
-        assert_eq!(
-            rb.resolve_v3_start_seq(0),
-            0x00FF_FFFE,
-            "v3 seq 0 must return oldest instead of matching wrapped 0x0100_0000"
-        );
+        assert_eq!(rb.resolve_v3_start_seq(0), 0x0100_0000);
     }
 
     #[test]
@@ -1131,6 +1194,85 @@ mod tests {
         );
         assert_eq!(reopened.len(), 3);
         assert_eq!(reopened.newest_seq(), Some(3));
+    }
+
+    fn epoch_test_record() -> Vec<u8> {
+        let sid = SourceId::from_nslc("XX", "EPO", "00", "BHZ").unwrap();
+        let t = NsTime::from_ymd_hms_ns(2024, 3, 1, 0, 0, 0, 0).unwrap();
+        let mut opts = PackOptions::new(sid, t, 100.0);
+        opts.encoding = Encoding::Steim2;
+        opts.record_len = 512;
+        pack_v2(&opts, SampleSlice::I32(&[1, 2, 3]))
+            .unwrap()
+            .0
+            .pop()
+            .unwrap()
+    }
+
+    #[test]
+    fn epoch_is_stable_across_reopen_and_crash_recovery() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("epoch_stable.bin");
+        let rec = epoch_test_record();
+
+        let epoch = {
+            let mut rb = RingBuffer::open_or_create(&path, 32 * 1024).unwrap();
+            rb.append(&rec).unwrap();
+            rb.graceful_shutdown().unwrap();
+            rb.epoch()
+        };
+        assert_ne!(epoch, 0);
+
+        {
+            let mut rb = RingBuffer::open_or_create(&path, 32 * 1024).unwrap();
+            assert!(!rb.recovered_from_scan());
+            assert_eq!(rb.epoch(), epoch);
+            // Dropped without graceful_shutdown: header stays FLAG_DIRTY.
+            rb.append(&rec).unwrap();
+        }
+        let rb = RingBuffer::open_or_create(&path, 32 * 1024).unwrap();
+        assert!(rb.recovered_from_scan());
+        assert_eq!(rb.epoch(), epoch);
+        assert_eq!(rb.len(), 2);
+    }
+
+    #[test]
+    fn epoch_changes_when_ring_is_recreated() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("epoch_recreate.bin");
+        let first = RingBuffer::open_or_create(&path, 32 * 1024)
+            .unwrap()
+            .epoch();
+        std::fs::remove_file(&path).unwrap();
+        let second = RingBuffer::open_or_create(&path, 32 * 1024)
+            .unwrap()
+            .epoch();
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn legacy_ring_without_epoch_is_accepted_and_given_one() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("epoch_legacy.bin");
+        let rec = epoch_test_record();
+        {
+            let mut rb = RingBuffer::open_or_create(&path, 32 * 1024).unwrap();
+            rb.append(&rec).unwrap();
+            rb.graceful_shutdown().unwrap();
+            // An old binary never wrote bytes 64..76.
+            rb.mmap[64..76].fill(0);
+            rb.mmap.flush().unwrap();
+        }
+        let epoch = {
+            let rb = RingBuffer::open_or_create(&path, 32 * 1024).unwrap();
+            assert!(!rb.recovered_from_scan(), "header CRC covers 0..56 only");
+            assert_eq!(rb.len(), 1);
+            assert_ne!(rb.epoch(), 0);
+            rb.epoch()
+        };
+        // Persisted immediately: a crash right after the first open must not change it again.
+        let rb = RingBuffer::open_or_create(&path, 32 * 1024).unwrap();
+        assert_eq!(rb.epoch(), epoch);
     }
 
     #[test]
