@@ -307,12 +307,21 @@ async fn periodic_sweep_prunes_newly_created_expired_files_and_protects_open_fds
         None,
     );
 
+    let old_date = days_ago_yday(30);
+    let canary = write_seed_file(&sds_dir, &sds_rel("XX", "BOOT", old_date), b"dead");
+
     let (tx, rx) = mpsc::unbounded_channel();
     let shutdown = Arc::new(Notify::new());
     let arch_task = tokio::spawn(run_archiver(cfg, Some(rx), Arc::clone(&shutdown)));
 
+    // Let the startup sweep finish first: it only protects FDs that were open when it started,
+    // so it could delete the expired-dated file this test is about to open.
+    assert!(
+        poll_until(Duration::from_secs(3), || !canary.exists()).await,
+        "startup sweep should prune the canary"
+    );
+
     // Archive an old-dated record so ArchiveSet opens and holds its FD open across sweeps.
-    let old_date = days_ago_yday(30);
     let r1 = build_ms2_yday("XX", "OPEN", old_date, 1, 1);
     let f1 = WaveformEnvelope::from_mseed_record(1, r1)
         .unwrap()
