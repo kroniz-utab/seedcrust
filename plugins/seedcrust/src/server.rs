@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crust_mseed::{NsTime, Subseconds, TimeFormat};
 use crust_plugin_sdk::log_structured;
 use crust_slink_proto::{
-    Command, CrossVersionEncoder, HelloResponse, ProtocolVersion, SL_ALL_DATA_SEQUENCE,
+    Command, CrossVersionEncoder, HelloResponse, InfoLevel, ProtocolVersion, SL_ALL_DATA_SEQUENCE,
     ServerAction, ServerPhase, ServerReply, ServerSession, ServerStationSlot, V4ErrorCode, V4Frame,
     chunk_v3_info_xml, glob_match, try_read_command_line,
 };
@@ -560,10 +560,21 @@ async fn handle_client_stream<S>(
                     ServerAction::SendInfo { level, filter } => {
                         let cur_snap = current_snapshot(&state, &snapshot);
                         let meta = cur_snap.metadata(&state.started_iso);
-                        let conns_snapshot: Vec<ConnectionInfo> = connections
-                            .read()
-                            .map(|g| g.values().cloned().collect())
-                            .unwrap_or_default();
+                        // CONNECTIONS rows carry transport host, port and user agent: only a
+                        // loopback peer gets them, so a remote caller cannot fingerprint other
+                        // clients. Other INFO levels are unchanged, hence the level check keeps
+                        // the registry lock out of e.g. INFO STREAMS.
+                        let conns_snapshot: Vec<ConnectionInfo> =
+                            if peer.ip().to_canonical().is_loopback()
+                                && matches!(level, InfoLevel::Connections | InfoLevel::All)
+                            {
+                                connections
+                                    .read()
+                                    .map(|g| g.values().cloned().collect())
+                                    .unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            };
                         let info_bytes = match state.ring.read() {
                             Ok(guard) => match session.protocol {
                                 ProtocolVersion::V3_1 => {
@@ -1437,5 +1448,311 @@ mod auth_failure_tests {
         assert_eq!(read_line(&mut client).await, REJECTED);
         sleep(Duration::from_millis(500)).await;
         assert_open(&mut client).await;
+    }
+}
+
+#[cfg(test)]
+mod info_connections_tests {
+    use std::collections::BTreeMap;
+    use std::net::SocketAddr;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::{Arc, RwLock};
+
+    use crust_mseed::{Encoding, NsTime, PackOptions, SampleSlice, SourceId, pack_v2};
+    use crust_slink_proto::{
+        PAYLOAD_FMT_JSON, PAYLOAD_SUB_JSON_INFO, V3Frame, V4Frame, extract_v3_info_xml,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
+    use tokio::sync::watch;
+
+    use super::{
+        ConnectionInfo, ConnectionRegistry, SeedcrustRuntimeSnapshot, ServerState,
+        handle_client_stream,
+    };
+    use crate::config::{AuthConfig, SeedcrustConfig, UserPassEntry};
+    use crate::ringbuffer::RingBuffer;
+    use crate::scope::ScopeState;
+
+    /// Registry seeded with one connection the caller does not own, so an unfiltered
+    /// CONNECTIONS reply would leak its host, port and user agent.
+    fn seeded_registry() -> ConnectionRegistry {
+        let mut map = BTreeMap::new();
+        map.insert(
+            7,
+            ConnectionInfo {
+                host: "203.0.113.9".to_string(),
+                port: 41234,
+                ctime: "2024-01-01T00:00:00Z".to_string(),
+                protocol: "4.0".to_string(),
+                user_agent: Some("other-client/9.9".to_string()),
+                phase: "streaming".to_string(),
+                stations: vec!["XX_OPEN".to_string()],
+            },
+        );
+        Arc::new(RwLock::new(map))
+    }
+
+    struct Fixture {
+        state: ServerState,
+        shutdown_tx: watch::Sender<bool>,
+        shutdown_rx: watch::Receiver<bool>,
+        _dir: tempfile::TempDir,
+    }
+
+    async fn fixture(cfg: &SeedcrustConfig, stations: &[&str]) -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rb = RingBuffer::open_or_create(dir.path().join("c.bin"), 256 * 1024).unwrap();
+        for (idx, sta) in stations.iter().enumerate() {
+            let sid = SourceId::from_nslc("XX", sta, "00", "BHZ").unwrap();
+            let t = NsTime::from_ymd_hms_ns(2024, 5, 1, 12, 0, idx as u8, 0).unwrap();
+            let mut opts = PackOptions::new(sid, t, 100.0);
+            opts.encoding = Encoding::Steim2;
+            opts.record_len = 512;
+            let rec = pack_v2(&opts, SampleSlice::I32(&[idx as i32]))
+                .unwrap()
+                .0
+                .pop()
+                .unwrap();
+            rb.append(&rec).unwrap();
+        }
+        let snap = SeedcrustRuntimeSnapshot::from_config(cfg).unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let state = ServerState {
+            ring: Arc::new(RwLock::new(rb)),
+            seq_rx: watch::channel(0u64).1,
+            scope: ScopeState::new(None),
+            config: Arc::new(RwLock::new(snap)),
+            connections: seeded_registry(),
+            next_conn_id: Arc::new(AtomicU64::new(1)),
+            started_iso: "2024-01-01T00:00:00Z".to_string(),
+        };
+        Fixture {
+            state,
+            shutdown_tx,
+            shutdown_rx,
+            _dir: dir,
+        }
+    }
+
+    fn spawn_session(
+        fx: &Fixture,
+        peer: SocketAddr,
+        conn_id: u64,
+    ) -> (DuplexStream, tokio::task::JoinHandle<()>) {
+        let (client, server) = duplex(64 * 1024);
+        let state = fx.state.clone();
+        let connections = Arc::clone(&fx.state.connections);
+        let shutdown_rx = fx.shutdown_rx.clone();
+        let handle = tokio::spawn(async move {
+            handle_client_stream(server, peer, state, shutdown_rx, connections, conn_id).await;
+        });
+        (client, handle)
+    }
+
+    /// Read `count` `OK\r\n` replies straight from the client end.
+    async fn read_ok(client: &mut DuplexStream, count: usize) {
+        let mut buf = vec![0u8; count * 4];
+        client.read_exact(&mut buf).await.unwrap();
+        assert_eq!(buf, b"OK\r\n".repeat(count));
+    }
+
+    async fn read_v4_json(client: &mut DuplexStream) -> serde_json::Value {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let n = client.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "unexpected EOF waiting for v4 INFO JSON frame");
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some((
+                V4Frame::Packet {
+                    format: PAYLOAD_FMT_JSON,
+                    subformat: PAYLOAD_SUB_JSON_INFO,
+                    payload,
+                    ..
+                },
+                _,
+            )) = V4Frame::try_decode(&buf).unwrap()
+            {
+                return serde_json::from_slice(&payload).unwrap();
+            }
+        }
+    }
+
+    async fn read_v3_xml(client: &mut DuplexStream) -> String {
+        let mut buf = Vec::new();
+        let mut xml = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let n = client.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "unexpected EOF waiting for v3 SLINFO XML frame");
+            buf.extend_from_slice(&chunk[..n]);
+            let mut done = false;
+            while let Some((V3Frame::Info { continued, payload }, used)) =
+                V3Frame::try_decode(&buf).unwrap()
+            {
+                buf.drain(..used);
+                xml.extend_from_slice(extract_v3_info_xml(&payload).unwrap());
+                if !continued {
+                    done = true;
+                    break;
+                }
+            }
+            if done {
+                return String::from_utf8(xml).unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn info_connections_and_all_hide_rows_for_non_loopback_peers() {
+        let fx = fixture(&SeedcrustConfig::default(), &["OPEN", "SECR"]).await;
+        let loopback: SocketAddr = "127.0.0.1:5555".parse().unwrap();
+        let remote: SocketAddr = "192.0.2.10:5555".parse().unwrap();
+
+        let mut lb = spawn_session(&fx, loopback, 1).0;
+        lb.write_all(b"SLPROTO 4.0\r\nINFO CONNECTIONS\r\n")
+            .await
+            .unwrap();
+        read_ok(&mut lb, 1).await;
+        let lb_json = read_v4_json(&mut lb).await;
+        assert!(
+            lb_json["connections"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["host"] == "203.0.113.9"),
+            "loopback caller must see the seeded connection: {lb_json}"
+        );
+
+        let mut rm = spawn_session(&fx, remote, 2).0;
+        rm.write_all(b"SLPROTO 4.0\r\nINFO CONNECTIONS\r\n")
+            .await
+            .unwrap();
+        read_ok(&mut rm, 1).await;
+        let rm_json = read_v4_json(&mut rm).await;
+        assert_eq!(
+            rm_json["connections"],
+            serde_json::json!([]),
+            "remote caller must get an empty connection list: {rm_json}"
+        );
+        assert!(!rm_json.to_string().contains("203.0.113.9"));
+        assert!(!rm_json.to_string().contains("other-client/9.9"));
+
+        // ALL suppresses only the connection rows: station rows still follow scope rules.
+        rm.write_all(b"INFO ALL\r\n").await.unwrap();
+        let rm_all = read_v4_json(&mut rm).await;
+        assert_eq!(
+            rm_all["connections"],
+            serde_json::json!([]),
+            "remote INFO ALL must hide connection rows: {rm_all}"
+        );
+        assert_eq!(
+            rm_all["station"].as_array().unwrap().len(),
+            2,
+            "remote INFO ALL must keep station rows: {rm_all}"
+        );
+        assert!(rm_all.get("capabilities").is_some());
+
+        // STREAMS is untouched by the caller check.
+        rm.write_all(b"INFO STREAMS\r\n").await.unwrap();
+        let rm_streams = read_v4_json(&mut rm).await;
+        assert_eq!(rm_streams["station"].as_array().unwrap().len(), 2);
+
+        // IPv6 loopback and IPv4-mapped loopback both count as loopback.
+        for (idx, addr) in ["[::1]:5555", "[::ffff:127.0.0.1]:5555"].iter().enumerate() {
+            let mut c = spawn_session(&fx, addr.parse().unwrap(), 10 + idx as u64).0;
+            c.write_all(b"SLPROTO 4.0\r\nINFO CONNECTIONS\r\n")
+                .await
+                .unwrap();
+            read_ok(&mut c, 1).await;
+            let js = read_v4_json(&mut c).await;
+            assert!(
+                js["connections"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c["host"] == "203.0.113.9"),
+                "mapped/IPv6 loopback peer {addr} must see connections: {js}"
+            );
+        }
+        let _ = fx.shutdown_tx.send(true);
+    }
+
+    #[tokio::test]
+    async fn info_connections_v3_hides_rows_for_non_loopback_peer() {
+        let fx = fixture(&SeedcrustConfig::default(), &["OPEN"]).await;
+        let remote: SocketAddr = "192.0.2.10:5555".parse().unwrap();
+        let mut rm = spawn_session(&fx, remote, 1).0;
+        // Negotiate v4, then switch to v3.1, as the existing loopback integration test does.
+        rm.write_all(b"SLPROTO 4.0\r\nSLPROTO 3.1\r\nINFO CONNECTIONS\r\n")
+            .await
+            .unwrap();
+        read_ok(&mut rm, 2).await;
+        let xml = read_v3_xml(&mut rm).await;
+        assert!(
+            !xml.contains("<connection "),
+            "remote v3 caller must get no <connection> elements: {xml}"
+        );
+        assert!(xml.contains("<seedlink "));
+        assert!(xml.contains("<station "), "stations still listed: {xml}");
+
+        rm.write_all(b"INFO ALL\r\n").await.unwrap();
+        let xml_all = read_v3_xml(&mut rm).await;
+        assert!(!xml_all.contains("<connection "));
+        assert!(xml_all.contains("<station "));
+        let _ = fx.shutdown_tx.send(true);
+    }
+
+    #[tokio::test]
+    async fn info_connections_authenticated_remote_is_still_hidden() {
+        // require_auth = true and the remote authenticates: the old identity check let the rows
+        // through for an authenticated caller, so this is the regression that matters.
+        let mut cfg = SeedcrustConfig::default();
+        cfg.server.require_auth = true;
+        let cred = "alice-fixture-input".to_string();
+        cfg.auth = AuthConfig {
+            users: vec![UserPassEntry {
+                username: "alice".to_string(),
+                password_hash: crate::auth::hash_password_sha256(&cred),
+                allow_stations: vec!["XX_OPEN".to_string()],
+            }],
+            ..Default::default()
+        };
+        let fx = fixture(&cfg, &["OPEN"]).await;
+
+        let remote: SocketAddr = "192.0.2.10:5555".parse().unwrap();
+        let mut rm = spawn_session(&fx, remote, 1).0;
+        rm.write_all(
+            format!("SLPROTO 4.0\r\nAUTH USERPASS alice {cred}\r\nINFO CONNECTIONS\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+        read_ok(&mut rm, 2).await;
+        let js = read_v4_json(&mut rm).await;
+        assert_eq!(
+            js["connections"],
+            serde_json::json!([]),
+            "authenticated remote caller must still not see connection details: {js}"
+        );
+
+        // Loopback with the same auth still respects require_auth and sees rows once authenticated.
+        let loopback: SocketAddr = "127.0.0.1:5555".parse().unwrap();
+        let mut lb = spawn_session(&fx, loopback, 2).0;
+        lb.write_all(
+            format!("SLPROTO 4.0\r\nAUTH USERPASS alice {cred}\r\nINFO CONNECTIONS\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+        read_ok(&mut lb, 2).await;
+        let lb_js = read_v4_json(&mut lb).await;
+        assert!(
+            lb_js["connections"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["host"] == "203.0.113.9"),
+            "authenticated loopback caller still sees rows: {lb_js}"
+        );
+        let _ = fx.shutdown_tx.send(true);
     }
 }
