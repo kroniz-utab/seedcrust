@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -212,6 +213,15 @@ fn archives(root: &Path) -> Vec<ArchiveConfig> {
         path: root.to_string_lossy().into_owned(),
         template: String::new(),
     }]
+}
+
+fn archive(name: &str, root: &Path) -> ArchiveConfig {
+    ArchiveConfig {
+        name: name.into(),
+        layout: "sds".into(),
+        path: root.to_string_lossy().into_owned(),
+        template: String::new(),
+    }
 }
 
 fn settings(debounce_ms: u64, flush_max_ms: u64) -> IndexConfig {
@@ -917,6 +927,111 @@ async fn stale_append_is_rejected_without_mutation_and_replans_after_constraint_
         coverage(driver.as_ref(), "APPND").await,
         (1, 30),
         "a fresh append plan did not succeed"
+    );
+}
+
+#[tokio::test]
+async fn replacement_base_from_another_path_is_rejected_without_deleting_original() {
+    let tmp = TempDir::new().unwrap();
+    let root_path = tmp.path().join("arch");
+    let path_a = write_day(&root_path, "ROWA");
+    let hook = Counting::new().await;
+    let driver: Arc<dyn AvailabilityIndexDriver> = hook.clone();
+    let roots = ResolvedArchiveRoot::from_configs(&archives(&root_path), None);
+    let root_id = roots[0].root_id;
+    index_single_file(&driver, &roots[0], &path_a, 3600)
+        .await
+        .unwrap();
+    let row_a = hook
+        .inner
+        .get_file_state(root_id, "2024/IU/ROWA/LHZ.D/IU.ROWA.00.LHZ.D.2024.001")
+        .await
+        .unwrap()
+        .unwrap();
+    let path_b = root_path.join("2024/IU/ROWB/LHZ.D/IU.ROWB.00.LHZ.D.2024.001");
+    fs::create_dir_all(path_b.parent().unwrap()).unwrap();
+    fs::write(&path_b, rec("ROWB", 0)).unwrap();
+    let meta = fs::metadata(&path_b).unwrap();
+    let target = NewArchiveFile {
+        root_id,
+        rel_path: "2024/IU/ROWB/LHZ.D/IU.ROWB.00.LHZ.D.2024.001".into(),
+        size_bytes: meta.len() as i64,
+        mtime_ns: row_a.file.mtime_ns,
+        inode: meta.ino() as i64,
+        scanned_ns: row_a.file.scanned_ns,
+        replaces: ExpectedRow::Base {
+            file_id: row_a.file.file_id,
+            size_bytes: row_a.file.size_bytes,
+            mtime_ns: row_a.file.mtime_ns,
+            inode: row_a.file.inode,
+        },
+    };
+    let result = hook.inner.replace_file_index(target, Vec::new());
+    assert!(
+        matches!(result.await, Err(IndexError::StaleBase)),
+        "path-mismatched replacement must be rejected"
+    );
+    assert_eq!(
+        coverage(driver.as_ref(), "ROWA").await,
+        (1, 10),
+        "rejected replacement deleted row A"
+    );
+}
+
+#[tokio::test]
+async fn unreadable_first_root_does_not_block_catchup_in_second_root() {
+    if std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .unwrap()
+        .stdout
+        == b"0\n"
+    {
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let first = tmp.path().join("first");
+    let second = tmp.path().join("second");
+    let staging = tmp.path().join("staging");
+    fs::create_dir_all(&first).unwrap();
+    fs::create_dir_all(&second).unwrap();
+    fs::set_permissions(&first, fs::Permissions::from_mode(0o000)).unwrap();
+    let hook = Counting::new().await;
+    let cfg = FdsnwsConfig {
+        archives: vec![archive("a", &first), archive("b", &second)],
+        index: IndexConfig {
+            sweep_interval_secs: 3600,
+            ..settings(20, 100)
+        },
+        ..Default::default()
+    };
+    let driver: Arc<dyn AvailabilityIndexDriver> = hook.clone();
+    let state = FdsnwsState::with_availability_index(cfg, driver.clone()).unwrap();
+    let (_, reload_rx) = watch::channel(0u64);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let handle = spawn_availability_indexer(
+        "two-roots".into(),
+        None,
+        state,
+        driver,
+        reload_rx,
+        shutdown_rx,
+    );
+    write_day(&staging, "CATCHUP");
+    fs::rename(staging.join("2024"), second.join("2024")).unwrap();
+    let indexed = wait_until_for(Duration::from_secs(4), async || {
+        coverage(hook.as_ref(), "CATCHUP").await == (1, 10)
+    })
+    .await;
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(6), handle)
+        .await
+        .unwrap()
+        .unwrap();
+    fs::set_permissions(&first, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        indexed,
+        "healthy second root was not caught up while first root recovery failed"
     );
 }
 
