@@ -414,6 +414,7 @@ dependencies = [
  "arc-swap",
  "axum",
  "base64 0.22.1",
+ "crust-slink-proto",
  "hex",
  "md-5",
  "rcgen",

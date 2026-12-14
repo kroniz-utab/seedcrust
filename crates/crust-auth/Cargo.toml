@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 arc-swap = { workspace = true }
 base64 = { workspace = true }
+crust-slink-proto = { path = "../crust-slink-proto" }
 hex = { workspace = true }
 md-5 = { workspace = true }
 reqwest = { workspace = true }
