@@ -1004,3 +1004,44 @@ async fn reconcile_roots(
     }
     success
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use notify::event::Flag;
+
+    #[test]
+    fn pathless_rescan_event_signals_reconciliation() {
+        let (events, _rx) = WatchEvents::channel(4, Arc::new(AtomicBool::new(false)));
+        let event = Event::new(EventKind::Other).set_flag(Flag::Rescan);
+
+        events.submit(Ok(event));
+
+        assert!(events.loss.pending.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn path_not_found_watch_error_signals_reconciliation() {
+        let (events, _rx) = WatchEvents::channel(4, Arc::new(AtomicBool::new(false)));
+
+        events.submit(Err(notify::Error::new(notify::ErrorKind::PathNotFound)));
+
+        assert!(events.loss.pending.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn full_event_queue_signals_recovery_without_blocking() {
+        let (events, rx) = WatchEvents::channel(1, Arc::new(AtomicBool::new(false)));
+        events.submit(Ok(Event::new(EventKind::Create(
+            notify::event::CreateKind::File,
+        ))
+        .add_path(PathBuf::from("first"))));
+        events.submit(Ok(Event::new(EventKind::Create(
+            notify::event::CreateKind::File,
+        ))
+        .add_path(PathBuf::from("dropped"))));
+
+        assert_eq!(rx.len(), 1);
+        assert!(events.loss.pending.load(Ordering::Acquire));
+    }
+}

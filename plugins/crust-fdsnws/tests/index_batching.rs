@@ -382,6 +382,105 @@ async fn transient_watcher_batch_failure_recovers_without_new_events_or_sweep() 
 }
 
 #[tokio::test]
+async fn recreated_archive_root_is_rewatched_without_a_periodic_sweep() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("arch");
+    write_day(&root, "SEED");
+    let hook = Counting::new().await;
+    let _senders = spawn(
+        &root,
+        &hook,
+        IndexConfig {
+            sweep_interval_secs: 0,
+            ..settings(25, 100)
+        },
+    );
+    assert!(wait_until(async || coverage(hook.as_ref(), "SEED").await == (1, 10)).await);
+
+    let moved = tmp.path().join("old-arch");
+    fs::rename(&root, &moved).unwrap();
+    fs::create_dir_all(&root).unwrap();
+    let restored = write_day(&root, "RESTO");
+    assert!(wait_until(async || coverage(hook.as_ref(), "RESTO").await == (1, 10)).await);
+    let recovery_sweeps = get(&hook.sweeps);
+
+    append(&restored, &rec("RESTO", 10));
+    assert!(wait_until(async || coverage(hook.as_ref(), "RESTO").await == (1, 20)).await);
+    assert_eq!(get(&hook.sweeps), recovery_sweeps);
+}
+
+#[tokio::test]
+async fn local_watcher_append_is_visible_through_the_span_snapshot_before_refresh_tick() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("arch");
+    let path = write_day(&root, "CACHE");
+    let hook = Counting::new().await;
+    let cfg = FdsnwsConfig {
+        archives: archives(&root),
+        index: IndexConfig {
+            sweep_interval_secs: 0,
+            watch_debounce_ms: 25,
+            watch_flush_max_ms: 100,
+            ..IndexConfig::default()
+        },
+        ..Default::default()
+    };
+    let driver: Arc<dyn AvailabilityIndexDriver> = hook.clone();
+    let state = FdsnwsState::with_availability_index(cfg, Arc::clone(&driver)).unwrap();
+    let (reload_tx, reload_rx) = watch::channel(0u64);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let handle = spawn_availability_indexer(
+        "cache-regression".into(),
+        None,
+        Arc::clone(&state),
+        driver.clone(),
+        reload_rx,
+        shutdown_rx,
+    );
+    assert!(wait_until(async || coverage(hook.as_ref(), "CACHE").await == (1, 10)).await);
+    assert!(
+        state
+            .snapshot()
+            .span_cache
+            .as_ref()
+            .unwrap()
+            .snapshot()
+            .is_some()
+    );
+
+    append(&path, &rec("CACHE", 10));
+    assert!(
+        wait_until(async || {
+            let snap = state.snapshot();
+            let published = snap
+                .span_cache
+                .as_ref()
+                .and_then(|cache| cache.snapshot())
+                .is_some_and(|cache| {
+                    cache.query(&SpanQuery::default()).iter().any(|span| {
+                        span.station == "CACHE" && span.end_ns > span.start_ns + 10_000_000_000
+                    })
+                });
+            published
+                && query_spans_cached(&snap, driver.as_ref(), &SpanQuery::default())
+                    .await
+                    .is_ok_and(|rows| {
+                        rows.iter().any(|span| {
+                            span.station == "CACHE" && span.end_ns > span.start_ns + 10_000_000_000
+                        })
+                    })
+        })
+        .await
+    );
+    let _ = reload_tx;
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(6), handle)
+        .await
+        .expect("indexer shutdown timeout")
+        .unwrap();
+}
+
+#[tokio::test]
 async fn repeated_normalized_key_in_one_chunk_does_not_duplicate_gap_spans() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().join("arch");
