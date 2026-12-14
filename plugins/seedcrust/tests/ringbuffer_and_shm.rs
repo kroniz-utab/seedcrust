@@ -843,7 +843,7 @@ fn ring_file_bytes_unchanged_by_r2() {
     bytes[64..76].fill(0);
     assert_eq!(
         crust_mseed::crc32c(&bytes, 0),
-        207036927,
+        R2_GOLDEN_RING_CRC,
         "ring.bin layout changed: the on-disk format must be byte-identical across R2"
     );
 }

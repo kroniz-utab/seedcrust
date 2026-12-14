@@ -1675,8 +1675,7 @@ mod tests {
             for k in 0..120u8 {
                 let reclen = if k % 5 == 0 { 2048 } else { 512 };
                 let sid = SourceId::from_nslc("XX", "DER", "00", "BHZ").unwrap();
-                let t =
-                    NsTime::from_ymd_hms_ns(2024, 8, 1, 0, u8::from(k % 60), k % 60, 0).unwrap();
+                let t = NsTime::from_ymd_hms_ns(2024, 8, 1, 0, k % 60, k % 60, 0).unwrap();
                 let mut opts = PackOptions::new(sid, t, 100.0);
                 opts.encoding = Encoding::Steim2;
                 opts.record_len = reclen;
