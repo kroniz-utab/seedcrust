@@ -669,12 +669,15 @@ fn discover_archive_files(
 }
 
 pub(crate) fn should_skip_rel_path(rel_path: &str) -> bool {
+    has_hidden_segment(rel_path) || has_ignored_extension(rel_path)
+}
+
+pub(crate) fn has_hidden_segment(rel_path: &str) -> bool {
+    rel_path.split('/').any(|seg| seg.starts_with('.'))
+}
+
+pub(crate) fn has_ignored_extension(rel_path: &str) -> bool {
     let lower = rel_path.to_ascii_lowercase();
-    for seg in rel_path.split('/') {
-        if seg.starts_with('.') {
-            return true;
-        }
-    }
     const IGNORED_EXTS: &[&str] = &[
         ".tmp", ".part", ".lock", ".db", ".db-wal", ".db-shm", ".sqlite", ".sqlite3", ".toml",
         ".json", ".xml", ".txt", ".md", ".log", ".rkyv",

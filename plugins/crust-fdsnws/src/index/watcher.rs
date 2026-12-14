@@ -12,8 +12,8 @@ use tokio::time::Instant;
 
 use crate::index::driver::{AvailabilityIndexDriver, IndexError, IndexWrite, SpanExtension};
 use crate::index::scanner::{
-    FileWrite, ResolvedArchiveRoot, ScanSettings, commit_file_writes, normalized_rel_path,
-    plan_single_file, reconcile_all, reconcile_root, should_skip_rel_path,
+    FileWrite, ResolvedArchiveRoot, ScanSettings, commit_file_writes, has_hidden_segment,
+    has_ignored_extension, normalized_rel_path, plan_single_file, reconcile_all, reconcile_root,
 };
 use crate::index::span_cache::AvailabilitySpanCache;
 use crate::runtime::SharedState;
@@ -877,7 +877,7 @@ async fn process_changed_paths(
         let write = if key.1.is_empty() {
             sweep_roots.insert(root.root_id);
             continue;
-        } else if should_skip_rel_path(&key.1) {
+        } else if has_hidden_segment(&key.1) {
             continue;
         } else {
             match tokio::fs::metadata(&path).await {
@@ -885,6 +885,7 @@ async fn process_changed_paths(
                     sweep_roots.insert(root.root_id);
                     continue;
                 }
+                _ if has_ignored_extension(&key.1) => continue,
                 Ok(_) => plan_single_file(driver, root, &path, scan.subindex_secs)
                     .await
                     .map(|(_, write)| write),
