@@ -705,6 +705,30 @@ async fn v4_json_info_schema_and_connections_xml_json() {
         "expected populated <connection> elements in XML INFO CONNECTIONS, got: {xml_str}"
     );
 
+    // Loopback stays fully served after #106: INFO ALL still carries connection rows and
+    // station rows, in both formats.
+    tcp_v4.write_all(b"INFO ALL\r\n").await.unwrap();
+    let all_json = read_v4_info_json(&mut tcp_v4).await;
+    assert!(
+        all_json["connections"]
+            .as_array()
+            .is_some_and(|c| !c.is_empty()),
+        "loopback INFO ALL must keep connection rows: {all_json}"
+    );
+    assert!(
+        all_json["station"]
+            .as_array()
+            .is_some_and(|s| !s.is_empty()),
+        "loopback INFO ALL must keep station rows: {all_json}"
+    );
+
+    tcp_v3.write_all(b"INFO ALL\r\n").await.unwrap();
+    let all_xml = read_v3_info_xml(&mut tcp_v3).await;
+    assert!(
+        all_xml.contains("<connection ") && all_xml.contains("<station "),
+        "loopback v3 INFO ALL must keep connection and station elements: {all_xml}"
+    );
+
     svc.shutdown().await;
 }
 
