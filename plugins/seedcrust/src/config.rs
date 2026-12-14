@@ -107,6 +107,8 @@ pub struct ServerConfig {
     pub max_auth_failures: u32,
     /// Delay before each failed `AUTH` reply, in milliseconds (`0` = none).
     pub auth_failure_delay_ms: u64,
+    /// Max `AUTH` line length in bytes for v4 sessions (255..=65536).
+    pub max_auth_line_bytes: usize,
 }
 
 impl Default for ServerConfig {
@@ -128,6 +130,7 @@ impl Default for ServerConfig {
             max_station_slots: 10_000,
             max_auth_failures: 3,
             auth_failure_delay_ms: 1000,
+            max_auth_line_bytes: 8192,
         }
     }
 }

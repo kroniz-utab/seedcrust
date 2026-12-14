@@ -67,13 +67,22 @@ pub struct SeedcrustRuntimeSnapshot {
     pub max_station_slots: usize,
     pub max_auth_failures: u32,
     pub auth_failure_delay: Duration,
+    pub max_auth_line_bytes: usize,
     pub auth: Authenticator,
 }
 
 impl SeedcrustRuntimeSnapshot {
     pub fn from_config(cfg: &SeedcrustConfig) -> Result<Self, String> {
         reject_remote_auth_sources(&cfg.auth)?;
+        use crust_slink_proto::command::{MAX_MAX_AUTH_LINE_BYTES, MIN_MAX_AUTH_LINE_BYTES};
         let auth = Authenticator::from_config(cfg.server.require_auth, &cfg.auth)?;
+        let max_auth_line_bytes = cfg.server.max_auth_line_bytes;
+        if !(MIN_MAX_AUTH_LINE_BYTES..=MAX_MAX_AUTH_LINE_BYTES).contains(&max_auth_line_bytes) {
+            return Err(format!(
+                "server.max_auth_line_bytes must be between {MIN_MAX_AUTH_LINE_BYTES} and \
+                 {MAX_MAX_AUTH_LINE_BYTES} (got {max_auth_line_bytes})"
+            ));
+        }
         let single_station = if cfg.server.single_station.trim().is_empty() {
             None
         } else {
@@ -93,6 +102,7 @@ impl SeedcrustRuntimeSnapshot {
             max_station_slots: cfg.server.max_station_slots,
             max_auth_failures: cfg.server.max_auth_failures,
             auth_failure_delay: Duration::from_millis(cfg.server.auth_failure_delay_ms),
+            max_auth_line_bytes,
             auth,
         })
     }
@@ -371,8 +381,11 @@ async fn handle_client_stream<S>(
         Err(_) => return,
     };
 
-    let mut session =
-        ServerSession::new(snapshot.auth.require_auth()).with_max_slots(snapshot.max_station_slots);
+    let mut session = ServerSession::new(snapshot.auth.require_auth())
+        .with_max_slots(snapshot.max_station_slots)
+        .with_max_auth_line_bytes(snapshot.max_auth_line_bytes);
+    // Receive framing ceiling: the configured AUTH cap, bounded by the historical 64 KiB cap.
+    let framing_ceiling = snapshot.max_auth_line_bytes.clamp(255, 65_536);
     if let Some(single) = &snapshot.single_station {
         session = session.with_single_station(single.clone());
     }
@@ -403,6 +416,16 @@ async fn handle_client_stream<S>(
         }
         // Process any buffered complete command lines before waiting on I/O.
         while let Some((line_bytes, term, consumed)) = try_read_command_line(&recv_buf) {
+            // Check each complete payload before conversion or dispatch.
+            if line_bytes.len() > framing_ceiling {
+                let cur_snap = current_snapshot(&state, &snapshot);
+                let wire = match session.protocol {
+                    ProtocolVersion::V3_1 => "ERROR\rSeedLink command line too long\r\n",
+                    ProtocolVersion::V4_0 => "ERROR ARGUMENTS SeedLink command line too long\r\n",
+                };
+                let _ = write_all_timed(&mut stream, wire.as_bytes(), cur_snap.io_timeout).await;
+                return;
+            }
             pending_lf = term == b"\r" && consumed == recv_buf.len();
             let line = String::from_utf8_lossy(line_bytes).into_owned();
             recv_buf.drain(..consumed);
@@ -715,6 +738,28 @@ async fn handle_client_stream<S>(
                             &tmp[..n]
                         };
                         recv_buf.extend_from_slice(slice);
+                        // With no terminator, check only the unconsumed partial line: a complete
+                        // line (oversized or not) is classified by the dispatch loop above.
+                        if try_read_command_line(&recv_buf).is_none()
+                            && recv_buf.len() > framing_ceiling
+                        {
+                            let cur_snap = current_snapshot(&state, &snapshot);
+                            let wire = match session.protocol {
+                                ProtocolVersion::V3_1 => {
+                                    "ERROR\rSeedLink command line too long\r\n"
+                                }
+                                ProtocolVersion::V4_0 => {
+                                    "ERROR ARGUMENTS SeedLink command line too long\r\n"
+                                }
+                            };
+                            let _ = write_all_timed(
+                                &mut stream,
+                                wire.as_bytes(),
+                                cur_snap.io_timeout,
+                            )
+                            .await;
+                            return;
+                        }
                         if recv_buf.len() > 65_536 {
                             return;
                         }
@@ -1169,8 +1214,205 @@ mod auth_config_tests {
 }
 
 #[cfg(test)]
+mod auth_line_tests {
+    use tokio::io::duplex;
+
+    use super::*;
+
+    fn test_state(max_auth_line_bytes: usize) -> (ServerState, tokio::sync::watch::Sender<bool>) {
+        let dir = tempfile::tempdir().unwrap();
+        let ring = Arc::new(RwLock::new(
+            RingBuffer::open_or_create(dir.path().join("r.bin"), 32 * 1024).unwrap(),
+        ));
+        let (_seq_tx, seq_rx) = watch::channel(0u64);
+        let mut cfg = SeedcrustConfig::default();
+        cfg.server.max_auth_line_bytes = max_auth_line_bytes;
+        let snapshot = SeedcrustRuntimeSnapshot::from_config(&cfg).unwrap();
+        let (shutdown_tx, _) = watch::channel(false);
+        (
+            ServerState {
+                ring,
+                seq_rx,
+                scope: ScopeState::new(None),
+                config: Arc::new(RwLock::new(snapshot)),
+                connections: Arc::new(RwLock::new(BTreeMap::new())),
+                next_conn_id: Arc::new(AtomicU64::new(1)),
+                started_iso: "2026-01-01T00:00:00Z".to_string(),
+            },
+            shutdown_tx,
+        )
+    }
+
+    /// Spawn the real handler over a duplex stream and return the client half.
+    async fn spawn_client(
+        state: ServerState,
+        shutdown_tx: &tokio::sync::watch::Sender<bool>,
+        cap: usize,
+    ) -> tokio::io::DuplexStream {
+        let (client, server) = duplex(cap);
+        let peer: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let connections = Arc::clone(&state.connections);
+        let shutdown_rx = shutdown_tx.subscribe();
+        tokio::spawn(async move {
+            handle_client_stream(server, peer, state, shutdown_rx, connections, 1).await;
+        });
+        client
+    }
+
+    async fn read_available(stream: &mut tokio::io::DuplexStream) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut tmp = [0u8; 4096];
+        loop {
+            match timeout(Duration::from_millis(200), stream.read(&mut tmp)).await {
+                Ok(Ok(0)) | Err(_) => break,
+                Ok(Ok(n)) => out.extend_from_slice(&tmp[..n]),
+                Ok(Err(_)) => break,
+            }
+        }
+        out
+    }
+
+    /// Read until `needle` appears (or EOF / timeout), returning everything read.
+    async fn read_until(stream: &mut tokio::io::DuplexStream, needle: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut tmp = [0u8; 4096];
+        loop {
+            if out.windows(needle.len()).any(|w| w == needle) {
+                return out;
+            }
+            match timeout(Duration::from_secs(2), stream.read(&mut tmp)).await {
+                Ok(Ok(0)) | Err(_) => return out,
+                Ok(Ok(n)) => out.extend_from_slice(&tmp[..n]),
+                Ok(Err(_)) => return out,
+            }
+        }
+    }
+
+    const OVERFLOW_V4: &[u8] = b"ERROR ARGUMENTS SeedLink command line too long\r\n";
+    const OVERFLOW_V3: &[u8] = b"ERROR\rSeedLink command line too long\r\n";
+
+    #[tokio::test]
+    async fn auth_line_limit_preserves_framing_and_bounds_partial_input() {
+        // 1. Cap 8192: an exactly-8192-byte AUTH, split across reads with fragmented CRLF,
+        //    gets a normal AUTH reply and the session stays usable afterwards.
+        let (state, shutdown_tx) = test_state(8192);
+        let mut client = spawn_client(state, &shutdown_tx, 64).await;
+        let token = "T".repeat(8192 - "AUTH JWT ".len());
+        let auth = format!("SLPROTO 4.0\r\nAUTH JWT {token}\r\n");
+        assert_eq!(auth.len() - "SLPROTO 4.0\r\n".len() - 2, 8192);
+        let (head, tail) = auth.split_at(auth.len() - 1);
+        for chunk in [head.as_bytes(), tail.as_bytes()] {
+            client.write_all(chunk).await.unwrap();
+        }
+        let resp = read_until(&mut client, b"ERROR AUTH").await;
+        assert!(
+            String::from_utf8_lossy(&resp).contains("OK\r\nERROR AUTH"),
+            "unexpected reply: {:?}",
+            String::from_utf8_lossy(&resp)
+        );
+        client.write_all(b"HELLO\r\n").await.unwrap();
+        let resp = read_until(&mut client, b"SeedLink").await;
+        assert!(
+            String::from_utf8_lossy(&resp).contains("SeedLink"),
+            "session unusable after AUTH: {:?}",
+            String::from_utf8_lossy(&resp)
+        );
+
+        // 2. Cap 8192: a partial line without CR/LF crossing the cap errors and closes.
+        let (state, shutdown_tx) = test_state(8192);
+        let mut client = spawn_client(state, &shutdown_tx, 4096).await;
+        client.write_all(b"SLPROTO 4.0\r\n").await.unwrap();
+        assert_eq!(read_until(&mut client, b"OK\r\n").await, b"OK\r\n");
+        client.write_all(&vec![b'A'; 8193]).await.unwrap();
+        let resp = read_until(&mut client, OVERFLOW_V4).await;
+        assert!(resp.ends_with(OVERFLOW_V4), "{:?}", resp.len());
+        let eof = read_available(&mut client).await;
+        assert!(eof.is_empty(), "expected EOF after overflow, got {eof:?}");
+
+        // 3. Cap 8192: a complete oversized AUTH line (with terminator) also errors and closes.
+        let (state, shutdown_tx) = test_state(8192);
+        let mut client = spawn_client(state, &shutdown_tx, 8192).await;
+        client.write_all(b"SLPROTO 4.0\r\n").await.unwrap();
+        assert_eq!(read_until(&mut client, b"OK\r\n").await, b"OK\r\n");
+        client
+            .write_all(format!("AUTH JWT {}\r\n", "T".repeat(8184)).as_bytes())
+            .await
+            .unwrap();
+        let resp = read_until(&mut client, OVERFLOW_V4).await;
+        assert!(resp.ends_with(OVERFLOW_V4), "{:?}", resp.len());
+        assert!(read_available(&mut client).await.is_empty());
+
+        // 4. v3 framing overflow uses the v3 error shape.
+        let (state, shutdown_tx) = test_state(8192);
+        let mut client = spawn_client(state, &shutdown_tx, 8192).await;
+        client.write_all(&vec![b'S'; 8193]).await.unwrap();
+        let resp = read_until(&mut client, OVERFLOW_V3).await;
+        assert!(resp.ends_with(OVERFLOW_V3), "{:?}", resp.len());
+        assert!(read_available(&mut client).await.is_empty());
+
+        // 5. Lowered cap 1024: a 256-byte non-AUTH command keeps the ordinary 255-byte error,
+        //    while an AUTH inside the configured cap is accepted by the parser.
+        let (state, shutdown_tx) = test_state(1024);
+        let mut client = spawn_client(state, &shutdown_tx, 4096).await;
+        client.write_all(b"SLPROTO 4.0\r\n").await.unwrap();
+        assert_eq!(read_until(&mut client, b"OK\r\n").await, b"OK\r\n");
+        let long = format!("STATION {}\r\n", "A".repeat(248));
+        assert_eq!(long.len() - 2, 256);
+        client.write_all(long.as_bytes()).await.unwrap();
+        let resp = read_until(&mut client, b"byte limit").await;
+        let text = String::from_utf8_lossy(&resp);
+        assert!(
+            text.contains("ERROR ARGUMENTS SeedLink command exceeds 255 byte limit (256 bytes)"),
+            "unexpected reply: {text}"
+        );
+        // An in-cap AUTH is parsed (here it reaches verification and is rejected as a
+        // credential error, not as an oversize line).
+        client
+            .write_all(format!("AUTH JWT {}\r\n", "T".repeat(1000)).as_bytes())
+            .await
+            .unwrap();
+        let resp = read_until(&mut client, b"ERROR AUTH").await;
+        let text = String::from_utf8_lossy(&resp);
+        assert!(
+            text.contains("ERROR AUTH invalid credentials"),
+            "in-cap AUTH was not parsed as AUTH: {text}"
+        );
+    }
+}
+
+#[cfg(test)]
 mod ring_loss_tests {
     use super::*;
+
+    #[test]
+    fn auth_line_limit_config_bounds() {
+        let cfg = SeedcrustConfig::default();
+        assert_eq!(
+            SeedcrustRuntimeSnapshot::from_config(&cfg)
+                .unwrap()
+                .max_auth_line_bytes,
+            crust_slink_proto::command::DEFAULT_MAX_AUTH_LINE_BYTES
+        );
+        for ok in [255, 1024, 65_536] {
+            let mut cfg = SeedcrustConfig::default();
+            cfg.server.max_auth_line_bytes = ok;
+            assert_eq!(
+                SeedcrustRuntimeSnapshot::from_config(&cfg)
+                    .unwrap()
+                    .max_auth_line_bytes,
+                ok
+            );
+        }
+        for bad in [0, 254, 65_537] {
+            let mut cfg = SeedcrustConfig::default();
+            cfg.server.max_auth_line_bytes = bad;
+            let err = SeedcrustRuntimeSnapshot::from_config(&cfg).err().unwrap();
+            assert!(
+                err.contains("max_auth_line_bytes"),
+                "unexpected error: {err}"
+            );
+        }
+    }
 
     #[test]
     fn claiming_slot_picks_first_matching_pattern_and_caches_it() {
