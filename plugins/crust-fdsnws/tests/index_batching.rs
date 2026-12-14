@@ -74,6 +74,7 @@ struct Counting {
     lists: AtomicUsize,
     /// `delete_files_not_in` calls, one per completed full-root reconcile.
     sweeps: AtomicUsize,
+    sweep_gate: Mutex<Option<(usize, Arc<(tokio::sync::Notify, tokio::sync::Notify)>)>>,
 }
 
 impl Counting {
@@ -94,6 +95,7 @@ impl Counting {
             per_file: AtomicUsize::new(0),
             lists: AtomicUsize::new(0),
             sweeps: AtomicUsize::new(0),
+            sweep_gate: Mutex::new(None),
         })
     }
 
@@ -183,8 +185,18 @@ impl AvailabilityIndexDriver for Counting {
         root_id: i64,
         present: &HashSet<String>,
     ) -> BoxFuture<'_, Result<u64, IndexError>> {
-        self.sweeps.fetch_add(1, Ordering::SeqCst);
-        self.inner.delete_files_not_in(root_id, present)
+        let call = self.sweeps.fetch_add(1, Ordering::SeqCst) + 1;
+        let gate = self.sweep_gate.lock().unwrap().clone();
+        let present = present.clone();
+        Box::pin(async move {
+            if let Some((target, gate)) = gate
+                && target == call
+            {
+                gate.0.notify_one();
+                gate.1.notified().await;
+            }
+            self.inner.delete_files_not_in(root_id, &present).await
+        })
     }
     fn delete_roots_not_in(&self, active: &HashSet<i64>) -> BoxFuture<'_, Result<u64, IndexError>> {
         self.inner.delete_roots_not_in(active)
@@ -212,6 +224,44 @@ impl AvailabilityIndexDriver for Counting {
             self.inner.checkpoint().await
         })
     }
+}
+
+#[tokio::test]
+async fn append_during_sweep_is_indexed_by_the_next_sweep_deadline() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("arch");
+    fs::create_dir_all(&root).unwrap();
+    let mut hook = Counting::new().await;
+    let gate = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+    Arc::get_mut(&mut hook).unwrap().sweep_gate = Mutex::new(Some((2, gate.clone())));
+    let cfg = IndexConfig {
+        sweep_interval_secs: 2,
+        watch_enabled: false,
+        ..settings(20, 100)
+    };
+    let (_reload_tx, shutdown_tx) = spawn(&root, &hook, cfg);
+
+    // The first call reconciles startup. The second is the first scheduled sweep; pausing its
+    // final delete step means its scan has already passed the file we are about to append.
+    tokio::time::timeout(Duration::from_secs(8), gate.0.notified())
+        .await
+        .unwrap();
+    let path = write_day(&root, "LATE");
+    append(&path, &rec("LATE", 30));
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    gate.1.notify_one();
+
+    assert!(
+        wait_until_for(Duration::from_millis(1500), async || coverage(
+            hook.as_ref(),
+            "LATE"
+        )
+        .await
+        .1 >= 20)
+        .await,
+        "append made during a sweep was not visible within one interval plus margin"
+    );
+    let _ = shutdown_tx.send(true);
 }
 
 fn archives(root: &Path) -> Vec<ArchiveConfig> {
@@ -1025,10 +1075,10 @@ async fn unreadable_first_root_does_not_block_catchup_in_second_root() {
         reload_rx,
         shutdown_rx,
     );
-    write_day(&staging, "CATCHUP");
+    write_day(&staging, "CATCH");
     fs::rename(staging.join("2024"), second.join("2024")).unwrap();
     let indexed = wait_until_for(Duration::from_secs(4), async || {
-        coverage(hook.as_ref(), "CATCHUP").await == (1, 10)
+        coverage(hook.as_ref(), "CATCH").await == (1, 10)
     })
     .await;
     let _ = shutdown_tx.send(true);

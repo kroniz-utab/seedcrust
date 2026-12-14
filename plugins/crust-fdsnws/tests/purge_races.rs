@@ -41,6 +41,8 @@ struct HookDriver {
     sweeps: AtomicUsize,
     /// Delete this file when its state is looked up, i.e. between `metadata()` and `File::open()`.
     unlink_on_lookup: Mutex<Option<(String, PathBuf)>>,
+    restore_gate: Mutex<Option<(String, Arc<(tokio::sync::Notify, tokio::sync::Notify)>)>>,
+    deleted: tokio::sync::Notify,
 }
 
 impl HookDriver {
@@ -51,6 +53,8 @@ impl HookDriver {
                 .unwrap(),
             sweeps: AtomicUsize::new(0),
             unlink_on_lookup: Mutex::new(None),
+            restore_gate: Mutex::new(None),
+            deleted: tokio::sync::Notify::new(),
         })
     }
     fn sweeps(&self) -> usize {
@@ -84,7 +88,21 @@ impl AvailabilityIndexDriver for HookDriver {
         {
             fs::remove_file(path).unwrap();
         }
-        self.inner.get_file_state(root_id, rel_path)
+        let gate = self
+            .restore_gate
+            .lock()
+            .unwrap()
+            .take_if(|(rel, _)| rel == rel_path)
+            .map(|(_, gate)| gate);
+        let rel_path = rel_path.to_owned();
+        Box::pin(async move {
+            let state = self.inner.get_file_state(root_id, &rel_path).await?;
+            if let Some(gate) = gate {
+                gate.0.notify_one();
+                gate.1.notified().await;
+            }
+            Ok(state)
+        })
     }
     fn replace_file_index(
         &self,
@@ -97,7 +115,10 @@ impl AvailabilityIndexDriver for HookDriver {
         self.inner.append_file_index(update)
     }
     fn delete_file(&self, file_id: i64) -> BoxFuture<'_, Result<(), IndexError>> {
-        self.inner.delete_file(file_id)
+        Box::pin(async move {
+            self.deleted.notify_one();
+            self.inner.delete_file(file_id).await
+        })
     }
     fn delete_files_under(
         &self,
@@ -231,6 +252,67 @@ async fn moving_an_indexed_dir_away_still_prunes_it() {
     assert!(
         wait_until(async || !stations(&hook).await.contains("MOVED")).await,
         "rows under a moved-away dir were not pruned"
+    );
+}
+
+#[tokio::test]
+async fn returning_directory_before_purge_preserves_its_rows() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("arch");
+    let original = root.join("2024/IU/BACK");
+    write_day(&root, "BACK");
+    let hook = HookDriver::new().await;
+    let cfg = FdsnwsConfig {
+        archives: archives(&root),
+        index: IndexConfig {
+            sweep_interval_secs: 3600,
+            watch_enabled: true,
+            watch_debounce_ms: 1000,
+            watch_flush_max_ms: 1000,
+            ..IndexConfig::default()
+        },
+        ..Default::default()
+    };
+    let driver: Arc<dyn AvailabilityIndexDriver> = hook.clone();
+    let state = FdsnwsState::with_availability_index(cfg, driver.clone()).unwrap();
+    let (_reload_tx, reload_rx) = watch::channel(0u64);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let handle = spawn_availability_indexer(
+        "returning-dir".into(),
+        None,
+        state,
+        driver,
+        reload_rx,
+        shutdown_rx,
+    );
+    assert!(wait_until(async || stations(&hook).await.contains("BACK")).await);
+
+    // Pause after metadata says the moved path is missing, but before the watcher records it for
+    // purge. Restore the directory while that lookup is held, then let the flush continue.
+    let gate = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+    *hook.restore_gate.lock().unwrap() = Some(("2024/IU/BACK".into(), gate.clone()));
+    let moved = tmp.path().join("moved-return");
+    fs::rename(&original, &moved).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), gate.0.notified())
+        .await
+        .unwrap();
+    fs::rename(&moved, &original).unwrap();
+    gate.1.notify_one();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), hook.deleted.notified())
+            .await
+            .is_err(),
+        "restored directory rows were deleted"
+    );
+
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(6), handle)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        stations(&hook).await.contains("BACK"),
+        "restored directory rows were purged"
     );
 }
 
