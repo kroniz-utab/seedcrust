@@ -13,7 +13,7 @@ use crust_auth::{
     AuthConfig, AuthError, Authenticator, DEFAULT_DIGEST_NONCE_TTL_SECS, DEFAULT_DIGEST_REALM,
     DEFAULT_EIDA_TOKEN_TTL_SECS, DEFAULT_JWKS_UPDATE_MAX_SECS, DEFAULT_JWKS_UPDATE_MIN_SECS,
     DigestAlgorithm, DigestAuthorization, DigestQop, UserPassEntry, compute_digest_ha1,
-    compute_digest_response, format_digest_ha1_entry, hash_password_sha256,
+    compute_digest_response, format_digest_ha1_entry, glob_match, hash_password_sha256,
     hash_password_sha256_salted, mint_eida_digest_credentials, parse_htdigest, parse_htdigest_line,
     verify_digest_response_with_ha1, verify_eida_digest_ha1,
 };
@@ -923,4 +923,18 @@ fn eida_stateless_hmac_mint_verify_expiry_and_digest_roundtrip() {
         Authenticator::from_config(true, &invalid_cfg),
         Err(AuthError::InvalidConfig(_))
     ));
+}
+
+#[test]
+fn public_glob_match_preserves_seedlink_semantics() {
+    // Character class with a literal `]` as its first member.
+    assert!(glob_match("]", "[]a]"));
+    assert!(glob_match("a", "[]a]"));
+
+    // Wildcards still match SeedLink station patterns.
+    assert!(glob_match("XX_PRIV1", "XX_PRIV*"));
+    assert!(glob_match("GE_ABC", "GE_???"));
+
+    // A malformed (unterminated) class matches nothing.
+    assert!(!glob_match("a", "[abc"));
 }
