@@ -806,3 +806,95 @@ fn second_shm_egress_on_same_path_fails_without_replacing_file() {
     drop(a);
     seedcrust::shm::ShmEgress::create(&shm_path, 4, 4352).unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// R2 characterization tests: on-disk format and station stats must not change
+// when the in-memory ring index is compacted.
+// ---------------------------------------------------------------------------
+
+/// Deterministic mixed v2/v3 append sequence (2 stations, 3 streams, two qualities).
+fn r2_fixed_sequence() -> Vec<Vec<u8>> {
+    let mut recs = Vec::new();
+    for i in 1..=30i32 {
+        recs.push(match i % 4 {
+            0 => build_ms3("FDSN:IU_ANMO_00_B_H_Z", i),
+            1 => build_ms2("XX", "FIX", "BHZ", i),
+            2 => build_ms2("XX", "FIX", "HHN", i),
+            _ => build_ms2("GE", "APE", "BHZ", i),
+        });
+    }
+    recs
+}
+
+#[test]
+fn ring_file_bytes_unchanged_by_r2() {
+    let dir = TempDir::new().unwrap();
+    let ring_path = dir.path().join("golden.bin");
+    {
+        let mut rb = RingBuffer::open_or_create(&ring_path, 64 * 1024).unwrap();
+        for rec in r2_fixed_sequence() {
+            rb.append(&rec).unwrap();
+        }
+        rb.graceful_shutdown().unwrap();
+    }
+    let mut bytes = std::fs::read(&ring_path).unwrap();
+    // Epoch (64..72) and its CRC (72..76) are random per ring instance; everything else is
+    // deterministic for a fixed operation sequence.
+    bytes[64..76].fill(0);
+    assert_eq!(
+        crust_mseed::crc32c(&bytes, 0),
+        207036927,
+        "ring.bin layout changed: the on-disk format must be byte-identical across R2"
+    );
+}
+
+#[test]
+fn station_and_stream_stats_unchanged() {
+    let dir = TempDir::new().unwrap();
+    let ring_path = dir.path().join("stats_golden.bin");
+    // 16 KiB ring: a 30-record sequence wraps and evicts the oldest station.
+    let mut rb = RingBuffer::open_or_create(&ring_path, 16 * 1024).unwrap();
+    for rec in r2_fixed_sequence() {
+        rb.append(&rec).unwrap();
+    }
+    let mut summary = String::new();
+    for (sta, st) in rb.station_stats() {
+        summary.push_str(&format!(
+            "{} net={} sta={} seq={}..{}\n",
+            sta, st.network, st.station, st.begin_seq, st.end_seq
+        ));
+        for ((loc, cha, dt), s) in &st.streams {
+            summary.push_str(&format!(
+                "  {loc} {cha} {dt} v{} seq={}..{} n={} t={}..{}\n",
+                s.mseed_version,
+                s.begin_seq,
+                s.end_seq,
+                s.packet_count,
+                s.begin_time.0,
+                s.end_time.0
+            ));
+        }
+    }
+    for sta in ["XX_FIX", "GE_APE", "IU_ANMO"] {
+        summary.push_str(&format!(
+            "evicted[{sta}] from 1 = {:?}\n",
+            rb.evicted_since(sta, 1)
+        ));
+    }
+    assert_eq!(summary, R2_GOLDEN_STATS);
+}
+
+/// Golden values captured on phase4/heap-ring @ a487da1, before R2 compaction.
+const R2_GOLDEN_RING_CRC: u32 = 207036927;
+const R2_GOLDEN_STATS: &str = concat!(
+    "GE_APE net=GE sta=APE seq=7..27\n",
+    "  00 BHZ D v2 seq=7..27 n=6 t=1717200007000000000..1717200027020000000\n",
+    "IU_ANMO net=IU sta=ANMO seq=8..28\n",
+    "  00 BHZ D v3 seq=8..28 n=6 t=1717200008000000000..1717200028010000000\n",
+    "XX_FIX net=XX sta=FIX seq=5..30\n",
+    "  00 BHZ D v2 seq=5..29 n=7 t=1717200005000000000..1717200029020000000\n",
+    "  00 HHN D v2 seq=6..30 n=7 t=1717200006000000000..1717200030020000000\n",
+    "evicted[XX_FIX] from 1 = Some(2)\n",
+    "evicted[GE_APE] from 1 = Some(1)\n",
+    "evicted[IU_ANMO] from 1 = Some(1)\n",
+);
