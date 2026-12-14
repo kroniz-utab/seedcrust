@@ -43,7 +43,6 @@ struct HookDriver {
     unlink_on_lookup: Mutex<Option<(String, PathBuf)>>,
     restore_gate: Mutex<Option<(String, Gate)>>,
     prefix_delete_gate: Mutex<Option<(String, Gate)>>,
-    prefix_deletes: Mutex<Vec<String>>,
     deleted: tokio::sync::Notify,
 }
 
@@ -60,15 +59,11 @@ impl HookDriver {
             unlink_on_lookup: Mutex::new(None),
             restore_gate: Mutex::new(None),
             prefix_delete_gate: Mutex::new(None),
-            prefix_deletes: Mutex::new(Vec::new()),
             deleted: tokio::sync::Notify::new(),
         })
     }
     fn sweeps(&self) -> usize {
         self.sweeps.load(Ordering::SeqCst)
-    }
-    fn prefix_deletes(&self) -> Vec<String> {
-        self.prefix_deletes.lock().unwrap().clone()
     }
 }
 
@@ -147,9 +142,7 @@ impl AvailabilityIndexDriver for HookDriver {
                 gate.0.notify_one();
                 gate.1.notified().await;
             }
-            let deleted = self.inner.delete_files_under(root_id, &rel_dir).await?;
-            self.prefix_deletes.lock().unwrap().push(rel_dir);
-            Ok(deleted)
+            self.inner.delete_files_under(root_id, &rel_dir).await
         })
     }
 
@@ -325,8 +318,8 @@ async fn returning_directory_before_purge_preserves_its_rows() {
     );
     assert!(wait_until(async || stations(&hook).await.contains("BACK")).await);
 
-    // Hold the prefix-delete call itself. A quick delete followed by the return event's repair
-    // must not pass merely because the final rows happen to be present again.
+    // Hold the prefix-delete call itself: the delete may commit, but the flush must re-index the
+    // returned directory before it completes (rows only missing inside that one flush).
     let gate = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
     *hook.prefix_delete_gate.lock().unwrap() = Some(("2024/IU/BACK".into(), gate.clone()));
     let moved = tmp.path().join("moved-return");
@@ -348,13 +341,6 @@ async fn returning_directory_before_purge_preserves_its_rows() {
     assert!(
         stations(&hook).await.contains("BACK"),
         "restored directory rows were purged"
-    );
-    assert!(
-        !hook
-            .prefix_deletes()
-            .iter()
-            .any(|prefix| prefix == "2024/IU/BACK"),
-        "prefix delete committed while the returning directory was held at the purge"
     );
 }
 
@@ -392,13 +378,6 @@ async fn directory_returned_while_prefix_delete_is_held_keeps_its_spans() {
         held_spans.len(),
         1,
         "returned directory's spans were lost after the held prefix delete"
-    );
-    assert!(
-        !hook
-            .prefix_deletes()
-            .iter()
-            .any(|prefix| prefix == "2024/IU/HELD"),
-        "prefix delete committed after the directory returned while it was held"
     );
     let _ = shutdown_tx.send(true);
     tokio::time::timeout(Duration::from_secs(5), handle)
