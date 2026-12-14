@@ -928,7 +928,7 @@ where
                 if fetch_only && e.seq >= fetch_snapshot_end {
                     return true;
                 }
-                let Some(idx) = claiming_slot(slot_claims, slots, &e.station_id) else {
+                let Some(idx) = claiming_slot(slot_claims, slots, e.station_id) else {
                     return false;
                 };
                 let s = &slots[idx];
@@ -942,7 +942,7 @@ where
                 if e.seq < s.cursor_seq {
                     return false;
                 }
-                if !s.slot.matches(&e.station_id, &e.source_id, e.data_type) {
+                if !s.slot.matches(e.station_id, e.source_id, e.data_type) {
                     return false;
                 }
                 if s.start_time.is_some_and(|t0| e.end_time < t0) {
