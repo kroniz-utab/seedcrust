@@ -1168,12 +1168,15 @@ async fn sqlite_replace_file_index_in(
         } => {
             let deleted = sqlx::query(
                 "DELETE FROM archive_files
-                 WHERE file_id = ? AND size_bytes = ? AND mtime_ns = ? AND inode = ?",
+                 WHERE file_id = ? AND size_bytes = ? AND mtime_ns = ? AND inode = ?
+                   AND root_id = ? AND rel_path = ?",
             )
             .bind(file_id)
             .bind(size_bytes)
             .bind(mtime_ns)
             .bind(inode)
+            .bind(file.root_id)
+            .bind(&file.rel_path)
             .execute(&mut *conn)
             .await?;
             if deleted.rows_affected() == 0 {
@@ -1536,12 +1539,15 @@ async fn pg_replace_file_index(
         } => {
             let deleted = sqlx::query(
                 "DELETE FROM archive_files
-                 WHERE file_id = $1 AND size_bytes = $2 AND mtime_ns = $3 AND inode = $4",
+                 WHERE file_id = $1 AND size_bytes = $2 AND mtime_ns = $3 AND inode = $4
+                   AND root_id = $5 AND rel_path = $6",
             )
             .bind(file_id)
             .bind(size_bytes)
             .bind(mtime_ns)
             .bind(inode)
+            .bind(file.root_id)
+            .bind(&file.rel_path)
             .execute(&mut *tx)
             .await?;
             if deleted.rows_affected() == 0 {
@@ -1898,12 +1904,15 @@ async fn mysql_replace_file_index(
         } => {
             let deleted = sqlx::query(
                 "DELETE FROM archive_files
-                 WHERE file_id = ? AND size_bytes = ? AND mtime_ns = ? AND inode = ?",
+                 WHERE file_id = ? AND size_bytes = ? AND mtime_ns = ? AND inode = ?
+                   AND root_id = ? AND rel_path = ?",
             )
             .bind(file_id)
             .bind(size_bytes)
             .bind(mtime_ns)
             .bind(inode)
+            .bind(file.root_id)
+            .bind(&file.rel_path)
             .execute(&mut *tx)
             .await?;
             if deleted.rows_affected() == 0 {
