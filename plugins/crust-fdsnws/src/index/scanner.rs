@@ -631,6 +631,16 @@ struct DiscoveredFile {
     meta: FileStat,
 }
 
+/// The indexable files below `dir`, which may be any directory inside a root.
+pub(crate) async fn files_under(dir: PathBuf) -> Result<Vec<PathBuf>, IndexError> {
+    tokio::task::spawn_blocking(move || {
+        let files = discover_archive_files(&dir, None)?;
+        Ok(files.into_iter().map(|file| file.abs_path).collect())
+    })
+    .await
+    .map_err(|e| IndexError::Io(std::io::Error::other(format!("scanner join error: {e}"))))?
+}
+
 fn discover_archive_files(
     root: &Path,
     shutdown_rx: Option<&watch::Receiver<bool>>,

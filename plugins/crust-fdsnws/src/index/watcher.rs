@@ -12,8 +12,9 @@ use tokio::time::Instant;
 
 use crate::index::driver::{AvailabilityIndexDriver, IndexError, IndexWrite, SpanExtension};
 use crate::index::scanner::{
-    FileWrite, ResolvedArchiveRoot, ScanSettings, commit_file_writes, has_hidden_segment,
-    has_ignored_extension, normalized_rel_path, plan_single_file, reconcile_all, reconcile_root,
+    FileWrite, ResolvedArchiveRoot, ScanSettings, commit_file_writes, files_under,
+    has_hidden_segment, has_ignored_extension, normalized_rel_path, plan_single_file,
+    reconcile_all, reconcile_root,
 };
 use crate::index::span_cache::AvailabilitySpanCache;
 use crate::runtime::SharedState;
@@ -949,8 +950,7 @@ async fn process_changed_paths(
             continue;
         };
         let path = root.root_path.join(&rel_dir);
-        // Checked again right before the delete: a directory that came back keeps its rows,
-        // and the events of its return reconcile it.
+        // Checked again right before the delete: a directory that is back keeps its rows.
         let deleted = match tokio::fs::metadata(&path).await {
             Ok(meta) if meta.is_dir() => continue,
             Err(err)
@@ -964,7 +964,18 @@ async fn process_changed_paths(
             _ => driver.delete_files_under(root_id, &rel_dir).await,
         };
         match deleted {
-            Ok(count) => result.refresh_snapshot |= count > 0,
+            Ok(0) => {}
+            Ok(_) => {
+                result.refresh_snapshot = true;
+                // The delete can wait on the write lock while the directory returns, and a
+                // shutdown drain handles no event of that return.
+                if tokio::fs::metadata(&path)
+                    .await
+                    .is_ok_and(|meta| meta.is_dir())
+                {
+                    result.reindex_dir(driver, root, path, scan).await;
+                }
+            }
             Err(err) => result.errors.push((vec![path], err)),
         }
     }
@@ -1055,6 +1066,34 @@ impl FlushResult {
             }
         }
         self.errors.extend(commit.failures);
+    }
+
+    async fn reindex_dir(
+        &mut self,
+        driver: &Arc<dyn AvailabilityIndexDriver>,
+        root: &ResolvedArchiveRoot,
+        dir: PathBuf,
+        scan: ScanSettings,
+    ) {
+        let files = match files_under(dir.clone()).await {
+            Ok(files) => files,
+            Err(err) => return self.errors.push((vec![dir], err)),
+        };
+        for chunk in files.chunks(scan.batch_max_files) {
+            let mut writes = Vec::new();
+            for path in chunk {
+                match plan_single_file(driver, root, path, scan.subindex_secs).await {
+                    Ok((_, Some(write))) => writes.push(FileWrite {
+                        root,
+                        path: path.clone(),
+                        write,
+                    }),
+                    Ok((_, None)) => {}
+                    Err(err) => self.errors.push((vec![path.clone()], err)),
+                }
+            }
+            self.commit(driver, &mut writes, scan.subindex_secs).await;
+        }
     }
 
     async fn publish(
@@ -1180,5 +1219,78 @@ mod tests {
         // Later removals and appends do not postpone it; a shorter debounce still wins.
         assert_eq!(push(true, 250), (at(300), at(150)));
         assert_eq!(push(false, 280).0, at(300));
+    }
+
+    // The prefix delete can wait on the writer lock long enough for the directory to return.
+    #[tokio::test]
+    async fn a_directory_returning_while_its_purge_waits_keeps_its_rows() {
+        use crate::config::{ArchiveConfig, IndexConfig};
+        use crate::index::driver::SpanQuery;
+        use crate::index::sql::SqlAvailabilityIndexDriver;
+        use crust_mseed::{Encoding, NsTime, PackOptions, SampleSlice, SourceId, pack_v2};
+        use sqlx::Connection;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("arch");
+        let station = root.join("2024/IU/BACK");
+        std::fs::create_dir_all(station.join("LHZ.D")).unwrap();
+        let sid = SourceId::from_nslc("IU", "BACK", "00", "LHZ").unwrap();
+        let start = NsTime::parse_str("2024-01-01T00:00:00Z").unwrap();
+        let mut opts = PackOptions::new(sid, start, 1.0);
+        opts.encoding = Encoding::Int32;
+        opts.record_len = 512;
+        let record = pack_v2(&opts, SampleSlice::I32(&[0; 10])).unwrap().0;
+        std::fs::write(
+            station.join("LHZ.D/IU.BACK.00.LHZ.D.2024.001"),
+            record.concat(),
+        )
+        .unwrap();
+
+        let url = format!("sqlite://{}", tmp.path().join("index.db").display());
+        let config = IndexConfig {
+            database_url: url.clone(),
+            ..IndexConfig::default()
+        };
+        let driver: Arc<dyn AvailabilityIndexDriver> = Arc::new(
+            SqlAvailabilityIndexDriver::connect(&config, None)
+                .await
+                .unwrap(),
+        );
+        driver.ensure_schema().await.unwrap();
+        let roots = ResolvedArchiveRoot::from_configs(
+            &[ArchiveConfig {
+                name: "a".into(),
+                layout: "sds".into(),
+                path: root.to_string_lossy().into_owned(),
+                template: String::new(),
+            }],
+            None,
+        );
+        let scan = ScanSettings::first_scan(&config);
+        reconcile_root(&driver, &roots[0], scan, None)
+            .await
+            .unwrap();
+
+        let moved = tmp.path().join("moved");
+        std::fs::rename(&station, &moved).unwrap();
+        let mut locker = sqlx::SqliteConnection::connect(&url).await.unwrap();
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut locker)
+            .await
+            .unwrap();
+        // No shutdown receiver: the drain path, which runs no root walk.
+        let (result, ()) = tokio::join!(
+            process_changed_paths(&driver, &roots, [station.clone()], scan, "t", None),
+            async {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                std::fs::rename(&moved, &station).unwrap();
+                sqlx::query("ROLLBACK").execute(&mut locker).await.unwrap();
+            }
+        );
+
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert!(result.refresh_snapshot, "the purge never removed rows");
+        let spans = driver.query_spans(&SpanQuery::default()).await.unwrap();
+        assert_eq!(spans.len(), 1, "returned directory lost its rows");
     }
 }
