@@ -406,6 +406,8 @@ pub struct ServerSession {
     pub user_agent: Option<String>,
     pub authenticated: bool,
     pub auth_required: bool,
+    /// Consecutive failed `AUTH` verifications.
+    pub auth_failures: u32,
     pub single_station_default: Option<String>,
     pub slots: Vec<ServerStationSlot>,
     current_slot: Option<ServerStationSlot>,
@@ -425,6 +427,7 @@ impl ServerSession {
             user_agent: None,
             authenticated: !auth_required,
             auth_required,
+            auth_failures: 0,
             single_station_default: None,
             slots: Vec::new(),
             current_slot: None,
@@ -458,6 +461,18 @@ impl ServerSession {
                 extended: None,
             }
         }
+    }
+
+    /// [`Self::set_authenticated`] plus failure accounting. The `bool` asks the caller to close the
+    /// session after sending the reply (`max_failures` `0` = never).
+    pub fn record_auth_result(&mut self, ok: bool, max_failures: u32) -> (ServerReply, bool) {
+        self.auth_failures = if ok {
+            0
+        } else {
+            self.auth_failures.saturating_add(1)
+        };
+        let close = max_failures != 0 && self.auth_failures >= max_failures;
+        (self.set_authenticated(ok), close)
     }
 
     /// Process one client command line and return the next [`ServerAction`].
