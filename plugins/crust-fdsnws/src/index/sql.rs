@@ -15,7 +15,7 @@ use crate::config::IndexConfig;
 use crate::index::driver::{
     AppendFileUpdate, ArchiveFileRecord, AvailabilityIndexDriver, BoxFuture, FileIndexState,
     IndexError, IndexWrite, NewArchiveFile, NewSection, SectionRecord, SectionWithFile, SpanQuery,
-    SpanRecord, apply_per_file,
+    SpanRecord, apply_per_file, batch_result,
 };
 
 /// Parsed SQL backend dialect extracted from `[index].database_url`.
@@ -158,6 +158,9 @@ impl SqlAvailabilityIndexDriver {
                 }
             }
             DatabaseTarget::SqliteFile(path) => {
+                let checkpoint_pages = cfg
+                    .sqlite_wal_autocheckpoint()
+                    .ok_or(IndexError::InvalidWalAutocheckpoint)?;
                 if let Some(parent) = path.parent()
                     && !parent.as_os_str().is_empty()
                 {
@@ -173,10 +176,7 @@ impl SqlAvailabilityIndexDriver {
                     .pragma("case_sensitive_like", "ON")
                     .pragma("temp_store", "MEMORY")
                     .pragma("cache_size", "-64000")
-                    .pragma(
-                        "wal_autocheckpoint",
-                        cfg.wal_autocheckpoint_pages.to_string(),
-                    );
+                    .pragma("wal_autocheckpoint", checkpoint_pages.to_string());
                 let writer = SqlitePoolOptions::new()
                     .max_connections(1)
                     .connect_with(writer_opts)
@@ -1018,27 +1018,32 @@ async fn sqlite_get_file_state(
 
 /// One transaction for the whole batch: a page rewritten by many files reaches the WAL once.
 async fn sqlite_apply_batch(pool: &SqlitePool, writes: &[IndexWrite]) -> Result<(), IndexError> {
-    let batched: Result<(), IndexError> = async {
+    let batched = async {
         let mut tx = pool.begin().await?;
-        for write in writes {
-            sqlite_apply_write(&mut tx, write).await?;
+        let mut stale = Vec::new();
+        for (position, write) in writes.iter().enumerate() {
+            match sqlite_apply_write(&mut tx, write).await {
+                Ok(()) => {}
+                Err(err @ IndexError::StaleAppend(_)) => stale.push((position, err)),
+                Err(err) => return Err(err),
+            }
         }
         tx.commit().await?;
-        Ok(())
+        Ok(stale)
     }
     .await;
-    // Only a constraint violation is one write's fault. A locked or full database fails them all,
-    // and retrying each would wait out `busy_timeout` once per file.
-    let bad_write = matches!(
-        &batched,
-        Err(IndexError::Sql(sqlx::Error::Database(e))) if !matches!(e.kind(), ErrorKind::Other)
-    );
-    if !bad_write {
-        return batched;
+    match batched {
+        Ok(stale) => return batch_result(stale),
+        // A lock or full database fails the whole chunk. Individual attempts would wait
+        // out busy_timeout once per file.
+        Err(IndexError::Sql(sqlx::Error::Database(e))) if !matches!(e.kind(), ErrorKind::Other) => {
+        }
+        Err(err) => return Err(err),
     }
-    // Rolled back, so nothing is applied twice: one commit each loses only the failing write.
-    let mut first_err = Ok(());
-    for write in writes {
+
+    // The first transaction rolled back. Commit each valid write once, including the suffix.
+    let mut failures = Vec::new();
+    for (position, write) in writes.iter().enumerate() {
         let res = async {
             let mut tx = pool.begin().await?;
             sqlite_apply_write(&mut tx, write).await?;
@@ -1046,9 +1051,11 @@ async fn sqlite_apply_batch(pool: &SqlitePool, writes: &[IndexWrite]) -> Result<
             Ok(())
         }
         .await;
-        first_err = first_err.and(res);
+        if let Err(err) = res {
+            failures.push((position, err));
+        }
     }
-    first_err
+    batch_result(failures)
 }
 
 async fn sqlite_apply_write(
@@ -1170,17 +1177,23 @@ async fn sqlite_append_file_index_in(
     conn: &mut SqliteConnection,
     update: &AppendFileUpdate,
 ) -> Result<(), IndexError> {
-    sqlx::query(
+    let updated = sqlx::query(
         "UPDATE archive_files
          SET size_bytes = ?, mtime_ns = ?, scanned_ns = ?
-         WHERE file_id = ?",
+         WHERE file_id = ? AND size_bytes = ? AND mtime_ns = ? AND inode = ?",
     )
     .bind(update.size_bytes)
     .bind(update.mtime_ns)
     .bind(update.scanned_ns)
     .bind(update.file_id)
+    .bind(update.previous_size_bytes)
+    .bind(update.previous_mtime_ns)
+    .bind(update.previous_inode)
     .execute(&mut *conn)
     .await?;
+    if updated.rows_affected() == 0 {
+        return Err(IndexError::StaleAppend(update.file_id));
+    }
 
     if let Some(ext) = &update.extend_section {
         sqlx::query(
@@ -1494,17 +1507,23 @@ async fn pg_replace_file_index(
 async fn pg_append_file_index(pool: &PgPool, update: &AppendFileUpdate) -> Result<(), IndexError> {
     let mut tx = pool.begin().await?;
 
-    sqlx::query(
+    let updated = sqlx::query(
         "UPDATE archive_files
          SET size_bytes = $1, mtime_ns = $2, scanned_ns = $3
-         WHERE file_id = $4",
+         WHERE file_id = $4 AND size_bytes = $5 AND mtime_ns = $6 AND inode = $7",
     )
     .bind(update.size_bytes)
     .bind(update.mtime_ns)
     .bind(update.scanned_ns)
     .bind(update.file_id)
+    .bind(update.previous_size_bytes)
+    .bind(update.previous_mtime_ns)
+    .bind(update.previous_inode)
     .execute(&mut *tx)
     .await?;
+    if updated.rows_affected() == 0 {
+        return Err(IndexError::StaleAppend(update.file_id));
+    }
 
     if let Some(ext) = &update.extend_section {
         sqlx::query(
@@ -1825,17 +1844,23 @@ async fn mysql_append_file_index(
 ) -> Result<(), IndexError> {
     let mut tx = pool.begin().await?;
 
-    sqlx::query(
+    let updated = sqlx::query(
         "UPDATE archive_files
          SET size_bytes = ?, mtime_ns = ?, scanned_ns = ?
-         WHERE file_id = ?",
+         WHERE file_id = ? AND size_bytes = ? AND mtime_ns = ? AND inode = ?",
     )
     .bind(update.size_bytes)
     .bind(update.mtime_ns)
     .bind(update.scanned_ns)
     .bind(update.file_id)
+    .bind(update.previous_size_bytes)
+    .bind(update.previous_mtime_ns)
+    .bind(update.previous_inode)
     .execute(&mut *tx)
     .await?;
+    if updated.rows_affected() == 0 {
+        return Err(IndexError::StaleAppend(update.file_id));
+    }
 
     if let Some(ext) = &update.extend_section {
         sqlx::query(

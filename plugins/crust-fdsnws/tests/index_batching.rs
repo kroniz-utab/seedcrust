@@ -592,10 +592,20 @@ async fn a_failing_write_does_not_lose_the_rest_of_the_batch() {
             Vec::new(),
         )
     };
-    // A section for a file row that does not exist breaks the foreign key.
-    let orphan = IndexWrite::Append(AppendFileUpdate {
-        file_id: 999,
-        size_bytes: 1,
+    driver.apply_batch(vec![file("base")]).await.unwrap();
+    let base = driver
+        .get_file_state(1, "base")
+        .await
+        .unwrap()
+        .unwrap()
+        .file;
+    // SQLite stores NaN as NULL, violating the section sample_rate constraint.
+    let invalid = IndexWrite::Append(AppendFileUpdate {
+        file_id: base.file_id,
+        previous_size_bytes: base.size_bytes,
+        previous_mtime_ns: base.mtime_ns,
+        previous_inode: base.inode,
+        size_bytes: 1024,
         mtime_ns: 1,
         scanned_ns: 1,
         extend_section: None,
@@ -607,7 +617,7 @@ async fn a_failing_write_does_not_lose_the_rest_of_the_batch() {
             location: "00".into(),
             channel: "LHZ".into(),
             quality: "D".into(),
-            sample_rate: 1.0,
+            sample_rate: f64::NAN,
             format_version: 2,
             start_ns: 0,
             end_ns: 1,
@@ -619,10 +629,10 @@ async fn a_failing_write_does_not_lose_the_rest_of_the_batch() {
         }],
     });
     driver
-        .apply_batch(vec![file("a"), orphan, file("b")])
+        .apply_batch(vec![file("a"), invalid, file("b")])
         .await
-        .expect_err("orphan section");
-    assert_eq!(driver.list_files_for_root(1).await.unwrap().len(), 2);
+        .expect_err("invalid section");
+    assert_eq!(driver.list_files_for_root(1).await.unwrap().len(), 3);
 }
 
 #[tokio::test]

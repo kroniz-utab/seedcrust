@@ -2,33 +2,184 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use crust_plugin_sdk::log_structured;
+use notify::event::{ModifyKind, RenameMode};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio::time::Instant;
 
-use crate::index::driver::{AvailabilityIndexDriver, IndexWrite};
+use crate::index::driver::{AvailabilityIndexDriver, IndexError, IndexWrite, SpanExtension};
 use crate::index::scanner::{
-    ResolvedArchiveRoot, ScanSettings, apply_writes, plan_single_file, reconcile_all,
-    reconcile_root, should_skip_rel_path,
+    FileWrite, ResolvedArchiveRoot, ScanSettings, commit_file_writes, normalized_rel_path,
+    plan_single_file, reconcile_all, reconcile_root, should_skip_rel_path,
 };
 use crate::index::span_cache::AvailabilitySpanCache;
 use crate::runtime::SharedState;
 
-/// Paths reported by the watcher since the last flush. A set, so a burst takes one slot per file
-/// however many writes it makes, and never overflows into a full archive walk.
-#[derive(Debug, Default)]
-struct PendingEvents {
-    paths: Mutex<HashSet<PathBuf>>,
-    arrived: Notify,
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+const WATCH_RETRY_MIN: Duration = Duration::from_millis(250);
+const WATCH_RETRY_MAX: Duration = Duration::from_secs(5);
+
+struct PathEvent {
+    path: PathBuf,
+    invalidates_watch: bool,
+    arrived_at: Instant,
 }
 
-impl PendingEvents {
-    fn paths(&self) -> MutexGuard<'_, HashSet<PathBuf>> {
-        self.paths.lock().unwrap_or_else(PoisonError::into_inner)
+#[derive(Default)]
+struct EventLoss {
+    pending: AtomicBool,
+    wake: Notify,
+}
+
+impl EventLoss {
+    fn signal(&self) {
+        self.pending.store(true, Ordering::Release);
+        self.wake.notify_one();
+    }
+}
+
+#[derive(Clone)]
+struct WatchEvents {
+    tx: mpsc::Sender<PathEvent>,
+    loss: Arc<EventLoss>,
+    stopping: Arc<AtomicBool>,
+}
+
+impl WatchEvents {
+    fn channel(capacity: usize, stopping: Arc<AtomicBool>) -> (Self, mpsc::Receiver<PathEvent>) {
+        let (tx, rx) = mpsc::channel(capacity);
+        (
+            Self {
+                tx,
+                loss: Arc::default(),
+                stopping,
+            },
+            rx,
+        )
+    }
+
+    fn submit(&self, event: notify::Result<Event>) {
+        if self.stopping.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(event) = event else {
+            self.loss.signal();
+            return;
+        };
+        if event.need_rescan() {
+            self.loss.signal();
+        }
+        if !matches!(
+            event.kind,
+            EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_) | EventKind::Any
+        ) {
+            return;
+        }
+        let arrived_at = Instant::now();
+        for (position, path) in event.paths.into_iter().enumerate() {
+            if self.stopping.load(Ordering::Acquire) {
+                break;
+            }
+            let invalidates_watch = match event.kind {
+                EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(RenameMode::From)) => {
+                    true
+                }
+                EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => position == 0,
+                _ => false,
+            };
+            match self.tx.try_send(PathEvent {
+                path,
+                invalidates_watch,
+                arrived_at,
+            }) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    self.loss.signal();
+                    break;
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => break,
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct PendingPaths {
+    paths: HashMap<PathBuf, bool>,
+    first: Option<Instant>,
+    last: Option<Instant>,
+}
+
+impl PendingPaths {
+    fn insert(&mut self, event: PathEvent) {
+        self.first = Some(
+            self.first
+                .map_or(event.arrived_at, |first| first.min(event.arrived_at)),
+        );
+        self.last = Some(
+            self.last
+                .map_or(event.arrived_at, |last| last.max(event.arrived_at)),
+        );
+        *self.paths.entry(event.path).or_default() |= event.invalidates_watch;
+    }
+
+    fn absorb_ready(&mut self, rx: &mut mpsc::Receiver<PathEvent>, capacity: usize) {
+        // An expired event may have waited behind a scan. Batch the events already queued
+        // with it while leaving room for the event loop to check its timers again.
+        for _ in 0..rx.len() {
+            if self.paths.len() == capacity {
+                break;
+            }
+            let Ok(event) = rx.try_recv() else { break };
+            self.insert(event);
+        }
+    }
+
+    fn deadline(&self, settings: &IndexSettings) -> Option<Instant> {
+        let deadline = (self.first? + settings.flush_max).min(self.last? + settings.debounce);
+        Some(if self.paths.len() == settings.queue_capacity {
+            deadline.min(Instant::now())
+        } else {
+            deadline
+        })
+    }
+
+    fn invalidates_root(&self, roots: &[ResolvedArchiveRoot]) -> bool {
+        self.paths.iter().any(|(path, invalidates)| {
+            *invalidates && roots.iter().any(|root| root.root_path.starts_with(path))
+        })
+    }
+}
+
+struct RetryPaths {
+    paths: HashSet<PathBuf>,
+    at: Instant,
+    delay: Duration,
+}
+
+impl RetryPaths {
+    fn new() -> Self {
+        Self {
+            paths: HashSet::new(),
+            at: Instant::now(),
+            delay: WATCH_RETRY_MIN,
+        }
+    }
+
+    fn schedule(&mut self, paths: Vec<PathBuf>, events: &WatchEvents, capacity: usize) {
+        if self.paths.is_empty() {
+            self.at = Instant::now() + self.delay;
+        }
+        for path in paths {
+            if self.paths.len() >= capacity && !self.paths.contains(&path) {
+                events.loss.signal();
+                break;
+            }
+            self.paths.insert(path);
+        }
     }
 }
 
@@ -41,6 +192,7 @@ struct IndexSettings {
     watch_enabled: bool,
     debounce: Duration,
     flush_max: Duration,
+    queue_capacity: usize,
 }
 
 /// Roots still to (re-)watch; `true` once a failure was logged, so retries stay quiet.
@@ -60,41 +212,89 @@ pub fn spawn_availability_indexer(
     base_dir: Option<PathBuf>,
     state: SharedState,
     driver: Arc<dyn AvailabilityIndexDriver>,
-    mut reload_rx: watch::Receiver<u64>,
+    reload_rx: watch::Receiver<u64>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let span_cache = ensure_span_cache(&state);
-        let mut settings = read_index_settings(&state, base_dir.as_deref());
-
-        // Register first so changes during reconciliation are queued for the event loop.
-        let mut events = Arc::new(PendingEvents::default());
-        let overflow_flag = Arc::new(AtomicBool::new(false));
-        let (mut watcher, mut pending_root_watches) = if settings.watch_enabled {
-            setup_watcher_async(
-                settings.roots.clone(),
-                Arc::clone(&events),
-                Arc::clone(&overflow_flag),
-                plugin_name.clone(),
-            )
-            .await
-        } else {
-            (None, PendingWatches::new())
+        let stopping = Arc::new(AtomicBool::new(false));
+        let mut indexer = Indexer {
+            span_cache: ensure_span_cache(&state),
+            settings: read_index_settings(&state, base_dir.as_deref()),
+            plugin_name,
+            base_dir,
+            state,
+            driver,
+            shutdown_rx: shutdown_rx.clone(),
         };
+        let (events, event_rx) =
+            WatchEvents::channel(indexer.settings.queue_capacity, Arc::clone(&stopping));
+        let plugin_name = indexer.plugin_name.clone();
+        let run = indexer.run(reload_rx, events, event_rx);
+        tokio::pin!(run);
+        tokio::select! {
+            biased;
+            () = wait_for_shutdown(&mut shutdown_rx) => {
+                stopping.store(true, Ordering::Release);
+                if tokio::time::timeout(SHUTDOWN_TIMEOUT, run).await.is_err() {
+                    log_structured("WARN", &plugin_name, "availability indexer shutdown deadline expired");
+                }
+            }
+            () = &mut run => {}
+        }
+    })
+}
+
+async fn wait_for_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
+    let _ = shutdown_rx.wait_for(|stop| *stop).await;
+}
+
+struct Indexer {
+    plugin_name: String,
+    base_dir: Option<PathBuf>,
+    state: SharedState,
+    driver: Arc<dyn AvailabilityIndexDriver>,
+    span_cache: Arc<AvailabilitySpanCache>,
+    settings: IndexSettings,
+    shutdown_rx: watch::Receiver<bool>,
+}
+
+impl Indexer {
+    async fn run(
+        &mut self,
+        mut reload_rx: watch::Receiver<u64>,
+        mut events: WatchEvents,
+        mut event_rx: mpsc::Receiver<PathEvent>,
+    ) {
+        let Self {
+            plugin_name,
+            base_dir,
+            state,
+            driver,
+            span_cache,
+            settings,
+            shutdown_rx,
+        } = self;
+        let (mut watcher, mut pending_root_watches) =
+            register_watches(settings, &events, plugin_name).await;
+        let mut pending = PendingPaths::default();
+        let mut retries = RetryPaths::new();
+        let mut watch_retry = WATCH_RETRY_MIN;
+        let mut watch_retry_at = Instant::now() + watch_retry;
+        let mut recover_at = Instant::now();
 
         if !*shutdown_rx.borrow() {
             match reconcile_all(
-                &driver,
+                driver,
                 &settings.roots,
                 settings.first_scan,
-                Some(&shutdown_rx),
+                Some(shutdown_rx),
             )
             .await
             {
                 Ok(rep) => {
                     log_structured(
                         "INFO",
-                        &plugin_name,
+                        plugin_name,
                         &format!(
                             "availability startup reconciliation complete: seen={} unchanged={} appended={} reindexed={} deleted={}",
                             rep.files_seen,
@@ -106,152 +306,268 @@ pub fn spawn_availability_indexer(
                     );
                 }
                 Err(err) => {
+                    events.loss.signal();
                     log_structured(
                         "WARN",
-                        &plugin_name,
+                        plugin_name,
                         &format!("availability startup reconciliation failed: {err}"),
                     );
                 }
             }
-            let _ = driver.checkpoint().await;
-            refresh_span_cache(&state, &driver, &span_cache, &plugin_name).await;
+            publish_snapshot(state, driver, span_cache, plugin_name, shutdown_rx, true).await;
         }
 
-        let mut first_pending_at: Option<Instant> = None;
-        let mut flush_deadline: Option<Instant> = None;
         let mut sweep_interval = make_sweep_interval(settings.sweep_secs);
+        let mut reload_open = true;
 
         loop {
             if *shutdown_rx.borrow() {
                 break;
             }
 
-            if overflow_flag.load(Ordering::Acquire) && flush_deadline.is_none() {
-                arm_flush_deadline(&mut first_pending_at, &mut flush_deadline, &settings);
-            }
-
-            let sleep_target = flush_deadline.unwrap_or_else(Instant::now);
+            let flush_deadline = pending.deadline(settings);
+            let recover = events.loss.pending.load(Ordering::Acquire);
+            let retry_watch =
+                settings.watch_enabled && (watcher.is_none() || !pending_root_watches.is_empty());
 
             tokio::select! {
                 biased;
-                res = shutdown_rx.changed() => {
-                    if res.is_err() || *shutdown_rx.borrow() {
-                        break;
+                () = wait_for_shutdown(shutdown_rx) => break,
+                _ = tokio::time::sleep_until(recover_at),
+                    if recover && pending.paths.len() < settings.queue_capacity =>
+                {
+                    pending.absorb_ready(&mut event_rx, settings.queue_capacity);
+                    // Take loss before registration so losses during recovery request another pass.
+                    events.loss.pending.swap(false, Ordering::AcqRel);
+                    drop(watcher.take());
+                    (watcher, pending_root_watches) =
+                        register_watches(settings, &events, plugin_name).await;
+                    watch_retry_at = Instant::now() + watch_retry;
+                    if settings.watch_enabled && watcher.is_none() {
+                        events.loss.signal();
+                        recover_at = watch_retry_at;
+                        watch_retry = (watch_retry * 2).min(WATCH_RETRY_MAX);
+                        continue;
                     }
-                }
-                _ = tokio::time::sleep_until(sleep_target), if flush_deadline.is_some() => {
-                    first_pending_at = None;
-                    flush_deadline = None;
-                    flush_pending_events(
-                        &driver,
-                        &settings,
-                        &events,
-                        &overflow_flag,
-                        &mut watcher,
-                        &mut pending_root_watches,
-                        &plugin_name,
-                        &shutdown_rx,
-                    )
-                    .await;
-                }
-                res = reload_rx.changed() => {
-                    if res.is_err() {
-                        break;
-                    }
-                    settings = read_index_settings(&state, base_dir.as_deref());
-                    sweep_interval = make_sweep_interval(settings.sweep_secs);
-
-                    first_pending_at = None;
-                    flush_deadline = None;
-                    overflow_flag.store(false, Ordering::Release);
-
-                    drop(watcher);
-                    events = Arc::new(PendingEvents::default());
-                    let (new_watcher, new_pending_watches) = if settings.watch_enabled {
-                        setup_watcher_async(
-                            settings.roots.clone(),
-                            Arc::clone(&events),
-                            Arc::clone(&overflow_flag),
-                            plugin_name.clone(),
-                        )
-                        .await
+                    if let Err(err) =
+                        reconcile_all(driver, &settings.roots, settings.scan, Some(shutdown_rx)).await
+                    {
+                        events.loss.signal();
+                        recover_at = Instant::now() + WATCH_RETRY_MAX;
+                        log_structured(
+                            "WARN", plugin_name,
+                            &format!("availability watch recovery reconciliation failed: {err}"),
+                        );
                     } else {
-                        (None, PendingWatches::new())
-                    };
-                    watcher = new_watcher;
-                    pending_root_watches = new_pending_watches;
+                        recover_at = Instant::now();
+                    }
+                    publish_snapshot(state, driver, span_cache, plugin_name, shutdown_rx, false).await;
+                }
+                _ = tokio::time::sleep_until(flush_deadline.unwrap_or_else(Instant::now)),
+                    if flush_deadline.is_some() =>
+                {
+                    pending.absorb_ready(&mut event_rx, settings.queue_capacity);
+                    if pending.deadline(settings).is_some_and(|at| at > Instant::now()) {
+                        continue;
+                    }
+                    let batch = std::mem::take(&mut pending);
+                    let invalidated = batch.invalidates_root(&settings.roots);
+                    if invalidated {
+                        events.loss.signal();
+                    }
+                    let mut result = process_changed_paths(
+                        driver, &settings.roots, batch.paths.into_keys(), settings.scan,
+                        plugin_name, (!invalidated && !recover).then_some(shutdown_rx),
+                    ).await;
+                    schedule_failures(&mut result, &mut retries, &events, settings, plugin_name);
+                    result.publish(state, driver, span_cache, plugin_name, shutdown_rx).await;
+                }
+                _ = tokio::time::sleep_until(retries.at), if !retries.paths.is_empty() => {
+                    let mut result = process_changed_paths(
+                        driver, &settings.roots, std::mem::take(&mut retries.paths), settings.scan,
+                        plugin_name, Some(shutdown_rx),
+                    ).await;
+                    retries.delay = (retries.delay * 2).min(WATCH_RETRY_MAX);
+                    schedule_failures(&mut result, &mut retries, &events, settings, plugin_name);
+                    result.publish(state, driver, span_cache, plugin_name, shutdown_rx).await;
+                    if retries.paths.is_empty() {
+                        retries.delay = WATCH_RETRY_MIN;
+                    }
+                }
+                res = reload_rx.changed(), if reload_open => {
+                    if res.is_err() {
+                        reload_open = false;
+                        continue;
+                    }
+                    event_rx.close();
+                    drop(watcher.take());
+                    drain_admitted(
+                        driver, settings, plugin_name, &mut event_rx, &mut pending, &mut retries,
+                    ).await;
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                    *settings = read_index_settings(state, base_dir.as_deref());
+                    sweep_interval = make_sweep_interval(settings.sweep_secs);
+                    retries = RetryPaths::new();
+                    (events, event_rx) =
+                        WatchEvents::channel(settings.queue_capacity, Arc::clone(&events.stopping));
+                    (watcher, pending_root_watches) =
+                        register_watches(settings, &events, plugin_name).await;
+                    watch_retry = WATCH_RETRY_MIN;
+                    watch_retry_at = Instant::now() + watch_retry;
+                    recover_at = Instant::now();
 
                     if let Err(err) = reconcile_all(
-                        &driver,
-                        &settings.roots,
-                        settings.first_scan,
-                        Some(&shutdown_rx),
-                    )
-                    .await
-                    {
+                        driver, &settings.roots, settings.first_scan, Some(shutdown_rx),
+                    ).await {
+                        events.loss.signal();
                         log_structured(
-                            "WARN",
-                            &plugin_name,
+                            "WARN", plugin_name,
                             &format!("availability reload reconciliation failed: {err}"),
                         );
                     }
-                    let _ = driver.checkpoint().await;
-                    refresh_span_cache(&state, &driver, &span_cache, &plugin_name).await;
+                    publish_snapshot(state, driver, span_cache, plugin_name, shutdown_rx, true).await;
                 }
-                () = events.arrived.notified() => {
-                    // A permit can outlive the flush that already took its paths.
-                    if !events.paths().is_empty() || overflow_flag.load(Ordering::Acquire) {
-                        arm_flush_deadline(&mut first_pending_at, &mut flush_deadline, &settings);
+                () = events.loss.wake.notified() => {}
+                _ = tokio::time::sleep_until(watch_retry_at), if retry_watch => {
+                    if watcher.is_none() {
+                        events.loss.signal();
+                    } else {
+                        let upgraded = upgrade_pending_watches_async(
+                            &mut watcher, &settings.roots, &mut pending_root_watches, plugin_name,
+                        ).await;
+                        let catch_up = !upgraded.is_empty();
+                        if !reconcile_roots(
+                            driver, &settings.roots, upgraded, settings.scan, plugin_name,
+                            shutdown_rx,
+                        ).await {
+                            events.loss.signal();
+                        }
+                        if catch_up {
+                            publish_snapshot(state, driver, span_cache, plugin_name, shutdown_rx, false).await;
+                        }
                     }
+                    watch_retry = (watch_retry * 2).min(WATCH_RETRY_MAX);
+                    watch_retry_at = Instant::now() + watch_retry;
                 }
                 _ = sweep_interval.tick() => {
-                    if !pending_root_watches.is_empty() && watcher.is_some() {
-                        let _ = upgrade_pending_watches_async(
-                            &mut watcher,
-                            &settings.roots,
-                            &mut pending_root_watches,
-                            &plugin_name,
-                        )
-                        .await;
-                    }
                     if settings.sweep_secs > 0 {
                         if let Err(err) = reconcile_all(
-                            &driver,
-                            &settings.roots,
-                            settings.scan,
-                            Some(&shutdown_rx),
-                        )
-                        .await
-                        {
+                            driver, &settings.roots, settings.scan, Some(shutdown_rx),
+                        ).await {
                             log_structured(
-                                "WARN",
-                                &plugin_name,
+                                "WARN", plugin_name,
                                 &format!("availability periodic sweep failed: {err}"),
                             );
                         }
-                        let _ = driver.checkpoint().await;
+                        publish_snapshot(state, driver, span_cache, plugin_name, shutdown_rx, true).await;
+                    } else {
+                        publish_snapshot(state, driver, span_cache, plugin_name, shutdown_rx, false).await;
                     }
-                    // Keep Span Snapshot bounded-staleness refresh running even when sweep_secs == 0.
-                    refresh_span_cache(&state, &driver, &span_cache, &plugin_name).await;
+                    // Give pending events the next turn even if the sweep ran longer than its interval.
+                    sweep_interval.reset();
+                }
+                Some(event) = event_rx.recv(), if pending.paths.len() < settings.queue_capacity => {
+                    pending.insert(event);
                 }
             }
         }
 
+        event_rx.close();
         drop(watcher);
+        drain_admitted(
+            driver,
+            settings,
+            plugin_name,
+            &mut event_rx,
+            &mut pending,
+            &mut retries,
+        )
+        .await;
+        if events.loss.pending.load(Ordering::Acquire) {
+            log_structured(
+                "WARN",
+                plugin_name,
+                "availability watch recovery deferred to the next startup",
+            );
+        }
         let _ = driver.checkpoint().await;
-    })
+    }
 }
 
-fn arm_flush_deadline(
-    first_pending_at: &mut Option<Instant>,
-    flush_deadline: &mut Option<Instant>,
+async fn drain_admitted(
+    driver: &Arc<dyn AvailabilityIndexDriver>,
     settings: &IndexSettings,
+    plugin_name: &str,
+    event_rx: &mut mpsc::Receiver<PathEvent>,
+    pending: &mut PendingPaths,
+    retries: &mut RetryPaths,
 ) {
-    let now = Instant::now();
-    let first = *first_pending_at.get_or_insert(now);
-    let max_deadline = first + settings.flush_max;
-    let next_debounce = now + settings.debounce;
-    *flush_deadline = Some(next_debounce.min(max_deadline));
+    loop {
+        while pending.paths.len() < settings.queue_capacity {
+            let Some(event) = event_rx.recv().await else {
+                break;
+            };
+            pending.insert(event);
+        }
+        if pending.paths.is_empty() {
+            break;
+        }
+        let result = process_changed_paths(
+            driver,
+            &settings.roots,
+            std::mem::take(pending).paths.into_keys(),
+            settings.scan,
+            plugin_name,
+            None,
+        )
+        .await;
+        report_drain_errors(result, plugin_name);
+    }
+    if !retries.paths.is_empty() {
+        let result = process_changed_paths(
+            driver,
+            &settings.roots,
+            std::mem::take(&mut retries.paths),
+            settings.scan,
+            plugin_name,
+            None,
+        )
+        .await;
+        report_drain_errors(result, plugin_name);
+    }
+}
+
+fn report_drain_errors(result: FlushResult, plugin_name: &str) {
+    for (paths, err) in result.errors {
+        log_structured(
+            "WARN",
+            plugin_name,
+            &format!("availability drain failed for {} paths: {err}", paths.len()),
+        );
+    }
+}
+
+async fn publish_snapshot(
+    state: &SharedState,
+    driver: &Arc<dyn AvailabilityIndexDriver>,
+    span_cache: &AvailabilitySpanCache,
+    plugin_name: &str,
+    shutdown_rx: &watch::Receiver<bool>,
+    checkpoint: bool,
+) {
+    let mut stop = shutdown_rx.clone();
+    tokio::select! {
+        biased;
+        () = wait_for_shutdown(&mut stop) => {}
+        () = async {
+            if checkpoint {
+                let _ = driver.checkpoint().await;
+            }
+            refresh_span_cache(state, driver, span_cache, plugin_name).await;
+        } => {}
+    }
 }
 
 fn ensure_span_cache(state: &SharedState) -> Arc<AvailabilitySpanCache> {
@@ -274,6 +590,7 @@ async fn refresh_span_cache(
         .refresh(driver.as_ref(), &index_cfg, plugin_name)
         .await
     {
+        span_cache.clear();
         log_structured(
             "WARN",
             plugin_name,
@@ -282,71 +599,24 @@ async fn refresh_span_cache(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn flush_pending_events(
-    driver: &Arc<dyn AvailabilityIndexDriver>,
-    settings: &IndexSettings,
-    events: &PendingEvents,
-    overflow_flag: &AtomicBool,
-    watcher: &mut Option<RecommendedWatcher>,
-    pending_root_watches: &mut PendingWatches,
-    plugin_name: &str,
-    shutdown_rx: &watch::Receiver<bool>,
-) {
-    let overflowed = overflow_flag.swap(false, Ordering::AcqRel);
-    let batch: Vec<PathBuf> = events.paths().drain().collect();
-    let roots = &settings.roots;
-
-    let upgraded_roots = if !pending_root_watches.is_empty() && watcher.is_some() {
-        upgrade_pending_watches_async(watcher, roots, pending_root_watches, plugin_name).await
-    } else {
-        HashSet::new()
-    };
-
-    if overflowed {
-        if let Err(err) = reconcile_all(driver, roots, settings.scan, Some(shutdown_rx)).await {
-            log_structured(
-                "WARN",
-                plugin_name,
-                &format!("availability overflow reconciliation failed: {err}"),
-            );
-        }
-        return;
-    }
-
-    process_changed_paths(
-        driver,
-        roots,
-        &batch,
-        upgraded_roots,
-        watcher,
-        pending_root_watches,
-        settings.scan,
-        plugin_name,
-        shutdown_rx,
-    )
-    .await;
-}
-
 fn read_index_settings(state: &SharedState, base_dir: Option<&Path>) -> IndexSettings {
     let snap = state.snapshot();
     let index = &snap.config.index;
-    let scan = ScanSettings {
-        subindex_secs: index.subindex_secs.max(1),
-        batch_max_files: index.batch_max_files,
-        chunk_pause: Duration::ZERO,
-    };
+    let first_scan = ScanSettings::first_scan(index);
     IndexSettings {
         roots: ResolvedArchiveRoot::from_configs(&snap.config.archives, base_dir),
-        scan,
-        first_scan: ScanSettings {
-            chunk_pause: Duration::from_millis(index.scan_pause_ms),
-            ..scan
+        scan: ScanSettings {
+            chunk_pause: Duration::ZERO,
+            ..first_scan
         },
+        first_scan,
         sweep_secs: index.sweep_interval_secs,
         watch_enabled: index.watch_enabled,
         debounce: Duration::from_millis(index.watch_debounce_ms),
         flush_max: Duration::from_millis(index.watch_flush_max_ms),
+        queue_capacity: index
+            .watch_queue_capacity
+            .clamp(1, tokio::sync::Semaphore::MAX_PERMITS),
     }
 }
 
@@ -361,18 +631,23 @@ fn make_sweep_interval(sweep_secs: u64) -> tokio::time::Interval {
     interval
 }
 
-async fn setup_watcher_async(
-    roots: Vec<ResolvedArchiveRoot>,
-    events: Arc<PendingEvents>,
-    overflow_flag: Arc<AtomicBool>,
-    plugin_name: String,
+async fn register_watches(
+    settings: &IndexSettings,
+    events: &WatchEvents,
+    plugin_name: &str,
 ) -> (Option<RecommendedWatcher>, PendingWatches) {
-    tokio::task::spawn_blocking(move || setup_watcher(&roots, events, overflow_flag, &plugin_name))
+    if !settings.watch_enabled || events.stopping.load(Ordering::Acquire) {
+        return (None, PendingWatches::new());
+    }
+    let roots = settings.roots.clone();
+    let events = events.clone();
+    let plugin_name = plugin_name.to_owned();
+    tokio::task::spawn_blocking(move || setup_watcher(&roots, events, &plugin_name))
         .await
-        .unwrap_or_else(|_| (None, PendingWatches::new()))
+        .unwrap_or_default()
 }
 
-fn watch_nearest_ancestor(watcher: &mut RecommendedWatcher, path: &Path) {
+fn watch_nearest_ancestor(watcher: &mut impl Watcher, path: &Path) {
     for ancestor in path.ancestors().skip(1) {
         if ancestor.is_dir() {
             let _ = watcher.watch(ancestor, RecursiveMode::NonRecursive);
@@ -381,26 +656,29 @@ fn watch_nearest_ancestor(watcher: &mut RecommendedWatcher, path: &Path) {
     }
 }
 
+fn watch_root(watcher: &mut impl Watcher, path: &Path) -> notify::Result<bool> {
+    if !path.is_dir() {
+        watch_nearest_ancestor(watcher, path);
+        return Ok(false);
+    }
+    let result = watcher.watch(path, RecursiveMode::Recursive);
+    if result.as_ref().is_err_and(|err| match &err.kind {
+        notify::ErrorKind::PathNotFound => true,
+        notify::ErrorKind::Io(err) => err.kind() == std::io::ErrorKind::NotFound,
+        _ => false,
+    }) {
+        watch_nearest_ancestor(watcher, path);
+    }
+    result.map(|()| true)
+}
+
 fn setup_watcher(
     roots: &[ResolvedArchiveRoot],
-    events: Arc<PendingEvents>,
-    overflow_flag: Arc<AtomicBool>,
+    events: WatchEvents,
     plugin_name: &str,
 ) -> (Option<RecommendedWatcher>, PendingWatches) {
-    let mut watcher = match notify::recommended_watcher(move |res: notify::Result<Event>| {
-        let Ok(event) = res else {
-            overflow_flag.store(true, Ordering::Release);
-            events.arrived.notify_one();
-            return;
-        };
-        if matches!(
-            event.kind,
-            EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_) | EventKind::Any
-        ) {
-            events.paths().extend(event.paths);
-            events.arrived.notify_one();
-        }
-    }) {
+    let stopping = Arc::clone(&events.stopping);
+    let mut watcher = match notify::recommended_watcher(move |event| events.submit(event)) {
         Ok(w) => w,
         Err(err) => {
             log_structured(
@@ -414,8 +692,15 @@ fn setup_watcher(
 
     let mut pending_root_watches = PendingWatches::new();
     for root in roots {
-        if root.root_path.is_dir() {
-            if let Err(err) = watcher.watch(&root.root_path, RecursiveMode::Recursive) {
+        if stopping.load(Ordering::Acquire) {
+            break;
+        }
+        match watch_root(&mut watcher, &root.root_path) {
+            Ok(true) => {}
+            Ok(false) => {
+                pending_root_watches.insert(root.root_id, false);
+            }
+            Err(err) => {
                 log_structured(
                     "WARN",
                     plugin_name,
@@ -424,17 +709,10 @@ fn setup_watcher(
                         root.root_path.display()
                     ),
                 );
-                // A dir vanishing mid-walk leaves the rest unwatched, so retry. The inotify
-                // watch limit does not clear by retrying.
-                // shortcut: a lasting error (EACCES) re-walks the root on every flush; add
-                // backoff if that shows up in CPU.
                 if !matches!(err.kind, notify::ErrorKind::MaxFilesWatch) {
                     pending_root_watches.insert(root.root_id, true);
                 }
             }
-        } else {
-            watch_nearest_ancestor(&mut watcher, &root.root_path);
-            pending_root_watches.insert(root.root_id, false);
         }
     }
 
@@ -460,32 +738,28 @@ async fn upgrade_pending_watches_async(
             if !pending_owned.contains_key(&root.root_id) {
                 continue;
             }
-            if root.root_path.is_dir() {
-                match w.watch(&root.root_path, RecursiveMode::Recursive) {
-                    Ok(()) => {
-                        pending_owned.remove(&root.root_id);
-                        upgraded.insert(root.root_id);
+            match watch_root(&mut w, &root.root_path) {
+                Ok(true) => {
+                    pending_owned.remove(&root.root_id);
+                    upgraded.insert(root.root_id);
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    let give_up = matches!(err.kind, notify::ErrorKind::MaxFilesWatch);
+                    if give_up || pending_owned.insert(root.root_id, true) == Some(false) {
+                        log_structured(
+                            "WARN",
+                            &plugin_owned,
+                            &format!(
+                                "failed to upgrade watch for archive root '{}': {err}",
+                                root.root_path.display()
+                            ),
+                        );
                     }
-                    Err(err) => {
-                        let give_up = matches!(err.kind, notify::ErrorKind::MaxFilesWatch);
-                        if give_up || pending_owned.insert(root.root_id, true) == Some(false) {
-                            log_structured(
-                                "WARN",
-                                &plugin_owned,
-                                &format!(
-                                    "failed to upgrade watch for archive root '{}': {err}",
-                                    root.root_path.display()
-                                ),
-                            );
-                        }
-                        if give_up {
-                            pending_owned.remove(&root.root_id);
-                        }
+                    if give_up {
+                        pending_owned.remove(&root.root_id);
                     }
                 }
-            } else {
-                // Ensure the nearest existing intermediate ancestor is watched in case subdirs were created.
-                watch_nearest_ancestor(&mut w, &root.root_path);
             }
         }
         (w, pending_owned, upgraded)
@@ -502,138 +776,222 @@ async fn upgrade_pending_watches_async(
     }
 }
 
-async fn watch_deleted_root_ancestor_async(
-    watcher: &mut Option<RecommendedWatcher>,
-    root_path: PathBuf,
-) {
-    let Some(mut w) = watcher.take() else {
-        return;
-    };
-    let res = tokio::task::spawn_blocking(move || {
-        watch_nearest_ancestor(&mut w, &root_path);
-        w
-    })
-    .await;
-    if let Ok(w) = res {
-        *watcher = Some(w);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
 async fn process_changed_paths(
     driver: &Arc<dyn AvailabilityIndexDriver>,
     roots: &[ResolvedArchiveRoot],
-    paths: &[PathBuf],
-    mut roots_needing_full_sweep: HashSet<i64>,
-    watcher: &mut Option<RecommendedWatcher>,
-    pending_root_watches: &mut PendingWatches,
+    paths: impl IntoIterator<Item = PathBuf>,
     scan: ScanSettings,
     plugin_name: &str,
-    shutdown_rx: &watch::Receiver<bool>,
-) {
+    sweep_shutdown_rx: Option<&watch::Receiver<bool>>,
+) -> FlushResult {
+    let mut result = FlushResult::default();
     let mut writes = Vec::new();
-    // Missing paths with no row of their own: per root, the `rel/` prefix each would cover as a dir.
-    let mut missing: HashMap<i64, Vec<String>> = HashMap::new();
+    let mut written_keys = HashSet::new();
+    let mut sweep_roots = HashSet::new();
+    let mut missing: HashMap<i64, HashSet<String>> = HashMap::new();
     for path in paths {
-        if *shutdown_rx.borrow() {
-            break;
-        }
         let Some(root) = roots.iter().find(|r| path.starts_with(&r.root_path)) else {
             continue;
         };
-
-        if path == &root.root_path {
-            roots_needing_full_sweep.insert(root.root_id);
-            if !tokio::fs::metadata(path).await.is_ok_and(|m| m.is_dir()) {
-                pending_root_watches.insert(root.root_id, false);
-                watch_deleted_root_ancestor_async(watcher, root.root_path.clone()).await;
+        let Some(rel_path) = normalized_rel_path(root, &path) else {
+            continue;
+        };
+        let key = (root.root_id, rel_path);
+        if written_keys.contains(&key) {
+            result.commit(driver, &mut writes, scan.subindex_secs).await;
+            written_keys.clear();
+        }
+        let write = if key.1.is_empty() {
+            sweep_roots.insert(root.root_id);
+            continue;
+        } else if should_skip_rel_path(&key.1) {
+            continue;
+        } else {
+            match tokio::fs::metadata(&path).await {
+                Ok(meta) if meta.is_dir() => {
+                    sweep_roots.insert(root.root_id);
+                    continue;
+                }
+                Ok(_) => plan_single_file(driver, root, &path, scan.subindex_secs)
+                    .await
+                    .map(|(_, write)| write),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => driver
+                    .get_file_state(root.root_id, &key.1)
+                    .await
+                    .map(|state| {
+                        if let Some(prev) = state {
+                            Some(IndexWrite::Delete(prev.file.file_id))
+                        } else {
+                            missing
+                                .entry(root.root_id)
+                                .or_default()
+                                .insert(key.1.clone());
+                            None
+                        }
+                    }),
+                Err(err) => Err(err.into()),
             }
+        };
+        match write {
+            Ok(Some(write)) => {
+                writes.push(FileWrite { root, path, write });
+                written_keys.insert(key);
+                if writes.len() >= scan.batch_max_files {
+                    result.commit(driver, &mut writes, scan.subindex_secs).await;
+                    written_keys.clear();
+                }
+            }
+            Ok(None) => {}
+            Err(err) => result.errors.push((vec![path], err)),
+        }
+    }
+    result.commit(driver, &mut writes, scan.subindex_secs).await;
+    let Some(shutdown_rx) = sweep_shutdown_rx.filter(|rx| !*rx.borrow()) else {
+        return result;
+    };
+
+    for (root_id, prefixes) in missing {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        if sweep_roots.contains(&root_id) {
             continue;
         }
-
-        match tokio::fs::metadata(path).await {
-            Ok(meta) if meta.is_dir() => {
-                roots_needing_full_sweep.insert(root.root_id);
-            }
-            Ok(_) => match plan_single_file(driver, root, path, scan.subindex_secs).await {
-                Ok((_, write)) => writes.extend(write),
-                Err(err) => {
-                    log_structured(
-                        "WARN",
-                        plugin_name,
-                        &format!("incremental index error for '{}': {err}", path.display()),
-                    );
-                }
-            },
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                let Ok(rel) = path.strip_prefix(&root.root_path) else {
-                    continue;
-                };
-                let rel_path = rel.to_string_lossy().replace('\\', "/");
-                if rel_path.is_empty() {
-                    roots_needing_full_sweep.insert(root.root_id);
-                    continue;
-                }
-                if should_skip_rel_path(&rel_path) {
-                    continue;
-                }
-                match driver.get_file_state(root.root_id, &rel_path).await {
-                    Ok(Some(prev)) => writes.push(IndexWrite::Delete(prev.file.file_id)),
-                    Ok(None) => missing
-                        .entry(root.root_id)
-                        .or_default()
-                        .push(format!("{rel_path}/")),
-                    Err(q_err) => {
-                        log_structured(
-                            "WARN",
-                            plugin_name,
-                            &format!("index lookup failed for '{}': {q_err}", path.display()),
-                        );
-                    }
-                }
-            }
-            Err(err) => {
-                log_structured(
-                    "WARN",
-                    plugin_name,
-                    &format!("metadata error for '{}': {err}", path.display()),
-                );
+        match driver.list_files_for_root(root_id).await {
+            Ok(files)
+                if !files
+                    .iter()
+                    .any(|f| has_missing_ancestor(&f.rel_path, &prefixes)) => {}
+            _ => {
+                sweep_roots.insert(root_id);
             }
         }
     }
 
-    // Commit before anything below reads the index: it reads through the reader pool, and a sweep
-    // planned against the old state would append the same tail again.
-    if let Err(err) = apply_writes(driver, writes).await {
+    result.refresh_snapshot |= !sweep_roots.is_empty();
+    result.recovery_failed =
+        !reconcile_roots(driver, roots, sweep_roots, scan, plugin_name, shutdown_rx).await;
+    result
+}
+
+fn schedule_failures(
+    result: &mut FlushResult,
+    retries: &mut RetryPaths,
+    events: &WatchEvents,
+    settings: &IndexSettings,
+    plugin_name: &str,
+) {
+    for (paths, err) in result.errors.drain(..) {
         log_structured(
             "WARN",
             plugin_name,
-            &format!("incremental index write failed: {err}"),
+            &format!(
+                "incremental indexing failed for {} paths: {err}",
+                paths.len()
+            ),
         );
-    }
-
-    // A missing path needs a sweep only if it was a directory with files still indexed under it.
-    // Checked after the loop, so one read per root and this batch's own writes are already in.
-    for (root_id, prefixes) in missing {
-        if roots_needing_full_sweep.contains(&root_id) {
-            continue;
+        if err.is_retryable() {
+            retries.schedule(paths, events, settings.queue_capacity);
         }
-        let under_missing = |rel: &str| prefixes.iter().any(|p| rel.starts_with(p.as_str()));
-        match driver.list_files_for_root(root_id).await {
-            Ok(files) if !files.iter().any(|f| under_missing(&f.rel_path)) => {}
-            _ => {
-                roots_needing_full_sweep.insert(root_id);
+    }
+    if result.recovery_failed {
+        events.loss.signal();
+    }
+}
+
+fn has_missing_ancestor(path: &str, missing: &HashSet<String>) -> bool {
+    path.match_indices('/')
+        .any(|(end, _)| missing.contains(&path[..end]))
+}
+
+#[derive(Default)]
+struct FlushResult {
+    extensions: HashMap<i64, SpanExtension>,
+    refresh_snapshot: bool,
+    recovery_failed: bool,
+    errors: Vec<(Vec<PathBuf>, IndexError)>,
+}
+
+impl FlushResult {
+    async fn commit(
+        &mut self,
+        driver: &Arc<dyn AvailabilityIndexDriver>,
+        writes: &mut Vec<FileWrite<'_>>,
+        subindex_secs: u64,
+    ) {
+        let extensions = writes
+            .iter()
+            .map(|file| match &file.write {
+                IndexWrite::Append(update)
+                    if update.new_sections.is_empty()
+                        && update.extra_spans_for_last_section.is_empty() =>
+                {
+                    Some(update.extend_span.clone())
+                }
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>();
+        let count = writes.len();
+        let commit = commit_file_writes(driver, std::mem::take(writes), subindex_secs).await;
+        if count
+            > commit
+                .failures
+                .iter()
+                .map(|(paths, _)| paths.len())
+                .sum::<usize>()
+        {
+            match extensions {
+                Some(extensions) if !commit.replanned && commit.failures.is_empty() => {
+                    self.extensions.extend(
+                        extensions
+                            .into_iter()
+                            .flatten()
+                            .map(|span| (span.span_id, span)),
+                    );
+                }
+                _ => self.refresh_snapshot = true,
             }
         }
+        self.errors.extend(commit.failures);
     }
 
-    for root_id in roots_needing_full_sweep {
+    async fn publish(
+        self,
+        state: &SharedState,
+        driver: &Arc<dyn AvailabilityIndexDriver>,
+        span_cache: &AvailabilitySpanCache,
+        plugin_name: &str,
+        shutdown_rx: &watch::Receiver<bool>,
+    ) {
         if *shutdown_rx.borrow() {
             return;
+        }
+        // Only known, committed span extensions can be applied without fetching new row IDs.
+        if self.refresh_snapshot
+            || (!self.extensions.is_empty() && !span_cache.extend_spans(&self.extensions))
+        {
+            publish_snapshot(state, driver, span_cache, plugin_name, shutdown_rx, false).await;
+        }
+    }
+}
+
+async fn reconcile_roots(
+    driver: &Arc<dyn AvailabilityIndexDriver>,
+    roots: &[ResolvedArchiveRoot],
+    root_ids: HashSet<i64>,
+    scan: ScanSettings,
+    plugin_name: &str,
+    shutdown_rx: &watch::Receiver<bool>,
+) -> bool {
+    let mut success = true;
+    for root_id in root_ids {
+        if *shutdown_rx.borrow() {
+            break;
         }
         if let Some(root) = roots.iter().find(|r| r.root_id == root_id)
             && let Err(err) = reconcile_root(driver, root, scan, Some(shutdown_rx)).await
         {
+            success = false;
             log_structured(
                 "WARN",
                 plugin_name,
@@ -644,4 +1002,5 @@ async fn process_changed_paths(
             );
         }
     }
+    success
 }

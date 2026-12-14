@@ -124,6 +124,14 @@ pub(crate) struct ScanSettings {
 }
 
 impl ScanSettings {
+    pub(crate) fn first_scan(config: &IndexConfig) -> Self {
+        Self {
+            subindex_secs: config.subindex_secs.max(1),
+            batch_max_files: config.batch_max_files,
+            chunk_pause: Duration::from_millis(config.scan_pause_ms),
+        }
+    }
+
     fn new(subindex_secs: u64) -> Self {
         Self {
             subindex_secs,
@@ -216,9 +224,11 @@ pub(crate) async fn reconcile_root(
         return Ok(report);
     }
 
-    let root_is_dir = tokio::fs::metadata(&root_path)
-        .await
-        .is_ok_and(|m| m.is_dir());
+    let root_is_dir = match tokio::fs::metadata(&root_path).await {
+        Ok(meta) => meta.is_dir(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => return Err(err.into()),
+    };
     if !root_is_dir {
         let deleted = driver
             .delete_files_not_in(root.root_id, &HashSet::new())
@@ -228,27 +238,37 @@ pub(crate) async fn reconcile_root(
     }
 
     let existing_list = driver.list_files_for_root(root.root_id).await?;
-    let existing_map: HashMap<String, _> = existing_list
+    let mut existing_map: HashMap<String, _> = existing_list
         .into_iter()
         .map(|f| (f.rel_path.clone(), f))
         .collect();
 
-    let discovered = tokio::task::spawn_blocking(move || discover_archive_files(&root_path))
-        .await
-        .map_err(|e| IndexError::Io(std::io::Error::other(format!("scanner join error: {e}"))))??;
+    let stop_discovery = shutdown_rx.cloned();
+    let discovered = tokio::task::spawn_blocking(move || {
+        discover_archive_files(&root_path, stop_discovery.as_ref())
+    })
+    .await
+    .map_err(|e| IndexError::Io(std::io::Error::other(format!("scanner join error: {e}"))))??;
 
     let mut present_rel_paths = HashSet::with_capacity(discovered.len());
 
     let mut writes = Vec::new();
+    let mut written_keys = HashSet::new();
     for entry in discovered {
         if shutdown_rx.is_some_and(|rx| *rx.borrow()) {
             // Return before delete_files_not_in so unvisited files are not falsely pruned.
-            apply_writes(driver, writes).await?;
+            commit_scan_writes(driver, writes, settings.subindex_secs).await?;
             return Ok(report);
         }
         report.files_seen += 1;
 
-        if let Some(prev) = existing_map.get(&entry.rel_path)
+        if written_keys.contains(&entry.rel_path) {
+            commit_scan_writes(driver, std::mem::take(&mut writes), settings.subindex_secs).await?;
+            written_keys.clear();
+            pause(settings.chunk_pause, shutdown_rx).await;
+        }
+
+        if let Some(prev) = existing_map.remove(&entry.rel_path)
             && prev.size_bytes == entry.meta.size_bytes
             && prev.mtime_ns == entry.meta.mtime_ns
             && prev.inode == entry.meta.inode
@@ -263,13 +283,21 @@ pub(crate) async fn reconcile_root(
             Ok(planned) => planned,
             Err(err) => {
                 // Keep what was planned: one bad file must not hold back the rest of its chunk.
-                apply_writes(driver, writes).await?;
+                commit_scan_writes(driver, writes, settings.subindex_secs).await?;
                 return Err(err);
             }
         };
-        writes.extend(write);
+        if let Some(write) = write {
+            written_keys.insert(entry.rel_path.clone());
+            writes.push(FileWrite {
+                root,
+                path: entry.abs_path,
+                write,
+            });
+        }
         if writes.len() >= settings.batch_max_files {
-            apply_writes(driver, std::mem::take(&mut writes)).await?;
+            commit_scan_writes(driver, std::mem::take(&mut writes), settings.subindex_secs).await?;
+            written_keys.clear();
             pause(settings.chunk_pause, shutdown_rx).await;
         }
         match outcome {
@@ -289,7 +317,10 @@ pub(crate) async fn reconcile_root(
         }
     }
 
-    apply_writes(driver, writes).await?;
+    commit_scan_writes(driver, writes, settings.subindex_secs).await?;
+    if shutdown_rx.is_some_and(|rx| *rx.borrow()) {
+        return Ok(report);
+    }
     let deleted = driver
         .delete_files_not_in(root.root_id, &present_rel_paths)
         .await?;
@@ -307,14 +338,81 @@ pub enum SingleFileOutcome {
     Removed,
 }
 
-pub(crate) async fn apply_writes(
+pub(crate) struct FileWrite<'a> {
+    pub root: &'a ResolvedArchiveRoot,
+    pub path: PathBuf,
+    pub write: IndexWrite,
+}
+
+#[derive(Default)]
+pub(crate) struct CommitResult {
+    pub failures: Vec<(Vec<PathBuf>, IndexError)>,
+    pub replanned: bool,
+}
+
+/// Apply the chunk, reprobe only stale appends, and preserve the identities of failed writes.
+pub(crate) async fn commit_file_writes(
     driver: &Arc<dyn AvailabilityIndexDriver>,
-    writes: Vec<IndexWrite>,
-) -> Result<(), IndexError> {
+    writes: Vec<FileWrite<'_>>,
+    subindex_secs: u64,
+) -> CommitResult {
+    let mut result = CommitResult::default();
     if writes.is_empty() {
-        return Ok(());
+        return result;
     }
-    driver.apply_batch(writes).await
+    let (files, writes): (Vec<_>, Vec<_>) = writes
+        .into_iter()
+        .map(|item| ((item.root, item.path), item.write))
+        .unzip();
+    let failures = match driver.apply_batch(writes).await {
+        Ok(()) => return result,
+        Err(IndexError::FailedWrites(failures)) => failures,
+        Err(IndexError::StaleAppend(file_id)) if files.len() == 1 => {
+            vec![(0, IndexError::StaleAppend(file_id))]
+        }
+        Err(err) => {
+            result
+                .failures
+                .push((files.into_iter().map(|(_, path)| path).collect(), err));
+            return result;
+        }
+    };
+
+    for (position, err) in failures {
+        let Some((root, path)) = files.get(position) else {
+            result.failures.push((Vec::new(), err));
+            continue;
+        };
+        let applied = match err {
+            IndexError::StaleAppend(_) => {
+                result.replanned = true;
+                index_single_file(driver, root, path, subindex_secs)
+                    .await
+                    .map(|_| ())
+            }
+            err => Err(err),
+        };
+        if let Err(err) = applied {
+            result.failures.push((vec![path.clone()], err));
+        }
+    }
+    result
+}
+
+async fn commit_scan_writes(
+    driver: &Arc<dyn AvailabilityIndexDriver>,
+    writes: Vec<FileWrite<'_>>,
+    subindex_secs: u64,
+) -> Result<(), IndexError> {
+    if let Some((_, err)) = commit_file_writes(driver, writes, subindex_secs)
+        .await
+        .failures
+        .into_iter()
+        .next()
+    {
+        return Err(err);
+    }
+    Ok(())
 }
 
 async fn pause(duration: Duration, shutdown_rx: Option<&watch::Receiver<bool>>) {
@@ -337,9 +435,31 @@ pub async fn index_single_file(
     abs_path: &Path,
     subindex_secs: u64,
 ) -> Result<SingleFileOutcome, IndexError> {
+    for _ in 0..2 {
+        match apply_single_file(driver, root, abs_path, subindex_secs).await {
+            Err(IndexError::StaleAppend(_)) => {}
+            result => return result,
+        }
+    }
+    apply_single_file(driver, root, abs_path, subindex_secs).await
+}
+
+async fn apply_single_file(
+    driver: &Arc<dyn AvailabilityIndexDriver>,
+    root: &ResolvedArchiveRoot,
+    abs_path: &Path,
+    subindex_secs: u64,
+) -> Result<SingleFileOutcome, IndexError> {
     let (outcome, write) = plan_single_file(driver, root, abs_path, subindex_secs).await?;
-    apply_writes(driver, write.into_iter().collect()).await?;
+    if let Some(write) = write {
+        crate::index::driver::apply_file_write(driver.as_ref(), write).await?;
+    }
     Ok(outcome)
+}
+
+pub(crate) fn normalized_rel_path(root: &ResolvedArchiveRoot, path: &Path) -> Option<String> {
+    let rel = path.strip_prefix(&root.root_path).ok()?;
+    Some(rel.to_string_lossy().replace('\\', "/"))
 }
 
 /// Read `abs_path` and work out its index write without applying it. The plan is against committed
@@ -350,10 +470,9 @@ pub(crate) async fn plan_single_file(
     abs_path: &Path,
     subindex_secs: u64,
 ) -> Result<(SingleFileOutcome, Option<IndexWrite>), IndexError> {
-    let Ok(rel) = abs_path.strip_prefix(&root.root_path) else {
+    let Some(rel_path) = normalized_rel_path(root, abs_path) else {
         return Ok((SingleFileOutcome::EmptyOrNonMseed, None));
     };
-    let rel_path = rel.to_string_lossy().replace('\\', "/");
     if rel_path.is_empty() || should_skip_rel_path(&rel_path) {
         return Ok((SingleFileOutcome::EmptyOrNonMseed, None));
     }
@@ -490,11 +609,17 @@ struct DiscoveredFile {
     meta: FileStat,
 }
 
-fn discover_archive_files(root: &Path) -> Result<Vec<DiscoveredFile>, IndexError> {
+fn discover_archive_files(
+    root: &Path,
+    shutdown_rx: Option<&watch::Receiver<bool>>,
+) -> Result<Vec<DiscoveredFile>, IndexError> {
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
 
     while let Some(dir) = stack.pop() {
+        if shutdown_rx.is_some_and(|rx| *rx.borrow()) {
+            return Ok(out);
+        }
         let entries = match fs::read_dir(&dir) {
             Ok(rd) => rd,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
@@ -502,6 +627,9 @@ fn discover_archive_files(root: &Path) -> Result<Vec<DiscoveredFile>, IndexError
         };
 
         for entry_res in entries {
+            if shutdown_rx.is_some_and(|rx| *rx.borrow()) {
+                return Ok(out);
+            }
             let entry = match entry_res {
                 Ok(e) => e,
                 Err(_) => continue,
@@ -996,6 +1124,9 @@ fn build_append_update(
 
     AppendFileUpdate {
         file_id: state.file.file_id,
+        previous_size_bytes: state.file.size_bytes,
+        previous_mtime_ns: state.file.mtime_ns,
+        previous_inode: state.file.inode,
         size_bytes: new_size_bytes,
         mtime_ns: new_mtime_ns,
         scanned_ns,

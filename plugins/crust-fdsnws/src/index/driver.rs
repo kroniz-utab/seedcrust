@@ -3,6 +3,7 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 
+use sqlx::error::DatabaseError;
 use thiserror::Error;
 
 /// Boxed `Send` future alias used by the object-safe [`AvailabilityIndexDriver`] trait.
@@ -17,6 +18,16 @@ pub enum IndexError {
     #[error("SQL database error: {0}")]
     Sql(#[from] sqlx::Error),
 
+    #[error("SQLite wal_autocheckpoint_pages must be in 1..=2147483647")]
+    InvalidWalAutocheckpoint,
+
+    #[error("append base for archive file {0} changed")]
+    StaleAppend(i64),
+
+    /// Failures indexed by their position in the batch. All other writes committed.
+    #[error("{} index writes failed", .0.len())]
+    FailedWrites(Vec<(usize, IndexError)>),
+
     #[error("filesystem I/O error: {0}")]
     Io(#[from] std::io::Error),
 
@@ -28,6 +39,39 @@ pub enum IndexError {
 
     #[error("filesystem watcher error: {0}")]
     Watch(String),
+}
+
+impl IndexError {
+    pub(crate) fn is_retryable(&self) -> bool {
+        use std::io::ErrorKind;
+        match self {
+            Self::StaleAppend(_) | Self::Sql(sqlx::Error::PoolTimedOut | sqlx::Error::Io(_)) => {
+                true
+            }
+            Self::Io(err) => matches!(
+                err.kind(),
+                ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut
+            ),
+            Self::Sql(sqlx::Error::Database(err)) => {
+                if let Some(sqlite) = err.try_downcast_ref::<sqlx::sqlite::SqliteError>() {
+                    return sqlite
+                        .code()
+                        .and_then(|code| code.parse::<i32>().ok())
+                        .is_some_and(|code| matches!(code & 0xff, 5 | 6));
+                }
+                if let Some(mysql) = err.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>()
+                    && matches!(mysql.number(), 1205 | 1213)
+                {
+                    return true;
+                }
+                err.code().is_some_and(|code| {
+                    matches!(code.as_ref(), "40001" | "40P01" | "55P03" | "57P01")
+                        || code.starts_with("08")
+                })
+            }
+            _ => false,
+        }
+    }
 }
 
 /// Sparse time-index anchor inside a section's `timeindex_blob`.
@@ -212,6 +256,9 @@ pub struct SpanExtension {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppendFileUpdate {
     pub file_id: i64,
+    pub previous_size_bytes: i64,
+    pub previous_mtime_ns: i64,
+    pub previous_inode: i64,
     pub size_bytes: i64,
     pub mtime_ns: i64,
     pub scanned_ns: i64,
@@ -247,18 +294,34 @@ pub(crate) async fn apply_per_file<D: AvailabilityIndexDriver + ?Sized>(
     driver: &D,
     writes: Vec<IndexWrite>,
 ) -> Result<(), IndexError> {
-    let mut first_err = Ok(());
-    for write in writes {
-        let res = match write {
-            IndexWrite::Replace(file, sections) => {
-                driver.replace_file_index(file, sections).await.map(|_| ())
-            }
-            IndexWrite::Append(update) => driver.append_file_index(update).await,
-            IndexWrite::Delete(file_id) => driver.delete_file(file_id).await,
-        };
-        first_err = first_err.and(res);
+    let mut failures = Vec::new();
+    for (position, write) in writes.into_iter().enumerate() {
+        if let Err(err) = apply_file_write(driver, write).await {
+            failures.push((position, err));
+        }
     }
-    first_err
+    batch_result(failures)
+}
+
+pub(crate) async fn apply_file_write<D: AvailabilityIndexDriver + ?Sized>(
+    driver: &D,
+    write: IndexWrite,
+) -> Result<(), IndexError> {
+    match write {
+        IndexWrite::Replace(file, sections) => {
+            driver.replace_file_index(file, sections).await.map(|_| ())
+        }
+        IndexWrite::Append(update) => driver.append_file_index(update).await,
+        IndexWrite::Delete(file_id) => driver.delete_file(file_id).await,
+    }
+}
+
+pub(crate) fn batch_result(failures: Vec<(usize, IndexError)>) -> Result<(), IndexError> {
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(IndexError::FailedWrites(failures))
+    }
 }
 
 /// Pluggable SQL persistence trait behind `crust-fdsnws` availability and archive indexing.
@@ -292,15 +355,16 @@ pub trait AvailabilityIndexDriver: Send + Sync + fmt::Debug {
         sections: Vec<NewSection>,
     ) -> BoxFuture<'_, Result<i64, IndexError>>;
 
-    /// Atomically apply an append-only fast-path update to an existing indexed file.
+    /// Atomically append to the expected file state or return [`IndexError::StaleAppend`].
     fn append_file_index(&self, update: AppendFileUpdate) -> BoxFuture<'_, Result<(), IndexError>>;
 
     /// Delete one `archive_files` row (cascading to `sections` and `spans`).
     fn delete_file(&self, file_id: i64) -> BoxFuture<'_, Result<(), IndexError>>;
 
-    /// Apply `writes`, in one transaction where the backend supports it. A failing write must not
-    /// lose the others: every write is attempted and the first error is returned.
+    /// Apply `writes` in one transaction where the backend supports it.
     ///
+    /// Return [`IndexError::FailedWrites`] for individual failures with all other writes committed.
+    /// An error for the whole batch means the caller must replan it from current file state.
     /// The default runs the per-file methods, one commit each.
     fn apply_batch(&self, writes: Vec<IndexWrite>) -> BoxFuture<'_, Result<(), IndexError>> {
         Box::pin(apply_per_file(self, writes))

@@ -1,11 +1,14 @@
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use crust_plugin_sdk::log_structured;
 
 use crate::config::IndexConfig;
-use crate::index::driver::{AvailabilityIndexDriver, IndexError, SpanQuery, SpanRecord};
+use crate::index::driver::{
+    AvailabilityIndexDriver, IndexError, SpanExtension, SpanQuery, SpanRecord,
+};
 use crate::runtime::FdsnwsRuntimeSnapshot;
 
 /// Immutable in-memory snapshot of `AvailabilityIndexDriver` `spans` rows.
@@ -254,6 +257,32 @@ impl AvailabilitySpanCache {
     /// Lock-free load of the current [`SpanSnapshot`], or `None` when unpopulated/bypassed.
     pub fn snapshot(&self) -> Option<Arc<SpanSnapshot>> {
         self.snapshot.load().as_ref().clone()
+    }
+
+    /// Publish committed changes to existing spans without reloading rows from SQL.
+    pub(crate) fn extend_spans(&self, extensions: &HashMap<i64, SpanExtension>) -> bool {
+        let current = self.snapshot.load_full();
+        let Some(snapshot) = current.as_ref() else {
+            return false;
+        };
+        let mut snapshot = (**snapshot).clone();
+        let mut applied = 0;
+        for span in &mut snapshot.spans {
+            if let Some(extension) = extensions.get(&span.span_id) {
+                span.start_ns = extension.start_ns;
+                span.end_ns = extension.end_ns;
+                span.updated_ns = extension.updated_ns;
+                applied += 1;
+            }
+        }
+        if applied != extensions.len() {
+            return false;
+        }
+        snapshot.spans.sort_by(CachedSpan::cmp_sql_order);
+        let previous = self
+            .snapshot
+            .compare_and_swap(&current, Arc::new(Some(Arc::new(snapshot))));
+        Arc::ptr_eq(&current, &previous)
     }
 
     /// Clear the active snapshot immediately (`None`).

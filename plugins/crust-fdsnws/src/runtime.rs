@@ -25,10 +25,10 @@ use crate::event::{
     EventDriver, EventError, ImportStats, SqlEventDriver, import_quakeml_path,
     resolve_database_url, spawn_quakeml_ingest_task,
 };
+use crate::index::scanner::{ScanSettings, reconcile_all};
 use crate::index::{
     AvailabilityIndexDriver, AvailabilitySpanCache, IndexError, ResolvedArchiveRoot, ScanReport,
-    SqlAvailabilityIndexDriver, reconcile_all_archives, span_cache_allowed_for_backend,
-    spawn_availability_indexer,
+    SqlAvailabilityIndexDriver, span_cache_allowed_for_backend, spawn_availability_indexer,
 };
 use crate::server::{build_tls_acceptor, install_rustls_ring_provider, serve_http, serve_tls};
 use crate::station::tier2::{load_startup_station_cache, try_load_tier2_from_context};
@@ -579,7 +579,8 @@ pub fn run_index_sync(
         let driver_impl =
             SqlAvailabilityIndexDriver::connect(&cfg.index, Some(root.path())).await?;
         let driver: Arc<dyn AvailabilityIndexDriver> = Arc::new(driver_impl);
-        let report = reconcile_all_archives(&driver, &roots, cfg.index.subindex_secs).await?;
+        let report =
+            reconcile_all(&driver, &roots, ScanSettings::first_scan(&cfg.index), None).await?;
         driver.checkpoint().await?;
         Ok::<ScanReport, IndexError>(report)
     })?;

@@ -209,10 +209,6 @@ impl FdsnwsConfig {
             ("watch_debounce_ms", self.index.watch_debounce_ms),
             ("watch_flush_max_ms", self.index.watch_flush_max_ms),
             ("batch_max_files", self.index.batch_max_files as u64),
-            (
-                "wal_autocheckpoint_pages",
-                u64::from(self.index.wal_autocheckpoint_pages),
-            ),
         ] {
             if value == 0 {
                 return Err(ConfigValidationError::InvalidIndex {
@@ -220,6 +216,19 @@ impl FdsnwsConfig {
                     reason: "must be >= 1".to_string(),
                 });
             }
+        }
+
+        if self.index.sqlite_wal_autocheckpoint().is_none() {
+            return Err(ConfigValidationError::InvalidIndex {
+                field: "wal_autocheckpoint_pages",
+                reason: "must be in 1..=2147483647".to_string(),
+            });
+        }
+        if !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&self.index.watch_queue_capacity) {
+            return Err(ConfigValidationError::InvalidIndex {
+                field: "watch_queue_capacity",
+                reason: format!("must be in 1..={}", tokio::sync::Semaphore::MAX_PERMITS),
+            });
         }
 
         if self.auth.eida_auth_enabled {
@@ -511,14 +520,24 @@ pub struct IndexConfig {
     pub span_cache_external_backends: bool,
     /// Watcher quiet period before a flush.
     pub watch_debounce_ms: u64,
-    /// Longest a changed path waits for its flush while events keep arriving.
+    /// Dispatch cap for a pending watcher flush.
     pub watch_flush_max_ms: u64,
-    /// Files per commit in startup, reload and periodic sweeps.
+    /// Maximum paths in the watcher queue and in the pending flush.
+    pub watch_queue_capacity: usize,
+    /// Files per commit in watcher flushes and scans.
     pub batch_max_files: usize,
     /// Pause between commits of the startup and reload scans.
     pub scan_pause_ms: u64,
     /// SQLite `wal_autocheckpoint`, in pages.
     pub wal_autocheckpoint_pages: u32,
+}
+
+impl IndexConfig {
+    pub(crate) fn sqlite_wal_autocheckpoint(&self) -> Option<i32> {
+        i32::try_from(self.wal_autocheckpoint_pages)
+            .ok()
+            .filter(|&pages| pages > 0)
+    }
 }
 
 impl Default for IndexConfig {
@@ -533,6 +552,7 @@ impl Default for IndexConfig {
             span_cache_external_backends: false,
             watch_debounce_ms: 2_000,
             watch_flush_max_ms: 30_000,
+            watch_queue_capacity: 8192,
             batch_max_files: 512,
             scan_pause_ms: 0,
             wal_autocheckpoint_pages: 10_000,
