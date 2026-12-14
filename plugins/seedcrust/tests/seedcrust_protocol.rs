@@ -1723,6 +1723,160 @@ async fn v3_mixed_fetch_and_data_respects_per_slot_fetch_mode() {
     svc.shutdown().await;
 }
 
+/// #108: a FETCH slot must cross a run of rejected packets longer than the scan limit and still
+/// deliver the selected station's frame, then END. Guards the empty-batch branch: a filtered batch
+/// that scanned `STREAM_SCAN_LIMIT` non-matching entries is not "caught up".
+#[tokio::test]
+async fn fetch_for_one_station_crosses_more_than_scan_limit_rejected_packets() {
+    let dir = TempDir::new().unwrap();
+    let root = crust_config::CrustRoot::from_path(dir.path()).unwrap();
+    crust_config::init_root(&root).unwrap();
+    let svc =
+        start_slot_test_service(&root, SeedcrustConfig::default().server.max_station_slots).await;
+    for i in 0..3000 {
+        svc.pipeline
+            .ingest_record(&make_ms2("XX", "B", "BHZ", i + 1))
+            .unwrap();
+    }
+    svc.pipeline
+        .ingest_record(&make_ms2("XX", "A", "BHZ", 1))
+        .unwrap();
+
+    let mut tcp = TcpStream::connect(svc.tcp_addr).await.unwrap();
+    tcp.write_all(b"STATION A XX\r\nFETCH 000000\r\nEND\r\n")
+        .await
+        .unwrap();
+    let resp = read_until_end_within(&mut tcp, Duration::from_secs(10)).await;
+    let mut rem = resp.as_slice();
+    for _ in 0..2 {
+        rem = rem.strip_prefix(b"OK\r\n").unwrap();
+    }
+    let mut seqs = Vec::new();
+    while let Some((frame, used)) = V3Frame::try_decode(rem).unwrap() {
+        rem = &rem[used..];
+        match frame {
+            V3Frame::Data { seq, .. } => seqs.push(seq),
+            V3Frame::End => break,
+            other => panic!("unexpected v3 frame: {other:?}"),
+        }
+    }
+    assert_eq!(seqs, vec![3001]);
+    svc.shutdown().await;
+}
+
+/// #108: a live DATA client on one station gets the next selected packet even when it sits behind
+/// more than one scan limit of rejected packets. Guards against a CaughtUp stall.
+#[tokio::test]
+async fn live_client_receives_selected_station_after_long_rejected_run() {
+    let dir = TempDir::new().unwrap();
+    let root = crust_config::CrustRoot::from_path(dir.path()).unwrap();
+    crust_config::init_root(&root).unwrap();
+    let svc =
+        start_slot_test_service(&root, SeedcrustConfig::default().server.max_station_slots).await;
+
+    let mut tcp = TcpStream::connect(svc.tcp_addr).await.unwrap();
+    tcp.write_all(b"STATION A XX\r\nDATA\r\nEND\r\n")
+        .await
+        .unwrap();
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut ok_seen = 0usize;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while ok_seen < 2 && tokio::time::Instant::now() < deadline {
+        let n = tokio::time::timeout(Duration::from_secs(1), tcp.read(&mut chunk))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n > 0);
+        buf.extend_from_slice(&chunk[..n]);
+        while ok_seen < 2 {
+            if let Some(rest) = buf.strip_prefix(b"OK\r\n") {
+                buf = rest.to_vec();
+                ok_seen += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    assert_eq!(ok_seen, 2);
+
+    for i in 0..3000 {
+        svc.pipeline
+            .ingest_record(&make_ms2("XX", "B", "BHZ", i + 1))
+            .unwrap();
+    }
+    svc.pipeline
+        .ingest_record(&make_ms2("XX", "A", "BHZ", 1))
+        .unwrap();
+
+    let frame = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some((frame, used)) = V3Frame::try_decode(&buf).unwrap() {
+                buf.drain(..used);
+                break frame;
+            }
+            let n = tcp.read(&mut chunk).await.unwrap();
+            assert!(
+                n > 0,
+                "unexpected EOF while DATA slot should still be streaming"
+            );
+            buf.extend_from_slice(&chunk[..n]);
+        }
+    })
+    .await
+    .expect("selected station's frame did not arrive within 2 s");
+    match frame {
+        V3Frame::Data { seq, .. } => assert_eq!(seq, 3001),
+        other => panic!("expected DATA frame for A, got {other:?}"),
+    }
+    tcp.write_all(b"BYE\r\n").await.unwrap();
+    svc.shutdown().await;
+}
+
+/// #108: a bounded TIME window ends after a past-end selected packet that sits behind a long
+/// rejected run. Guards the `saw_past_end` rule in the filter closure.
+#[tokio::test]
+async fn time_window_slot_ends_after_past_end_packet_behind_rejected_run() {
+    let dir = TempDir::new().unwrap();
+    let root = crust_config::CrustRoot::from_path(dir.path()).unwrap();
+    crust_config::init_root(&root).unwrap();
+    let svc =
+        start_slot_test_service(&root, SeedcrustConfig::default().server.max_station_slots).await;
+
+    svc.pipeline
+        .ingest_record(&make_ms2("XX", "A", "BHZ", 5))
+        .unwrap();
+    for i in 0..2000 {
+        svc.pipeline
+            .ingest_record(&make_ms2("XX", "B", "BHZ", i % 40))
+            .unwrap();
+    }
+    svc.pipeline
+        .ingest_record(&make_ms2("XX", "A", "BHZ", 45))
+        .unwrap();
+
+    let mut tcp = TcpStream::connect(svc.tcp_addr).await.unwrap();
+    tcp.write_all(b"SLPROTO 4.0\r\nSTATION XX_A\r\nDATA ALL 2024-05-01T12:00:00Z 2024-05-01T12:00:10Z\r\nEND\r\n")
+        .await
+        .unwrap();
+    let resp = read_until_end_within(&mut tcp, Duration::from_secs(10)).await;
+    let mut rem = resp.as_slice();
+    for _ in 0..3 {
+        rem = rem.strip_prefix(b"OK\r\n").unwrap();
+    }
+    let mut seqs = Vec::new();
+    while !rem.is_empty() {
+        let (frame, used) = V4Frame::try_decode(rem).unwrap().unwrap();
+        rem = &rem[used..];
+        match frame {
+            V4Frame::Packet { seq, .. } => seqs.push(seq),
+            V4Frame::End => break,
+        }
+    }
+    assert_eq!(seqs, vec![1]);
+    svc.shutdown().await;
+}
+
 #[tokio::test]
 async fn split_crlf_across_tcp_reads_does_not_emit_spurious_error() {
     let dir = TempDir::new().unwrap();

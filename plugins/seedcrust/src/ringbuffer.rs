@@ -454,6 +454,19 @@ impl RingBuffer {
 
     /// Read up to `limit` packets starting at `start_seq`, returning `(packets, next_cursor_seq)`.
     pub fn read_from(&self, start_seq: u64, limit: usize) -> (Vec<RingPacket>, u64) {
+        self.read_from_filtered(start_seq, limit, limit, |_| true)
+    }
+
+    /// Read up to `limit` packets that `keep` accepts, scanning at most `scan_limit` index entries
+    /// from `start_seq`. `keep` runs under the caller's ring lock and only accepted entries'
+    /// payloads are copied. The cursor moves past every scanned entry, accepted or not.
+    pub fn read_from_filtered(
+        &self,
+        start_seq: u64,
+        limit: usize,
+        scan_limit: usize,
+        mut keep: impl FnMut(&RingIndexEntry) -> bool,
+    ) -> (Vec<RingPacket>, u64) {
         let Some(first) = self.entries.front() else {
             return (Vec::new(), self.next_seq);
         };
@@ -464,7 +477,14 @@ impl RingBuffer {
         let start_idx = (effective_start - first.seq) as usize;
         let mut out = Vec::new();
         let mut cursor = effective_start;
-        for entry in self.entries.iter().skip(start_idx).take(limit) {
+        for entry in self.entries.iter().skip(start_idx).take(scan_limit) {
+            if out.len() >= limit {
+                break;
+            }
+            cursor = entry.seq + 1;
+            if !keep(entry) {
+                continue;
+            }
             let abs = RING_HEADER_SIZE + entry.phys_off + SLOT_HEADER_SIZE;
             let raw = self.mmap[abs..abs + entry.record_len].to_vec();
             out.push(RingPacket {
@@ -477,7 +497,6 @@ impl RingBuffer {
                 end_time: entry.end_time,
                 raw,
             });
-            cursor = entry.seq + 1;
         }
         (out, cursor)
     }
@@ -1363,5 +1382,131 @@ mod tests {
         assert_eq!(pkts[0].seq, 5);
         assert_eq!(pkts[0].raw, big_rec);
         assert_eq!(next, 6);
+    }
+
+    fn filtered_test_record(sta: &str) -> Vec<u8> {
+        let sid = SourceId::from_nslc("XX", sta, "00", "BHZ").unwrap();
+        let t = NsTime::from_ymd_hms_ns(2024, 4, 1, 0, 0, 0, 0).unwrap();
+        let mut opts = PackOptions::new(sid, t, 100.0);
+        opts.encoding = Encoding::Steim2;
+        opts.record_len = 512;
+        pack_v2(&opts, SampleSlice::I32(&[1, 2, 3]))
+            .unwrap()
+            .0
+            .pop()
+            .unwrap()
+    }
+
+    fn filtered_test_ring() -> (TempDir, RingBuffer) {
+        let dir = TempDir::new().unwrap();
+        let rb = RingBuffer::open_or_create(dir.path().join("filtered.bin"), 64 * 1024).unwrap();
+        (dir, rb)
+    }
+
+    #[test]
+    fn filtered_read_returns_only_matching_and_moves_cursor_past_rejected() {
+        let (_dir, mut rb) = filtered_test_ring();
+        let a = filtered_test_record("A");
+        let b = filtered_test_record("B");
+        for rec in [&a, &b, &a, &b, &b] {
+            rb.append(rec).unwrap();
+        }
+        let (pkts, cursor) = rb.read_from_filtered(1, 64, 64, |e| e.station_id == "XX_A");
+        assert_eq!(pkts.iter().map(|p| p.seq).collect::<Vec<_>>(), vec![1, 3]);
+        assert_eq!(cursor, 6);
+        let (empty, head_cursor) = rb.read_from_filtered(6, 64, 64, |e| e.station_id == "XX_A");
+        assert!(empty.is_empty());
+        assert_eq!(head_cursor, 6);
+    }
+
+    #[test]
+    fn filtered_read_does_not_copy_rejected_payloads() {
+        let (_dir, mut rb) = filtered_test_ring();
+        let a = filtered_test_record("A");
+        let b = filtered_test_record("B");
+        for rec in [&a, &b, &a] {
+            rb.append(rec).unwrap();
+        }
+        // Any slice or copy of entry 2 panics: the filter must reject it before the payload copy.
+        rb.entries[1].record_len = usize::MAX / 2;
+        let (pkts, cursor) = rb.read_from_filtered(1, 64, 64, |e| e.station_id == "XX_A");
+        assert_eq!(pkts.iter().map(|p| p.seq).collect::<Vec<_>>(), vec![1, 3]);
+        assert_eq!(
+            pkts.iter().map(|p| p.raw.clone()).collect::<Vec<_>>(),
+            vec![a.clone(), a.clone()]
+        );
+        assert_eq!(cursor, 4);
+    }
+
+    #[test]
+    fn filtered_read_scans_at_most_scan_limit_entries() {
+        let (_dir, mut rb) = filtered_test_ring();
+        let b = filtered_test_record("B");
+        let a = filtered_test_record("A");
+        for _ in 0..10 {
+            rb.append(&b).unwrap();
+        }
+        rb.append(&a).unwrap();
+        let mut calls = 0;
+        let (pkts, cursor) = rb.read_from_filtered(1, 64, 4, |e| {
+            calls += 1;
+            e.station_id == "XX_A"
+        });
+        assert!(pkts.is_empty());
+        assert_eq!(calls, 4);
+        assert_eq!(cursor, 5);
+        // Third call starting at 9 reaches A (seq 11).
+        let (pkts, cursor) = rb.read_from_filtered(9, 64, 4, |e| e.station_id == "XX_A");
+        assert_eq!(pkts.iter().map(|p| p.seq).collect::<Vec<_>>(), vec![11]);
+        assert_eq!(cursor, 12);
+    }
+
+    #[test]
+    fn filtered_read_stops_at_limit_without_skipping_unscanned() {
+        let (_dir, mut rb) = filtered_test_ring();
+        let a = filtered_test_record("A");
+        for _ in 0..5 {
+            rb.append(&a).unwrap();
+        }
+        let mut calls = 0;
+        let (pkts, cursor) = rb.read_from_filtered(1, 2, 64, |_| {
+            calls += 1;
+            true
+        });
+        assert_eq!(pkts.iter().map(|p| p.seq).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(cursor, 3);
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn filtered_read_clamps_evicted_start_and_handles_head() {
+        let (_dir, mut rb) = filtered_test_ring();
+        let a = filtered_test_record("A");
+        // 64 KiB ring, 512 B records: wrap and evict the first entries.
+        for _ in 0..200 {
+            rb.append(&a).unwrap();
+        }
+        let oldest = rb.oldest_seq().unwrap();
+        let head = rb.next_seq();
+        assert!(oldest > 1);
+        // A start below oldest reads from oldest.
+        let (pkts, _) = rb.read_from_filtered(0, 4, 4, |_| true);
+        assert_eq!(pkts.first().map(|p| p.seq), Some(oldest));
+        // A start at or past the head reads nothing and returns the head.
+        for start in [head, head + 10] {
+            let (pkts, cursor) = rb.read_from_filtered(start, 4, 4, |_| true);
+            assert!(pkts.is_empty());
+            assert_eq!(cursor, head);
+        }
+        // Keep-all with scan_limit == limit is exactly read_from, including limit 0.
+        for (start, limit) in [(oldest, 3), (oldest + 5, 7), (oldest, 0)] {
+            let filtered = rb.read_from_filtered(start, limit, limit, |_| true);
+            let plain = rb.read_from(start, limit);
+            assert_eq!(
+                filtered.0.iter().map(|p| p.seq).collect::<Vec<_>>(),
+                plain.0.iter().map(|p| p.seq).collect::<Vec<_>>()
+            );
+            assert_eq!(filtered.1, plain.1);
+        }
     }
 }

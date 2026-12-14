@@ -30,6 +30,8 @@ use crate::ringbuffer::{RingBuffer, RingPacket};
 use crate::scope::ScopeState;
 
 const STREAM_BATCH_LIMIT: usize = 64;
+// 16 batches of index-only checks ≈ one 64-packet copy, measured ~60-90 ns vs ~1.5 µs per entry.
+const STREAM_SCAN_LIMIT: usize = 1024;
 
 pub type ConnectionRegistry = Arc<RwLock<BTreeMap<u64, ConnectionInfo>>>;
 
@@ -919,7 +921,38 @@ where
         let guard = ring.read().map_err(|_| ())?;
         let head = guard.next_seq();
         let oldest = guard.oldest_seq();
-        let (pkts, next_c) = guard.read_from(min_cursor, STREAM_BATCH_LIMIT);
+        // Conservative superset of the post-loop below: it runs on pre-batch slot state and never
+        // rejects a packet the post-loop would deliver or use to change state.
+        let (pkts, next_c) =
+            guard.read_from_filtered(min_cursor, STREAM_BATCH_LIMIT, STREAM_SCAN_LIMIT, |e| {
+                if fetch_only && e.seq >= fetch_snapshot_end {
+                    return true;
+                }
+                let Some(idx) = claiming_slot(slot_claims, slots, &e.station_id) else {
+                    return false;
+                };
+                let s = &slots[idx];
+                if s.finished {
+                    return false;
+                }
+                let slot_is_fetch = fetch_only || s.slot.fetch_mode;
+                if slot_is_fetch && e.seq >= fetch_snapshot_end {
+                    return true;
+                }
+                if e.seq < s.cursor_seq {
+                    return false;
+                }
+                if !s.slot.matches(&e.station_id, &e.source_id, e.data_type) {
+                    return false;
+                }
+                if s.start_time.is_some_and(|t0| e.end_time < t0) {
+                    return false;
+                }
+                if s.end_time.is_some_and(|t1| e.start_time > t1) {
+                    return !slot_is_fetch && !s.saw_past_end;
+                }
+                true
+            });
         (pkts, next_c, head, oldest)
     };
 
@@ -944,7 +977,7 @@ where
         );
     }
 
-    if packets.is_empty() {
+    if packets.is_empty() && next_cursor >= current_head {
         if fetch_only {
             for s in slots.iter_mut() {
                 s.finished = true;
