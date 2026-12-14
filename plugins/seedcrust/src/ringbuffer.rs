@@ -115,8 +115,8 @@ pub struct RingIndexEntry {
     pub mseed_version: u8,
 }
 
-/// Borrowed view of one index entry passed to a filtered read: ids resolved from the interner
-/// plus the copy fields. `point` keeps a filter able to reason about sequence and time bounds.
+/// Borrowed view of one index entry passed to a filtered read: the interned ids resolved by
+/// reference plus the copy fields, so a filter never touches the entry's storage directly.
 #[derive(Debug, Clone, Copy)]
 pub struct RingEntryView<'a> {
     pub seq: u64,
