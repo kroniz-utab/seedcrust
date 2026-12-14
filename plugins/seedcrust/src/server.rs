@@ -65,6 +65,8 @@ pub struct SeedcrustRuntimeSnapshot {
     pub io_timeout: Duration,
     pub max_connections: usize,
     pub max_station_slots: usize,
+    pub max_auth_failures: u32,
+    pub auth_failure_delay: Duration,
     pub auth: Authenticator,
 }
 
@@ -88,6 +90,8 @@ impl SeedcrustRuntimeSnapshot {
             io_timeout: Duration::from_secs(cfg.server.io_timeout_secs.max(1)),
             max_connections: cfg.server.max_connections.max(1),
             max_station_slots: cfg.server.max_station_slots,
+            max_auth_failures: cfg.server.max_auth_failures,
+            auth_failure_delay: Duration::from_millis(cfg.server.auth_failure_delay_ms),
             auth,
         })
     }
@@ -476,16 +480,26 @@ async fn handle_client_stream<S>(
                     }
                     ServerAction::VerifyAuth(creds) => {
                         let cur_snap = current_snapshot(&state, &snapshot);
-                        let rep = match cur_snap.auth.verify(&creds) {
-                            Ok(id) => {
-                                identity = Some(id);
-                                session.set_authenticated(true)
+                        identity = cur_snap.auth.verify(&creds).ok();
+                        let (rep, close) = session
+                            .record_auth_result(identity.is_some(), snapshot.max_auth_failures);
+                        if identity.is_none() {
+                            tracing::warn!(
+                                peer = %peer,
+                                attempt = session.auth_failures,
+                                "AUTH failed"
+                            );
+                            // Delays only this session's task; shutdown cancels the wait.
+                            if timeout(
+                                snapshot.auth_failure_delay,
+                                shutdown_rx.wait_for(|stop| *stop),
+                            )
+                            .await
+                            .is_ok()
+                            {
+                                return;
                             }
-                            Err(_) => {
-                                identity = None;
-                                session.set_authenticated(false)
-                            }
-                        };
+                        }
                         let wire = match session.protocol {
                             ProtocolVersion::V3_1 => rep.to_wire_v3(),
                             ProtocolVersion::V4_0 => rep.to_wire_v4(),
@@ -496,6 +510,13 @@ async fn handle_client_stream<S>(
                         {
                             return;
                         }
+                        if close {
+                            // TLS may still buffer the reply, and nothing would push it after this.
+                            let _ = timeout(cur_snap.io_timeout, stream.flush()).await;
+                            return;
+                        }
+                        // The delay above must not count against the client's idle budget.
+                        idle_deadline = Instant::now() + cur_snap.io_timeout;
                     }
                     ServerAction::SendCat => {
                         let cur_snap = current_snapshot(&state, &snapshot);
@@ -1149,5 +1170,199 @@ mod ring_loss_tests {
     fn record_ring_loss_accumulates_per_kind() {
         let a = record_ring_loss("client_lapped", 3);
         assert_eq!(record_ring_loss("client_lapped", 4), a + 4);
+    }
+}
+
+#[cfg(test)]
+mod auth_failure_tests {
+    use super::*;
+    use crate::config::UserPassEntry;
+    use tokio::io::DuplexStream;
+    use tokio::task::JoinHandle;
+    use tokio::time::sleep;
+
+    const BAD: &str = "AUTH USERPASS bob wrong\r\n";
+    const GOOD: &str = "AUTH USERPASS bob hunter2\r\n";
+    const REJECTED: &str = "ERROR AUTH invalid credentials\r\n";
+    const SECOND: Duration = Duration::from_secs(1);
+
+    struct Server {
+        state: ServerState,
+        shutdown: watch::Sender<bool>,
+        _seq_tx: watch::Sender<u64>,
+        _dir: tempfile::TempDir,
+    }
+
+    fn server(tweak: impl FnOnce(&mut SeedcrustConfig)) -> Server {
+        let mut cfg = SeedcrustConfig::default();
+        cfg.auth.users.push(UserPassEntry {
+            username: "bob".into(),
+            password_hash: crate::auth::hash_password_sha256("hunter2"),
+            allow_stations: vec![],
+        });
+        tweak(&mut cfg);
+        let dir = tempfile::tempdir().unwrap();
+        let ring = RingBuffer::open_or_create(dir.path().join("r.bin"), 32 * 1024).unwrap();
+        let (seq_tx, seq_rx) = watch::channel(0);
+        Server {
+            state: ServerState {
+                ring: Arc::new(RwLock::new(ring)),
+                seq_rx,
+                scope: ScopeState::new(None),
+                config: Arc::new(RwLock::new(
+                    SeedcrustRuntimeSnapshot::from_config(&cfg).unwrap(),
+                )),
+                connections: Arc::default(),
+                next_conn_id: Arc::new(AtomicU64::new(1)),
+                started_iso: current_utc_iso(),
+            },
+            shutdown: watch::channel(false).0,
+            _seq_tx: seq_tx,
+            _dir: dir,
+        }
+    }
+
+    impl Server {
+        /// Spawn the real handler and negotiate v4.
+        async fn connect(&self) -> (DuplexStream, JoinHandle<()>) {
+            let (mut client, stream) = tokio::io::duplex(4096);
+            let id = self.state.next_conn_id.fetch_add(1, Ordering::Relaxed);
+            let task = tokio::spawn(handle_client_stream(
+                stream,
+                "192.0.2.7:4321".parse().unwrap(),
+                self.state.clone(),
+                self.shutdown.subscribe(),
+                Arc::clone(&self.state.connections),
+                id,
+            ));
+            send(&mut client, "SLPROTO 4.0\r\n").await;
+            assert_eq!(read_line(&mut client).await, "OK\r\n");
+            (client, task)
+        }
+    }
+
+    async fn send(client: &mut DuplexStream, text: &str) {
+        client.write_all(text.as_bytes()).await.unwrap();
+    }
+
+    /// One reply line, or `""` on EOF.
+    async fn read_line(client: &mut DuplexStream) -> String {
+        let mut line = Vec::new();
+        let mut byte = [0u8; 1];
+        while !line.ends_with(b"\n") && client.read(&mut byte).await.unwrap() == 1 {
+            line.push(byte[0]);
+        }
+        String::from_utf8(line).unwrap()
+    }
+
+    async fn assert_open(client: &mut DuplexStream) {
+        send(client, "HELLO\r\n").await;
+        assert!(read_line(client).await.starts_with("SeedLink"));
+        assert!(!read_line(client).await.is_empty());
+    }
+
+    async fn assert_rejected_after(client: &mut DuplexStream, delay: Duration) {
+        let start = Instant::now();
+        assert_eq!(read_line(client).await, REJECTED);
+        let waited = start.elapsed();
+        assert!(
+            waited >= delay && waited < delay + Duration::from_millis(100),
+            "reply after {waited:?}, expected {delay:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn third_failed_auth_replies_then_closes() {
+        let server = server(|_| {});
+        let (mut client, task) = server.connect().await;
+        send(&mut client, &format!("{BAD}{BAD}{BAD}HELLO\r\n")).await;
+        for _ in 0..3 {
+            assert_rejected_after(&mut client, SECOND).await;
+        }
+        assert_eq!(read_line(&mut client).await, "", "buffered HELLO ran");
+        task.await.unwrap();
+        assert!(server.state.connections.read().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn successful_auth_after_one_failure_resets_count() {
+        let server = server(|_| {});
+        let (mut client, _task) = server.connect().await;
+        send(&mut client, BAD).await;
+        assert_rejected_after(&mut client, SECOND).await;
+
+        let start = Instant::now();
+        send(&mut client, GOOD).await;
+        assert_eq!(read_line(&mut client).await, "OK\r\n");
+        assert_eq!(start.elapsed(), Duration::ZERO);
+
+        for _ in 0..2 {
+            send(&mut client, BAD).await;
+            assert_rejected_after(&mut client, SECOND).await;
+        }
+        assert_open(&mut client).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn auth_failure_cap_and_delay_are_configurable_and_independent() {
+        // (cap, delay ms, failures to send, stays open)
+        for (cap, delay_ms, failures, open) in [
+            (1, 1000, 1, false),
+            (0, 1000, 5, true),
+            (3, 0, 3, false),
+            (0, 0, 5, true),
+        ] {
+            let server = server(|cfg| {
+                cfg.server.max_auth_failures = cap;
+                cfg.server.auth_failure_delay_ms = delay_ms;
+            });
+            let (mut client, _task) = server.connect().await;
+            for _ in 0..failures {
+                send(&mut client, BAD).await;
+                assert_rejected_after(&mut client, Duration::from_millis(delay_ms)).await;
+            }
+            if open {
+                assert_open(&mut client).await;
+            } else {
+                assert_eq!(read_line(&mut client).await, "", "cap {cap} not enforced");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn auth_failure_delay_is_session_local() {
+        let server = server(|_| {});
+        let (mut slow, task) = server.connect().await;
+        let (mut other, _other_task) = server.connect().await;
+        send(&mut slow, BAD).await;
+        sleep(Duration::from_millis(100)).await;
+
+        let start = Instant::now();
+        assert_open(&mut other).await;
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        let mut byte = [0u8; 1];
+        assert!(
+            timeout(Duration::from_millis(100), slow.read(&mut byte))
+                .await
+                .is_err(),
+            "error arrived before its delay"
+        );
+
+        // Shutdown cancels the pending delay: no reply, just EOF.
+        let start = Instant::now();
+        server.shutdown.send(true).unwrap();
+        assert_eq!(read_line(&mut slow).await, "");
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delayed_reply_does_not_spend_idle_budget() {
+        let server = server(|cfg| cfg.server.io_timeout_secs = 1);
+        let (mut client, _task) = server.connect().await;
+        send(&mut client, BAD).await;
+        assert_eq!(read_line(&mut client).await, REJECTED);
+        sleep(Duration::from_millis(500)).await;
+        assert_open(&mut client).await;
     }
 }

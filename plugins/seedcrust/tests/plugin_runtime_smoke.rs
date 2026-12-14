@@ -311,3 +311,69 @@ scan_interval_ms = 50
     let status = guard.wait_exit();
     assert!(status.success(), "seedcrust exit status: {status}");
 }
+
+#[test]
+fn auth_failure_logs_peer_address() {
+    let root_dir = make_temp_root();
+    let root = CrustRoot::from_path(&root_dir).unwrap();
+    let sl_port = pick_unused_port();
+    let plugin_cfg = format!(
+        "[server]\nbind_addr = \"127.0.0.1\"\nport = {sl_port}\nauth_failure_delay_ms = 0\n\n\
+         [ringbuffer]\nsize_bytes = 65536\n"
+    );
+    fs::write(root.plugin_override_path("seedcrust"), plugin_cfg).unwrap();
+
+    let sock_path = root.var_run_dir().join("seedcrust.sock");
+    let child = Command::new(env!("CARGO_BIN_EXE_seedcrust"))
+        .env("CRUSTCOMP_ROOT", &root_dir)
+        .env("CRUSTCOMP_PLUGIN_NAME", "seedcrust")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut guard = ChildGuard::new(child, root_dir.clone());
+    let mut stderr = guard.child.as_mut().unwrap().stderr.take().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !sock_path.exists() {
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let mut sl = TcpStream::connect(("127.0.0.1", sl_port)).unwrap();
+    sl.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let peer = sl.local_addr().unwrap().to_string();
+    let read_line = |sl: &mut TcpStream| {
+        let mut line = Vec::new();
+        let mut byte = [0u8; 1];
+        while !line.ends_with(b"\n") {
+            sl.read_exact(&mut byte).unwrap();
+            line.push(byte[0]);
+        }
+        String::from_utf8(line).unwrap()
+    };
+    // AUTH is a v4 command: v3 rejects it in the parser, before any verification.
+    sl.write_all(b"SLPROTO 4.0\r\n").unwrap();
+    assert_eq!(read_line(&mut sl), "OK\r\n");
+    for _ in 0..2 {
+        sl.write_all(b"AUTH USERPASS leaky-user leaky-secret\r\n")
+            .unwrap();
+        assert_eq!(read_line(&mut sl), "ERROR AUTH invalid credentials\r\n");
+    }
+    drop(sl);
+
+    let sd = send_control_request(&sock_path, "test", &ControlRequest::Shutdown).unwrap();
+    assert!(sd.ok);
+    assert!(guard.wait_exit().success());
+    let mut log = String::new();
+    stderr.read_to_string(&mut log).unwrap();
+
+    let warns: Vec<&str> = log.lines().filter(|l| l.contains("AUTH failed")).collect();
+    assert_eq!(warns.len(), 2, "one WARN per rejection: {log}");
+    for warn in warns {
+        assert!(
+            warn.contains("\"level\":\"WARN\"") && warn.contains(&peer),
+            "{warn}"
+        );
+        assert!(!warn.contains("leaky"), "credentials logged: {warn}");
+    }
+}

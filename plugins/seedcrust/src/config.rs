@@ -103,6 +103,10 @@ pub struct ServerConfig {
     pub io_timeout_secs: u64,
     /// Max `STATION` slots per client session (`0` = unlimited).
     pub max_station_slots: usize,
+    /// Disconnect after this many consecutive failed `AUTH` attempts (`0` = never).
+    pub max_auth_failures: u32,
+    /// Delay before each failed `AUTH` reply, in milliseconds (`0` = none).
+    pub auth_failure_delay_ms: u64,
 }
 
 impl Default for ServerConfig {
@@ -122,6 +126,8 @@ impl Default for ServerConfig {
             max_connections: 1024,
             io_timeout_secs: 30,
             max_station_slots: 10_000,
+            max_auth_failures: 3,
+            auth_failure_delay_ms: 1000,
         }
     }
 }

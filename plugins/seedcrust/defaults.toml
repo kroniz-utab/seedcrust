@@ -22,6 +22,10 @@ max_connections = 1024
 io_timeout_secs = 30
 # Max STATION slots per client session (0 = unlimited).
 max_station_slots = 10000
+# Disconnect after this many consecutive failed AUTH attempts (0 = never).
+max_auth_failures = 3
+# Delay before each failed AUTH reply, in milliseconds (0 = none).
+auth_failure_delay_ms = 1000
 
 [auth]
 users = []
