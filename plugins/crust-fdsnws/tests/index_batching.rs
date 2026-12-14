@@ -56,6 +56,7 @@ fn append(path: &Path, bytes: &[u8]) {
 
 #[derive(Debug)]
 struct Counting {
+    checkpoint_gate: Option<Arc<(tokio::sync::Notify, tokio::sync::Notify)>>,
     inner: SqlAvailabilityIndexDriver,
     /// `apply_batch` calls.
     batches: AtomicUsize,
@@ -73,6 +74,7 @@ impl Counting {
             inner: SqlAvailabilityIndexDriver::connect_in_memory()
                 .await
                 .unwrap(),
+            checkpoint_gate: None,
             batches: AtomicUsize::new(0),
             per_file: AtomicUsize::new(0),
             lists: AtomicUsize::new(0),
@@ -156,7 +158,13 @@ impl AvailabilityIndexDriver for Counting {
         self.inner.query_sections(query)
     }
     fn checkpoint(&self) -> BoxFuture<'_, Result<(), IndexError>> {
-        self.inner.checkpoint()
+        Box::pin(async {
+            if let Some(gate) = &self.checkpoint_gate {
+                gate.0.notify_one();
+                gate.1.notified().await;
+            }
+            self.inner.checkpoint().await
+        })
     }
 }
 
@@ -239,6 +247,40 @@ async fn arm_watcher(root: &Path, hook: &Counting) {
         }
     }
     panic!("watcher never armed");
+}
+
+#[tokio::test]
+async fn startup_reconciliation_does_not_lose_changes_before_watcher_registration() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("arch");
+    let path = write_day(&root, "START");
+    let mut hook = Counting::new().await;
+    let gate = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+    Arc::get_mut(&mut hook).unwrap().checkpoint_gate = Some(gate.clone());
+    let _senders = spawn(&root, &hook, settings(20, 100));
+
+    // Startup has indexed START and reached its checkpoint, but has not installed the watcher.
+    gate.0.notified().await;
+    assert_eq!(coverage(hook.as_ref(), "START").await, (1, 10));
+    append(&path, &rec("START", 10));
+    gate.1.notify_one();
+
+    // A fresh control file proves the watcher is registered and processing events. Rewrites
+    // cover the brief gap between checkpoint release and asynchronous watch setup.
+    let ready = root.join("READY");
+    assert!(
+        wait_until(async || {
+            fs::write(&ready, rec("READY", 0)).unwrap();
+            coverage(hook.as_ref(), "READY").await == (1, 10)
+        })
+        .await,
+        "watcher did not index the post-startup control file"
+    );
+    assert_eq!(
+        coverage(hook.as_ref(), "START").await,
+        (1, 20),
+        "append accepted during startup checkpoint was lost"
+    );
 }
 
 #[tokio::test]
