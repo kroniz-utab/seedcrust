@@ -107,6 +107,14 @@ fn get(c: &AtomicUsize) -> usize {
     c.load(Ordering::SeqCst)
 }
 
+struct StopWriterOnDrop(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for StopWriterOnDrop {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 impl AvailabilityIndexDriver for Counting {
     fn backend_name(&self) -> &'static str {
         self.inner.backend_name()
@@ -696,12 +704,13 @@ async fn config_reload_adds_root_while_watcher_queue_is_overflowing() {
     );
     assert!(wait_until(async || coverage(hook.as_ref(), "BASE").await == (1, 10)).await);
     let keep_writing = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let _stop_writer_on_drop = StopWriterOnDrop(keep_writing.clone());
     let writer_flag = keep_writing.clone();
     let writer_root = root_a.clone();
     let writer = tokio::task::spawn_blocking(move || {
         let mut i = 0u64;
         while writer_flag.load(Ordering::SeqCst) {
-            let _ = fs::write(writer_root.join(format!("noise-{i}")), b"x");
+            let _ = fs::write(writer_root.join(format!("noise-{}", i % 8)), i.to_le_bytes());
             i += 1;
         }
     });
@@ -723,6 +732,7 @@ async fn config_reload_adds_root_while_watcher_queue_is_overflowing() {
     .await;
     keep_writing.store(false, Ordering::SeqCst);
     writer.await.unwrap();
+    drop(_stop_writer_on_drop);
     assert!(
         reloaded_while_overflowing,
         "root added by reload was not watched while the old queue overflowed"
