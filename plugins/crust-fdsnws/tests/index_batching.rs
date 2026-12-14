@@ -5,8 +5,8 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crust_fdsnws::config::{ArchiveConfig, FdsnwsConfig, IndexConfig};
@@ -59,6 +59,10 @@ struct Counting {
     checkpoint_gate: Option<Arc<(tokio::sync::Notify, tokio::sync::Notify)>>,
     checkpoint_gate_used: std::sync::atomic::AtomicBool,
     fail_next_batch: std::sync::atomic::AtomicBool,
+    defer_replace: std::sync::atomic::AtomicBool,
+    deferred_replace: Mutex<Option<(NewArchiveFile, Vec<NewSection>)>>,
+    defer_append: std::sync::atomic::AtomicBool,
+    deferred_append: Mutex<Option<AppendFileUpdate>>,
     inner: SqlAvailabilityIndexDriver,
     /// `apply_batch` calls.
     batches: AtomicUsize,
@@ -80,6 +84,10 @@ impl Counting {
             checkpoint_gate: None,
             checkpoint_gate_used: std::sync::atomic::AtomicBool::new(false),
             fail_next_batch: std::sync::atomic::AtomicBool::new(false),
+            defer_replace: std::sync::atomic::AtomicBool::new(false),
+            deferred_replace: Mutex::new(None),
+            defer_append: std::sync::atomic::AtomicBool::new(false),
+            deferred_append: Mutex::new(None),
             batches: AtomicUsize::new(0),
             max_batch_writes: AtomicUsize::new(0),
             per_file: AtomicUsize::new(0),
@@ -126,10 +134,18 @@ impl AvailabilityIndexDriver for Counting {
         sections: Vec<NewSection>,
     ) -> BoxFuture<'_, Result<i64, IndexError>> {
         self.per_file.fetch_add(1, Ordering::SeqCst);
+        if self.defer_replace.swap(false, Ordering::SeqCst) {
+            *self.deferred_replace.lock().unwrap() = Some((file, sections));
+            return Box::pin(async { Ok(-1) });
+        }
         self.inner.replace_file_index(file, sections)
     }
     fn append_file_index(&self, update: AppendFileUpdate) -> BoxFuture<'_, Result<(), IndexError>> {
         self.per_file.fetch_add(1, Ordering::SeqCst);
+        if self.defer_append.swap(false, Ordering::SeqCst) {
+            *self.deferred_append.lock().unwrap() = Some(update);
+            return Box::pin(async { Ok(()) });
+        }
         self.inner.append_file_index(update)
     }
     fn delete_file(&self, file_id: i64) -> BoxFuture<'_, Result<(), IndexError>> {
@@ -561,6 +577,256 @@ async fn flush_commits_before_its_full_sweep() {
     assert!(wait_until(async || get(&hook.sweeps) > 0).await);
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(coverage(hook.as_ref(), "GAP").await, (2, 20));
+}
+
+#[tokio::test]
+async fn rename_populated_ignored_extension_directory_into_root_indexes_children() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("arch");
+    write_day(&root, "SEEDX");
+    let staging = tmp.path().join("staging");
+    write_day(&staging, "MOVED");
+    let hook = Counting::new().await;
+    let mut index = settings(20, 100);
+    index.sweep_interval_secs = 0;
+    let _senders = spawn(&root, &hook, index);
+    assert!(wait_until(async || coverage(hook.as_ref(), "SEEDX").await == (1, 10)).await);
+
+    fs::rename(staging, root.join("incoming.tmp")).unwrap();
+
+    assert!(
+        wait_until(async || coverage(hook.as_ref(), "MOVED").await == (1, 10)).await,
+        "miniSEED below renamed incoming.tmp directory was not indexed"
+    );
+}
+
+#[tokio::test]
+async fn shutdown_drains_admitted_directory_removal_before_returning() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("arch");
+    let path = write_day(&root, "DRAIN");
+    let hook = Counting::new().await;
+    let mut index = settings(5_000, 10_000);
+    index.watch_queue_capacity = 1;
+    let cfg = FdsnwsConfig {
+        archives: archives(&root),
+        index,
+        ..Default::default()
+    };
+    let driver: Arc<dyn AvailabilityIndexDriver> = hook.clone();
+    let state = FdsnwsState::with_availability_index(cfg, Arc::clone(&driver)).unwrap();
+    let (_, reload_rx) = watch::channel(0u64);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let handle = spawn_availability_indexer(
+        "shutdown-drain".into(),
+        None,
+        state,
+        driver.clone(),
+        reload_rx,
+        shutdown_rx,
+    );
+    assert!(wait_until(async || coverage(hook.as_ref(), "DRAIN").await == (1, 10)).await);
+
+    fs::remove_dir_all(path.parent().unwrap().parent().unwrap().parent().unwrap()).unwrap();
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(6), handle)
+        .await
+        .expect("indexer shutdown timeout")
+        .unwrap();
+    assert_eq!(
+        coverage(hook.as_ref(), "DRAIN").await,
+        (0, 0),
+        "admitted deletion was not drained"
+    );
+}
+
+#[tokio::test]
+async fn config_reload_adds_root_while_watcher_queue_is_overflowing() {
+    let tmp = TempDir::new().unwrap();
+    let root_a = tmp.path().join("a");
+    let root_b = tmp.path().join("b");
+    write_day(&root_a, "BASE");
+    let hook = Counting::new().await;
+    let mut index = settings(5_000, 10_000);
+    index.watch_queue_capacity = 1;
+    let initial = FdsnwsConfig {
+        archives: archives(&root_a),
+        index: index.clone(),
+        ..Default::default()
+    };
+    let driver: Arc<dyn AvailabilityIndexDriver> = hook.clone();
+    let state = FdsnwsState::with_availability_index(initial, Arc::clone(&driver)).unwrap();
+    let (reload_tx, reload_rx) = watch::channel(0u64);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let handle = spawn_availability_indexer(
+        "reload-overflow".into(),
+        None,
+        Arc::clone(&state),
+        driver.clone(),
+        reload_rx,
+        shutdown_rx,
+    );
+    assert!(wait_until(async || coverage(hook.as_ref(), "BASE").await == (1, 10)).await);
+    fs::create_dir_all(&root_a).unwrap();
+    for i in 0..1000 {
+        fs::write(root_a.join(format!("noise-{i}")), b"x").unwrap();
+    }
+    write_day(&root_b, "RLOAD");
+    let updated = FdsnwsConfig {
+        archives: archives(&root_b),
+        index,
+        ..Default::default()
+    };
+    state.update_config(updated).unwrap();
+    let _ = reload_tx.send(1);
+    assert!(
+        wait_until(async || coverage(hook.as_ref(), "RLOAD").await == (1, 10)).await,
+        "root added by reload was not watched while the old queue overflowed"
+    );
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(6), handle)
+        .await
+        .expect("indexer shutdown timeout")
+        .unwrap();
+}
+
+// Requires a test-only registration hook that pauses between recursive watch registration steps,
+// allowing the test to remove one child directory and force notify::ErrorKind::PathNotFound.
+// With that hook, assert a later create in a surviving child is indexed after root recovery.
+#[tokio::test]
+#[ignore = "requires deterministic watch-registration race hook"]
+async fn path_not_found_during_recursive_registration_keeps_root_watched() {
+    // Smallest required hook: a one-shot callback in setup_watcher after each child watch attempt.
+    // The callback removes a not-yet-registered child, then the test writes a control file to a
+    // surviving child and waits for its indexed span.
+}
+
+#[tokio::test]
+async fn stale_full_replacement_preserves_the_newer_sqlite_index() {
+    let tmp = TempDir::new().unwrap();
+    let root_path = tmp.path().join("arch");
+    let path = write_day(&root_path, "ORIG");
+    let hook = Counting::new().await;
+    let driver: Arc<dyn AvailabilityIndexDriver> = hook.clone();
+    let roots = ResolvedArchiveRoot::from_configs(&archives(&root_path), None);
+    let root = &roots[0];
+    index_single_file(&driver, root, &path, 3600).await.unwrap();
+
+    let old_candidate = tmp.path().join("old-candidate");
+    fs::write(&old_candidate, rec("OLDER", 0)).unwrap();
+    fs::rename(&old_candidate, &path).unwrap();
+    hook.defer_replace.store(true, Ordering::SeqCst);
+    index_single_file(&driver, root, &path, 3600).await.unwrap();
+    let stale = hook.deferred_replace.lock().unwrap().take().unwrap();
+
+    let new_candidate = tmp.path().join("new-candidate");
+    fs::write(&new_candidate, rec("NEWER", 0)).unwrap();
+    fs::rename(&new_candidate, &path).unwrap();
+    index_single_file(&driver, root, &path, 3600).await.unwrap();
+    hook.inner
+        .replace_file_index(stale.0, stale.1)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        coverage(driver.as_ref(), "NEWER").await,
+        (1, 10),
+        "stale full replacement overwrote a newer committed row"
+    );
+    assert_eq!(coverage(driver.as_ref(), "OLDER").await, (0, 0));
+}
+
+#[tokio::test]
+async fn stale_append_is_rejected_without_mutation_and_replans_after_constraint_failure() {
+    let tmp = TempDir::new().unwrap();
+    let root_path = tmp.path().join("arch");
+    let path = write_day(&root_path, "APPND");
+    let hook = Counting::new().await;
+    let driver: Arc<dyn AvailabilityIndexDriver> = hook.clone();
+    let roots = ResolvedArchiveRoot::from_configs(&archives(&root_path), None);
+    let root = &roots[0];
+    index_single_file(&driver, root, &path, 3600).await.unwrap();
+
+    append(&path, &rec("APPND", 10));
+    hook.defer_append.store(true, Ordering::SeqCst);
+    index_single_file(&driver, root, &path, 3600).await.unwrap();
+    let first_plan = hook.deferred_append.lock().unwrap().take().unwrap();
+    hook.inner
+        .append_file_index(first_plan.clone())
+        .await
+        .unwrap();
+    let committed = hook
+        .inner
+        .get_file_state(
+            root.root_id,
+            "2024/IU/APPND/LHZ.D/IU.APPND.00.LHZ.D.2024.001",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let stale_result = hook.inner.append_file_index(first_plan).await;
+    assert!(
+        matches!(stale_result, Err(IndexError::StaleAppend(_))),
+        "same-offset append plan must be rejected"
+    );
+    let unchanged = hook
+        .inner
+        .get_file_state(
+            root.root_id,
+            "2024/IU/APPND/LHZ.D/IU.APPND.00.LHZ.D.2024.001",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        unchanged, committed,
+        "rejected append changed file metadata or section offsets"
+    );
+    assert_eq!(
+        coverage(driver.as_ref(), "APPND").await,
+        (1, 20),
+        "stale append duplicated a span"
+    );
+
+    append(&path, &rec("APPND", 20));
+    hook.defer_append.store(true, Ordering::SeqCst);
+    index_single_file(&driver, root, &path, 3600).await.unwrap();
+    let valid = hook.deferred_append.lock().unwrap().take().unwrap();
+    let mut invalid = valid.clone();
+    invalid.extra_spans_for_last_section.push(NewSpan {
+        network: "IU".into(),
+        station: "FAIL".into(),
+        location: "00".into(),
+        channel: "LHZ".into(),
+        quality: "D".into(),
+        sample_rate: f64::NAN,
+        start_ns: 1,
+        end_ns: 2,
+        updated_ns: 1,
+    });
+    assert!(
+        hook.inner.append_file_index(invalid).await.is_err(),
+        "injected SQLite constraint failure was expected"
+    );
+    let after_failure = hook
+        .inner
+        .get_file_state(
+            root.root_id,
+            "2024/IU/APPND/LHZ.D/IU.APPND.00.LHZ.D.2024.001",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        after_failure, unchanged,
+        "failed append changed file metadata or byte offsets"
+    );
+    index_single_file(&driver, root, &path, 3600).await.unwrap();
+    assert_eq!(
+        coverage(driver.as_ref(), "APPND").await,
+        (1, 30),
+        "a fresh append plan did not succeed"
+    );
 }
 
 #[tokio::test]
