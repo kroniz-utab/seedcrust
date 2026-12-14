@@ -158,7 +158,7 @@ Powered by the shared `#![forbid(unsafe_code)]` `crates/crust-auth` library:
   - Challenges advertise `digest_algorithm` (`"SHA-256"` default or `"MD5"`), `[auth].digest_realm` (`"fdsnws"` default), and stateless HMAC-signed nonces (valid for `digest_nonce_ttl_secs`, `300s` default).
   - Supports static `[[auth.users]]` with precomputed HA1 hashes (`digest_sha256:<realm>:<64-hex>` or `digest_md5:<realm>:<32-hex>`) AND external Apache `htdigest` files (`[auth].htdigest_path`, `username:realm:ha1` lines; note plain `sha256$<salt>$<hex>` entries in `[[auth.users]]` do not work for HTTP Digest `HA1` verification).
 - **Bearer JWT & Async OIDC/JWKS (`Authorization: Bearer <JWT>`):**
-  - Verifies `HS256` (`jwt_hs256_secret`), `EdDSA` (`jwt_eddsa_public_key_pem` / `_path`), `RS256` (`jwt_rs256_public_key_pem` / `_path`), and dynamic keys fetched asynchronously from `[auth].jwt_jwks_urls` and `[auth].jwt_oidc_issuers` (`/.well-known/openid-configuration`).
+  - Verifies `HS256` (`jwt_hs256_secret`), `EdDSA` (`jwt_eddsa_public_key_pem` / `_path`), `RS256` (`jwt_rs256_public_key_pem` / `_path`), and dynamic keys fetched asynchronously from `[auth].jwt_jwks_urls` and `[auth].jwt_oidc_issuers` (`/.well-known/openid-configuration`). Remote sources must be `https://` (including the discovered `jwks_uri` and redirects) and their symmetric `oct` keys are ignored; `HS256` works only with the local `jwt_hs256_secret`.
   - Enforces `exp`, `nbf`, optional `jwt_issuer` (`iss`), optional `jwt_audience` (`aud`), and optional `stations` claim allow-lists.
 - **Stateless HMAC **EIDA Auth Bridge** (`POST /fdsnws/dataselect/1/auth`):**
   - Enabled when `[auth].eida_auth_enabled = true` and `services.dataselect = true` with `eida_hmac_secret` or `eida_hmac_secret_env`.

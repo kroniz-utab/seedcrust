@@ -70,7 +70,7 @@ pub struct Authenticator {
     digest_algorithm: DigestAlgorithm,
     digest_nonce_ttl_secs: u64,
     nonce_signer: DigestNonceSigner,
-    jwt: JwtVerifier,
+    pub(crate) jwt: JwtVerifier,
     eida_secret: Option<Vec<u8>>,
     eida_token_ttl_secs: u64,
 }

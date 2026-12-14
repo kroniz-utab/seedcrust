@@ -1,14 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
-
-use axum::extract::State;
-use axum::routing::get;
-use axum::{Json, Router};
 use base64::Engine;
-use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::engine::general_purpose::STANDARD;
 use crust_auth::{
     AuthConfig, AuthError, Authenticator, DEFAULT_DIGEST_NONCE_TTL_SECS, DEFAULT_DIGEST_REALM,
     DEFAULT_EIDA_TOKEN_TTL_SECS, DEFAULT_JWKS_UPDATE_MAX_SECS, DEFAULT_JWKS_UPDATE_MIN_SECS,
@@ -17,58 +10,14 @@ use crust_auth::{
     hash_password_sha256_salted, mint_eida_digest_credentials, parse_htdigest, parse_htdigest_line,
     verify_digest_response_with_ha1, verify_eida_digest_ha1,
 };
-use ring::hmac;
 use ring::rand::SystemRandom;
-use ring::signature::{Ed25519KeyPair, KeyPair, RSA_PKCS1_SHA256, RsaKeyPair};
+use ring::signature::{Ed25519KeyPair, KeyPair, RsaKeyPair};
 use serde_json::json;
-use tokio::net::TcpListener;
 
-const RSA_PKCS1_TEST_KEY_B64: &str = "MIIEowIBAAKCAQEA4srZSoAYbx93nwbWgHvq5WcS4jM44wXXZsWlcvIrVGCja2+hCE4g+N57IHppMZi5bsY7rW+EF/eNjH/OMHSkIC661CIPEt5lBR6hwsgSvzpbJR+LuiuCM2g0kh+iLwW6deL4AC2X+2xOz1/NVyXZyx6zD5D3gTxlL94Aod7lzw0T/RN2pHPsGklC2NnRmenGPwAx8k9CTGcAEQTBqOaw7AxA4jHsnWx4MKs6Q3c4hT7GVumefqfsJcSH7hcddcgX/937Rtyi2yQcyaj8c+Sk7fBNBFEoHZLFNXAfn+d+nM4YRMUzCRoOHYaAxVOEKZRKkllbs9tdn49+w6OEQNQPcQIDAQABAoIBAADBidGgwjhcE8K9N5AaN4OBuMnLDC+QwI2I84iS5J+M6qcTobgf1b/nKjnGweMlki+bnSlQYR5qAD52H2fnJTymfm2cEdsPg2T2X+lnLbyNloOG93XO0IWQSBjZItBnDCcTQARBvECQYBB65+BDGD071W5w2kWQe6SJAabd0dFczbmHYoFLcSxzClbdsiVav0+kesacThuVRDCPwzI9nvmV5rUDdu1VOqudYTtN8orZ13HAu2EVdgMS7tggsdKUd3PwvONHvw45XGyfNNhZ01DnJkM+EwoRQeJTtrzVWRS7rx+7xAoNQDGvlRFcqMLwibvgjdYlQOa12y207ioA2sECgYEA9YLHEWeaaXVP7tsZOdezyjEcJB55nOkuGPrJbJO9SI/8PKUGBd1oK0A06F3FUGKAfboliNNLaE/ID3JREtLKoA6XM6NGWkMGQQwYWAjZbgxr7Oq2T59qoKMU2s1LF51LdM86Ydlb/a9t/jeDJQn1p+CF5BqJ/hyqQUPSZMGuDrkCgYEA7HtXhuR6v6CVMPJiNaiiaq84UwO0nmjglKMjehugIc8zX+VRx/lAhwJe/FW+beEkHm8X6LtUMzbDdemaqjogWYunJayv53KFd5w/8ZKlbGYqp9Lm1sOmDSdpkTVBLhwQrBwlSvST+1Vv+xSoJrjaY7ZBA8lBnbzBH2No59/q6nkCgYAnTP8G5znNpezcxI/+NWxfcosZsRMwrhcmAodZ7TCAvCPZpWUYbT/upIGTrOcYHhyJg9HcXE6W7SaOanNV+w5anttPddSeQFpw8Tm4ZfpAZpakP1Jd3pwYCOMev3xE1HYuxbmHzl6udnW6GzLQLA76B7QHNsRePEJ43h2A6YwuaQKBgQCN+3ANuVhJfWyVurFkbh811oYGsY7cHTPZiilewv9dzT2XMePsIKaxaKcG8aQn7Kj27NR6Ex72sMaiIOOPmN6bZNGyOQBUAdpIejOaIuXXM3Ag2utlvooQE726RTMhMBCChVOOsVG38RAOu9RJi2rzuxVF5KvUvONmqRTvQu2UYQKBgCSahwrIPAQXDm3GPfIrsXiOCBgI1xv1fNSglzkBVsC5X01hD8O/DGq2lhKasqLhKNoacIzCtc3DzUURz6a3sOkHnMowAGXnqtOoS60JasWNbsGWKx85C4GE7WbxLT7UhQVC9st+PwJIf5uqlXS+ogOBDxes7Hg6hGRUHoWvQdPt";
+mod support;
+use support::*;
 
 const RSA_SPKI_TEST_PEM: &str = "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA4srZSoAYbx93nwbWgHvq\n5WcS4jM44wXXZsWlcvIrVGCja2+hCE4g+N57IHppMZi5bsY7rW+EF/eNjH/OMHSk\nIC661CIPEt5lBR6hwsgSvzpbJR+LuiuCM2g0kh+iLwW6deL4AC2X+2xOz1/NVyXZ\nyx6zD5D3gTxlL94Aod7lzw0T/RN2pHPsGklC2NnRmenGPwAx8k9CTGcAEQTBqOaw\n7AxA4jHsnWx4MKs6Q3c4hT7GVumefqfsJcSH7hcddcgX/937Rtyi2yQcyaj8c+Sk\n7fBNBFEoHZLFNXAfn+d+nM4YRMUzCRoOHYaAxVOEKZRKkllbs9tdn49+w6OEQNQP\ncQIDAQAB\n-----END PUBLIC KEY-----\n";
-
-fn now_unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
-}
-
-fn sign_hs256_jwt(secret: &[u8], header: serde_json::Value, claims: serde_json::Value) -> String {
-    let hdr = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap());
-    let pay = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap());
-    let msg = format!("{hdr}.{pay}");
-    let key = hmac::Key::new(hmac::HMAC_SHA256, secret);
-    let sig = hmac::sign(&key, msg.as_bytes());
-    format!("{msg}.{}", URL_SAFE_NO_PAD.encode(sig.as_ref()))
-}
-
-fn sign_eddsa_jwt(
-    kp: &Ed25519KeyPair,
-    header: serde_json::Value,
-    claims: serde_json::Value,
-) -> String {
-    let hdr = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap());
-    let pay = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap());
-    let msg = format!("{hdr}.{pay}");
-    let sig = kp.sign(msg.as_bytes());
-    format!("{msg}.{}", URL_SAFE_NO_PAD.encode(sig.as_ref()))
-}
-
-fn sign_rs256_jwt(kp: &RsaKeyPair, header: serde_json::Value, claims: serde_json::Value) -> String {
-    let hdr = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap());
-    let pay = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap());
-    let msg = format!("{hdr}.{pay}");
-    let mut sig = vec![0u8; kp.public().modulus_len()];
-    kp.sign(
-        &RSA_PKCS1_SHA256,
-        &SystemRandom::new(),
-        msg.as_bytes(),
-        &mut sig,
-    )
-    .unwrap();
-    format!("{msg}.{}", URL_SAFE_NO_PAD.encode(&sig))
-}
 
 fn ed25519_pubkey_to_spki_pem(raw_pub: &[u8]) -> String {
     // RFC 8410 Ed25519 SPKI prefix (12 bytes) + 32-byte raw public key.
@@ -525,222 +474,36 @@ fn static_hs256_eddsa_rs256_jwt_and_claims_mapping() {
     ));
 }
 
-#[derive(Clone)]
-struct MockJwksState {
-    issuer: String,
-    jwks_body: Arc<tokio::sync::RwLock<serde_json::Value>>,
-    hits: Arc<AtomicUsize>,
-}
-
-fn extract_rsa_jwk_n_e(pkcs1_pubkey_der: &[u8]) -> (Vec<u8>, Vec<u8>) {
-    fn read_tlv(input: &[u8]) -> (u8, &[u8], &[u8]) {
-        let tag = input[0];
-        let (len, hdr) = if input[1] < 0x80 {
-            (usize::from(input[1]), 2)
-        } else {
-            let n = usize::from(input[1] & 0x7f);
-            let mut l = 0usize;
-            for &b in &input[2..2 + n] {
-                l = (l << 8) | usize::from(b);
-            }
-            (l, 2 + n)
-        };
-        (tag, &input[hdr..hdr + len], &input[hdr + len..])
-    }
-    let (seq_tag, seq_body, _) = read_tlv(pkcs1_pubkey_der);
-    assert_eq!(seq_tag, 0x30);
-    let (n_tag, n_val, rest) = read_tlv(seq_body);
-    assert_eq!(n_tag, 0x02);
-    let (e_tag, e_val, _) = read_tlv(rest);
-    assert_eq!(e_tag, 0x02);
-    let n = n_val
-        .iter()
-        .skip_while(|&&b| b == 0)
-        .copied()
-        .collect::<Vec<_>>();
-    let e = e_val
-        .iter()
-        .skip_while(|&&b| b == 0)
-        .copied()
-        .collect::<Vec<_>>();
-    (n, e)
-}
-
-#[tokio::test]
-async fn async_oidc_discovery_and_jwks_refresh_with_kid_routing() {
-    let ed_pkcs8_1 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
-    let ed_kp_1 = Ed25519KeyPair::from_pkcs8(ed_pkcs8_1.as_ref()).unwrap();
-
-    let ed_pkcs8_2 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
-    let ed_kp_2 = Ed25519KeyPair::from_pkcs8(ed_pkcs8_2.as_ref()).unwrap();
-
-    let rsa_der = STANDARD.decode(RSA_PKCS1_TEST_KEY_B64).unwrap();
-    let rsa_kp = RsaKeyPair::from_der(&rsa_der).unwrap();
-    let (rsa_n, rsa_e) = extract_rsa_jwk_n_e(rsa_kp.public().as_ref());
-
-    let initial_jwks = json!({
-        "keys": [
-            {
-                "kty": "RSA",
-                "use": "sig",
-                "alg": "RS256",
-                "kid": "rsa-k1",
-                "n": URL_SAFE_NO_PAD.encode(rsa_n),
-                "e": URL_SAFE_NO_PAD.encode(rsa_e)
-            },
-            {
-                "kty": "OKP",
-                "use": "sig",
-                "crv": "Ed25519",
-                "alg": "EdDSA",
-                "kid": "ed-k1",
-                "x": URL_SAFE_NO_PAD.encode(ed_kp_1.public_key().as_ref())
-            },
-            {
-                "kty": "EC",
-                "use": "enc",
-                "crv": "P-256",
-                "kid": "ignored-enc-key"
-            }
-        ]
-    });
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let base_url = format!("http://{addr}");
-    let hits = Arc::new(AtomicUsize::new(0));
-    let jwks_body = Arc::new(tokio::sync::RwLock::new(initial_jwks));
-
-    let state = MockJwksState {
-        issuer: base_url.clone(),
-        jwks_body: Arc::clone(&jwks_body),
-        hits: Arc::clone(&hits),
+#[test]
+fn configured_jwks_and_oidc_urls_require_https() {
+    let with = |field: &str, urls: &[&str]| {
+        let urls: Vec<String> = urls.iter().map(|u| u.to_string()).collect();
+        let mut cfg = AuthConfig::default();
+        match field {
+            "jwt_jwks_urls" => cfg.jwt_jwks_urls = urls,
+            _ => cfg.jwt_oidc_issuers = urls,
+        }
+        Authenticator::from_config(true, &cfg)
     };
 
-    let app = Router::new()
-        .route(
-            "/.well-known/openid-configuration",
-            get(|State(st): State<MockJwksState>| async move {
-                Json(json!({
-                    "issuer": st.issuer,
-                    "jwks_uri": format!("{}/oauth2/jwks", st.issuer)
-                }))
-            }),
-        )
-        .route(
-            "/oauth2/jwks",
-            get(|State(st): State<MockJwksState>| async move {
-                st.hits.fetch_add(1, Ordering::SeqCst);
-                let doc = st.jwks_body.read().await.clone();
-                Json(doc)
-            }),
-        )
-        .with_state(state);
-
-    let server_handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-
-    let cfg = AuthConfig {
-        jwt_oidc_issuers: vec![base_url.clone()],
-        jwt_jwks_update_min_secs: 300,
-        jwt_jwks_update_max_secs: 86_400,
-        jwt_audience: "fdsnws-api".into(),
-        ..Default::default()
-    };
-
-    let auth = Authenticator::from_config(true, &cfg).unwrap();
-    assert!(auth.supports_jwt());
-    assert!(auth.jwks_needs_refresh());
-    assert_eq!(auth.cached_jwks_key_count(), 0);
-
-    // Clone shares the underlying Arc<JwksCache>.
-    let auth_clone = auth.clone();
-
-    let loaded = auth.refresh_jwks().await.unwrap();
-    assert_eq!(loaded, 2);
-    assert_eq!(auth_clone.cached_jwks_key_count(), 2);
-    assert!(!auth.jwks_needs_refresh());
-    assert_eq!(hits.load(Ordering::SeqCst), 1);
-
-    // Immediate second refresh is rate-limited by jwt_jwks_update_min_secs.
-    let cached_again = auth.refresh_jwks().await.unwrap();
-    assert_eq!(cached_again, 2);
-    assert_eq!(hits.load(Ordering::SeqCst), 1);
-
-    let now = now_unix_secs();
-
-    // Verify RS256 token via JWKS kid="rsa-k1".
-    let rsa_token = sign_rs256_jwt(
-        &rsa_kp,
-        json!({"alg": "RS256", "kid": "rsa-k1", "typ": "JWT"}),
-        json!({
-            "iss": base_url,
-            "aud": "fdsnws-api",
-            "email": "oidc-rsa@example.org",
-            "stations": ["IU_*"],
-            "exp": now + 300
-        }),
-    );
-    let id_rsa = auth_clone.verify_jwt(&rsa_token).unwrap();
-    assert_eq!(id_rsa.subject, "oidc-rsa@example.org");
-    assert_eq!(id_rsa.email.as_deref(), Some("oidc-rsa@example.org"));
-    assert_eq!(id_rsa.allow_stations, vec!["IU_*"]);
-
-    // Verify EdDSA token via JWKS kid="ed-k1".
-    let ed_token_1 = sign_eddsa_jwt(
-        &ed_kp_1,
-        json!({"alg": "EdDSA", "kid": "ed-k1", "typ": "JWT"}),
-        json!({
-            "iss": base_url,
-            "aud": "fdsnws-api",
-            "sub": "ed-oidc-subject",
-            "memberof": "eida-users;geofon",
-            "exp": now + 300
-        }),
-    );
-    let id_ed1 = auth.verify_jwt(&ed_token_1).unwrap();
-    assert_eq!(id_ed1.subject, "ed-oidc-subject");
-    assert_eq!(id_ed1.groups, vec!["eida-users", "geofon"]);
-
-    // Token signed with un-rotated key kid="ed-k2" fails before key rotation.
-    let ed_token_2 = sign_eddsa_jwt(
-        &ed_kp_2,
-        json!({"alg": "EdDSA", "kid": "ed-k2", "typ": "JWT"}),
-        json!({
-            "iss": base_url,
-            "aud": "fdsnws-api",
-            "sub": "rotated-user",
-            "exp": now + 300
-        }),
-    );
-    assert!(auth.verify_jwt(&ed_token_2).is_err());
-
-    // Rotate JWKS on the mock server and force refresh.
-    {
-        let mut guard = jwks_body.write().await;
-        *guard = json!({
-            "keys": [
-                {
-                    "kty": "OKP",
-                    "use": "sig",
-                    "crv": "Ed25519",
-                    "alg": "EdDSA",
-                    "kid": "ed-k2",
-                    "x": URL_SAFE_NO_PAD.encode(ed_kp_2.public_key().as_ref())
+    for field in ["jwt_jwks_urls", "jwt_oidc_issuers"] {
+        for bad in [
+            "http://idp.example.org/keys",
+            "http://127.0.0.1:8080",
+            "idp.example.org/keys",
+            "https://",
+            "  ",
+        ] {
+            match with(field, &["https://idp.example.org", bad]) {
+                Err(AuthError::InvalidConfig(msg)) => {
+                    assert!(msg.contains(&format!("auth.{field}[1]")), "{msg}");
                 }
-            ]
-        });
+                other => panic!("{field} = {bad:?} was not rejected: {other:?}"),
+            }
+        }
+        assert!(with(field, &[" https://idp.example.org/tenant/ "]).is_ok());
+        assert!(with(field, &["https://127.0.0.1:8443"]).is_ok());
     }
-    let rotated = auth.force_refresh_jwks().await.unwrap();
-    assert_eq!(rotated, 1);
-    assert_eq!(hits.load(Ordering::SeqCst), 2);
-
-    let id_ed2 = auth_clone.verify_jwt(&ed_token_2).unwrap();
-    assert_eq!(id_ed2.subject, "rotated-user");
-    assert!(auth_clone.verify_jwt(&ed_token_1).is_err());
-
-    server_handle.abort();
 }
 
 #[test]
