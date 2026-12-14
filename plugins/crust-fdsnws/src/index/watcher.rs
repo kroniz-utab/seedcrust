@@ -551,7 +551,7 @@ impl Indexer {
     async fn shutdown_drain(&mut self, w: &mut WatchState) {
         w.event_rx.close();
         drop(w.watcher.take());
-        drain_admitted(
+        let deferred_sweep = drain_admitted(
             &self.driver,
             &self.settings,
             &self.plugin_name,
@@ -560,7 +560,7 @@ impl Indexer {
             &mut w.retries,
         )
         .await;
-        if w.events.loss.pending.load(Ordering::Acquire) {
+        if deferred_sweep || w.events.loss.pending.load(Ordering::Acquire) {
             log_structured(
                 "WARN",
                 &self.plugin_name,
@@ -578,7 +578,8 @@ async fn drain_admitted(
     event_rx: &mut mpsc::Receiver<PathEvent>,
     pending: &mut PendingPaths,
     retries: &mut RetryPaths,
-) {
+) -> bool {
+    let mut deferred_sweep = false;
     loop {
         while pending.paths.len() < settings.queue_capacity {
             let Some(event) = event_rx.recv().await else {
@@ -598,6 +599,7 @@ async fn drain_admitted(
             None,
         )
         .await;
+        deferred_sweep |= result.deferred_sweep;
         report_drain_errors(result, plugin_name);
     }
     if !retries.paths.is_empty() {
@@ -610,8 +612,10 @@ async fn drain_admitted(
             None,
         )
         .await;
+        deferred_sweep |= result.deferred_sweep;
         report_drain_errors(result, plugin_name);
     }
+    deferred_sweep
 }
 
 fn report_drain_errors(result: FlushResult, plugin_name: &str) {
@@ -921,28 +925,37 @@ async fn process_changed_paths(
             Err(err) => result.errors.push((vec![path], err)),
         }
     }
-    result.commit(driver, &mut writes, scan.subindex_secs).await;
-    let Some(shutdown_rx) = sweep_shutdown_rx.filter(|rx| !*rx.borrow()) else {
-        return result;
-    };
-
+    // Rows under a vanished directory need no disk walk, so shutdown drains delete them too.
     for (root_id, prefixes) in missing {
-        if *shutdown_rx.borrow() {
-            break;
-        }
-        if sweep_roots.contains(&root_id) {
+        let Some(root) = roots.iter().find(|r| r.root_id == root_id) else {
             continue;
-        }
+        };
         match driver.list_files_for_root(root_id).await {
-            Ok(files)
-                if !files
+            Ok(files) => {
+                for file in files
                     .iter()
-                    .any(|f| has_missing_ancestor(&f.rel_path, &prefixes)) => {}
-            _ => {
+                    .filter(|f| has_missing_ancestor(&f.rel_path, &prefixes))
+                {
+                    writes.push(FileWrite {
+                        root,
+                        path: root.root_path.join(&file.rel_path),
+                        write: IndexWrite::Delete(file.file_id),
+                    });
+                    if writes.len() >= scan.batch_max_files {
+                        result.commit(driver, &mut writes, scan.subindex_secs).await;
+                    }
+                }
+            }
+            Err(_) => {
                 sweep_roots.insert(root_id);
             }
         }
     }
+    result.commit(driver, &mut writes, scan.subindex_secs).await;
+    let Some(shutdown_rx) = sweep_shutdown_rx.filter(|rx| !*rx.borrow()) else {
+        result.deferred_sweep = !sweep_roots.is_empty();
+        return result;
+    };
 
     result.refresh_snapshot |= !sweep_roots.is_empty();
     result.recovery_failed =
@@ -985,6 +998,8 @@ struct FlushResult {
     extensions: HashMap<i64, SpanExtension>,
     refresh_snapshot: bool,
     recovery_failed: bool,
+    /// A root needed a disk walk that was not run.
+    deferred_sweep: bool,
     errors: Vec<(Vec<PathBuf>, IndexError)>,
 }
 
