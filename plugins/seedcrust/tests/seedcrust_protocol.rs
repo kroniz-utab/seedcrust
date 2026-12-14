@@ -2118,3 +2118,231 @@ async fn max_station_slots_config_rejects_extra_station_and_session_stays_usable
     assert!(rest.ends_with(b"END"));
     svc.shutdown().await;
 }
+
+/// Write `HELLO` and return the reply, asserting it advertises v4.
+async fn hello_reply<S>(stream: &mut S) -> String
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    stream.write_all(b"HELLO\r\n").await.unwrap();
+    let mut buf = [0u8; 512];
+    let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf))
+        .await
+        .expect("HELLO reply timeout")
+        .expect("HELLO reply io");
+    assert!(n > 0, "connection closed before HELLO reply");
+    String::from_utf8_lossy(&buf[..n]).into_owned()
+}
+
+/// Local non-loopback IPv4 chosen by the routing table, or `None` when the host has no
+/// default route (the caller then skips: the refusal path is covered by the unit tests).
+fn non_loopback_local_ipv4() -> Option<std::net::Ipv4Addr> {
+    let probe = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    probe.connect("192.0.2.1:9").ok()?;
+    match probe.local_addr().ok()?.ip() {
+        std::net::IpAddr::V4(ip) if !ip.is_loopback() => Some(ip),
+        _ => None,
+    }
+}
+
+fn write_tls_fixture(dir: &TempDir) -> (String, String, Vec<u8>) {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let cert_path = dir.path().join("server.crt");
+    let key_path = dir.path().join("server.key");
+    fs::write(&cert_path, cert.cert.pem().as_bytes()).unwrap();
+    fs::write(&key_path, cert.key_pair.serialize_pem().as_bytes()).unwrap();
+    (
+        cert_path.to_string_lossy().into_owned(),
+        key_path.to_string_lossy().into_owned(),
+        cert.cert.der().to_vec(),
+    )
+}
+
+/// A TLS client speaking raw SeedLink over `tokio_rustls`, so tests can read one reply and
+/// then hold the connection open.
+async fn tls_seedlink_client(
+    addr: std::net::SocketAddr,
+    cert_der: &[u8],
+) -> tokio_rustls::client::TlsStream<TcpStream> {
+    let mut roots = tokio_rustls::rustls::RootCertStore::empty();
+    roots
+        .add(tokio_rustls::rustls::pki_types::CertificateDer::from(cert_der.to_vec()).into_owned())
+        .unwrap();
+    let config = tokio_rustls::rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
+    let server_name =
+        tokio_rustls::rustls::pki_types::ServerName::try_from("localhost".to_string()).unwrap();
+    connector
+        .connect(server_name, TcpStream::connect(addr).await.unwrap())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn connections_per_ip_exempts_loopback_on_tcp_and_tls() {
+    let dir = TempDir::new().unwrap();
+    let root = crust_config::CrustRoot::from_path(dir.path()).unwrap();
+    crust_config::init_root(&root).unwrap();
+    let (cert_path, key_path, cert_der) = write_tls_fixture(&dir);
+
+    let mut cfg = SeedcrustConfig::default();
+    cfg.server.bind_addr = "127.0.0.1".into();
+    cfg.server.port = 0;
+    cfg.server.tls_enabled = true;
+    cfg.server.tls_bind_addr = "127.0.0.1".into();
+    cfg.server.tls_port = 0;
+    cfg.server.tls_cert_path = cert_path;
+    cfg.server.tls_key_path = key_path;
+    cfg.server.connections_per_ip = 1;
+    cfg.ringbuffer.size_bytes = 64 * 1024;
+    cfg.shm.enabled = false;
+
+    let svc = SeedcrustService::start(cfg, &root, None).await.unwrap();
+    let tls_addr = svc.tls_addr.unwrap();
+
+    // 3 plain + 2 TLS local clients held open at once against a cap of 1.
+    let mut plain = Vec::new();
+    for _ in 0..3 {
+        let mut c = TcpStream::connect(svc.tcp_addr).await.unwrap();
+        assert!(hello_reply(&mut c).await.contains("SLPROTO:4.0"));
+        plain.push(c);
+    }
+    let mut secure = Vec::new();
+    for _ in 0..2 {
+        let mut c = tls_seedlink_client(tls_addr, &cert_der).await;
+        assert!(hello_reply(&mut c).await.contains("SLPROTO:4.0"));
+        secure.push(c);
+    }
+
+    svc.shutdown().await;
+}
+
+#[tokio::test]
+async fn connections_per_ip_refuses_over_cap_and_readmits_after_close() {
+    let Some(ip) = non_loopback_local_ipv4() else {
+        eprintln!("skip: no non-loopback IPv4");
+        return;
+    };
+    let dir = TempDir::new().unwrap();
+    let root = crust_config::CrustRoot::from_path(dir.path()).unwrap();
+    crust_config::init_root(&root).unwrap();
+
+    let mut cfg = SeedcrustConfig::default();
+    cfg.server.bind_addr = "0.0.0.0".into();
+    cfg.server.port = 0;
+    cfg.server.connections_per_ip = 2;
+    cfg.ringbuffer.size_bytes = 64 * 1024;
+    cfg.shm.enabled = false;
+
+    let svc = SeedcrustService::start(cfg, &root, None).await.unwrap();
+    let target = std::net::SocketAddr::new(std::net::IpAddr::V4(ip), svc.tcp_addr.port());
+    let connect_from_ip = || async move {
+        let sock = tokio::net::TcpSocket::new_v4().unwrap();
+        sock.bind(std::net::SocketAddr::new(std::net::IpAddr::V4(ip), 0))
+            .unwrap();
+        sock.connect(target).await.unwrap()
+    };
+
+    let mut c1 = connect_from_ip().await;
+    assert!(hello_reply(&mut c1).await.contains("SLPROTO:4.0"));
+    let mut c2 = connect_from_ip().await;
+    assert!(hello_reply(&mut c2).await.contains("SLPROTO:4.0"));
+
+    // Third connection from the same IP is refused: FIN, no bytes.
+    let mut c3 = connect_from_ip().await;
+    let _ = c3.write_all(b"HELLO\r\n").await;
+    let mut buf = [0u8; 64];
+    let res = tokio::time::timeout(Duration::from_millis(500), c3.read(&mut buf)).await;
+    assert!(
+        matches!(res, Ok(Ok(0)) | Ok(Err(_))),
+        "expected the over-cap connection to be rejected, got {res:?}"
+    );
+
+    // Another IP (loopback here) is still admitted.
+    let mut local = TcpStream::connect(svc.tcp_addr).await.unwrap();
+    assert!(hello_reply(&mut local).await.contains("SLPROTO:4.0"));
+
+    // Closing one held connection frees its slot for the same IP.
+    drop(c1);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut readmitted = false;
+    while tokio::time::Instant::now() < deadline {
+        let mut c = connect_from_ip().await;
+        if hello_reply(&mut c).await.contains("SLPROTO:4.0") {
+            readmitted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        readmitted,
+        "slot was not released after the connection closed"
+    );
+
+    drop(c2);
+    svc.shutdown().await;
+}
+
+#[tokio::test]
+async fn connections_per_ip_shared_across_tcp_and_tls() {
+    let Some(ip) = non_loopback_local_ipv4() else {
+        eprintln!("skip: no non-loopback IPv4");
+        return;
+    };
+    let dir = TempDir::new().unwrap();
+    let root = crust_config::CrustRoot::from_path(dir.path()).unwrap();
+    crust_config::init_root(&root).unwrap();
+    let (cert_path, key_path, _cert_der) = write_tls_fixture(&dir);
+
+    let mut cfg = SeedcrustConfig::default();
+    cfg.server.bind_addr = "0.0.0.0".into();
+    cfg.server.port = 0;
+    cfg.server.tls_enabled = true;
+    cfg.server.tls_bind_addr = "0.0.0.0".into();
+    cfg.server.tls_port = 0;
+    cfg.server.tls_cert_path = cert_path;
+    cfg.server.tls_key_path = key_path;
+    cfg.server.connections_per_ip = 1;
+    cfg.ringbuffer.size_bytes = 64 * 1024;
+    cfg.shm.enabled = false;
+
+    let svc = SeedcrustService::start(cfg, &root, None).await.unwrap();
+    let tls_port = svc.tls_addr.unwrap().port();
+
+    // Hold one plain connection from the IP.
+    let sock = tokio::net::TcpSocket::new_v4().unwrap();
+    sock.bind(std::net::SocketAddr::new(std::net::IpAddr::V4(ip), 0))
+        .unwrap();
+    let mut held = sock
+        .connect(std::net::SocketAddr::new(
+            std::net::IpAddr::V4(ip),
+            svc.tcp_addr.port(),
+        ))
+        .await
+        .unwrap();
+    assert!(hello_reply(&mut held).await.contains("SLPROTO:4.0"));
+
+    // The TLS listener shares the count: the raw TCP connect gets EOF before any TLS bytes.
+    let sock = tokio::net::TcpSocket::new_v4().unwrap();
+    sock.bind(std::net::SocketAddr::new(std::net::IpAddr::V4(ip), 0))
+        .unwrap();
+    let mut tls_probe = sock
+        .connect(std::net::SocketAddr::new(
+            std::net::IpAddr::V4(ip),
+            tls_port,
+        ))
+        .await
+        .unwrap();
+    let mut buf = [0u8; 64];
+    let res = tokio::time::timeout(Duration::from_millis(500), tls_probe.read(&mut buf)).await;
+    match res {
+        Ok(Ok(0)) => {}
+        Ok(Err(_)) => {}
+        other => panic!("expected EOF on the over-cap TLS connection, got {other:?}"),
+    }
+
+    drop(held);
+    svc.shutdown().await;
+}
