@@ -1106,7 +1106,7 @@ fn new_epoch() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crust_mseed::{Encoding, PackOptions, SampleSlice, pack_v2};
+    use crust_mseed::{Encoding, PackOptions, SampleSlice, pack_v2, pack_v3, parse_header};
     use tempfile::TempDir;
 
     #[test]
@@ -1382,6 +1382,74 @@ mod tests {
         assert_eq!(pkts[0].seq, 5);
         assert_eq!(pkts[0].raw, big_rec);
         assert_eq!(next, 6);
+    }
+
+    fn mixed_record(spec: &str, t_sec: u8) -> (Vec<u8>, SourceId, NsTime) {
+        // A spec with a FDSN prefix is packed as v3; a legacy NET_STA_LOC_CHA one as v2.
+        let is_v3 = spec.starts_with("FDSN:");
+        let sid = if is_v3 {
+            SourceId::parse(spec).unwrap()
+        } else {
+            let p: Vec<&str> = spec.split('_').collect();
+            SourceId::from_nslc(p[0], p[1], p[2], &p[3..].join("_")).unwrap()
+        };
+        let t = NsTime::from_ymd_hms_ns(2024, 5, 1, 0, 0, t_sec, 0).unwrap();
+        let mut opts = PackOptions::new(sid.clone(), t, 100.0);
+        opts.encoding = Encoding::Steim2;
+        opts.record_len = 512;
+        let raw = if is_v3 {
+            pack_v3(&opts, SampleSlice::I32(&[3, 1, 4]))
+                .unwrap()
+                .0
+                .pop()
+                .unwrap()
+        } else {
+            pack_v2(&opts, SampleSlice::I32(&[3, 1, 4]))
+                .unwrap()
+                .0
+                .pop()
+                .unwrap()
+        };
+        (raw, sid, t)
+    }
+
+    #[test]
+    fn read_from_roundtrips_ids_mixed_versions() {
+        let dir = TempDir::new().unwrap();
+        let mut rb = RingBuffer::open_or_create(dir.path().join("mixed.bin"), 64 * 1024).unwrap();
+        // v2 and v3, empty and "00" locations, 2 networks.
+        let specs = [
+            "FDSN:IU_ANMO_00_B_H_Z",
+            "FDSN:IU_ANMO__B_H_Z",
+            "XX_TEST_00_BHZ",
+            "XX_TEST__BHZ",
+            "GE_APE_00_H_H_N",
+            "GE_APE__H_H_N",
+        ];
+        let mut expected = Vec::new();
+        for (i, spec) in specs.iter().enumerate() {
+            let (raw, sid, t) = mixed_record(spec, (i * 5) as u8);
+            let hdr = parse_header(&raw).unwrap();
+            let pkt = rb.append(&raw).unwrap();
+            assert_eq!(pkt.source_id, sid);
+            assert_eq!(pkt.station_id, format!("{}_{}", sid.network(), sid.station()));
+            assert_eq!(pkt.start_time, t);
+            assert_eq!(pkt.end_time, hdr.end_time());
+            assert_eq!(pkt.mseed_version, hdr.format_version);
+            expected.push((pkt.seq, sid, t, hdr.end_time(), hdr.format_version, raw));
+        }
+        let oldest = rb.oldest_seq().unwrap();
+        let (pkts, _) = rb.read_from(oldest, usize::MAX);
+        assert_eq!(pkts.len(), expected.len());
+        for (p, (seq, sid, st, et, ver, raw)) in pkts.iter().zip(&expected) {
+            assert_eq!(p.seq, *seq);
+            assert_eq!(&p.source_id, sid);
+            assert_eq!(p.station_id, format!("{}_{}", sid.network(), sid.station()));
+            assert_eq!(p.start_time, *st);
+            assert_eq!(p.end_time, *et);
+            assert_eq!(p.mseed_version, *ver);
+            assert_eq!(&p.raw, raw);
+        }
     }
 
     fn filtered_test_record(sta: &str) -> Vec<u8> {
