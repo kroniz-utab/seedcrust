@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crust_mseed::header::{MS2_FSDH_LEN, MS3_FSDH_LEN};
 use crust_mseed::{ParseOptions, detect_record_len, parse_header_with_options};
+use crust_plugin_sdk::log_structured;
 use tokio::sync::watch;
 
 use crate::config::{ArchiveConfig, IndexConfig};
@@ -16,6 +17,7 @@ use crate::index::driver::{
     NewArchiveFile, NewSection, NewSpan, SectionExtension, SpanExtension, TimeIndexEntry,
     decode_timeindex, encode_timeindex,
 };
+use crate::runtime::resolve_plugin_name;
 
 const READ_CHUNK_BYTES: usize = 64 * 1024;
 const SAMPLE_RATE_REL_EPSILON: f64 = 1e-6;
@@ -168,23 +170,39 @@ pub(crate) async fn reconcile_all(
     shutdown_rx: Option<&watch::Receiver<bool>>,
 ) -> Result<ScanReport, IndexError> {
     let mut total = ScanReport::default();
+    let mut first_error = None;
     for root in roots {
         if shutdown_rx.is_some_and(|rx| *rx.borrow()) {
-            return Ok(total);
+            break;
         }
-        let rep = reconcile_root(driver, root, settings, shutdown_rx).await?;
+        // One broken root must not keep the others from catching up.
+        let rep = match reconcile_root(driver, root, settings, shutdown_rx).await {
+            Ok(rep) => rep,
+            Err(err) => {
+                log_structured(
+                    "WARN",
+                    &resolve_plugin_name(),
+                    &format!(
+                        "reconciliation failed for archive root '{}': {err}",
+                        root.name
+                    ),
+                );
+                first_error.get_or_insert(err);
+                continue;
+            }
+        };
         total.files_seen += rep.files_seen;
         total.files_skipped_unchanged += rep.files_skipped_unchanged;
         total.files_appended += rep.files_appended;
         total.files_reindexed += rep.files_reindexed;
         total.files_deleted += rep.files_deleted;
-        if shutdown_rx.is_some_and(|rx| *rx.borrow()) {
-            return Ok(total);
-        }
+    }
+    if shutdown_rx.is_some_and(|rx| *rx.borrow()) {
+        return first_error.map_or(Ok(total), Err);
     }
     let active_root_ids: HashSet<i64> = roots.iter().map(|r| r.root_id).collect();
     total.files_deleted += driver.delete_roots_not_in(&active_root_ids).await?;
-    Ok(total)
+    first_error.map_or(Ok(total), Err)
 }
 
 /// Reconcile a single archive root (`sds`, `bud`, `dlog`, or `custom` template) incrementally.
@@ -1207,6 +1225,45 @@ mod tests {
             50.0,
             1_000_000_000
         ));
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_root_does_not_stop_the_others() {
+        use crate::index::sql::SqlAvailabilityIndexDriver;
+
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("file"), b"x").unwrap();
+        let root = |root_id, root_path| ResolvedArchiveRoot {
+            root_id,
+            name: format!("root{root_id}"),
+            layout: "sds".into(),
+            root_path,
+            template: String::new(),
+        };
+        // Below a regular file, so stat fails with ENOTDIR even when the tests run as root.
+        let broken = root(1, dir.path().join("file/sub"));
+        let healthy = root(2, dir.path().join("healthy"));
+        fs::create_dir(&healthy.root_path).unwrap();
+        let driver: Arc<dyn AvailabilityIndexDriver> = Arc::new(
+            SqlAvailabilityIndexDriver::connect_in_memory()
+                .await
+                .unwrap(),
+        );
+        let stale = NewArchiveFile {
+            root_id: 2,
+            rel_path: "gone".into(),
+            size_bytes: 1,
+            mtime_ns: 1,
+            inode: 1,
+            scanned_ns: 1,
+            replaces: ExpectedRow::Any,
+        };
+        driver.replace_file_index(stale, Vec::new()).await.unwrap();
+
+        let res = reconcile_all_archives(&driver, &[broken, healthy], 3600).await;
+
+        assert!(res.is_err(), "the unreadable root is still reported");
+        assert!(driver.list_files_for_root(2).await.unwrap().is_empty());
     }
 
     // Another process indexes a file between this process planning it as new and committing.

@@ -399,7 +399,7 @@ impl Indexer {
                     }
                     let mut result = process_changed_paths(
                         &self.driver, &self.settings.roots, batch.paths.into_keys(), self.settings.scan,
-                        &self.plugin_name, (!invalidated && !recover).then_some(&self.shutdown_rx),
+                        &self.plugin_name, (!invalidated).then_some(&self.shutdown_rx),
                     ).await;
                     schedule_failures(&mut result, &mut w.retries, &w.events, &self.settings, &self.plugin_name);
                     result.publish(&self.state, &self.driver, &self.span_cache, &self.plugin_name, &self.shutdown_rx).await;
