@@ -218,6 +218,14 @@ impl FdsnwsConfig {
             }
         }
 
+        // Query-visible index lag budget; a longer cap would let continuous ingest exceed it.
+        if self.index.watch_flush_max_ms > 60_000 {
+            return Err(ConfigValidationError::InvalidIndex {
+                field: "watch_flush_max_ms",
+                reason: "must be <= 60000".to_string(),
+            });
+        }
+
         if self.index.sqlite_wal_autocheckpoint().is_none() {
             return Err(ConfigValidationError::InvalidIndex {
                 field: "wal_autocheckpoint_pages",
@@ -806,6 +814,16 @@ mod tests {
         );
         assert!(!cfg.metrics.prometheus_enabled);
         cfg.validate().expect("defaults.toml validates");
+    }
+
+    #[test]
+    fn watch_flush_max_ms_is_capped_at_the_index_lag_budget() {
+        let mut cfg = FdsnwsConfig::default();
+        cfg.index.watch_flush_max_ms = 60_000;
+        cfg.validate().expect("60 s is allowed");
+        cfg.index.watch_flush_max_ms = 60_001;
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("watch_flush_max_ms"), "{err}");
     }
 
     #[test]

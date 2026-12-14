@@ -452,8 +452,9 @@ impl Indexer {
                     } else {
                         publish_snapshot(&self.state, &self.driver, &self.span_cache, &self.plugin_name, &self.shutdown_rx, false).await;
                     }
-                    // Give pending events the next turn even if the sweep ran longer than its interval.
-                    sweep_interval.reset();
+                    // A sweep that overran its interval is due again at once. Take the queued
+                    // events first, so an expired flush still runs ahead of it.
+                    w.pending.absorb_ready(&mut w.event_rx, self.settings.queue_capacity);
                 }
                 Some(event) = w.event_rx.recv(), if w.pending.paths.len() < self.settings.queue_capacity => {
                     w.pending.insert(event);
