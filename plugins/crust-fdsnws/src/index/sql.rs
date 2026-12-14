@@ -13,9 +13,9 @@ use sqlx::{MySqlPool, PgPool, Row, SqliteConnection, SqlitePool};
 
 use crate::config::IndexConfig;
 use crate::index::driver::{
-    AppendFileUpdate, ArchiveFileRecord, AvailabilityIndexDriver, BoxFuture, FileIndexState,
-    IndexError, IndexWrite, NewArchiveFile, NewSection, SectionRecord, SectionWithFile, SpanQuery,
-    SpanRecord, apply_per_file, batch_result,
+    AppendFileUpdate, ArchiveFileRecord, AvailabilityIndexDriver, BoxFuture, ExpectedRow,
+    FileIndexState, IndexError, IndexWrite, NewArchiveFile, NewSection, SectionRecord,
+    SectionWithFile, SpanQuery, SpanRecord, apply_per_file, batch_result,
 };
 
 /// Parsed SQL backend dialect extracted from `[index].database_url`.
@@ -1024,7 +1024,7 @@ async fn sqlite_apply_batch(pool: &SqlitePool, writes: &[IndexWrite]) -> Result<
         for (position, write) in writes.iter().enumerate() {
             match sqlite_apply_write(&mut tx, write).await {
                 Ok(()) => {}
-                Err(err @ IndexError::StaleAppend(_)) => stale.push((position, err)),
+                Err(err @ IndexError::StaleBase) => stale.push((position, err)),
                 Err(err) => return Err(err),
             }
         }
@@ -1088,16 +1088,52 @@ async fn sqlite_replace_file_index(
     Ok(file_id)
 }
 
+fn stale_on_conflict(err: sqlx::Error) -> IndexError {
+    match &err {
+        sqlx::Error::Database(e) if matches!(e.kind(), ErrorKind::UniqueViolation) => {
+            IndexError::StaleBase
+        }
+        _ => err.into(),
+    }
+}
+
 async fn sqlite_replace_file_index_in(
     conn: &mut SqliteConnection,
     file: &NewArchiveFile,
     sections: &[NewSection],
 ) -> Result<i64, IndexError> {
-    sqlx::query("DELETE FROM archive_files WHERE root_id = ? AND rel_path = ?")
-        .bind(file.root_id)
-        .bind(&file.rel_path)
-        .execute(&mut *conn)
-        .await?;
+    // Writes before any read: nothing is mutated on a stale plan, and no read-then-upgrade race.
+    match file.replaces {
+        ExpectedRow::Any => {
+            sqlx::query("DELETE FROM archive_files WHERE root_id = ? AND rel_path = ?")
+                .bind(file.root_id)
+                .bind(&file.rel_path)
+                .execute(&mut *conn)
+                .await?;
+        }
+        ExpectedRow::Base {
+            file_id,
+            size_bytes,
+            mtime_ns,
+            inode,
+        } => {
+            let deleted = sqlx::query(
+                "DELETE FROM archive_files
+                 WHERE file_id = ? AND size_bytes = ? AND mtime_ns = ? AND inode = ?",
+            )
+            .bind(file_id)
+            .bind(size_bytes)
+            .bind(mtime_ns)
+            .bind(inode)
+            .execute(&mut *conn)
+            .await?;
+            if deleted.rows_affected() == 0 {
+                return Err(IndexError::StaleBase);
+            }
+        }
+        // UNIQUE(root_id, rel_path) rejects the insert if a row appeared.
+        ExpectedRow::Absent => {}
+    }
 
     let file_res = sqlx::query(
         "INSERT INTO archive_files (root_id, rel_path, size_bytes, mtime_ns, inode, scanned_ns)
@@ -1110,7 +1146,8 @@ async fn sqlite_replace_file_index_in(
     .bind(file.inode)
     .bind(file.scanned_ns)
     .execute(&mut *conn)
-    .await?;
+    .await
+    .map_err(stale_on_conflict)?;
     let file_id = file_res.last_insert_rowid();
 
     for sec in sections {
@@ -1192,7 +1229,7 @@ async fn sqlite_append_file_index_in(
     .execute(&mut *conn)
     .await?;
     if updated.rows_affected() == 0 {
-        return Err(IndexError::StaleAppend(update.file_id));
+        return Err(IndexError::StaleBase);
     }
 
     if let Some(ext) = &update.extend_section {
@@ -1433,11 +1470,38 @@ async fn pg_replace_file_index(
 ) -> Result<i64, IndexError> {
     let mut tx = pool.begin().await?;
 
-    sqlx::query("DELETE FROM archive_files WHERE root_id = $1 AND rel_path = $2")
-        .bind(file.root_id)
-        .bind(&file.rel_path)
-        .execute(&mut *tx)
-        .await?;
+    // Writes before any read: nothing is mutated on a stale plan, and no read-then-upgrade race.
+    match file.replaces {
+        ExpectedRow::Any => {
+            sqlx::query("DELETE FROM archive_files WHERE root_id = $1 AND rel_path = $2")
+                .bind(file.root_id)
+                .bind(&file.rel_path)
+                .execute(&mut *tx)
+                .await?;
+        }
+        ExpectedRow::Base {
+            file_id,
+            size_bytes,
+            mtime_ns,
+            inode,
+        } => {
+            let deleted = sqlx::query(
+                "DELETE FROM archive_files
+                 WHERE file_id = $1 AND size_bytes = $2 AND mtime_ns = $3 AND inode = $4",
+            )
+            .bind(file_id)
+            .bind(size_bytes)
+            .bind(mtime_ns)
+            .bind(inode)
+            .execute(&mut *tx)
+            .await?;
+            if deleted.rows_affected() == 0 {
+                return Err(IndexError::StaleBase);
+            }
+        }
+        // UNIQUE(root_id, rel_path) rejects the insert if a row appeared.
+        ExpectedRow::Absent => {}
+    }
 
     let file_id: i64 = sqlx::query_scalar(
         "INSERT INTO archive_files (root_id, rel_path, size_bytes, mtime_ns, inode, scanned_ns)
@@ -1451,7 +1515,8 @@ async fn pg_replace_file_index(
     .bind(file.inode)
     .bind(file.scanned_ns)
     .fetch_one(&mut *tx)
-    .await?;
+    .await
+    .map_err(stale_on_conflict)?;
 
     for sec in sections {
         let section_id: i64 = sqlx::query_scalar(
@@ -1522,7 +1587,7 @@ async fn pg_append_file_index(pool: &PgPool, update: &AppendFileUpdate) -> Resul
     .execute(&mut *tx)
     .await?;
     if updated.rows_affected() == 0 {
-        return Err(IndexError::StaleAppend(update.file_id));
+        return Err(IndexError::StaleBase);
     }
 
     if let Some(ext) = &update.extend_section {
@@ -1767,11 +1832,38 @@ async fn mysql_replace_file_index(
 ) -> Result<i64, IndexError> {
     let mut tx = pool.begin().await?;
 
-    sqlx::query("DELETE FROM archive_files WHERE root_id = ? AND rel_path = ?")
-        .bind(file.root_id)
-        .bind(&file.rel_path)
-        .execute(&mut *tx)
-        .await?;
+    // Writes before any read: nothing is mutated on a stale plan, and no read-then-upgrade race.
+    match file.replaces {
+        ExpectedRow::Any => {
+            sqlx::query("DELETE FROM archive_files WHERE root_id = ? AND rel_path = ?")
+                .bind(file.root_id)
+                .bind(&file.rel_path)
+                .execute(&mut *tx)
+                .await?;
+        }
+        ExpectedRow::Base {
+            file_id,
+            size_bytes,
+            mtime_ns,
+            inode,
+        } => {
+            let deleted = sqlx::query(
+                "DELETE FROM archive_files
+                 WHERE file_id = ? AND size_bytes = ? AND mtime_ns = ? AND inode = ?",
+            )
+            .bind(file_id)
+            .bind(size_bytes)
+            .bind(mtime_ns)
+            .bind(inode)
+            .execute(&mut *tx)
+            .await?;
+            if deleted.rows_affected() == 0 {
+                return Err(IndexError::StaleBase);
+            }
+        }
+        // UNIQUE(root_id, rel_path) rejects the insert if a row appeared.
+        ExpectedRow::Absent => {}
+    }
 
     let file_res = sqlx::query(
         "INSERT INTO archive_files (root_id, rel_path, size_bytes, mtime_ns, inode, scanned_ns)
@@ -1784,7 +1876,8 @@ async fn mysql_replace_file_index(
     .bind(file.inode)
     .bind(file.scanned_ns)
     .execute(&mut *tx)
-    .await?;
+    .await
+    .map_err(stale_on_conflict)?;
     let file_id = i64::try_from(file_res.last_insert_id()).unwrap_or(0);
 
     for sec in sections {
@@ -1859,7 +1952,7 @@ async fn mysql_append_file_index(
     .execute(&mut *tx)
     .await?;
     if updated.rows_affected() == 0 {
-        return Err(IndexError::StaleAppend(update.file_id));
+        return Err(IndexError::StaleBase);
     }
 
     if let Some(ext) = &update.extend_section {

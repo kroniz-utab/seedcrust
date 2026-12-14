@@ -2265,6 +2265,7 @@ async fn span_snapshot_lifecycle_mutations_sweep_and_reload_transitions() {
                 mtime_ns: indexed_file.mtime_ns,
                 inode: indexed_file.inode,
                 scanned_ns: indexed_file.scanned_ns,
+                replaces: crust_fdsnws::index::ExpectedRow::Any,
             },
             vec![NewSection {
                 network: "XX".to_string(),

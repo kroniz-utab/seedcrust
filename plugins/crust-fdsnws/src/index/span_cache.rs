@@ -390,7 +390,7 @@ pub async fn query_spans_cached(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::index::driver::{NewArchiveFile, NewSection, NewSpan};
+    use crate::index::driver::{ExpectedRow, NewArchiveFile, NewSection, NewSpan};
     use crate::index::sql::SqlAvailabilityIndexDriver;
 
     async fn seed_sqlite_fixture() -> SqlAvailabilityIndexDriver {
@@ -404,6 +404,7 @@ mod tests {
             mtime_ns: 1_700_000_000_000_000_000,
             inode: 101,
             scanned_ns: 1_700_000_000_000_000_000,
+            replaces: ExpectedRow::Any,
         };
         let sections = vec![
             NewSection {
@@ -674,6 +675,7 @@ mod tests {
                     mtime_ns: 200,
                     inode: 202,
                     scanned_ns: 200,
+                    replaces: ExpectedRow::Any,
                 },
                 vec![NewSection {
                     network: "IU".to_string(),
@@ -968,6 +970,7 @@ mod tests {
             mtime_ns: 200,
             inode: 202,
             scanned_ns: 200,
+            replaces: ExpectedRow::Any,
         };
         driver
             .replace_file_index(

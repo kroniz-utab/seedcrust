@@ -21,8 +21,8 @@ pub enum IndexError {
     #[error("SQLite wal_autocheckpoint_pages must be in 1..=2147483647")]
     InvalidWalAutocheckpoint,
 
-    #[error("append base for archive file {0} changed")]
-    StaleAppend(i64),
+    #[error("planned base for an archive file changed")]
+    StaleBase,
 
     /// Failures indexed by their position in the batch. All other writes committed.
     #[error("{} index writes failed", .0.len())]
@@ -45,9 +45,7 @@ impl IndexError {
     pub(crate) fn is_retryable(&self) -> bool {
         use std::io::ErrorKind;
         match self {
-            Self::StaleAppend(_) | Self::Sql(sqlx::Error::PoolTimedOut | sqlx::Error::Io(_)) => {
-                true
-            }
+            Self::StaleBase | Self::Sql(sqlx::Error::PoolTimedOut | sqlx::Error::Io(_)) => true,
             Self::Io(err) => matches!(
                 err.kind(),
                 ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut
@@ -136,6 +134,23 @@ pub struct ArchiveFileRecord {
     pub scanned_ns: i64,
 }
 
+/// Row a Replace expects at `(root_id, rel_path)` when it commits; a mismatch is
+/// [`IndexError::StaleBase`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpectedRow {
+    /// Unconditional, for direct `replace_file_index` callers.
+    Any,
+    /// Planned against no row.
+    Absent,
+    /// Planned against this row.
+    Base {
+        file_id: i64,
+        size_bytes: i64,
+        mtime_ns: i64,
+        inode: i64,
+    },
+}
+
 /// Metadata payload for inserting or replacing an `archive_files` row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewArchiveFile {
@@ -145,6 +160,7 @@ pub struct NewArchiveFile {
     pub mtime_ns: i64,
     pub inode: i64,
     pub scanned_ns: i64,
+    pub replaces: ExpectedRow,
 }
 
 /// Persisted row in `sections`.
@@ -348,14 +364,15 @@ pub trait AvailabilityIndexDriver: Send + Sync + fmt::Debug {
         rel_path: &str,
     ) -> BoxFuture<'_, Result<Option<FileIndexState>, IndexError>>;
 
-    /// Atomically replace all indexed sections and spans for `(file.root_id, file.rel_path)`.
+    /// Atomically replace all indexed sections and spans for `(file.root_id, file.rel_path)`,
+    /// or return [`IndexError::StaleBase`] without writing if `file.replaces` no longer holds.
     fn replace_file_index(
         &self,
         file: NewArchiveFile,
         sections: Vec<NewSection>,
     ) -> BoxFuture<'_, Result<i64, IndexError>>;
 
-    /// Atomically append to the expected file state or return [`IndexError::StaleAppend`].
+    /// Atomically append to the expected file state or return [`IndexError::StaleBase`].
     fn append_file_index(&self, update: AppendFileUpdate) -> BoxFuture<'_, Result<(), IndexError>>;
 
     /// Delete one `archive_files` row (cascading to `sections` and `spans`).

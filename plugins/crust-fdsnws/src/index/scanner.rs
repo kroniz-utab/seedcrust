@@ -12,7 +12,7 @@ use tokio::sync::watch;
 
 use crate::config::{ArchiveConfig, IndexConfig};
 use crate::index::driver::{
-    AppendFileUpdate, AvailabilityIndexDriver, FileIndexState, IndexError, IndexWrite,
+    AppendFileUpdate, AvailabilityIndexDriver, ExpectedRow, FileIndexState, IndexError, IndexWrite,
     NewArchiveFile, NewSection, NewSpan, SectionExtension, SpanExtension, TimeIndexEntry,
     decode_timeindex, encode_timeindex,
 };
@@ -350,7 +350,7 @@ pub(crate) struct CommitResult {
     pub replanned: bool,
 }
 
-/// Apply the chunk, reprobe only stale appends, and preserve the identities of failed writes.
+/// Apply the chunk, reprobe only stale writes, and preserve the identities of failed writes.
 pub(crate) async fn commit_file_writes(
     driver: &Arc<dyn AvailabilityIndexDriver>,
     writes: Vec<FileWrite<'_>>,
@@ -367,9 +367,7 @@ pub(crate) async fn commit_file_writes(
     let failures = match driver.apply_batch(writes).await {
         Ok(()) => return result,
         Err(IndexError::FailedWrites(failures)) => failures,
-        Err(IndexError::StaleAppend(file_id)) if files.len() == 1 => {
-            vec![(0, IndexError::StaleAppend(file_id))]
-        }
+        Err(IndexError::StaleBase) if files.len() == 1 => vec![(0, IndexError::StaleBase)],
         Err(err) => {
             result
                 .failures
@@ -384,7 +382,7 @@ pub(crate) async fn commit_file_writes(
             continue;
         };
         let applied = match err {
-            IndexError::StaleAppend(_) => {
+            IndexError::StaleBase => {
                 result.replanned = true;
                 index_single_file(driver, root, path, subindex_secs)
                     .await
@@ -437,7 +435,7 @@ pub async fn index_single_file(
 ) -> Result<SingleFileOutcome, IndexError> {
     for _ in 0..2 {
         match apply_single_file(driver, root, abs_path, subindex_secs).await {
-            Err(IndexError::StaleAppend(_)) => {}
+            Err(IndexError::StaleBase) => {}
             result => return result,
         }
     }
@@ -575,6 +573,12 @@ pub(crate) async fn plan_single_file(
         mtime_ns: meta.mtime_ns,
         inode: meta.inode,
         scanned_ns,
+        replaces: existing_state.map_or(ExpectedRow::Absent, |s| ExpectedRow::Base {
+            file_id: s.file.file_id,
+            size_bytes: s.file.size_bytes,
+            mtime_ns: s.file.mtime_ns,
+            inode: s.file.inode,
+        }),
     };
     let write = IndexWrite::Replace(new_file, sections);
     Ok((SingleFileOutcome::IndexedFull, Some(write)))
@@ -1203,5 +1207,57 @@ mod tests {
             50.0,
             1_000_000_000
         ));
+    }
+
+    // Another process indexes a file between this process planning it as new and committing.
+    #[tokio::test]
+    async fn stale_insert_plan_is_replanned_against_the_newer_row() {
+        use crate::index::sql::SqlAvailabilityIndexDriver;
+        use crust_mseed::{Encoding, NsTime, PackOptions, SampleSlice, SourceId, pack_v2};
+
+        let record = |start: &str| {
+            let sid = SourceId::from_nslc("IU", "RACE", "00", "LHZ").unwrap();
+            let mut opts = PackOptions::new(sid, NsTime::parse_str(start).unwrap(), 1.0);
+            opts.encoding = Encoding::Int32;
+            opts.record_len = 512;
+            pack_v2(&opts, SampleSlice::I32(&[0; 10]))
+                .unwrap()
+                .0
+                .concat()
+        };
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("day");
+        fs::write(&path, record("2024-01-01T00:00:00Z")).unwrap();
+        let driver: Arc<dyn AvailabilityIndexDriver> = Arc::new(
+            SqlAvailabilityIndexDriver::connect_in_memory()
+                .await
+                .unwrap(),
+        );
+        let root = ResolvedArchiveRoot {
+            root_id: 1,
+            name: "arch".into(),
+            layout: "custom".into(),
+            root_path: tmp.path().to_path_buf(),
+            template: "day".into(),
+        };
+
+        let (_, stale) = plan_single_file(&driver, &root, &path, 3600).await.unwrap();
+        let mut grown = fs::read(&path).unwrap();
+        grown.extend(record("2024-01-01T00:01:40Z"));
+        fs::write(&path, grown).unwrap();
+        index_single_file(&driver, &root, &path, 3600)
+            .await
+            .unwrap();
+
+        let write = FileWrite {
+            root: &root,
+            path: path.clone(),
+            write: stale.unwrap(),
+        };
+        let commit = commit_file_writes(&driver, vec![write], 3600).await;
+
+        assert!(commit.replanned && commit.failures.is_empty());
+        let row = driver.get_file_state(1, "day").await.unwrap().unwrap().file;
+        assert_eq!(row.size_bytes, 1024, "stale plan regressed the newer row");
     }
 }

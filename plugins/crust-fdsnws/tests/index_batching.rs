@@ -723,10 +723,10 @@ async fn stale_full_replacement_preserves_the_newer_sqlite_index() {
     fs::write(&new_candidate, rec("NEWER", 0)).unwrap();
     fs::rename(&new_candidate, &path).unwrap();
     index_single_file(&driver, root, &path, 3600).await.unwrap();
-    hook.inner
-        .replace_file_index(stale.0, stale.1)
-        .await
-        .unwrap();
+    assert!(matches!(
+        hook.inner.replace_file_index(stale.0, stale.1).await,
+        Err(IndexError::StaleBase)
+    ));
 
     assert_eq!(
         coverage(driver.as_ref(), "NEWER").await,
@@ -766,7 +766,7 @@ async fn stale_append_is_rejected_without_mutation_and_replans_after_constraint_
         .unwrap();
     let stale_result = hook.inner.append_file_index(first_plan).await;
     assert!(
-        matches!(stale_result, Err(IndexError::StaleAppend(_))),
+        matches!(stale_result, Err(IndexError::StaleBase)),
         "same-offset append plan must be rejected"
     );
     let unchanged = hook
@@ -953,6 +953,7 @@ async fn a_failing_write_does_not_lose_the_rest_of_the_batch() {
                 mtime_ns: 1,
                 inode: 1,
                 scanned_ns: 1,
+                replaces: ExpectedRow::Any,
             },
             Vec::new(),
         )
