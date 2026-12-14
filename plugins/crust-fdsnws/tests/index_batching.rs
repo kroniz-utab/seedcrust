@@ -710,7 +710,10 @@ async fn config_reload_adds_root_while_watcher_queue_is_overflowing() {
     let writer = tokio::task::spawn_blocking(move || {
         let mut i = 0u64;
         while writer_flag.load(Ordering::SeqCst) {
-            let _ = fs::write(writer_root.join(format!("noise-{}", i % 8)), i.to_le_bytes());
+            let _ = fs::write(
+                writer_root.join(format!("noise-{}", i % 8)),
+                i.to_le_bytes(),
+            );
             i += 1;
         }
     });
