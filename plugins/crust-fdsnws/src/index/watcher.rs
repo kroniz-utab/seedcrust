@@ -51,8 +51,8 @@ type PendingWatches = HashMap<i64, bool>;
 pub static SWEEP_ZERO_REFRESH_MS: AtomicU64 = AtomicU64::new(60_000);
 
 /// Spawn the non-blocking background archive indexer task combining:
-/// 1. Immediate startup reconciliation (never blocks HTTP/TLS socket bind),
-/// 2. Debounced `notify` recursive directory watching over configured `[[archives]]` roots,
+/// 1. Debounced `notify` recursive directory watching over configured `[[archives]]` roots,
+/// 2. Startup reconciliation (never blocks HTTP/TLS socket bind),
 /// 3. Periodic `[index].sweep_interval_secs` fallback sweeps + SQLite WAL checkpoints,
 /// 4. Live reload handling when `[[archives]]` or `[index]` changes.
 pub fn spawn_availability_indexer(
@@ -67,7 +67,21 @@ pub fn spawn_availability_indexer(
         let span_cache = ensure_span_cache(&state);
         let mut settings = read_index_settings(&state, base_dir.as_deref());
 
-        // 1. Non-blocking startup reconciliation
+        // Register first so changes during reconciliation are queued for the event loop.
+        let mut events = Arc::new(PendingEvents::default());
+        let overflow_flag = Arc::new(AtomicBool::new(false));
+        let (mut watcher, mut pending_root_watches) = if settings.watch_enabled {
+            setup_watcher_async(
+                settings.roots.clone(),
+                Arc::clone(&events),
+                Arc::clone(&overflow_flag),
+                plugin_name.clone(),
+            )
+            .await
+        } else {
+            (None, PendingWatches::new())
+        };
+
         if !*shutdown_rx.borrow() {
             match reconcile_all(
                 &driver,
@@ -102,20 +116,6 @@ pub fn spawn_availability_indexer(
             let _ = driver.checkpoint().await;
             refresh_span_cache(&state, &driver, &span_cache, &plugin_name).await;
         }
-
-        let mut events = Arc::new(PendingEvents::default());
-        let overflow_flag = Arc::new(AtomicBool::new(false));
-        let (mut watcher, mut pending_root_watches) = if settings.watch_enabled {
-            setup_watcher_async(
-                settings.roots.clone(),
-                Arc::clone(&events),
-                Arc::clone(&overflow_flag),
-                plugin_name.clone(),
-            )
-            .await
-        } else {
-            (None, PendingWatches::new())
-        };
 
         let mut first_pending_at: Option<Instant> = None;
         let mut flush_deadline: Option<Instant> = None;
