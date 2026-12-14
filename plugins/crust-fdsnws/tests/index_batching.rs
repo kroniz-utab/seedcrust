@@ -244,6 +244,19 @@ async fn wait_until(mut done: impl AsyncFnMut() -> bool) -> bool {
     false
 }
 
+async fn wait_until_for(timeout: Duration, mut done: impl AsyncFnMut() -> bool) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if done().await {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// `(spans, total seconds covered)` of `sta`.
 async fn coverage(driver: &dyn AvailabilityIndexDriver, sta: &str) -> (usize, i64) {
     let spans = driver.query_spans(&SpanQuery::default()).await.unwrap();
@@ -606,8 +619,7 @@ async fn shutdown_drains_admitted_directory_removal_before_returning() {
     let root = tmp.path().join("arch");
     let path = write_day(&root, "DRAIN");
     let hook = Counting::new().await;
-    let mut index = settings(5_000, 10_000);
-    index.watch_queue_capacity = 1;
+    let index = settings(5_000, 10_000);
     let cfg = FdsnwsConfig {
         archives: archives(&root),
         index,
@@ -627,7 +639,23 @@ async fn shutdown_drains_admitted_directory_removal_before_returning() {
     );
     assert!(wait_until(async || coverage(hook.as_ref(), "DRAIN").await == (1, 10)).await);
 
-    fs::remove_dir_all(path.parent().unwrap().parent().unwrap().parent().unwrap()).unwrap();
+    let day_dir = path.parent().unwrap();
+    let elsewhere = tmp.path().join("elsewhere");
+    let (event_tx, event_rx) = std::sync::mpsc::channel();
+    let mut event_watcher = notify::recommended_watcher(move |event| {
+        let _ = event_tx.send(event);
+    })
+    .unwrap();
+    notify::Watcher::watch(&mut event_watcher, &root, notify::RecursiveMode::Recursive).unwrap();
+    fs::rename(day_dir, &elsewhere).unwrap();
+    assert!(
+        tokio::task::spawn_blocking(move || {
+            event_rx.recv_timeout(Duration::from_secs(2)).is_ok()
+        })
+        .await
+        .unwrap(),
+        "directory removal event was not observed"
+    );
     let _ = shutdown_tx.send(true);
     tokio::time::timeout(Duration::from_secs(6), handle)
         .await
@@ -647,7 +675,7 @@ async fn config_reload_adds_root_while_watcher_queue_is_overflowing() {
     let root_b = tmp.path().join("b");
     write_day(&root_a, "BASE");
     let hook = Counting::new().await;
-    let mut index = settings(5_000, 10_000);
+    let mut index = settings(5_000, 1_000);
     index.watch_queue_capacity = 1;
     let initial = FdsnwsConfig {
         archives: archives(&root_a),
@@ -667,10 +695,20 @@ async fn config_reload_adds_root_while_watcher_queue_is_overflowing() {
         shutdown_rx,
     );
     assert!(wait_until(async || coverage(hook.as_ref(), "BASE").await == (1, 10)).await);
-    fs::create_dir_all(&root_a).unwrap();
-    for i in 0..1000 {
-        fs::write(root_a.join(format!("noise-{i}")), b"x").unwrap();
-    }
+    let keep_writing = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let writer_flag = keep_writing.clone();
+    let writer_root = root_a.clone();
+    let writer = tokio::task::spawn_blocking(move || {
+        let mut i = 0u64;
+        while writer_flag.load(Ordering::SeqCst) {
+            let _ = fs::write(writer_root.join(format!("noise-{i}")), b"x");
+            i += 1;
+        }
+    });
+    assert!(
+        wait_until(async || get(&hook.sweeps) >= 3).await,
+        "noise did not trigger watcher recovery before reload"
+    );
     write_day(&root_b, "RLOAD");
     let updated = FdsnwsConfig {
         archives: archives(&root_b),
@@ -679,8 +717,14 @@ async fn config_reload_adds_root_while_watcher_queue_is_overflowing() {
     };
     state.update_config(updated).unwrap();
     let _ = reload_tx.send(1);
+    let reloaded_while_overflowing = wait_until_for(Duration::from_secs(10), async || {
+        coverage(hook.as_ref(), "RLOAD").await == (1, 10)
+    })
+    .await;
+    keep_writing.store(false, Ordering::SeqCst);
+    writer.await.unwrap();
     assert!(
-        wait_until(async || coverage(hook.as_ref(), "RLOAD").await == (1, 10)).await,
+        reloaded_while_overflowing,
         "root added by reload was not watched while the old queue overflowed"
     );
     let _ = shutdown_tx.send(true);
@@ -688,6 +732,40 @@ async fn config_reload_adds_root_while_watcher_queue_is_overflowing() {
         .await
         .expect("indexer shutdown timeout")
         .unwrap();
+}
+
+#[tokio::test]
+async fn removal_is_visible_during_continuous_appends() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("arch");
+    let remove_path = write_day(&root, "PURGE");
+    let append_path = write_day(&root, "NOISE");
+    let hook = Counting::new().await;
+    let _senders = spawn(&root, &hook, settings(5_000, 30_000));
+    arm_watcher(&root, &hook).await;
+    assert!(wait_until(async || coverage(hook.as_ref(), "PURGE").await == (1, 10)).await);
+
+    let keep_appending = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let append_flag = keep_appending.clone();
+    let appender = tokio::task::spawn_blocking(move || {
+        let mut secs = 10u32;
+        while append_flag.load(Ordering::SeqCst) {
+            append(&append_path, &rec("NOISE", secs));
+            secs += 10;
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    });
+    fs::remove_file(remove_path).unwrap();
+    let removed = wait_until_for(Duration::from_secs(1), async || {
+        coverage(hook.as_ref(), "PURGE").await == (0, 0)
+    })
+    .await;
+    keep_appending.store(false, Ordering::SeqCst);
+    appender.await.unwrap();
+    assert!(
+        removed,
+        "purged rows did not disappear within 30 s flush window"
+    );
 }
 
 // Requires a test-only registration hook that pauses between recursive watch registration steps,
