@@ -21,10 +21,13 @@ use crate::runtime::SharedState;
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const WATCH_RETRY_MIN: Duration = Duration::from_millis(250);
 const WATCH_RETRY_MAX: Duration = Duration::from_secs(5);
+const URGENT_DEBOUNCE: Duration = Duration::from_millis(200); // ADR-0013 purge visibility
 
 struct PathEvent {
     path: PathBuf,
     invalidates_watch: bool,
+    /// A removal or rename, which must become visible without waiting for appends to go quiet.
+    urgent: bool,
     arrived_at: Instant,
 }
 
@@ -79,6 +82,10 @@ impl WatchEvents {
             return;
         }
         let arrived_at = Instant::now();
+        let urgent = matches!(
+            event.kind,
+            EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
+        );
         for (position, path) in event.paths.into_iter().enumerate() {
             if self.stopping.load(Ordering::Acquire) {
                 break;
@@ -93,6 +100,7 @@ impl WatchEvents {
             match self.tx.try_send(PathEvent {
                 path,
                 invalidates_watch,
+                urgent,
                 arrived_at,
             }) {
                 Ok(()) => {}
@@ -111,6 +119,8 @@ struct PendingPaths {
     paths: HashMap<PathBuf, bool>,
     first: Option<Instant>,
     last: Option<Instant>,
+    /// First urgent arrival, so a removal storm cannot keep postponing the flush.
+    urgent: Option<Instant>,
 }
 
 impl PendingPaths {
@@ -123,6 +133,12 @@ impl PendingPaths {
             self.last
                 .map_or(event.arrived_at, |last| last.max(event.arrived_at)),
         );
+        if event.urgent {
+            self.urgent = Some(
+                self.urgent
+                    .map_or(event.arrived_at, |first| first.min(event.arrived_at)),
+            );
+        }
         *self.paths.entry(event.path).or_default() |= event.invalidates_watch;
     }
 
@@ -140,6 +156,9 @@ impl PendingPaths {
 
     fn deadline(&self, settings: &IndexSettings) -> Option<Instant> {
         let deadline = (self.first? + settings.flush_max).min(self.last? + settings.debounce);
+        let deadline = self.urgent.map_or(deadline, |first| {
+            deadline.min(first + URGENT_DEBOUNCE.min(settings.debounce))
+        });
         Some(if self.paths.len() == settings.queue_capacity {
             deadline.min(Instant::now())
         } else {
@@ -1134,5 +1153,40 @@ mod tests {
 
         assert_eq!(rx.len(), 1);
         assert!(events.loss.pending.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn a_removal_bounds_the_flush_deadline_while_appends_keep_arriving() {
+        let settings = |debounce_ms| IndexSettings {
+            roots: Vec::new(),
+            scan: ScanSettings::first_scan(&Default::default()),
+            first_scan: ScanSettings::first_scan(&Default::default()),
+            sweep_secs: 0,
+            watch_enabled: true,
+            debounce: Duration::from_millis(debounce_ms),
+            flush_max: Duration::from_secs(30),
+            queue_capacity: 8,
+        };
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut pending = PendingPaths::default();
+        let mut push = |urgent, ms| {
+            pending.insert(PathEvent {
+                path: PathBuf::from(format!("{ms}")),
+                invalidates_watch: false,
+                urgent,
+                arrived_at: at(ms),
+            });
+            (
+                pending.deadline(&settings(2_000)).unwrap(),
+                pending.deadline(&settings(50)).unwrap(),
+            )
+        };
+
+        assert_eq!(push(false, 0), (at(2_000), at(50)));
+        assert_eq!(push(true, 100).0, at(300));
+        // Later removals and appends do not postpone it; a shorter debounce still wins.
+        assert_eq!(push(true, 250), (at(300), at(150)));
+        assert_eq!(push(false, 280).0, at(300));
     }
 }
