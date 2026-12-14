@@ -4,17 +4,17 @@ use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crust_mseed::header::{MS2_FSDH_LEN, MS3_FSDH_LEN};
 use crust_mseed::{ParseOptions, detect_record_len, parse_header_with_options};
 use tokio::sync::watch;
 
-use crate::config::ArchiveConfig;
+use crate::config::{ArchiveConfig, IndexConfig};
 use crate::index::driver::{
-    AppendFileUpdate, AvailabilityIndexDriver, FileIndexState, IndexError, NewArchiveFile,
-    NewSection, NewSpan, SectionExtension, SpanExtension, TimeIndexEntry, decode_timeindex,
-    encode_timeindex,
+    AppendFileUpdate, AvailabilityIndexDriver, FileIndexState, IndexError, IndexWrite,
+    NewArchiveFile, NewSection, NewSpan, SectionExtension, SpanExtension, TimeIndexEntry,
+    decode_timeindex, encode_timeindex,
 };
 
 const READ_CHUNK_BYTES: usize = 64 * 1024;
@@ -113,6 +113,26 @@ pub fn sample_rates_equal(a: f64, b: f64) -> bool {
     (a - b).abs() <= SAMPLE_RATE_REL_EPSILON * scale
 }
 
+/// How a reconciliation reads and commits.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ScanSettings {
+    pub subindex_secs: u64,
+    /// Writes per commit.
+    pub batch_max_files: usize,
+    /// Sleep after each full commit, to throttle a first scan.
+    pub chunk_pause: Duration,
+}
+
+impl ScanSettings {
+    fn new(subindex_secs: u64) -> Self {
+        Self {
+            subindex_secs,
+            batch_max_files: IndexConfig::default().batch_max_files,
+            chunk_pause: Duration::ZERO,
+        }
+    }
+}
+
 /// Reconcile every configured archive root incrementally against `driver`.
 pub async fn reconcile_all_archives(
     driver: &Arc<dyn AvailabilityIndexDriver>,
@@ -130,13 +150,21 @@ pub async fn reconcile_all_archives_with_shutdown(
     subindex_secs: u64,
     shutdown_rx: Option<&watch::Receiver<bool>>,
 ) -> Result<ScanReport, IndexError> {
+    reconcile_all(driver, roots, ScanSettings::new(subindex_secs), shutdown_rx).await
+}
+
+pub(crate) async fn reconcile_all(
+    driver: &Arc<dyn AvailabilityIndexDriver>,
+    roots: &[ResolvedArchiveRoot],
+    settings: ScanSettings,
+    shutdown_rx: Option<&watch::Receiver<bool>>,
+) -> Result<ScanReport, IndexError> {
     let mut total = ScanReport::default();
     for root in roots {
         if shutdown_rx.is_some_and(|rx| *rx.borrow()) {
             return Ok(total);
         }
-        let rep =
-            reconcile_archive_root_with_shutdown(driver, root, subindex_secs, shutdown_rx).await?;
+        let rep = reconcile_root(driver, root, settings, shutdown_rx).await?;
         total.files_seen += rep.files_seen;
         total.files_skipped_unchanged += rep.files_skipped_unchanged;
         total.files_appended += rep.files_appended;
@@ -172,6 +200,15 @@ pub async fn reconcile_archive_root_with_shutdown(
     subindex_secs: u64,
     shutdown_rx: Option<&watch::Receiver<bool>>,
 ) -> Result<ScanReport, IndexError> {
+    reconcile_root(driver, root, ScanSettings::new(subindex_secs), shutdown_rx).await
+}
+
+pub(crate) async fn reconcile_root(
+    driver: &Arc<dyn AvailabilityIndexDriver>,
+    root: &ResolvedArchiveRoot,
+    settings: ScanSettings,
+    shutdown_rx: Option<&watch::Receiver<bool>>,
+) -> Result<ScanReport, IndexError> {
     let mut report = ScanReport::default();
     let root_path = root.root_path.clone();
 
@@ -202,9 +239,11 @@ pub async fn reconcile_archive_root_with_shutdown(
 
     let mut present_rel_paths = HashSet::with_capacity(discovered.len());
 
+    let mut writes = Vec::new();
     for entry in discovered {
         if shutdown_rx.is_some_and(|rx| *rx.borrow()) {
             // Return before delete_files_not_in so unvisited files are not falsely pruned.
+            apply_writes(driver, writes).await?;
             return Ok(report);
         }
         report.files_seen += 1;
@@ -219,7 +258,20 @@ pub async fn reconcile_archive_root_with_shutdown(
             continue;
         }
 
-        let outcome = index_single_file(driver, root, &entry.abs_path, subindex_secs).await?;
+        let planned = plan_single_file(driver, root, &entry.abs_path, settings.subindex_secs).await;
+        let (outcome, write) = match planned {
+            Ok(planned) => planned,
+            Err(err) => {
+                // Keep what was planned: one bad file must not hold back the rest of its chunk.
+                apply_writes(driver, writes).await?;
+                return Err(err);
+            }
+        };
+        writes.extend(write);
+        if writes.len() >= settings.batch_max_files {
+            apply_writes(driver, std::mem::take(&mut writes)).await?;
+            pause(settings.chunk_pause, shutdown_rx).await;
+        }
         match outcome {
             SingleFileOutcome::IndexedFull => {
                 present_rel_paths.insert(entry.rel_path);
@@ -237,6 +289,7 @@ pub async fn reconcile_archive_root_with_shutdown(
         }
     }
 
+    apply_writes(driver, writes).await?;
     let deleted = driver
         .delete_files_not_in(root.root_id, &present_rel_paths)
         .await?;
@@ -254,31 +307,64 @@ pub enum SingleFileOutcome {
     Removed,
 }
 
-/// Incrementally index or remove a single file inside `root` (used by both reconciliation sweeps
-/// and the `notify` filesystem watcher).
+pub(crate) async fn apply_writes(
+    driver: &Arc<dyn AvailabilityIndexDriver>,
+    writes: Vec<IndexWrite>,
+) -> Result<(), IndexError> {
+    if writes.is_empty() {
+        return Ok(());
+    }
+    driver.apply_batch(writes).await
+}
+
+async fn pause(duration: Duration, shutdown_rx: Option<&watch::Receiver<bool>>) {
+    if duration.is_zero() {
+        return;
+    }
+    match shutdown_rx.cloned() {
+        Some(mut rx) => tokio::select! {
+            () = tokio::time::sleep(duration) => {}
+            _ = rx.wait_for(|stop| *stop) => {}
+        },
+        None => tokio::time::sleep(duration).await,
+    }
+}
+
+/// Incrementally index or remove a single file inside `root`.
 pub async fn index_single_file(
     driver: &Arc<dyn AvailabilityIndexDriver>,
     root: &ResolvedArchiveRoot,
     abs_path: &Path,
     subindex_secs: u64,
 ) -> Result<SingleFileOutcome, IndexError> {
+    let (outcome, write) = plan_single_file(driver, root, abs_path, subindex_secs).await?;
+    apply_writes(driver, write.into_iter().collect()).await?;
+    Ok(outcome)
+}
+
+/// Read `abs_path` and work out its index write without applying it. The plan is against committed
+/// state, so plan each file at most once per batch and apply the batch before planning it again.
+pub(crate) async fn plan_single_file(
+    driver: &Arc<dyn AvailabilityIndexDriver>,
+    root: &ResolvedArchiveRoot,
+    abs_path: &Path,
+    subindex_secs: u64,
+) -> Result<(SingleFileOutcome, Option<IndexWrite>), IndexError> {
     let Ok(rel) = abs_path.strip_prefix(&root.root_path) else {
-        return Ok(SingleFileOutcome::EmptyOrNonMseed);
+        return Ok((SingleFileOutcome::EmptyOrNonMseed, None));
     };
     let rel_path = rel.to_string_lossy().replace('\\', "/");
     if rel_path.is_empty() || should_skip_rel_path(&rel_path) {
-        return Ok(SingleFileOutcome::EmptyOrNonMseed);
+        return Ok((SingleFileOutcome::EmptyOrNonMseed, None));
     }
 
     let meta = match tokio::fs::metadata(abs_path).await {
         Ok(m) if m.is_file() => FileStat::from_metadata(&m),
-        Ok(_) => return Ok(SingleFileOutcome::EmptyOrNonMseed),
+        Ok(_) => return Ok((SingleFileOutcome::EmptyOrNonMseed, None)),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            if let Some(prev) = driver.get_file_state(root.root_id, &rel_path).await? {
-                driver.delete_file(prev.file.file_id).await?;
-                return Ok(SingleFileOutcome::Removed);
-            }
-            return Ok(SingleFileOutcome::Removed);
+            let prev = driver.get_file_state(root.root_id, &rel_path).await?;
+            let delete = prev.map(|p| IndexWrite::Delete(p.file.file_id));
+            return Ok((SingleFileOutcome::Removed, delete));
         }
         Err(err) => return Err(IndexError::Io(err)),
     };
@@ -289,7 +375,7 @@ pub async fn index_single_file(
         && state.file.mtime_ns == meta.mtime_ns
         && state.file.inode == meta.inode
     {
-        return Ok(SingleFileOutcome::Unchanged);
+        return Ok((SingleFileOutcome::Unchanged, None));
     }
 
     let subindex_ns = i64::try_from(subindex_secs)
@@ -327,12 +413,12 @@ pub async fn index_single_file(
                     subindex_ns,
                     &tail.records,
                 );
-                driver.append_file_index(append_update).await?;
-                return Ok(SingleFileOutcome::Appended);
+                let write = IndexWrite::Append(append_update);
+                return Ok((SingleFileOutcome::Appended, Some(write)));
             }
             if tail.records.is_empty() && tail.truncated_at_eof {
                 // Incomplete trailing record mid-flush; keep prior indexed prefix intact.
-                return Ok(SingleFileOutcome::Unchanged);
+                return Ok((SingleFileOutcome::Unchanged, None));
             }
         }
     }
@@ -348,20 +434,18 @@ pub async fn index_single_file(
     let full = match parsed {
         // Purged between metadata() and open(): gone, not a reason to abort the root's sweep.
         Err(IndexError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
-            if let Some(prev) = existing_state {
-                driver.delete_file(prev.file.file_id).await?;
-            }
-            return Ok(SingleFileOutcome::Removed);
+            let delete = existing_state.map(|p| IndexWrite::Delete(p.file.file_id));
+            return Ok((SingleFileOutcome::Removed, delete));
         }
         other => other?,
     };
 
     if full.records.is_empty() {
         if let Some(prev) = existing_state {
-            driver.delete_file(prev.file.file_id).await?;
-            return Ok(SingleFileOutcome::Removed);
+            let delete = IndexWrite::Delete(prev.file.file_id);
+            return Ok((SingleFileOutcome::Removed, Some(delete)));
         }
-        return Ok(SingleFileOutcome::EmptyOrNonMseed);
+        return Ok((SingleFileOutcome::EmptyOrNonMseed, None));
     }
 
     let sections = build_sections_from_records(&full.records, subindex_ns, updated_ns);
@@ -373,8 +457,8 @@ pub async fn index_single_file(
         inode: meta.inode,
         scanned_ns,
     };
-    driver.replace_file_index(new_file, sections).await?;
-    Ok(SingleFileOutcome::IndexedFull)
+    let write = IndexWrite::Replace(new_file, sections);
+    Ok((SingleFileOutcome::IndexedFull, Some(write)))
 }
 
 #[derive(Debug, Clone, Copy)]

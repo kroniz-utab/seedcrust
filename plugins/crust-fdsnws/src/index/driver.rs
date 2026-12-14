@@ -234,6 +234,33 @@ pub struct SpanQuery {
     pub exact_stations: Option<Vec<String>>,
 }
 
+/// One index write, so a watcher flush or a sweep chunk can commit them together.
+#[derive(Debug, Clone, PartialEq)]
+pub enum IndexWrite {
+    Replace(NewArchiveFile, Vec<NewSection>),
+    Append(AppendFileUpdate),
+    Delete(i64),
+}
+
+/// `apply_batch` for backends that commit per file.
+pub(crate) async fn apply_per_file<D: AvailabilityIndexDriver + ?Sized>(
+    driver: &D,
+    writes: Vec<IndexWrite>,
+) -> Result<(), IndexError> {
+    let mut first_err = Ok(());
+    for write in writes {
+        let res = match write {
+            IndexWrite::Replace(file, sections) => {
+                driver.replace_file_index(file, sections).await.map(|_| ())
+            }
+            IndexWrite::Append(update) => driver.append_file_index(update).await,
+            IndexWrite::Delete(file_id) => driver.delete_file(file_id).await,
+        };
+        first_err = first_err.and(res);
+    }
+    first_err
+}
+
 /// Pluggable SQL persistence trait behind `crust-fdsnws` availability and archive indexing.
 ///
 /// Implementations store normalized `archive_files`, `sections` (with sparse `timeindex_blob`),
@@ -270,6 +297,14 @@ pub trait AvailabilityIndexDriver: Send + Sync + fmt::Debug {
 
     /// Delete one `archive_files` row (cascading to `sections` and `spans`).
     fn delete_file(&self, file_id: i64) -> BoxFuture<'_, Result<(), IndexError>>;
+
+    /// Apply `writes`, in one transaction where the backend supports it. A failing write must not
+    /// lose the others: every write is attempted and the first error is returned.
+    ///
+    /// The default runs the per-file methods, one commit each.
+    fn apply_batch(&self, writes: Vec<IndexWrite>) -> BoxFuture<'_, Result<(), IndexError>> {
+        Box::pin(apply_per_file(self, writes))
+    }
 
     /// Delete any indexed files for `root_id` whose `rel_path` is absent from `present_rel_paths`.
     fn delete_files_not_in(

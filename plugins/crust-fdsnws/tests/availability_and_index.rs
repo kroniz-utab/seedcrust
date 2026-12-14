@@ -447,6 +447,8 @@ async fn background_indexer_reconciles_non_blockingly_and_reacts_to_changes() {
             subindex_secs: 3600,
             sweep_interval_secs: 1,
             watch_enabled: true,
+            watch_debounce_ms: 200,
+            watch_flush_max_ms: 1000,
             read_pool_size: 2,
             ..IndexConfig::default()
         },
@@ -1831,6 +1833,8 @@ async fn stable_root_ids_orphan_pruning_deleted_dir_and_late_root_watch_upgrade(
             subindex_secs: 3600,
             sweep_interval_secs: 3600, // rely on notify watcher, not periodic sweep
             watch_enabled: true,
+            watch_debounce_ms: 200,
+            watch_flush_max_ms: 1000,
             read_pool_size: 1,
             ..IndexConfig::default()
         },
@@ -2437,6 +2441,8 @@ async fn span_snapshot_live_appends_skip_per_flush_reload_and_refresh_on_sweep()
             subindex_secs: 3600,
             sweep_interval_secs: 3600,
             watch_enabled: true,
+            watch_debounce_ms: 200,
+            watch_flush_max_ms: 1000,
             read_pool_size: 2,
             ..IndexConfig::default()
         },
@@ -2802,6 +2808,8 @@ async fn span_snapshot_sweep_zero_refreshes_live_appends() {
             subindex_secs: 3600,
             sweep_interval_secs: 0,
             watch_enabled: true,
+            watch_debounce_ms: 200,
+            watch_flush_max_ms: 1000,
             read_pool_size: 2,
             ..IndexConfig::default()
         },

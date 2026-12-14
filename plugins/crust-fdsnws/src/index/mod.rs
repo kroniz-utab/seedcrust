@@ -9,7 +9,7 @@ pub mod watcher;
 
 pub use driver::{
     AppendFileUpdate, ArchiveFileRecord, AvailabilityIndexDriver, BoxFuture, FileIndexState,
-    IndexError, NewArchiveFile, NewSection, NewSpan, SectionExtension, SectionRecord,
+    IndexError, IndexWrite, NewArchiveFile, NewSection, NewSpan, SectionExtension, SectionRecord,
     SectionWithFile, SpanExtension, SpanQuery, SpanRecord, TimeIndexEntry, decode_timeindex,
     encode_timeindex, lookup_timeindex_offset,
 };

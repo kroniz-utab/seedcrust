@@ -1,0 +1,547 @@
+//! Index writes are batched per watcher flush and per sweep chunk (#128).
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+use std::collections::HashSet;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use crust_fdsnws::config::{ArchiveConfig, FdsnwsConfig, IndexConfig};
+use crust_fdsnws::index::*;
+use crust_fdsnws::runtime::FdsnwsState;
+use crust_mseed::{Encoding, NsTime, PackOptions, SampleSlice, SourceId, pack_v2};
+use tempfile::TempDir;
+use tokio::sync::watch;
+
+/// One 512-byte record of 10 s of `sta` starting `start_secs` into the day.
+fn rec(sta: &str, start_secs: u32) -> Vec<u8> {
+    let sid = SourceId::from_nslc("IU", sta, "00", "LHZ").unwrap();
+    let start = format!(
+        "2024-01-01T00:{:02}:{:02}Z",
+        start_secs / 60,
+        start_secs % 60
+    );
+    let mut o = PackOptions::new(sid, NsTime::parse_str(&start).unwrap(), 1.0);
+    o.encoding = Encoding::Int32;
+    o.record_len = 512;
+    let s: Vec<i32> = (0..10).collect();
+    pack_v2(&o, SampleSlice::I32(&s)).unwrap().0.concat()
+}
+
+fn write_day(root: &Path, sta: &str) -> PathBuf {
+    let dir = root.join("2024/IU").join(sta).join("LHZ.D");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("IU.{sta}.00.LHZ.D.2024.001"));
+    fs::write(&path, rec(sta, 0)).unwrap();
+    path
+}
+
+fn write_days(root: &Path, n: usize) -> Vec<(String, PathBuf)> {
+    (0..n)
+        .map(|i| {
+            let sta = format!("S{i:04}");
+            let path = write_day(root, &sta);
+            (sta, path)
+        })
+        .collect()
+}
+
+fn append(path: &Path, bytes: &[u8]) {
+    let mut f = OpenOptions::new().append(true).open(path).unwrap();
+    f.write_all(bytes).unwrap();
+}
+
+#[derive(Debug)]
+struct Counting {
+    inner: SqlAvailabilityIndexDriver,
+    /// `apply_batch` calls.
+    batches: AtomicUsize,
+    /// Per-file write calls, each its own commit.
+    per_file: AtomicUsize,
+    /// `list_files_for_root` calls: a full-root reconcile makes one.
+    lists: AtomicUsize,
+    /// `delete_files_not_in` calls, one per completed full-root reconcile.
+    sweeps: AtomicUsize,
+}
+
+impl Counting {
+    async fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: SqlAvailabilityIndexDriver::connect_in_memory()
+                .await
+                .unwrap(),
+            batches: AtomicUsize::new(0),
+            per_file: AtomicUsize::new(0),
+            lists: AtomicUsize::new(0),
+            sweeps: AtomicUsize::new(0),
+        })
+    }
+
+    fn reset(&self) {
+        for c in [&self.batches, &self.per_file, &self.lists, &self.sweeps] {
+            c.store(0, Ordering::SeqCst);
+        }
+    }
+}
+
+fn get(c: &AtomicUsize) -> usize {
+    c.load(Ordering::SeqCst)
+}
+
+impl AvailabilityIndexDriver for Counting {
+    fn backend_name(&self) -> &'static str {
+        self.inner.backend_name()
+    }
+    fn ensure_schema(&self) -> BoxFuture<'_, Result<(), IndexError>> {
+        self.inner.ensure_schema()
+    }
+    fn list_files_for_root(
+        &self,
+        root_id: i64,
+    ) -> BoxFuture<'_, Result<Vec<ArchiveFileRecord>, IndexError>> {
+        self.lists.fetch_add(1, Ordering::SeqCst);
+        self.inner.list_files_for_root(root_id)
+    }
+    fn get_file_state(
+        &self,
+        root_id: i64,
+        rel_path: &str,
+    ) -> BoxFuture<'_, Result<Option<FileIndexState>, IndexError>> {
+        self.inner.get_file_state(root_id, rel_path)
+    }
+    fn replace_file_index(
+        &self,
+        file: NewArchiveFile,
+        sections: Vec<NewSection>,
+    ) -> BoxFuture<'_, Result<i64, IndexError>> {
+        self.per_file.fetch_add(1, Ordering::SeqCst);
+        self.inner.replace_file_index(file, sections)
+    }
+    fn append_file_index(&self, update: AppendFileUpdate) -> BoxFuture<'_, Result<(), IndexError>> {
+        self.per_file.fetch_add(1, Ordering::SeqCst);
+        self.inner.append_file_index(update)
+    }
+    fn delete_file(&self, file_id: i64) -> BoxFuture<'_, Result<(), IndexError>> {
+        self.per_file.fetch_add(1, Ordering::SeqCst);
+        self.inner.delete_file(file_id)
+    }
+    fn apply_batch(&self, writes: Vec<IndexWrite>) -> BoxFuture<'_, Result<(), IndexError>> {
+        self.batches.fetch_add(1, Ordering::SeqCst);
+        self.inner.apply_batch(writes)
+    }
+    fn delete_files_not_in(
+        &self,
+        root_id: i64,
+        present: &HashSet<String>,
+    ) -> BoxFuture<'_, Result<u64, IndexError>> {
+        self.sweeps.fetch_add(1, Ordering::SeqCst);
+        self.inner.delete_files_not_in(root_id, present)
+    }
+    fn delete_roots_not_in(&self, active: &HashSet<i64>) -> BoxFuture<'_, Result<u64, IndexError>> {
+        self.inner.delete_roots_not_in(active)
+    }
+    fn count_spans(&self) -> BoxFuture<'_, Result<u64, IndexError>> {
+        self.inner.count_spans()
+    }
+    fn query_spans(&self, query: &SpanQuery) -> BoxFuture<'_, Result<Vec<SpanRecord>, IndexError>> {
+        self.inner.query_spans(query)
+    }
+    fn query_sections(
+        &self,
+        query: &SpanQuery,
+    ) -> BoxFuture<'_, Result<Vec<SectionWithFile>, IndexError>> {
+        self.inner.query_sections(query)
+    }
+    fn checkpoint(&self) -> BoxFuture<'_, Result<(), IndexError>> {
+        self.inner.checkpoint()
+    }
+}
+
+fn archives(root: &Path) -> Vec<ArchiveConfig> {
+    vec![ArchiveConfig {
+        name: "a".into(),
+        layout: "sds".into(),
+        path: root.to_string_lossy().into_owned(),
+        template: String::new(),
+    }]
+}
+
+fn settings(debounce_ms: u64, flush_max_ms: u64) -> IndexConfig {
+    IndexConfig {
+        database_url: "sqlite::memory:".into(),
+        sweep_interval_secs: 3600, // the periodic sweep must not mask the watcher
+        watch_debounce_ms: debounce_ms,
+        watch_flush_max_ms: flush_max_ms,
+        ..IndexConfig::default()
+    }
+}
+
+fn spawn(
+    root: &Path,
+    hook: &Arc<Counting>,
+    index: IndexConfig,
+) -> (watch::Sender<u64>, watch::Sender<bool>) {
+    let cfg = FdsnwsConfig {
+        archives: archives(root),
+        index,
+        ..Default::default()
+    };
+    let driver: Arc<dyn AvailabilityIndexDriver> = hook.clone();
+    let state = FdsnwsState::with_availability_index(cfg, Arc::clone(&driver)).unwrap();
+    let (reload_tx, reload_rx) = watch::channel(0u64);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    spawn_availability_indexer("t".into(), None, state, driver, reload_rx, shutdown_rx);
+    (reload_tx, shutdown_tx)
+}
+
+async fn wait_until(mut done: impl AsyncFnMut() -> bool) -> bool {
+    for _ in 0..600 {
+        if done().await {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
+}
+
+/// `(spans, total seconds covered)` of `sta`.
+async fn coverage(driver: &dyn AvailabilityIndexDriver, sta: &str) -> (usize, i64) {
+    let spans = driver.query_spans(&SpanQuery::default()).await.unwrap();
+    let mine = spans.iter().filter(|s| s.station == sta);
+    let secs = mine
+        .clone()
+        .map(|s| (s.end_ns - s.start_ns) / 1_000_000_000)
+        .sum();
+    (mine.count(), secs)
+}
+
+/// Stations whose coverage is at least `secs`.
+async fn covering(driver: &Counting, secs: i64) -> usize {
+    let spans = driver.query_spans(&SpanQuery::default()).await.unwrap();
+    spans
+        .iter()
+        .filter(|s| (s.end_ns - s.start_ns) / 1_000_000_000 >= secs)
+        .count()
+}
+
+/// Write a probe file into the root until the watcher indexes it, so later events are seen; then
+/// wait out its flush and zero the counters.
+async fn arm_watcher(root: &Path, hook: &Counting) {
+    for _ in 0..5 {
+        fs::write(root.join("ARMED"), rec("ARMED", 0)).unwrap();
+        if wait_until(async || coverage(hook, "ARMED").await.0 == 1).await {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            hook.reset();
+            return;
+        }
+    }
+    panic!("watcher never armed");
+}
+
+#[tokio::test]
+async fn first_scan_commits_per_chunk_and_pauses_between_them() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("arch");
+    write_days(&root, 600);
+    let hook = Counting::new().await;
+    let started = Instant::now();
+    let _senders = spawn(
+        &root,
+        &hook,
+        IndexConfig {
+            watch_enabled: false,
+            batch_max_files: 256,
+            scan_pause_ms: 300,
+            ..settings(100, 1_000)
+        },
+    );
+    assert!(wait_until(async || hook.count_spans().await.unwrap() == 600).await);
+    assert_eq!((get(&hook.batches), get(&hook.per_file)), (3, 0));
+    // Two full chunks, each followed by a pause, come before the last one.
+    assert!(started.elapsed() >= Duration::from_millis(600));
+}
+
+#[tokio::test]
+async fn watcher_flush_commits_once() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("arch");
+    let files = write_days(&root, 50);
+    let hook = Counting::new().await;
+    let _senders = spawn(&root, &hook, settings(400, 20_000));
+    arm_watcher(&root, &hook).await;
+
+    for (sta, path) in &files {
+        append(path, &rec(sta, 10));
+    }
+    assert!(wait_until(async || covering(&hook, 20).await == 50).await);
+    assert_eq!((get(&hook.batches), get(&hook.per_file)), (1, 0));
+}
+
+#[tokio::test]
+async fn burst_touching_more_files_than_a_channel_holds_does_not_walk_the_archive() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("arch");
+    let files = write_days(&root, 2000);
+    let hook = Counting::new().await;
+    let _senders = spawn(&root, &hook, settings(400, 20_000));
+    arm_watcher(&root, &hook).await;
+
+    for (sta, path) in &files {
+        append(path, &rec(sta, 10));
+    }
+    assert!(wait_until(async || covering(&hook, 20).await == 2000).await);
+    assert_eq!((get(&hook.lists), get(&hook.sweeps)), (0, 0));
+}
+
+#[tokio::test]
+async fn flush_cap_bounds_the_lag_under_continuous_appends() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("arch");
+    let path = write_day(&root, "LIVE");
+    let hook = Counting::new().await;
+    // The appends never pause for the debounce, so only the cap can flush them.
+    let _senders = spawn(&root, &hook, settings(5_000, 1_000));
+    arm_watcher(&root, &hook).await;
+
+    let started = Instant::now();
+    let mut secs = 10;
+    while coverage(hook.as_ref(), "LIVE").await.1 < 20 {
+        assert!(started.elapsed() < Duration::from_secs(4), "not flushed");
+        append(&path, &rec("LIVE", secs));
+        secs += 10;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+// The full sweep reads file state through the reader pool: run it before the flush's commit and it
+// appends the same tail again, duplicating the span after the gap.
+#[tokio::test]
+async fn flush_commits_before_its_full_sweep() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("arch");
+    let path = write_day(&root, "GAP");
+    let hook = Counting::new().await;
+    let _senders = spawn(&root, &hook, settings(500, 10_000));
+    arm_watcher(&root, &hook).await;
+
+    append(&path, &rec("GAP", 100));
+    fs::create_dir(root.join("2023")).unwrap(); // a directory event: full sweep, same flush
+    assert!(wait_until(async || get(&hook.sweeps) > 0).await);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(coverage(hook.as_ref(), "GAP").await, (2, 20));
+}
+
+#[tokio::test]
+async fn batched_and_per_file_writes_index_identically() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("arch");
+    let grown = write_day(&root, "GROWN");
+    let gapped = write_day(&root, "GAP");
+    let shrunk = write_day(&root, "SHRNK");
+    append(&shrunk, &rec("SHRNK", 10));
+    let deleted = write_day(&root, "DEL");
+
+    // Per-file: a driver that keeps the trait's default `apply_batch`.
+    let per_file: Arc<dyn AvailabilityIndexDriver> = Arc::new(PerFile(Counting::new().await));
+    let batched: Arc<dyn AvailabilityIndexDriver> = Arc::new(
+        SqlAvailabilityIndexDriver::connect_in_memory()
+            .await
+            .unwrap(),
+    );
+    let roots = ResolvedArchiveRoot::from_configs(&archives(&root), None);
+    let both = [&per_file, &batched];
+    for driver in both {
+        reconcile_archive_root(driver, &roots[0], 3600)
+            .await
+            .unwrap();
+    }
+    append(&grown, &rec("GROWN", 10));
+    append(&gapped, &rec("GAP", 100));
+    fs::write(&shrunk, rec("SHRNK", 0)).unwrap();
+    fs::remove_file(deleted).unwrap();
+    write_day(&root, "NEW");
+    for driver in both {
+        reconcile_archive_root(driver, &roots[0], 3600)
+            .await
+            .unwrap();
+    }
+
+    let q = SpanQuery::default();
+    let spans = batched.query_spans(&q).await.unwrap();
+    assert_eq!(spans.len(), 5);
+    assert_eq!(per_file.query_spans(&q).await.unwrap(), spans);
+    // `scanned_ns` lives on the file row, so sections compare in full.
+    assert_eq!(
+        per_file.query_sections(&q).await.unwrap(),
+        batched.query_sections(&q).await.unwrap()
+    );
+}
+
+/// `Counting` without its `apply_batch`, i.e. what PostgreSQL and MySQL run.
+#[derive(Debug)]
+struct PerFile(Arc<Counting>);
+
+impl AvailabilityIndexDriver for PerFile {
+    fn backend_name(&self) -> &'static str {
+        self.0.backend_name()
+    }
+    fn ensure_schema(&self) -> BoxFuture<'_, Result<(), IndexError>> {
+        self.0.ensure_schema()
+    }
+    fn list_files_for_root(
+        &self,
+        root_id: i64,
+    ) -> BoxFuture<'_, Result<Vec<ArchiveFileRecord>, IndexError>> {
+        self.0.list_files_for_root(root_id)
+    }
+    fn get_file_state(
+        &self,
+        root_id: i64,
+        rel_path: &str,
+    ) -> BoxFuture<'_, Result<Option<FileIndexState>, IndexError>> {
+        self.0.get_file_state(root_id, rel_path)
+    }
+    fn replace_file_index(
+        &self,
+        file: NewArchiveFile,
+        sections: Vec<NewSection>,
+    ) -> BoxFuture<'_, Result<i64, IndexError>> {
+        self.0.replace_file_index(file, sections)
+    }
+    fn append_file_index(&self, update: AppendFileUpdate) -> BoxFuture<'_, Result<(), IndexError>> {
+        self.0.append_file_index(update)
+    }
+    fn delete_file(&self, file_id: i64) -> BoxFuture<'_, Result<(), IndexError>> {
+        self.0.delete_file(file_id)
+    }
+    fn delete_files_not_in(
+        &self,
+        root_id: i64,
+        present: &HashSet<String>,
+    ) -> BoxFuture<'_, Result<u64, IndexError>> {
+        self.0.delete_files_not_in(root_id, present)
+    }
+    fn delete_roots_not_in(&self, active: &HashSet<i64>) -> BoxFuture<'_, Result<u64, IndexError>> {
+        self.0.delete_roots_not_in(active)
+    }
+    fn count_spans(&self) -> BoxFuture<'_, Result<u64, IndexError>> {
+        self.0.count_spans()
+    }
+    fn query_spans(&self, query: &SpanQuery) -> BoxFuture<'_, Result<Vec<SpanRecord>, IndexError>> {
+        self.0.query_spans(query)
+    }
+    fn query_sections(
+        &self,
+        query: &SpanQuery,
+    ) -> BoxFuture<'_, Result<Vec<SectionWithFile>, IndexError>> {
+        self.0.query_sections(query)
+    }
+    fn checkpoint(&self) -> BoxFuture<'_, Result<(), IndexError>> {
+        self.0.checkpoint()
+    }
+}
+
+#[tokio::test]
+async fn a_failing_write_does_not_lose_the_rest_of_the_batch() {
+    let driver = SqlAvailabilityIndexDriver::connect_in_memory()
+        .await
+        .unwrap();
+    let file = |rel: &str| {
+        IndexWrite::Replace(
+            NewArchiveFile {
+                root_id: 1,
+                rel_path: rel.into(),
+                size_bytes: 512,
+                mtime_ns: 1,
+                inode: 1,
+                scanned_ns: 1,
+            },
+            Vec::new(),
+        )
+    };
+    // A section for a file row that does not exist breaks the foreign key.
+    let orphan = IndexWrite::Append(AppendFileUpdate {
+        file_id: 999,
+        size_bytes: 1,
+        mtime_ns: 1,
+        scanned_ns: 1,
+        extend_section: None,
+        extend_span: None,
+        extra_spans_for_last_section: Vec::new(),
+        new_sections: vec![NewSection {
+            network: "IU".into(),
+            station: "X".into(),
+            location: "00".into(),
+            channel: "LHZ".into(),
+            quality: "D".into(),
+            sample_rate: 1.0,
+            format_version: 2,
+            start_ns: 0,
+            end_ns: 1,
+            byte_offset: 0,
+            byte_len: 512,
+            timeindex_blob: None,
+            updated_ns: 1,
+            spans: Vec::new(),
+        }],
+    });
+    driver
+        .apply_batch(vec![file("a"), orphan, file("b")])
+        .await
+        .expect_err("orphan section");
+    assert_eq!(driver.list_files_for_root(1).await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn an_unreadable_file_does_not_discard_the_chunk_planned_before_it() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("arch");
+    write_day(&root, "A");
+    let locked = write_day(&root, "B");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(&locked).is_ok() {
+        return; // running as root: permissions are ignored
+    }
+    let driver: Arc<dyn AvailabilityIndexDriver> = Arc::new(
+        SqlAvailabilityIndexDriver::connect_in_memory()
+            .await
+            .unwrap(),
+    );
+    let roots = ResolvedArchiveRoot::from_configs(&archives(&root), None);
+    reconcile_archive_root(&driver, &roots[0], 3600)
+        .await
+        .expect_err("EACCES");
+    assert_eq!(driver.count_spans().await.unwrap(), 1);
+}
+
+#[test]
+fn zero_batching_settings_are_rejected() {
+    for index in [
+        IndexConfig {
+            watch_debounce_ms: 0,
+            ..IndexConfig::default()
+        },
+        IndexConfig {
+            watch_flush_max_ms: 0,
+            ..IndexConfig::default()
+        },
+        IndexConfig {
+            batch_max_files: 0,
+            ..IndexConfig::default()
+        },
+        IndexConfig {
+            wal_autocheckpoint_pages: 0,
+            ..IndexConfig::default()
+        },
+    ] {
+        let cfg = FdsnwsConfig {
+            index,
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_err(), "{:?}", cfg.index);
+    }
+    assert!(FdsnwsConfig::default().validate().is_ok());
+}

@@ -46,6 +46,11 @@ watch_enabled = true
 read_pool_size = 8
 span_cache_max_rows = 250000
 span_cache_external_backends = false
+watch_debounce_ms = 2000
+watch_flush_max_ms = 30000
+batch_max_files = 512
+scan_pause_ms = 0
+wal_autocheckpoint_pages = 10000
 
 [realtime]
 enabled = true

@@ -5,15 +5,17 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 
+use sqlx::error::ErrorKind;
 use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
-use sqlx::{MySqlPool, PgPool, Row, SqlitePool};
+use sqlx::{MySqlPool, PgPool, Row, SqliteConnection, SqlitePool};
 
 use crate::config::IndexConfig;
 use crate::index::driver::{
     AppendFileUpdate, ArchiveFileRecord, AvailabilityIndexDriver, BoxFuture, FileIndexState,
-    IndexError, NewArchiveFile, NewSection, SectionRecord, SectionWithFile, SpanQuery, SpanRecord,
+    IndexError, IndexWrite, NewArchiveFile, NewSection, SectionRecord, SectionWithFile, SpanQuery,
+    SpanRecord, apply_per_file,
 };
 
 /// Parsed SQL backend dialect extracted from `[index].database_url`.
@@ -170,7 +172,11 @@ impl SqlAvailabilityIndexDriver {
                     .busy_timeout(Duration::from_millis(5000))
                     .pragma("case_sensitive_like", "ON")
                     .pragma("temp_store", "MEMORY")
-                    .pragma("cache_size", "-64000");
+                    .pragma("cache_size", "-64000")
+                    .pragma(
+                        "wal_autocheckpoint",
+                        cfg.wal_autocheckpoint_pages.to_string(),
+                    );
                 let writer = SqlitePoolOptions::new()
                     .max_connections(1)
                     .connect_with(writer_opts)
@@ -323,6 +329,18 @@ impl AvailabilityIndexDriver for SqlAvailabilityIndexDriver {
                 }
                 SqlBackend::Postgres(pool) => pg_append_file_index(pool, &update).await,
                 SqlBackend::Mysql(pool) => mysql_append_file_index(pool, &update).await,
+            }
+        })
+    }
+
+    fn apply_batch(&self, writes: Vec<IndexWrite>) -> BoxFuture<'_, Result<(), IndexError>> {
+        Box::pin(async move {
+            match &self.backend {
+                SqlBackend::Sqlite { writer, .. } => sqlite_apply_batch(writer, &writes).await,
+                // shortcut: one commit per file; override here if these backends need batching.
+                SqlBackend::Postgres(_) | SqlBackend::Mysql(_) => {
+                    apply_per_file(self, writes).await
+                }
             }
         })
     }
@@ -998,17 +1016,80 @@ async fn sqlite_get_file_state(
     }))
 }
 
+/// One transaction for the whole batch: a page rewritten by many files reaches the WAL once.
+async fn sqlite_apply_batch(pool: &SqlitePool, writes: &[IndexWrite]) -> Result<(), IndexError> {
+    let batched: Result<(), IndexError> = async {
+        let mut tx = pool.begin().await?;
+        for write in writes {
+            sqlite_apply_write(&mut tx, write).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+    .await;
+    // Only a constraint violation is one write's fault. A locked or full database fails them all,
+    // and retrying each would wait out `busy_timeout` once per file.
+    let bad_write = matches!(
+        &batched,
+        Err(IndexError::Sql(sqlx::Error::Database(e))) if !matches!(e.kind(), ErrorKind::Other)
+    );
+    if !bad_write {
+        return batched;
+    }
+    // Rolled back, so nothing is applied twice: one commit each loses only the failing write.
+    let mut first_err = Ok(());
+    for write in writes {
+        let res = async {
+            let mut tx = pool.begin().await?;
+            sqlite_apply_write(&mut tx, write).await?;
+            tx.commit().await?;
+            Ok(())
+        }
+        .await;
+        first_err = first_err.and(res);
+    }
+    first_err
+}
+
+async fn sqlite_apply_write(
+    conn: &mut SqliteConnection,
+    write: &IndexWrite,
+) -> Result<(), IndexError> {
+    match write {
+        IndexWrite::Replace(file, sections) => {
+            sqlite_replace_file_index_in(conn, file, sections).await?;
+        }
+        IndexWrite::Append(update) => sqlite_append_file_index_in(conn, update).await?,
+        IndexWrite::Delete(file_id) => {
+            sqlx::query("DELETE FROM archive_files WHERE file_id = ?")
+                .bind(file_id)
+                .execute(conn)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
 async fn sqlite_replace_file_index(
     pool: &SqlitePool,
     file: &NewArchiveFile,
     sections: &[NewSection],
 ) -> Result<i64, IndexError> {
     let mut tx = pool.begin().await?;
+    let file_id = sqlite_replace_file_index_in(&mut tx, file, sections).await?;
+    tx.commit().await?;
+    Ok(file_id)
+}
 
+async fn sqlite_replace_file_index_in(
+    conn: &mut SqliteConnection,
+    file: &NewArchiveFile,
+    sections: &[NewSection],
+) -> Result<i64, IndexError> {
     sqlx::query("DELETE FROM archive_files WHERE root_id = ? AND rel_path = ?")
         .bind(file.root_id)
         .bind(&file.rel_path)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
 
     let file_res = sqlx::query(
@@ -1021,7 +1102,7 @@ async fn sqlite_replace_file_index(
     .bind(file.mtime_ns)
     .bind(file.inode)
     .bind(file.scanned_ns)
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await?;
     let file_id = file_res.last_insert_rowid();
 
@@ -1046,7 +1127,7 @@ async fn sqlite_replace_file_index(
         .bind(sec.byte_len)
         .bind(&sec.timeindex_blob)
         .bind(sec.updated_ns)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
         let section_id = sec_res.last_insert_rowid();
 
@@ -1067,12 +1148,11 @@ async fn sqlite_replace_file_index(
             .bind(span.start_ns)
             .bind(span.end_ns)
             .bind(span.updated_ns)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
         }
     }
 
-    tx.commit().await?;
     Ok(file_id)
 }
 
@@ -1081,7 +1161,15 @@ async fn sqlite_append_file_index(
     update: &AppendFileUpdate,
 ) -> Result<(), IndexError> {
     let mut tx = pool.begin().await?;
+    sqlite_append_file_index_in(&mut tx, update).await?;
+    tx.commit().await?;
+    Ok(())
+}
 
+async fn sqlite_append_file_index_in(
+    conn: &mut SqliteConnection,
+    update: &AppendFileUpdate,
+) -> Result<(), IndexError> {
     sqlx::query(
         "UPDATE archive_files
          SET size_bytes = ?, mtime_ns = ?, scanned_ns = ?
@@ -1091,7 +1179,7 @@ async fn sqlite_append_file_index(
     .bind(update.mtime_ns)
     .bind(update.scanned_ns)
     .bind(update.file_id)
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await?;
 
     if let Some(ext) = &update.extend_section {
@@ -1106,7 +1194,7 @@ async fn sqlite_append_file_index(
         .bind(&ext.timeindex_blob)
         .bind(ext.updated_ns)
         .bind(ext.section_id)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
 
         if let Some(span_ext) = &update.extend_span {
@@ -1119,7 +1207,7 @@ async fn sqlite_append_file_index(
             .bind(span_ext.end_ns)
             .bind(span_ext.updated_ns)
             .bind(span_ext.span_id)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
         }
 
@@ -1140,7 +1228,7 @@ async fn sqlite_append_file_index(
             .bind(span.start_ns)
             .bind(span.end_ns)
             .bind(span.updated_ns)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
         }
     }
@@ -1166,7 +1254,7 @@ async fn sqlite_append_file_index(
         .bind(sec.byte_len)
         .bind(&sec.timeindex_blob)
         .bind(sec.updated_ns)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
         let section_id = sec_res.last_insert_rowid();
 
@@ -1187,12 +1275,11 @@ async fn sqlite_append_file_index(
             .bind(span.start_ns)
             .bind(span.end_ns)
             .bind(span.updated_ns)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
         }
     }
 
-    tx.commit().await?;
     Ok(())
 }
 

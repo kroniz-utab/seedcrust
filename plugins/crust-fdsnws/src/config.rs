@@ -205,6 +205,23 @@ impl FdsnwsConfig {
             });
         }
 
+        for (field, value) in [
+            ("watch_debounce_ms", self.index.watch_debounce_ms),
+            ("watch_flush_max_ms", self.index.watch_flush_max_ms),
+            ("batch_max_files", self.index.batch_max_files as u64),
+            (
+                "wal_autocheckpoint_pages",
+                u64::from(self.index.wal_autocheckpoint_pages),
+            ),
+        ] {
+            if value == 0 {
+                return Err(ConfigValidationError::InvalidIndex {
+                    field,
+                    reason: "must be >= 1".to_string(),
+                });
+            }
+        }
+
         if self.auth.eida_auth_enabled {
             if self.auth.eida_hmac_secret.trim().is_empty()
                 && self.auth.eida_hmac_secret_env.trim().is_empty()
@@ -492,6 +509,16 @@ pub struct IndexConfig {
     pub read_pool_size: u32,
     pub span_cache_max_rows: usize,
     pub span_cache_external_backends: bool,
+    /// Watcher quiet period before a flush.
+    pub watch_debounce_ms: u64,
+    /// Longest a changed path waits for its flush while events keep arriving.
+    pub watch_flush_max_ms: u64,
+    /// Files per commit in startup, reload and periodic sweeps.
+    pub batch_max_files: usize,
+    /// Pause between commits of the startup and reload scans.
+    pub scan_pause_ms: u64,
+    /// SQLite `wal_autocheckpoint`, in pages.
+    pub wal_autocheckpoint_pages: u32,
 }
 
 impl Default for IndexConfig {
@@ -504,6 +531,11 @@ impl Default for IndexConfig {
             read_pool_size: 8,
             span_cache_max_rows: 250_000,
             span_cache_external_backends: false,
+            watch_debounce_ms: 2_000,
+            watch_flush_max_ms: 30_000,
+            batch_max_files: 512,
+            scan_pause_ms: 0,
+            wal_autocheckpoint_pages: 10_000,
         }
     }
 }
