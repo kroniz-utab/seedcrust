@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::BufReader;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crust_mseed::{NsTime, Subseconds, TimeFormat};
@@ -33,6 +33,50 @@ const STREAM_BATCH_LIMIT: usize = 64;
 
 pub type ConnectionRegistry = Arc<RwLock<BTreeMap<u64, ConnectionInfo>>>;
 
+/// Live connections per canonical peer IP, shared by every listener (#107).
+pub type PerIpCounts = Arc<Mutex<HashMap<IpAddr, usize>>>;
+
+pub struct PerIpGuard {
+    ip: IpAddr,
+    counts: PerIpCounts,
+}
+
+impl Drop for PerIpGuard {
+    fn drop(&mut self) {
+        let mut m = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(n) = m.get_mut(&self.ip) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&self.ip);
+            }
+        }
+    }
+}
+
+/// Count `peer` against `cap` live connections per IP.
+///
+/// `Ok(None)`: not counted (cap `0` or loopback). `Err(ip)`: `ip` is at the cap.
+pub fn admit_peer(
+    counts: &PerIpCounts,
+    peer: IpAddr,
+    cap: usize,
+) -> Result<Option<PerIpGuard>, IpAddr> {
+    let ip = peer.to_canonical();
+    if cap == 0 || ip.is_loopback() {
+        return Ok(None);
+    }
+    let mut m = counts.lock().unwrap_or_else(PoisonError::into_inner);
+    let n = m.entry(ip).or_insert(0);
+    if *n >= cap {
+        return Err(ip);
+    }
+    *n += 1;
+    Ok(Some(PerIpGuard {
+        ip,
+        counts: Arc::clone(counts),
+    }))
+}
+
 struct ConnectionRegistryGuard {
     id: u64,
     registry: ConnectionRegistry,
@@ -53,6 +97,7 @@ pub struct ServerState {
     pub scope: ScopeState,
     pub config: Arc<RwLock<SeedcrustRuntimeSnapshot>>,
     pub connections: ConnectionRegistry,
+    pub per_ip: PerIpCounts,
     pub next_conn_id: Arc<AtomicU64>,
     pub started_iso: String,
 }
@@ -64,6 +109,8 @@ pub struct SeedcrustRuntimeSnapshot {
     pub single_station: Option<String>,
     pub io_timeout: Duration,
     pub max_connections: usize,
+    /// Max concurrent connections per remote IP across all listeners (`0` = off).
+    pub connections_per_ip: usize,
     pub max_station_slots: usize,
     pub max_auth_failures: u32,
     pub auth_failure_delay: Duration,
@@ -99,6 +146,7 @@ impl SeedcrustRuntimeSnapshot {
             single_station,
             io_timeout: Duration::from_secs(cfg.server.io_timeout_secs.max(1)),
             max_connections: cfg.server.max_connections.max(1),
+            connections_per_ip: cfg.server.connections_per_ip,
             max_station_slots: cfg.server.max_station_slots,
             max_auth_failures: cfg.server.max_auth_failures,
             auth_failure_delay: Duration::from_millis(cfg.server.auth_failure_delay_ms),
@@ -191,66 +239,21 @@ pub fn current_utc_iso() -> String {
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
 }
 
-/// Run the plaintext TCP SeedLink accept loop until `shutdown_rx` becomes `true`.
-pub async fn run_tcp_listener(
+/// Run a SeedLink accept loop (TLS when `tls` is set) until `shutdown_rx` becomes `true`.
+pub async fn run_listener(
     listener: TcpListener,
+    tls: Option<TlsAcceptor>,
     state: ServerState,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    let kind = if tls.is_some() { "TLS" } else { "TCP" };
     let max_conns = state
         .config
         .read()
         .map(|g| g.max_connections)
         .unwrap_or(1024);
     let permits = Arc::new(Semaphore::new(max_conns));
-
-    loop {
-        tokio::select! {
-            changed = shutdown_rx.changed() => {
-                if changed.is_err() || *shutdown_rx.borrow() {
-                    break;
-                }
-            }
-            accepted = listener.accept() => {
-                match accepted {
-                    Ok((stream, peer)) => {
-                        let Ok(permit) = permits.clone().try_acquire_owned() else {
-                            drop(stream);
-                            continue;
-                        };
-                        let conn_id = state.next_conn_id.fetch_add(1, Ordering::Relaxed);
-                        let reg = Arc::clone(&state.connections);
-                        let st = state.clone();
-                        let sd = shutdown_rx.clone();
-                        tokio::spawn(async move {
-                            let _permit = permit;
-                            let _ = stream.set_nodelay(true);
-                            handle_client_stream(stream, peer, st, sd, reg, conn_id).await;
-                        });
-                    }
-                    Err(err) => {
-                        log_structured("WARN", "seedcrust", &format!("TCP accept error: {err}"));
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Run the TLS SeedLink accept loop until `shutdown_rx` becomes `true`.
-pub async fn run_tls_listener(
-    listener: TcpListener,
-    acceptor: TlsAcceptor,
-    state: ServerState,
-    mut shutdown_rx: watch::Receiver<bool>,
-) {
-    let max_conns = state
-        .config
-        .read()
-        .map(|g| g.max_connections)
-        .unwrap_or(1024);
-    let permits = Arc::new(Semaphore::new(max_conns));
+    let mut reject_log = RejectLog::default();
 
     loop {
         tokio::select! {
@@ -262,50 +265,101 @@ pub async fn run_tls_listener(
             accepted = listener.accept() => {
                 match accepted {
                     Ok((tcp, peer)) => {
+                        let cap = state
+                            .config
+                            .read()
+                            .map(|g| g.connections_per_ip)
+                            .unwrap_or(0);
+                        let ip_guard = match admit_peer(&state.per_ip, peer.ip(), cap) {
+                            Ok(guard) => guard,
+                            Err(ip) => {
+                                reject_log.note(kind, ip, cap);
+                                drop(tcp);
+                                continue;
+                            }
+                        };
                         let Ok(permit) = permits.clone().try_acquire_owned() else {
                             drop(tcp);
                             continue;
                         };
                         let conn_id = state.next_conn_id.fetch_add(1, Ordering::Relaxed);
                         let reg = Arc::clone(&state.connections);
-                        let acc = acceptor.clone();
+                        let acc = tls.clone();
                         let st = state.clone();
                         let sd = shutdown_rx.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
+                            let _ip_guard = ip_guard;
                             let _ = tcp.set_nodelay(true);
-                            let io_timeout = st
-                                .config
-                                .read()
-                                .map(|g| g.io_timeout)
-                                .unwrap_or(Duration::from_secs(30));
-                            match timeout(io_timeout, acc.accept(tcp)).await {
-                                Ok(Ok(tls_stream)) => {
-                                    handle_client_stream(tls_stream, peer, st, sd, reg, conn_id).await;
+                            match acc {
+                                None => {
+                                    handle_client_stream(tcp, peer, st, sd, reg, conn_id).await;
                                 }
-                                Ok(Err(err)) => {
-                                    log_structured(
-                                        "WARN",
-                                        "seedcrust",
-                                        &format!("TLS handshake failed from {peer}: {err}"),
-                                    );
-                                }
-                                Err(_) => {
-                                    log_structured(
-                                        "WARN",
-                                        "seedcrust",
-                                        &format!("TLS handshake timed out from {peer}"),
-                                    );
+                                Some(acc) => {
+                                    let io_timeout = st
+                                        .config
+                                        .read()
+                                        .map(|g| g.io_timeout)
+                                        .unwrap_or(Duration::from_secs(30));
+                                    match timeout(io_timeout, acc.accept(tcp)).await {
+                                        Ok(Ok(tls_stream)) => {
+                                            handle_client_stream(tls_stream, peer, st, sd, reg, conn_id).await;
+                                        }
+                                        Ok(Err(err)) => {
+                                            log_structured(
+                                                "WARN",
+                                                "seedcrust",
+                                                &format!("TLS handshake failed from {peer}: {err}"),
+                                            );
+                                        }
+                                        Err(_) => {
+                                            log_structured(
+                                                "WARN",
+                                                "seedcrust",
+                                                &format!("TLS handshake timed out from {peer}"),
+                                            );
+                                        }
+                                    }
                                 }
                             }
                         });
                     }
                     Err(err) => {
-                        log_structured("WARN", "seedcrust", &format!("TLS accept error: {err}"));
+                        log_structured("WARN", "seedcrust", &format!("{kind} accept error: {err}"));
                         tokio::time::sleep(Duration::from_millis(50)).await;
                     }
                 }
             }
+        }
+    }
+}
+
+/// Rate-limited WARN for per-IP refusals: at most one line per 10 s per listener.
+#[derive(Default)]
+struct RejectLog {
+    last: Option<Instant>,
+    suppressed: u64,
+}
+
+impl RejectLog {
+    fn note(&mut self, kind: &str, ip: IpAddr, cap: usize) {
+        let now = Instant::now();
+        if self
+            .last
+            .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(10))
+        {
+            log_structured(
+                "WARN",
+                "seedcrust",
+                &format!(
+                    "{kind}: refused {ip}: connections_per_ip={cap} reached ({} more refused since last log)",
+                    self.suppressed
+                ),
+            );
+            self.last = Some(now);
+            self.suppressed = 0;
+        } else {
+            self.suppressed += 1;
         }
     }
 }
@@ -1238,6 +1292,7 @@ mod auth_line_tests {
                 connections: Arc::new(RwLock::new(BTreeMap::new())),
                 next_conn_id: Arc::new(AtomicU64::new(1)),
                 started_iso: "2026-01-01T00:00:00Z".to_string(),
+                per_ip: Arc::default(),
             },
             shutdown_tx,
         )
@@ -1541,6 +1596,7 @@ mod auth_failure_tests {
                 connections: Arc::default(),
                 next_conn_id: Arc::new(AtomicU64::new(1)),
                 started_iso: current_utc_iso(),
+                per_ip: Arc::default(),
             },
             shutdown: watch::channel(false).0,
             _seq_tx: seq_tx,
@@ -1767,6 +1823,7 @@ mod info_connections_tests {
             connections: seeded_registry(),
             next_conn_id: Arc::new(AtomicU64::new(1)),
             started_iso: "2024-01-01T00:00:00Z".to_string(),
+            per_ip: Arc::default(),
         };
         Fixture {
             state,
@@ -1996,5 +2053,144 @@ mod info_connections_tests {
             "authenticated loopback caller still sees rows: {lb_js}"
         );
         let _ = fx.shutdown_tx.send(true);
+    }
+}
+
+#[cfg(test)]
+mod per_ip_tests {
+    use super::*;
+
+    fn count(counts: &PerIpCounts, ip: IpAddr) -> usize {
+        counts
+            .lock()
+            .unwrap()
+            .get(&ip.to_canonical())
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    /// The IP a refusal names (`Err(ip)`), panicking on admission.
+    fn refused(counts: &PerIpCounts, peer: IpAddr, cap: usize) -> IpAddr {
+        match admit_peer(counts, peer, cap) {
+            Err(ip) => ip,
+            Ok(_) => panic!("expected {peer} to be refused at cap {cap}"),
+        }
+    }
+
+    #[test]
+    fn per_ip_cap_refuses_n_plus_one_and_admits_other_ip() {
+        let counts: PerIpCounts = Arc::new(Mutex::new(HashMap::new()));
+        let a = ip("192.0.2.1");
+        let b = ip("192.0.2.2");
+
+        let g1 = admit_peer(&counts, a, 2).unwrap();
+        let g2 = admit_peer(&counts, a, 2).unwrap();
+        assert!(g1.is_some() && g2.is_some());
+        assert_eq!(refused(&counts, a, 2), a);
+        assert_eq!(count(&counts, a), 2, "a refusal must not increment");
+
+        let g3 = admit_peer(&counts, b, 2).unwrap();
+        assert!(g3.is_some());
+        assert_eq!(count(&counts, b), 1);
+        assert_eq!(counts.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn per_ip_guard_drop_frees_slot_and_removes_entry() {
+        let counts: PerIpCounts = Arc::new(Mutex::new(HashMap::new()));
+        let a = ip("192.0.2.1");
+
+        let g = admit_peer(&counts, a, 1).unwrap();
+        assert_eq!(count(&counts, a), 1);
+        drop(g);
+        assert_eq!(count(&counts, a), 0);
+        assert!(counts.lock().unwrap().is_empty());
+
+        let g = admit_peer(&counts, a, 1).unwrap();
+        assert!(g.is_some());
+        drop(g);
+        assert!(counts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn per_ip_ipv4_mapped_v6_counts_as_same_host() {
+        let counts: PerIpCounts = Arc::new(Mutex::new(HashMap::new()));
+
+        let g = admit_peer(&counts, ip("192.0.2.1"), 1).unwrap();
+        assert!(g.is_some());
+        assert_eq!(
+            refused(&counts, ip("::ffff:192.0.2.1"), 1),
+            IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1))
+        );
+        assert_eq!(counts.lock().unwrap().len(), 1);
+        drop(g);
+    }
+
+    #[test]
+    fn per_ip_loopback_exempt_including_mapped() {
+        let counts: PerIpCounts = Arc::new(Mutex::new(HashMap::new()));
+
+        for _ in 0..5 {
+            assert!(admit_peer(&counts, ip("127.0.0.1"), 1).unwrap().is_none());
+        }
+        assert!(admit_peer(&counts, ip("127.1.2.3"), 1).unwrap().is_none());
+        assert!(admit_peer(&counts, ip("::1"), 1).unwrap().is_none());
+        assert!(
+            admit_peer(&counts, ip("::ffff:127.0.0.1"), 1)
+                .unwrap()
+                .is_none()
+        );
+        assert!(counts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn per_ip_zero_cap_is_off() {
+        let counts: PerIpCounts = Arc::new(Mutex::new(HashMap::new()));
+
+        for _ in 0..100 {
+            assert!(admit_peer(&counts, ip("192.0.2.1"), 0).unwrap().is_none());
+        }
+        assert!(counts.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn per_ip_guard_released_when_task_panics() {
+        let counts: PerIpCounts = Arc::new(Mutex::new(HashMap::new()));
+        let a = ip("192.0.2.1");
+        let guard = admit_peer(&counts, a, 1).unwrap();
+        let counts_in_task = Arc::clone(&counts);
+
+        let handle = tokio::spawn(async move {
+            let _g = guard;
+            let _ = counts_in_task;
+            panic!("session panic");
+        });
+        let joined = handle.await;
+        assert!(joined.is_err() && joined.unwrap_err().is_panic());
+        assert_eq!(count(&counts, a), 0);
+        assert!(counts.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn per_ip_guard_released_when_task_aborted() {
+        let counts: PerIpCounts = Arc::new(Mutex::new(HashMap::new()));
+        let a = ip("192.0.2.1");
+        let guard = admit_peer(&counts, a, 1).unwrap();
+
+        let handle = tokio::spawn(async move {
+            let _g = guard;
+            std::future::pending::<()>().await;
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(count(&counts, a), 1, "the guard must really be held");
+
+        handle.abort();
+        assert!(handle.await.unwrap_err().is_cancelled());
+        assert_eq!(count(&counts, a), 0);
+        assert!(counts.lock().unwrap().is_empty());
     }
 }

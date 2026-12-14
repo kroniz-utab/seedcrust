@@ -100,6 +100,8 @@ pub struct ServerConfig {
     pub require_auth: bool,
     pub single_station: String,
     pub max_connections: usize,
+    /// Max concurrent connections per remote IP across all listeners (`0` = off; loopback exempt).
+    pub connections_per_ip: usize,
     pub io_timeout_secs: u64,
     /// Max `STATION` slots per client session (`0` = unlimited).
     pub max_station_slots: usize,
@@ -126,6 +128,7 @@ impl Default for ServerConfig {
             require_auth: false,
             single_station: String::new(),
             max_connections: 1024,
+            connections_per_ip: 20,
             io_timeout_secs: 30,
             max_station_slots: 10_000,
             max_auth_failures: 3,

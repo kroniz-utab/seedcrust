@@ -1,0 +1,55 @@
+# `seedcrust` Configuration Reference (`etc/plugins/seedcrust.toml`)
+
+User configuration overrides for `seedcrust` live at `$CRUSTCOMP_ROOT/etc/plugins/seedcrust.toml` (Layer 3 of CrustComP's 6-layer TOML config resolution, layered over `plugins/seedcrust/defaults.toml` and `etc/global.toml`, and optionally overridden at startup via `--set KEY=VALUE`).
+
+Fields below are verified from `plugins/seedcrust/src/config.rs`, `plugins/seedcrust/src/server.rs` and `plugins/seedcrust/defaults.toml`.
+
+---
+
+## `[server]` - SeedLink listeners and session limits
+
+| Key | Type | `defaults.toml` | Rust `Default` | Reload Live? | Description |
+| :--- | :--- | :---: | :---: | :---: | :--- |
+| `server.bind_addr` | `string` | `"0.0.0.0"` | `"0.0.0.0"` | No (Restart) | Address the plaintext SeedLink TCP listener binds to. |
+| `server.port` | `integer` (`u16`) | `18000` | `18000` | No (Restart) | Port of the plaintext SeedLink TCP listener (`0` = ephemeral). |
+| `server.tls_enabled` | `bool` | `false` | `false` | No (Restart) | Enables the TLS SeedLink listener. Requires `tls_cert_path` and `tls_key_path`. |
+| `server.tls_bind_addr` | `string` | `"0.0.0.0"` | `"0.0.0.0"` | No (Restart) | Address the TLS SeedLink listener binds to. |
+| `server.tls_port` | `integer` (`u16`) | `18500` | `18500` | No (Restart) | Port of the TLS SeedLink listener (`0` = ephemeral). |
+| `server.tls_cert_path` | `string` | `""` | `""` | No (Restart) | PEM certificate chain for the TLS listener. Required when `tls_enabled = true`. |
+| `server.tls_key_path` | `string` | `""` | `""` | No (Restart) | PEM private key matching `tls_cert_path`. Required when `tls_enabled = true`. |
+| `server.software` | `string` | `""` | `"SeedLink v4.0 (seedcrust/<version>)"` | No (Restart) | Software banner. Empty or whitespace derives it from the package version. |
+| `server.organization` | `string` | `"SeedCrust"` | `"SeedCrust"` | No (Restart) | Organization advertised in `HELLO` and `INFO` responses. |
+| `server.require_auth` | `bool` | `false` | `false` | Yes | Requires authentication before a client may select stations. |
+| `server.single_station` | `string` | `""` | `""` | No (Restart) | Restricts the server to one station (`NET_STA`) when non-empty. |
+| `server.max_connections` | `integer` (`usize`) | `1024` | `1024` | No (Restart) | Concurrent connection cap, applied **per listener** (TCP and TLS each get their own budget; `0` is clamped to `1`). |
+| `server.connections_per_ip` | `integer` (`usize`) | `20` | `20` | Yes | Max concurrent connections per remote IP across all listeners. `0` = off. Loopback is exempt. Connections over the cap are closed immediately (plain FIN) and logged (at most one WARN per 10 s per listener). The count is shared between the TCP and TLS listeners and is decremented when the connection ends, however it ends. |
+| `server.io_timeout_secs` | `integer` (`u64`) | `30` | `30` | Yes | Idle and stalled-writer timeout for a session, and TLS handshake timeout (`0` is clamped to `1`). |
+| `server.max_station_slots` | `integer` (`usize`) | `10000` | `10000` | No (Restart) | Max `STATION` slots per client session (`0` = unlimited). |
+
+Peer addresses are canonicalized before the per-IP check, so an IPv4 client seen through a dual-stack (`[::]`) listener as `::ffff:a.b.c.d` counts as `a.b.c.d`, and IPv4-mapped loopback is exempt like `127.0.0.0/8` and `::1`.
+
+---
+
+## `[auth]`
+
+See `crates/crust-auth` for `users`, `restricted_stations` and the JWT keys (`jwt_hs256_secret`, `jwt_eddsa_public_key_pem`, `jwt_rs256_public_key_pem`, `jwt_issuer`, `jwt_audience`).
+
+---
+
+## `[ringbuffer]` and `[shm]`
+
+| Key | Type | `defaults.toml` | Description |
+| :--- | :--- | :---: | :--- |
+| `ringbuffer.path` | `string` | `""` | Ring file path. Empty resolves to `$CRUSTCOMP_ROOT/var/data/seedcrust/ring.bin`. |
+| `ringbuffer.size_bytes` | `integer` (`usize`) | `268435456` | Ring capacity in bytes. |
+| `ringbuffer.flush_interval_ms` | `integer` (`u64`) | `1000` | Periodic flush interval (non-Linux targets only; Linux relies on kernel writeback). |
+| `shm.enabled` | `bool` | `true` | Publishes waveforms to the `shm://` egress. |
+| `shm.path` | `string` | `""` | `shm://` path or logical name; empty resolves under the configured shm dir. |
+| `shm.slot_count` | `integer` (`u32`) | `4096` | Number of egress slots. |
+| `shm.slot_data_capacity` | `integer` (`u32`) | `4352` | Bytes per egress slot. |
+
+---
+
+## `[drivers]`
+
+`channel_capacity` (default `4096`) plus the driver arrays `chain`, `mseedscan`, `mseedfifo` and `legacy_pipe`. Each entry's fields are documented in `plugins/seedcrust/src/config.rs`.
