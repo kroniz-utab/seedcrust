@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -21,6 +21,9 @@ const WATCH_CHANNEL_CAPACITY: usize = 1024;
 const WATCH_DEBOUNCE_MS: u64 = 200;
 const WATCH_MAX_COALESCE_MS: u64 = 1000;
 const WATCH_MAX_BATCH_SIZE: usize = 512;
+
+/// Roots still to (re-)watch; `true` once a failure was logged, so retries stay quiet.
+type PendingWatches = HashMap<i64, bool>;
 
 /// Override for tests only: Span Snapshot refresh cadence (ms) when `sweep_interval_secs = 0`.
 #[doc(hidden)]
@@ -91,7 +94,7 @@ pub fn spawn_availability_indexer(
             )
             .await
         } else {
-            (None, HashSet::new())
+            (None, PendingWatches::new())
         };
 
         let mut pending_paths: HashSet<PathBuf> = HashSet::new();
@@ -163,7 +166,7 @@ pub fn spawn_availability_indexer(
                         )
                         .await
                     } else {
-                        (None, HashSet::new())
+                        (None, PendingWatches::new())
                     };
                     watcher = new_watcher;
                     pending_root_watches = new_pending_watches;
@@ -297,7 +300,7 @@ async fn flush_pending_events(
     pending_paths: &mut HashSet<PathBuf>,
     overflow_flag: &AtomicBool,
     watcher: &mut Option<RecommendedWatcher>,
-    pending_root_watches: &mut HashSet<i64>,
+    pending_root_watches: &mut PendingWatches,
     subindex_secs: u64,
     plugin_name: &str,
     shutdown_rx: &watch::Receiver<bool>,
@@ -367,10 +370,10 @@ async fn setup_watcher_async(
     tx: mpsc::Sender<PathBuf>,
     overflow_flag: Arc<AtomicBool>,
     plugin_name: String,
-) -> (Option<RecommendedWatcher>, HashSet<i64>) {
+) -> (Option<RecommendedWatcher>, PendingWatches) {
     tokio::task::spawn_blocking(move || setup_watcher(&roots, tx, overflow_flag, &plugin_name))
         .await
-        .unwrap_or_else(|_| (None, HashSet::new()))
+        .unwrap_or_else(|_| (None, PendingWatches::new()))
 }
 
 fn watch_nearest_ancestor(watcher: &mut RecommendedWatcher, path: &Path) {
@@ -387,7 +390,7 @@ fn setup_watcher(
     tx: mpsc::Sender<PathBuf>,
     overflow_flag: Arc<AtomicBool>,
     plugin_name: &str,
-) -> (Option<RecommendedWatcher>, HashSet<i64>) {
+) -> (Option<RecommendedWatcher>, PendingWatches) {
     let mut watcher = match notify::recommended_watcher(move |res: notify::Result<Event>| {
         let Ok(event) = res else {
             overflow_flag.store(true, Ordering::Release);
@@ -411,11 +414,11 @@ fn setup_watcher(
                 plugin_name,
                 &format!("failed to initialize availability filesystem watcher: {err}"),
             );
-            return (None, HashSet::new());
+            return (None, PendingWatches::new());
         }
     };
 
-    let mut pending_root_watches = HashSet::new();
+    let mut pending_root_watches = PendingWatches::new();
     for root in roots {
         if root.root_path.is_dir() {
             if let Err(err) = watcher.watch(&root.root_path, RecursiveMode::Recursive) {
@@ -427,10 +430,17 @@ fn setup_watcher(
                         root.root_path.display()
                     ),
                 );
+                // A dir vanishing mid-walk leaves the rest unwatched, so retry. The inotify
+                // watch limit does not clear by retrying.
+                // shortcut: a lasting error (EACCES) re-walks the root on every flush; add
+                // backoff if that shows up in CPU.
+                if !matches!(err.kind, notify::ErrorKind::MaxFilesWatch) {
+                    pending_root_watches.insert(root.root_id, true);
+                }
             }
         } else {
             watch_nearest_ancestor(&mut watcher, &root.root_path);
-            pending_root_watches.insert(root.root_id);
+            pending_root_watches.insert(root.root_id, false);
         }
     }
 
@@ -440,7 +450,7 @@ fn setup_watcher(
 async fn upgrade_pending_watches_async(
     watcher: &mut Option<RecommendedWatcher>,
     roots: &[ResolvedArchiveRoot],
-    pending_root_watches: &mut HashSet<i64>,
+    pending_root_watches: &mut PendingWatches,
     plugin_name: &str,
 ) -> HashSet<i64> {
     let Some(mut w) = watcher.take() else {
@@ -453,7 +463,7 @@ async fn upgrade_pending_watches_async(
     let res = tokio::task::spawn_blocking(move || {
         let mut upgraded = HashSet::new();
         for root in &roots_owned {
-            if !pending_owned.contains(&root.root_id) {
+            if !pending_owned.contains_key(&root.root_id) {
                 continue;
             }
             if root.root_path.is_dir() {
@@ -463,14 +473,20 @@ async fn upgrade_pending_watches_async(
                         upgraded.insert(root.root_id);
                     }
                     Err(err) => {
-                        log_structured(
-                            "WARN",
-                            &plugin_owned,
-                            &format!(
-                                "failed to upgrade watch for archive root '{}': {err}",
-                                root.root_path.display()
-                            ),
-                        );
+                        let give_up = matches!(err.kind, notify::ErrorKind::MaxFilesWatch);
+                        if give_up || pending_owned.insert(root.root_id, true) == Some(false) {
+                            log_structured(
+                                "WARN",
+                                &plugin_owned,
+                                &format!(
+                                    "failed to upgrade watch for archive root '{}': {err}",
+                                    root.root_path.display()
+                                ),
+                            );
+                        }
+                        if give_up {
+                            pending_owned.remove(&root.root_id);
+                        }
                     }
                 }
             } else {
@@ -516,11 +532,13 @@ async fn process_changed_paths(
     paths: &[PathBuf],
     mut roots_needing_full_sweep: HashSet<i64>,
     watcher: &mut Option<RecommendedWatcher>,
-    pending_root_watches: &mut HashSet<i64>,
+    pending_root_watches: &mut PendingWatches,
     subindex_secs: u64,
     plugin_name: &str,
     shutdown_rx: &watch::Receiver<bool>,
 ) {
+    // Missing paths with no row of their own: per root, the `rel/` prefix each would cover as a dir.
+    let mut missing: HashMap<i64, Vec<String>> = HashMap::new();
     for path in paths {
         if *shutdown_rx.borrow() {
             return;
@@ -532,7 +550,7 @@ async fn process_changed_paths(
         if path == &root.root_path {
             roots_needing_full_sweep.insert(root.root_id);
             if !tokio::fs::metadata(path).await.is_ok_and(|m| m.is_dir()) {
-                pending_root_watches.insert(root.root_id);
+                pending_root_watches.insert(root.root_id, false);
                 watch_deleted_root_ancestor_async(watcher, root.root_path.clone()).await;
             }
             continue;
@@ -576,10 +594,10 @@ async fn process_changed_paths(
                             );
                         }
                     }
-                    Ok(None) => {
-                        // Missing path may be a deleted subdirectory whose child files are still indexed.
-                        roots_needing_full_sweep.insert(root.root_id);
-                    }
+                    Ok(None) => missing
+                        .entry(root.root_id)
+                        .or_default()
+                        .push(format!("{rel_path}/")),
                     Err(q_err) => {
                         log_structured(
                             "WARN",
@@ -595,6 +613,21 @@ async fn process_changed_paths(
                     plugin_name,
                     &format!("metadata error for '{}': {err}", path.display()),
                 );
+            }
+        }
+    }
+
+    // A missing path needs a sweep only if it was a directory with files still indexed under it.
+    // Checked after the loop, so one read per root and this batch's own writes are already in.
+    for (root_id, prefixes) in missing {
+        if roots_needing_full_sweep.contains(&root_id) {
+            continue;
+        }
+        let under_missing = |rel: &str| prefixes.iter().any(|p| rel.starts_with(p.as_str()));
+        match driver.list_files_for_root(root_id).await {
+            Ok(files) if !files.iter().any(|f| under_missing(&f.rel_path)) => {}
+            _ => {
+                roots_needing_full_sweep.insert(root_id);
             }
         }
     }

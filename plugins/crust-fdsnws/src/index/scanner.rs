@@ -339,9 +339,22 @@ pub async fn index_single_file(
 
     // Full scan fallback (new file, shrunk/truncated file, rotated inode, or rewritten tail).
     let path_owned = abs_path.to_path_buf();
-    let full = tokio::task::spawn_blocking(move || parse_mseed_records_from_offset(&path_owned, 0))
-        .await
-        .map_err(|e| IndexError::Io(std::io::Error::other(format!("scanner join error: {e}"))))??;
+    let parsed =
+        tokio::task::spawn_blocking(move || parse_mseed_records_from_offset(&path_owned, 0))
+            .await
+            .map_err(|e| {
+                IndexError::Io(std::io::Error::other(format!("scanner join error: {e}")))
+            })?;
+    let full = match parsed {
+        // Purged between metadata() and open(): gone, not a reason to abort the root's sweep.
+        Err(IndexError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(prev) = existing_state {
+                driver.delete_file(prev.file.file_id).await?;
+            }
+            return Ok(SingleFileOutcome::Removed);
+        }
+        other => other?,
+    };
 
     if full.records.is_empty() {
         if let Some(prev) = existing_state {
