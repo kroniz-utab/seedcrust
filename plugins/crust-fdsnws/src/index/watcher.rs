@@ -351,6 +351,16 @@ impl Indexer {
             tokio::select! {
                 biased;
                 () = wait_for_shutdown(&mut self.shutdown_rx) => break,
+                // Ready at most once per config version, so it cannot starve the arms below.
+                res = reload_rx.changed(), if reload_open => {
+                    if res.is_err() {
+                        reload_open = false;
+                        continue;
+                    }
+                    if !self.reload(&mut w, &mut sweep_interval).await {
+                        break;
+                    }
+                }
                 _ = tokio::time::sleep_until(w.recover_at),
                     if recover && w.pending.paths.len() < self.settings.queue_capacity =>
                 {
@@ -385,15 +395,6 @@ impl Indexer {
                     result.publish(&self.state, &self.driver, &self.span_cache, &self.plugin_name, &self.shutdown_rx).await;
                     if w.retries.paths.is_empty() {
                         w.retries.delay = WATCH_RETRY_MIN;
-                    }
-                }
-                res = reload_rx.changed(), if reload_open => {
-                    if res.is_err() {
-                        reload_open = false;
-                        continue;
-                    }
-                    if !self.reload(&mut w, &mut sweep_interval).await {
-                        break;
                     }
                 }
                 () = w.events.loss.wake.notified() => {}
@@ -475,7 +476,8 @@ impl Indexer {
                 &format!("availability watch recovery reconciliation failed: {err}"),
             );
         } else {
-            w.recover_at = Instant::now();
+            // Under continuous overflow an immediate retry would starve every other arm.
+            w.recover_at = Instant::now() + self.settings.flush_max;
         }
         publish_snapshot(
             &self.state,
