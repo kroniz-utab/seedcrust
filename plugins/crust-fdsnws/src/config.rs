@@ -534,7 +534,7 @@ pub struct IndexConfig {
     pub watch_queue_capacity: usize,
     /// Files per commit in watcher flushes and scans.
     pub batch_max_files: usize,
-    /// Pause between commits of the startup and reload scans.
+    /// Pause between commits of the startup and reload scans; `0` disables it.
     pub scan_pause_ms: u64,
     /// SQLite `wal_autocheckpoint`, in pages.
     pub wal_autocheckpoint_pages: u32,
@@ -562,7 +562,7 @@ impl Default for IndexConfig {
             watch_flush_max_ms: 30_000,
             watch_queue_capacity: 8192,
             batch_max_files: 512,
-            scan_pause_ms: 0,
+            scan_pause_ms: 50,
             wal_autocheckpoint_pages: 10_000,
         }
     }
@@ -813,6 +813,9 @@ mod tests {
             "sqlite://var/data/crust-fdsnws/events.db"
         );
         assert!(!cfg.metrics.prometheus_enabled);
+        // The first scan is throttled out of the box, in the shipped file and in code.
+        assert_eq!(cfg.index.scan_pause_ms, 50);
+        assert_eq!(IndexConfig::default().scan_pause_ms, 50);
         cfg.validate().expect("defaults.toml validates");
     }
 
