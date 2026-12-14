@@ -42,6 +42,8 @@ struct HookDriver {
     /// Delete this file when its state is looked up, i.e. between `metadata()` and `File::open()`.
     unlink_on_lookup: Mutex<Option<(String, PathBuf)>>,
     restore_gate: Mutex<Option<(String, Gate)>>,
+    prefix_delete_gate: Mutex<Option<(String, Gate)>>,
+    prefix_deletes: Mutex<Vec<String>>,
     deleted: tokio::sync::Notify,
 }
 
@@ -57,11 +59,16 @@ impl HookDriver {
             sweeps: AtomicUsize::new(0),
             unlink_on_lookup: Mutex::new(None),
             restore_gate: Mutex::new(None),
+            prefix_delete_gate: Mutex::new(None),
+            prefix_deletes: Mutex::new(Vec::new()),
             deleted: tokio::sync::Notify::new(),
         })
     }
     fn sweeps(&self) -> usize {
         self.sweeps.load(Ordering::SeqCst)
+    }
+    fn prefix_deletes(&self) -> Vec<String> {
+        self.prefix_deletes.lock().unwrap().clone()
     }
 }
 
@@ -128,7 +135,22 @@ impl AvailabilityIndexDriver for HookDriver {
         root_id: i64,
         rel_dir: &str,
     ) -> BoxFuture<'_, Result<u64, IndexError>> {
-        self.inner.delete_files_under(root_id, rel_dir)
+        let rel_dir = rel_dir.to_owned();
+        let gate = self
+            .prefix_delete_gate
+            .lock()
+            .unwrap()
+            .take_if(|(rel, _)| rel == &rel_dir)
+            .map(|(_, gate)| gate);
+        Box::pin(async move {
+            if let Some(gate) = gate {
+                gate.0.notify_one();
+                gate.1.notified().await;
+            }
+            let deleted = self.inner.delete_files_under(root_id, &rel_dir).await?;
+            self.prefix_deletes.lock().unwrap().push(rel_dir);
+            Ok(deleted)
+        })
     }
 
     fn delete_files_not_in(
@@ -179,6 +201,18 @@ async fn stations(driver: &HookDriver) -> HashSet<String> {
 }
 
 fn spawn(root: &Path, hook: &Arc<HookDriver>) -> (watch::Sender<u64>, watch::Sender<bool>) {
+    let (reload_tx, shutdown_tx, _) = spawn_with_handle(root, hook);
+    (reload_tx, shutdown_tx)
+}
+
+fn spawn_with_handle(
+    root: &Path,
+    hook: &Arc<HookDriver>,
+) -> (
+    watch::Sender<u64>,
+    watch::Sender<bool>,
+    tokio::task::JoinHandle<()>,
+) {
     let cfg = FdsnwsConfig {
         archives: archives(root),
         index: IndexConfig {
@@ -194,8 +228,9 @@ fn spawn(root: &Path, hook: &Arc<HookDriver>) -> (watch::Sender<u64>, watch::Sen
     let state = FdsnwsState::with_availability_index(cfg, Arc::clone(&driver)).unwrap();
     let (reload_tx, reload_rx) = watch::channel(0u64);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    spawn_availability_indexer("t".into(), None, state, driver, reload_rx, shutdown_rx);
-    (reload_tx, shutdown_tx)
+    let handle =
+        spawn_availability_indexer("t".into(), None, state, driver, reload_rx, shutdown_rx);
+    (reload_tx, shutdown_tx, handle)
 }
 
 async fn wait_until(mut done: impl AsyncFnMut() -> bool) -> bool {
@@ -278,7 +313,7 @@ async fn returning_directory_before_purge_preserves_its_rows() {
     };
     let driver: Arc<dyn AvailabilityIndexDriver> = hook.clone();
     let state = FdsnwsState::with_availability_index(cfg, driver.clone()).unwrap();
-    let (_reload_tx, reload_rx) = watch::channel(0u64);
+    let (reload_tx, reload_rx) = watch::channel(0u64);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let handle = spawn_availability_indexer(
         "returning-dir".into(),
@@ -290,23 +325,20 @@ async fn returning_directory_before_purge_preserves_its_rows() {
     );
     assert!(wait_until(async || stations(&hook).await.contains("BACK")).await);
 
-    // Pause after metadata says the moved path is missing, but before the watcher records it for
-    // purge. Restore the directory while that lookup is held, then let the flush continue.
+    // Hold the prefix-delete call itself. A quick delete followed by the return event's repair
+    // must not pass merely because the final rows happen to be present again.
     let gate = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
-    *hook.restore_gate.lock().unwrap() = Some(("2024/IU/BACK".into(), gate.clone()));
+    *hook.prefix_delete_gate.lock().unwrap() = Some(("2024/IU/BACK".into(), gate.clone()));
     let moved = tmp.path().join("moved-return");
     fs::rename(&original, &moved).unwrap();
     tokio::time::timeout(Duration::from_secs(3), gate.0.notified())
         .await
-        .unwrap();
+        .expect("watcher did not reach the prefix delete");
     fs::rename(&moved, &original).unwrap();
     gate.1.notify_one();
-    assert!(
-        tokio::time::timeout(Duration::from_millis(500), hook.deleted.notified())
-            .await
-            .is_err(),
-        "restored directory rows were deleted"
-    );
+    let before_sweep = hook.sweeps();
+    let _ = reload_tx.send(1);
+    assert!(wait_until(async || hook.sweeps() > before_sweep).await);
 
     let _ = shutdown_tx.send(true);
     tokio::time::timeout(Duration::from_secs(6), handle)
@@ -317,6 +349,103 @@ async fn returning_directory_before_purge_preserves_its_rows() {
         stations(&hook).await.contains("BACK"),
         "restored directory rows were purged"
     );
+    assert!(
+        !hook
+            .prefix_deletes()
+            .iter()
+            .any(|prefix| prefix == "2024/IU/BACK"),
+        "prefix delete committed while the returning directory was held at the purge"
+    );
+}
+
+#[tokio::test]
+async fn directory_returned_while_prefix_delete_is_held_keeps_its_spans() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("arch");
+    let original = root.join("2024/IU/HELD");
+    write_day(&root, "HELD");
+    let hook = HookDriver::new().await;
+    let (_reload_tx, shutdown_tx, handle) = spawn_with_handle(&root, &hook);
+    assert!(wait_until(async || stations(&hook).await.contains("HELD")).await);
+
+    let gate = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+    *hook.prefix_delete_gate.lock().unwrap() = Some(("2024/IU/HELD".into(), gate.clone()));
+    let moved = tmp.path().join("held-away");
+    fs::rename(&original, &moved).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), gate.0.notified())
+        .await
+        .expect("watcher did not reach the prefix delete");
+
+    fs::rename(&moved, &original).unwrap();
+    gate.1.notify_one();
+    // A later indexed file proves the loop processed a subsequent watch flush without a full
+    // sweep that could repair the row we are checking.
+    sync_watcher(&root, &hook, "AFTER").await;
+    let held_spans = hook
+        .query_spans(&SpanQuery {
+            exact_stations: Some(vec!["HELD".into()]),
+            ..SpanQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        held_spans.len(),
+        1,
+        "returned directory's spans were lost after the held prefix delete"
+    );
+    assert!(
+        !hook
+            .prefix_deletes()
+            .iter()
+            .any(|prefix| prefix == "2024/IU/HELD"),
+        "prefix delete committed after the directory returned while it was held"
+    );
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("indexer did not stop")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_during_held_prefix_delete_preserves_rows_for_restart() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("arch");
+    let original = root.join("2024/IU/SHUT");
+    write_day(&root, "SHUT");
+    let hook = HookDriver::new().await;
+    let (_reload_tx, shutdown_tx, handle) = spawn_with_handle(&root, &hook);
+    assert!(wait_until(async || stations(&hook).await.contains("SHUT")).await);
+
+    let gate = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+    *hook.prefix_delete_gate.lock().unwrap() = Some(("2024/IU/SHUT".into(), gate.clone()));
+    let moved = tmp.path().join("shutdown-away");
+    fs::rename(&original, &moved).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), gate.0.notified())
+        .await
+        .expect("watcher did not reach the prefix delete");
+    fs::rename(&moved, &original).unwrap();
+    let _ = shutdown_tx.send(true);
+    gate.1.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("indexer did not stop")
+        .unwrap();
+
+    assert_eq!(
+        hook.count_spans().await.unwrap(),
+        1,
+        "shutdown committed a stale prefix delete after the directory returned"
+    );
+
+    let (_reload_tx, shutdown_tx, restart) = spawn_with_handle(&root, &hook);
+    assert!(wait_until(async || stations(&hook).await.contains("SHUT")).await);
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(5), restart)
+        .await
+        .expect("restarted indexer did not stop")
+        .unwrap();
+    assert_eq!(hook.count_spans().await.unwrap(), 1);
 }
 
 // Item 3: a watch() error part-way through a recursive watch must be retried. The vanished-dir
