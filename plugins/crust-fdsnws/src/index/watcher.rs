@@ -951,7 +951,8 @@ async fn process_changed_paths(
         };
         let path = root.root_path.join(&rel_dir);
         // Checked again right before the delete: a directory that is back keeps its rows.
-        let deleted = match tokio::fs::metadata(&path).await {
+        // symlink_metadata: a directory symlink is skipped like the scanner's entry check does.
+        let deleted = match tokio::fs::symlink_metadata(&path).await {
             Ok(meta) if meta.is_dir() => continue,
             Err(err)
                 if !matches!(
@@ -969,7 +970,7 @@ async fn process_changed_paths(
                 result.refresh_snapshot = true;
                 // The delete can wait on the write lock while the directory returns, and a
                 // shutdown drain handles no event of that return.
-                if tokio::fs::metadata(&path)
+                if tokio::fs::symlink_metadata(&path)
                     .await
                     .is_ok_and(|meta| meta.is_dir())
                 {

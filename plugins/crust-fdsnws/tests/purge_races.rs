@@ -387,6 +387,49 @@ async fn directory_returned_while_prefix_delete_is_held_keeps_its_spans() {
 }
 
 #[tokio::test]
+async fn directory_replaced_by_symlink_while_prefix_delete_is_held_is_not_reindexed() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("arch");
+    let original = root.join("2024/IU/LINK");
+    write_day(&root, "LINK");
+    let hook = HookDriver::new().await;
+    let (_reload_tx, shutdown_tx, handle) = spawn_with_handle(&root, &hook);
+    assert!(wait_until(async || stations(&hook).await.contains("LINK")).await);
+
+    let gate = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+    *hook.prefix_delete_gate.lock().unwrap() = Some(("2024/IU/LINK".into(), gate.clone()));
+    let moved = tmp.path().join("held-away");
+    fs::rename(&original, &moved).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), gate.0.notified())
+        .await
+        .expect("watcher did not reach the prefix delete");
+
+    // The regular scanner skips directory symlinks, so the repair must not follow one either.
+    std::os::unix::fs::symlink(&moved, &original).unwrap();
+    gate.1.notify_one();
+    // A later indexed file proves the loop processed a subsequent watch flush without a full
+    // sweep that could repair the row we are checking.
+    sync_watcher(&root, &hook, "AFTER").await;
+    let held_spans = hook
+        .query_spans(&SpanQuery {
+            exact_stations: Some(vec!["LINK".into()]),
+            ..SpanQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        held_spans.len(),
+        0,
+        "a directory symlink was re-indexed by the post-delete repair"
+    );
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("indexer did not stop")
+        .unwrap();
+}
+
+#[tokio::test]
 async fn shutdown_during_held_prefix_delete_preserves_rows_for_restart() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().join("arch");
