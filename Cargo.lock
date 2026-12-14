@@ -416,6 +416,7 @@ dependencies = [
  "base64 0.22.1",
  "hex",
  "md-5",
+ "rcgen",
  "reqwest",
  "ring",
  "rustls",
@@ -426,6 +427,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "toml",
  "tracing",
 ]
