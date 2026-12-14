@@ -22,7 +22,7 @@ use tokio::time::{Instant, sleep_until, timeout};
 use tokio_rustls::TlsAcceptor;
 
 use crate::auth::{AuthIdentity, Authenticator};
-use crate::config::SeedcrustConfig;
+use crate::config::{AuthConfig, SeedcrustConfig};
 use crate::info::{
     ConnectionInfo, ServerMetadata, build_cat_response, build_v3_info_xml, build_v4_info_json,
 };
@@ -72,6 +72,7 @@ pub struct SeedcrustRuntimeSnapshot {
 
 impl SeedcrustRuntimeSnapshot {
     pub fn from_config(cfg: &SeedcrustConfig) -> Result<Self, String> {
+        reject_remote_auth_sources(&cfg.auth)?;
         let auth = Authenticator::from_config(cfg.server.require_auth, &cfg.auth)?;
         let single_station = if cfg.server.single_station.trim().is_empty() {
             None
@@ -118,6 +119,26 @@ impl SeedcrustRuntimeSnapshot {
             capabilities: caps,
         }
     }
+}
+
+/// `seedcrust` never refreshes remote JWKS/OIDC keys, so a configured remote source would
+/// silently reject every token it signed. Reject it at startup and on reload instead.
+fn reject_remote_auth_sources(auth: &AuthConfig) -> Result<(), String> {
+    let mut unsupported = Vec::new();
+    if auth.jwt_jwks_urls.iter().any(|u| !u.trim().is_empty()) {
+        unsupported.push("auth.jwt_jwks_urls");
+    }
+    if auth.jwt_oidc_issuers.iter().any(|u| !u.trim().is_empty()) {
+        unsupported.push("auth.jwt_oidc_issuers");
+    }
+    if unsupported.is_empty() {
+        return Ok(());
+    }
+    let verb = if unsupported.len() == 1 { "is" } else { "are" };
+    Err(format!(
+        "{} {verb} unsupported by seedcrust; configure a local JWT key",
+        unsupported.join(" and ")
+    ))
 }
 
 pub fn build_tls_acceptor(cert_path: &str, key_path: &str) -> Result<TlsAcceptor, String> {
@@ -1081,6 +1102,58 @@ where
         Ok(DrainResult::MorePending)
     } else {
         Ok(DrainResult::CaughtUp)
+    }
+}
+
+#[cfg(test)]
+mod auth_config_tests {
+    use super::*;
+    use crate::config::SeedcrustConfig;
+
+    #[test]
+    fn snapshot_rejects_remote_jwt_sources() {
+        type Populate = fn(&mut SeedcrustConfig);
+        let cases: [(&str, Populate); 2] = [
+            ("jwt_jwks_urls", |cfg| {
+                cfg.auth.jwt_jwks_urls = vec!["https://idp.example/jwks.json".into()];
+            }),
+            ("jwt_oidc_issuers", |cfg| {
+                cfg.auth.jwt_oidc_issuers = vec!["https://idp.example".into()];
+            }),
+        ];
+        for (field, populate) in cases {
+            let mut cfg = SeedcrustConfig::default();
+            // Even with authentication disabled the unusable source is rejected.
+            cfg.server.require_auth = false;
+            populate(&mut cfg);
+            let err = match SeedcrustRuntimeSnapshot::from_config(&cfg) {
+                Ok(_) => panic!("remote auth source must be rejected"),
+                Err(err) => err,
+            };
+            assert!(err.contains(field), "{field}: {err}");
+            assert!(err.contains("seedcrust"), "{field}: {err}");
+        }
+
+        let mut both = SeedcrustConfig::default();
+        both.auth.jwt_jwks_urls = vec!["https://idp.example/jwks.json".into()];
+        both.auth.jwt_oidc_issuers = vec!["https://idp.example".into()];
+        let err = match SeedcrustRuntimeSnapshot::from_config(&both) {
+            Ok(_) => panic!("remote auth sources must be rejected"),
+            Err(err) => err,
+        };
+        assert!(err.contains("jwt_jwks_urls"), "{err}");
+        assert!(err.contains("jwt_oidc_issuers"), "{err}");
+    }
+
+    #[test]
+    fn snapshot_accepts_local_hs256() {
+        let mut cfg = SeedcrustConfig::default();
+        cfg.auth.jwt_hs256_secret = "local-secret".into();
+        assert!(cfg.auth.jwt_jwks_urls.is_empty());
+        assert!(cfg.auth.jwt_oidc_issuers.is_empty());
+        let snap = SeedcrustRuntimeSnapshot::from_config(&cfg).expect("local HS256 is supported");
+        let meta = snap.metadata("2024-01-01T00:00:00Z");
+        assert!(meta.capabilities.iter().any(|c| c == "AUTH:JWT"));
     }
 }
 
