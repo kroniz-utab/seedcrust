@@ -258,43 +258,53 @@ struct Indexer {
     shutdown_rx: watch::Receiver<bool>,
 }
 
+/// Watch-side state that recovery, reload and shutdown replace together.
+struct WatchState {
+    events: WatchEvents,
+    event_rx: mpsc::Receiver<PathEvent>,
+    watcher: Option<RecommendedWatcher>,
+    pending_root_watches: PendingWatches,
+    pending: PendingPaths,
+    retries: RetryPaths,
+    watch_retry: Duration,
+    watch_retry_at: Instant,
+    recover_at: Instant,
+}
+
 impl Indexer {
     async fn run(
         &mut self,
         mut reload_rx: watch::Receiver<u64>,
-        mut events: WatchEvents,
-        mut event_rx: mpsc::Receiver<PathEvent>,
+        events: WatchEvents,
+        event_rx: mpsc::Receiver<PathEvent>,
     ) {
-        let Self {
-            plugin_name,
-            base_dir,
-            state,
-            driver,
-            span_cache,
-            settings,
-            shutdown_rx,
-        } = self;
-        let (mut watcher, mut pending_root_watches) =
-            register_watches(settings, &events, plugin_name).await;
-        let mut pending = PendingPaths::default();
-        let mut retries = RetryPaths::new();
-        let mut watch_retry = WATCH_RETRY_MIN;
-        let mut watch_retry_at = Instant::now() + watch_retry;
-        let mut recover_at = Instant::now();
+        let (watcher, pending_root_watches) =
+            register_watches(&self.settings, &events, &self.plugin_name).await;
+        let mut w = WatchState {
+            events,
+            event_rx,
+            watcher,
+            pending_root_watches,
+            pending: PendingPaths::default(),
+            retries: RetryPaths::new(),
+            watch_retry: WATCH_RETRY_MIN,
+            watch_retry_at: Instant::now() + WATCH_RETRY_MIN,
+            recover_at: Instant::now(),
+        };
 
-        if !*shutdown_rx.borrow() {
+        if !*self.shutdown_rx.borrow() {
             match reconcile_all(
-                driver,
-                &settings.roots,
-                settings.first_scan,
-                Some(shutdown_rx),
+                &self.driver,
+                &self.settings.roots,
+                self.settings.first_scan,
+                Some(&self.shutdown_rx),
             )
             .await
             {
                 Ok(rep) => {
                     log_structured(
                         "INFO",
-                        plugin_name,
+                        &self.plugin_name,
                         &format!(
                             "availability startup reconciliation complete: seen={} unchanged={} appended={} reindexed={} deleted={}",
                             rep.files_seen,
@@ -306,92 +316,75 @@ impl Indexer {
                     );
                 }
                 Err(err) => {
-                    events.loss.signal();
+                    w.events.loss.signal();
                     log_structured(
                         "WARN",
-                        plugin_name,
+                        &self.plugin_name,
                         &format!("availability startup reconciliation failed: {err}"),
                     );
                 }
             }
-            publish_snapshot(state, driver, span_cache, plugin_name, shutdown_rx, true).await;
+            publish_snapshot(
+                &self.state,
+                &self.driver,
+                &self.span_cache,
+                &self.plugin_name,
+                &self.shutdown_rx,
+                true,
+            )
+            .await;
         }
 
-        let mut sweep_interval = make_sweep_interval(settings.sweep_secs);
+        let mut sweep_interval = make_sweep_interval(self.settings.sweep_secs);
         let mut reload_open = true;
 
         loop {
-            if *shutdown_rx.borrow() {
+            if *self.shutdown_rx.borrow() {
                 break;
             }
 
-            let flush_deadline = pending.deadline(settings);
-            let recover = events.loss.pending.load(Ordering::Acquire);
-            let retry_watch =
-                settings.watch_enabled && (watcher.is_none() || !pending_root_watches.is_empty());
+            let flush_deadline = w.pending.deadline(&self.settings);
+            let recover = w.events.loss.pending.load(Ordering::Acquire);
+            let retry_watch = self.settings.watch_enabled
+                && (w.watcher.is_none() || !w.pending_root_watches.is_empty());
 
             tokio::select! {
                 biased;
-                () = wait_for_shutdown(shutdown_rx) => break,
-                _ = tokio::time::sleep_until(recover_at),
-                    if recover && pending.paths.len() < settings.queue_capacity =>
+                () = wait_for_shutdown(&mut self.shutdown_rx) => break,
+                _ = tokio::time::sleep_until(w.recover_at),
+                    if recover && w.pending.paths.len() < self.settings.queue_capacity =>
                 {
-                    pending.absorb_ready(&mut event_rx, settings.queue_capacity);
-                    // Take loss before registration so losses during recovery request another pass.
-                    events.loss.pending.swap(false, Ordering::AcqRel);
-                    drop(watcher.take());
-                    (watcher, pending_root_watches) =
-                        register_watches(settings, &events, plugin_name).await;
-                    watch_retry_at = Instant::now() + watch_retry;
-                    if settings.watch_enabled && watcher.is_none() {
-                        events.loss.signal();
-                        recover_at = watch_retry_at;
-                        watch_retry = (watch_retry * 2).min(WATCH_RETRY_MAX);
-                        continue;
-                    }
-                    if let Err(err) =
-                        reconcile_all(driver, &settings.roots, settings.scan, Some(shutdown_rx)).await
-                    {
-                        events.loss.signal();
-                        recover_at = Instant::now() + WATCH_RETRY_MAX;
-                        log_structured(
-                            "WARN", plugin_name,
-                            &format!("availability watch recovery reconciliation failed: {err}"),
-                        );
-                    } else {
-                        recover_at = Instant::now();
-                    }
-                    publish_snapshot(state, driver, span_cache, plugin_name, shutdown_rx, false).await;
+                    self.recover(&mut w).await;
                 }
                 _ = tokio::time::sleep_until(flush_deadline.unwrap_or_else(Instant::now)),
                     if flush_deadline.is_some() =>
                 {
-                    pending.absorb_ready(&mut event_rx, settings.queue_capacity);
-                    if pending.deadline(settings).is_some_and(|at| at > Instant::now()) {
+                    w.pending.absorb_ready(&mut w.event_rx, self.settings.queue_capacity);
+                    if w.pending.deadline(&self.settings).is_some_and(|at| at > Instant::now()) {
                         continue;
                     }
-                    let batch = std::mem::take(&mut pending);
-                    let invalidated = batch.invalidates_root(&settings.roots);
+                    let batch = std::mem::take(&mut w.pending);
+                    let invalidated = batch.invalidates_root(&self.settings.roots);
                     if invalidated {
-                        events.loss.signal();
+                        w.events.loss.signal();
                     }
                     let mut result = process_changed_paths(
-                        driver, &settings.roots, batch.paths.into_keys(), settings.scan,
-                        plugin_name, (!invalidated && !recover).then_some(shutdown_rx),
+                        &self.driver, &self.settings.roots, batch.paths.into_keys(), self.settings.scan,
+                        &self.plugin_name, (!invalidated && !recover).then_some(&self.shutdown_rx),
                     ).await;
-                    schedule_failures(&mut result, &mut retries, &events, settings, plugin_name);
-                    result.publish(state, driver, span_cache, plugin_name, shutdown_rx).await;
+                    schedule_failures(&mut result, &mut w.retries, &w.events, &self.settings, &self.plugin_name);
+                    result.publish(&self.state, &self.driver, &self.span_cache, &self.plugin_name, &self.shutdown_rx).await;
                 }
-                _ = tokio::time::sleep_until(retries.at), if !retries.paths.is_empty() => {
+                _ = tokio::time::sleep_until(w.retries.at), if !w.retries.paths.is_empty() => {
                     let mut result = process_changed_paths(
-                        driver, &settings.roots, std::mem::take(&mut retries.paths), settings.scan,
-                        plugin_name, Some(shutdown_rx),
+                        &self.driver, &self.settings.roots, std::mem::take(&mut w.retries.paths), self.settings.scan,
+                        &self.plugin_name, Some(&self.shutdown_rx),
                     ).await;
-                    retries.delay = (retries.delay * 2).min(WATCH_RETRY_MAX);
-                    schedule_failures(&mut result, &mut retries, &events, settings, plugin_name);
-                    result.publish(state, driver, span_cache, plugin_name, shutdown_rx).await;
-                    if retries.paths.is_empty() {
-                        retries.delay = WATCH_RETRY_MIN;
+                    w.retries.delay = (w.retries.delay * 2).min(WATCH_RETRY_MAX);
+                    schedule_failures(&mut result, &mut w.retries, &w.events, &self.settings, &self.plugin_name);
+                    result.publish(&self.state, &self.driver, &self.span_cache, &self.plugin_name, &self.shutdown_rx).await;
+                    if w.retries.paths.is_empty() {
+                        w.retries.delay = WATCH_RETRY_MIN;
                     }
                 }
                 res = reload_rx.changed(), if reload_open => {
@@ -399,100 +392,180 @@ impl Indexer {
                         reload_open = false;
                         continue;
                     }
-                    event_rx.close();
-                    drop(watcher.take());
-                    drain_admitted(
-                        driver, settings, plugin_name, &mut event_rx, &mut pending, &mut retries,
-                    ).await;
-                    if *shutdown_rx.borrow() {
+                    if !self.reload(&mut w, &mut sweep_interval).await {
                         break;
                     }
-                    *settings = read_index_settings(state, base_dir.as_deref());
-                    sweep_interval = make_sweep_interval(settings.sweep_secs);
-                    retries = RetryPaths::new();
-                    (events, event_rx) =
-                        WatchEvents::channel(settings.queue_capacity, Arc::clone(&events.stopping));
-                    (watcher, pending_root_watches) =
-                        register_watches(settings, &events, plugin_name).await;
-                    watch_retry = WATCH_RETRY_MIN;
-                    watch_retry_at = Instant::now() + watch_retry;
-                    recover_at = Instant::now();
-
-                    if let Err(err) = reconcile_all(
-                        driver, &settings.roots, settings.first_scan, Some(shutdown_rx),
-                    ).await {
-                        events.loss.signal();
-                        log_structured(
-                            "WARN", plugin_name,
-                            &format!("availability reload reconciliation failed: {err}"),
-                        );
-                    }
-                    publish_snapshot(state, driver, span_cache, plugin_name, shutdown_rx, true).await;
                 }
-                () = events.loss.wake.notified() => {}
-                _ = tokio::time::sleep_until(watch_retry_at), if retry_watch => {
-                    if watcher.is_none() {
-                        events.loss.signal();
+                () = w.events.loss.wake.notified() => {}
+                _ = tokio::time::sleep_until(w.watch_retry_at), if retry_watch => {
+                    if w.watcher.is_none() {
+                        w.events.loss.signal();
                     } else {
                         let upgraded = upgrade_pending_watches_async(
-                            &mut watcher, &settings.roots, &mut pending_root_watches, plugin_name,
+                            &mut w.watcher, &self.settings.roots, &mut w.pending_root_watches, &self.plugin_name,
                         ).await;
                         let catch_up = !upgraded.is_empty();
                         if !reconcile_roots(
-                            driver, &settings.roots, upgraded, settings.scan, plugin_name,
-                            shutdown_rx,
+                            &self.driver, &self.settings.roots, upgraded, self.settings.scan, &self.plugin_name,
+                            &self.shutdown_rx,
                         ).await {
-                            events.loss.signal();
+                            w.events.loss.signal();
                         }
                         if catch_up {
-                            publish_snapshot(state, driver, span_cache, plugin_name, shutdown_rx, false).await;
+                            publish_snapshot(&self.state, &self.driver, &self.span_cache, &self.plugin_name, &self.shutdown_rx, false).await;
                         }
                     }
-                    watch_retry = (watch_retry * 2).min(WATCH_RETRY_MAX);
-                    watch_retry_at = Instant::now() + watch_retry;
+                    w.watch_retry = (w.watch_retry * 2).min(WATCH_RETRY_MAX);
+                    w.watch_retry_at = Instant::now() + w.watch_retry;
                 }
                 _ = sweep_interval.tick() => {
-                    if settings.sweep_secs > 0 {
+                    if self.settings.sweep_secs > 0 {
                         if let Err(err) = reconcile_all(
-                            driver, &settings.roots, settings.scan, Some(shutdown_rx),
+                            &self.driver, &self.settings.roots, self.settings.scan, Some(&self.shutdown_rx),
                         ).await {
                             log_structured(
-                                "WARN", plugin_name,
+                                "WARN", &self.plugin_name,
                                 &format!("availability periodic sweep failed: {err}"),
                             );
                         }
-                        publish_snapshot(state, driver, span_cache, plugin_name, shutdown_rx, true).await;
+                        publish_snapshot(&self.state, &self.driver, &self.span_cache, &self.plugin_name, &self.shutdown_rx, true).await;
                     } else {
-                        publish_snapshot(state, driver, span_cache, plugin_name, shutdown_rx, false).await;
+                        publish_snapshot(&self.state, &self.driver, &self.span_cache, &self.plugin_name, &self.shutdown_rx, false).await;
                     }
                     // Give pending events the next turn even if the sweep ran longer than its interval.
                     sweep_interval.reset();
                 }
-                Some(event) = event_rx.recv(), if pending.paths.len() < settings.queue_capacity => {
-                    pending.insert(event);
+                Some(event) = w.event_rx.recv(), if w.pending.paths.len() < self.settings.queue_capacity => {
+                    w.pending.insert(event);
                 }
             }
         }
 
-        event_rx.close();
-        drop(watcher);
-        drain_admitted(
-            driver,
-            settings,
-            plugin_name,
-            &mut event_rx,
-            &mut pending,
-            &mut retries,
+        self.shutdown_drain(&mut w).await;
+    }
+
+    async fn recover(&mut self, w: &mut WatchState) {
+        w.pending
+            .absorb_ready(&mut w.event_rx, self.settings.queue_capacity);
+        // Take loss before registration so losses during recovery request another pass.
+        w.events.loss.pending.swap(false, Ordering::AcqRel);
+        drop(w.watcher.take());
+        (w.watcher, w.pending_root_watches) =
+            register_watches(&self.settings, &w.events, &self.plugin_name).await;
+        w.watch_retry_at = Instant::now() + w.watch_retry;
+        if self.settings.watch_enabled && w.watcher.is_none() {
+            w.events.loss.signal();
+            w.recover_at = w.watch_retry_at;
+            w.watch_retry = (w.watch_retry * 2).min(WATCH_RETRY_MAX);
+            return;
+        }
+        if let Err(err) = reconcile_all(
+            &self.driver,
+            &self.settings.roots,
+            self.settings.scan,
+            Some(&self.shutdown_rx),
         )
-        .await;
-        if events.loss.pending.load(Ordering::Acquire) {
+        .await
+        {
+            w.events.loss.signal();
+            w.recover_at = Instant::now() + WATCH_RETRY_MAX;
             log_structured(
                 "WARN",
-                plugin_name,
+                &self.plugin_name,
+                &format!("availability watch recovery reconciliation failed: {err}"),
+            );
+        } else {
+            w.recover_at = Instant::now();
+        }
+        publish_snapshot(
+            &self.state,
+            &self.driver,
+            &self.span_cache,
+            &self.plugin_name,
+            &self.shutdown_rx,
+            false,
+        )
+        .await;
+    }
+
+    /// Returns false when the loop must break (shutdown seen during the drain).
+    async fn reload(
+        &mut self,
+        w: &mut WatchState,
+        sweep_interval: &mut tokio::time::Interval,
+    ) -> bool {
+        w.event_rx.close();
+        drop(w.watcher.take());
+        drain_admitted(
+            &self.driver,
+            &self.settings,
+            &self.plugin_name,
+            &mut w.event_rx,
+            &mut w.pending,
+            &mut w.retries,
+        )
+        .await;
+        if *self.shutdown_rx.borrow() {
+            return false;
+        }
+        self.settings = read_index_settings(&self.state, self.base_dir.as_deref());
+        *sweep_interval = make_sweep_interval(self.settings.sweep_secs);
+        w.retries = RetryPaths::new();
+        (w.events, w.event_rx) =
+            WatchEvents::channel(self.settings.queue_capacity, Arc::clone(&w.events.stopping));
+        (w.watcher, w.pending_root_watches) =
+            register_watches(&self.settings, &w.events, &self.plugin_name).await;
+        w.watch_retry = WATCH_RETRY_MIN;
+        w.watch_retry_at = Instant::now() + w.watch_retry;
+        w.recover_at = Instant::now();
+
+        if let Err(err) = reconcile_all(
+            &self.driver,
+            &self.settings.roots,
+            self.settings.first_scan,
+            Some(&self.shutdown_rx),
+        )
+        .await
+        {
+            w.events.loss.signal();
+            log_structured(
+                "WARN",
+                &self.plugin_name,
+                &format!("availability reload reconciliation failed: {err}"),
+            );
+        }
+        publish_snapshot(
+            &self.state,
+            &self.driver,
+            &self.span_cache,
+            &self.plugin_name,
+            &self.shutdown_rx,
+            true,
+        )
+        .await;
+        true
+    }
+
+    async fn shutdown_drain(&mut self, w: &mut WatchState) {
+        w.event_rx.close();
+        drop(w.watcher.take());
+        drain_admitted(
+            &self.driver,
+            &self.settings,
+            &self.plugin_name,
+            &mut w.event_rx,
+            &mut w.pending,
+            &mut w.retries,
+        )
+        .await;
+        if w.events.loss.pending.load(Ordering::Acquire) {
+            log_structured(
+                "WARN",
+                &self.plugin_name,
                 "availability watch recovery deferred to the next startup",
             );
         }
-        let _ = driver.checkpoint().await;
+        let _ = self.driver.checkpoint().await;
     }
 }
 
