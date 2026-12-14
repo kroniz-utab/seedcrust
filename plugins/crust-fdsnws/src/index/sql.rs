@@ -373,6 +373,55 @@ impl AvailabilityIndexDriver for SqlAvailabilityIndexDriver {
         })
     }
 
+    fn delete_files_under(
+        &self,
+        root_id: i64,
+        rel_dir: &str,
+    ) -> BoxFuture<'_, Result<u64, IndexError>> {
+        // In byte order every path below `dir` lies in ["dir/", "dir0"), since '0' follows '/'.
+        // Unlike LIKE, a range needs no wildcard escaping; each backend must compare bytes.
+        let from = format!("{rel_dir}/");
+        let to = format!("{rel_dir}0");
+        Box::pin(async move {
+            let deleted = match &self.backend {
+                SqlBackend::Sqlite { writer, .. } => sqlx::query(
+                    "DELETE FROM archive_files
+                     WHERE root_id = ? AND rel_path >= ? AND rel_path < ?",
+                )
+                .bind(root_id)
+                .bind(from)
+                .bind(to)
+                .execute(writer)
+                .await?
+                .rows_affected(),
+                SqlBackend::Postgres(pool) => sqlx::query(
+                    "DELETE FROM archive_files
+                     WHERE root_id = $1
+                       AND rel_path COLLATE \"C\" >= $2 AND rel_path COLLATE \"C\" < $3",
+                )
+                .bind(root_id)
+                .bind(from)
+                .bind(to)
+                .execute(pool)
+                .await?
+                .rows_affected(),
+                SqlBackend::Mysql(pool) => sqlx::query(
+                    "DELETE FROM archive_files
+                     WHERE root_id = ?
+                       AND CAST(rel_path AS BINARY) >= CAST(? AS BINARY)
+                       AND CAST(rel_path AS BINARY) < CAST(? AS BINARY)",
+                )
+                .bind(root_id)
+                .bind(from)
+                .bind(to)
+                .execute(pool)
+                .await?
+                .rows_affected(),
+            };
+            Ok(deleted)
+        })
+    }
+
     fn delete_files_not_in(
         &self,
         root_id: i64,
@@ -2448,5 +2497,49 @@ mod tests {
         );
         assert!(DatabaseTarget::parse("oracle://db.local/fdsn", None).is_err());
         assert!(DatabaseTarget::parse("", None).is_err());
+    }
+
+    async fn driver_with_rows(rel_paths: &[&str]) -> SqlAvailabilityIndexDriver {
+        let driver = SqlAvailabilityIndexDriver::connect_in_memory()
+            .await
+            .unwrap();
+        for rel_path in rel_paths {
+            let file = NewArchiveFile {
+                root_id: 1,
+                rel_path: (*rel_path).into(),
+                size_bytes: 1,
+                mtime_ns: 1,
+                inode: 1,
+                scanned_ns: 1,
+                replaces: ExpectedRow::Absent,
+            };
+            driver.replace_file_index(file, Vec::new()).await.unwrap();
+        }
+        driver
+    }
+
+    #[tokio::test]
+    async fn delete_files_under_removes_only_descendants_of_the_directory() {
+        let kept = [
+            "a_%", "a_%.x/f", "a_%0", "A_%/f", "ab/f", "a_b/f", "z/a_%/f",
+        ];
+        let mut all = vec!["a_%/f", "a_%/sub/f", "a_%/\u{10FFFF}"];
+        all.extend(kept);
+        let driver = driver_with_rows(&all).await;
+
+        assert_eq!(driver.delete_files_under(2, "a_%").await.unwrap(), 0);
+        assert_eq!(driver.delete_files_under(1, "a_%").await.unwrap(), 3);
+
+        let mut left: Vec<String> = driver
+            .list_files_for_root(1)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|file| file.rel_path)
+            .collect();
+        left.sort();
+        let mut expected = kept.map(String::from);
+        expected.sort();
+        assert_eq!(left, expected);
     }
 }

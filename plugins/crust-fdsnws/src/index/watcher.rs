@@ -886,7 +886,7 @@ async fn process_changed_paths(
     let mut writes = Vec::new();
     let mut written_keys = HashSet::new();
     let mut sweep_roots = HashSet::new();
-    let mut missing: HashMap<i64, HashSet<String>> = HashMap::new();
+    let mut missing = HashSet::new();
     for path in paths {
         let Some(root) = roots.iter().find(|r| path.starts_with(&r.root_path)) else {
             continue;
@@ -921,10 +921,7 @@ async fn process_changed_paths(
                         if let Some(prev) = state {
                             Some(IndexWrite::Delete(prev.file.file_id))
                         } else {
-                            missing
-                                .entry(root.root_id)
-                                .or_default()
-                                .insert(key.1.clone());
+                            missing.insert((root.root_id, key.1.clone()));
                             None
                         }
                     }),
@@ -944,33 +941,32 @@ async fn process_changed_paths(
             Err(err) => result.errors.push((vec![path], err)),
         }
     }
+    result.commit(driver, &mut writes, scan.subindex_secs).await;
     // Rows under a vanished directory need no disk walk, so shutdown drains delete them too.
-    for (root_id, prefixes) in missing {
+    for (root_id, rel_dir) in missing {
         let Some(root) = roots.iter().find(|r| r.root_id == root_id) else {
             continue;
         };
-        match driver.list_files_for_root(root_id).await {
-            Ok(files) => {
-                for file in files
-                    .iter()
-                    .filter(|f| has_missing_ancestor(&f.rel_path, &prefixes))
-                {
-                    writes.push(FileWrite {
-                        root,
-                        path: root.root_path.join(&file.rel_path),
-                        write: IndexWrite::Delete(file.file_id),
-                    });
-                    if writes.len() >= scan.batch_max_files {
-                        result.commit(driver, &mut writes, scan.subindex_secs).await;
-                    }
-                }
+        let path = root.root_path.join(&rel_dir);
+        // Checked again right before the delete: a directory that came back keeps its rows,
+        // and the events of its return reconcile it.
+        let deleted = match tokio::fs::metadata(&path).await {
+            Ok(meta) if meta.is_dir() => continue,
+            Err(err)
+                if !matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Err(err.into())
             }
-            Err(_) => {
-                sweep_roots.insert(root_id);
-            }
+            _ => driver.delete_files_under(root_id, &rel_dir).await,
+        };
+        match deleted {
+            Ok(count) => result.refresh_snapshot |= count > 0,
+            Err(err) => result.errors.push((vec![path], err)),
         }
     }
-    result.commit(driver, &mut writes, scan.subindex_secs).await;
     let Some(shutdown_rx) = sweep_shutdown_rx.filter(|rx| !*rx.borrow()) else {
         result.deferred_sweep = !sweep_roots.is_empty();
         return result;
@@ -1005,11 +1001,6 @@ fn schedule_failures(
     if result.recovery_failed {
         events.loss.signal();
     }
-}
-
-fn has_missing_ancestor(path: &str, missing: &HashSet<String>) -> bool {
-    path.match_indices('/')
-        .any(|(end, _)| missing.contains(&path[..end]))
 }
 
 #[derive(Default)]

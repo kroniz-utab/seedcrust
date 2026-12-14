@@ -387,6 +387,13 @@ pub trait AvailabilityIndexDriver: Send + Sync + fmt::Debug {
         Box::pin(apply_per_file(self, writes))
     }
 
+    /// Delete every indexed file below the directory `rel_dir` of `root_id`, without listing rows.
+    fn delete_files_under(
+        &self,
+        root_id: i64,
+        rel_dir: &str,
+    ) -> BoxFuture<'_, Result<u64, IndexError>>;
+
     /// Delete any indexed files for `root_id` whose `rel_path` is absent from `present_rel_paths`.
     fn delete_files_not_in(
         &self,

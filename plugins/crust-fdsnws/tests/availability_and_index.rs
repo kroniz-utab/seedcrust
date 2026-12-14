@@ -1980,6 +1980,14 @@ impl AvailabilityIndexDriver for CountingSqliteDriver {
         self.inner.delete_file(file_id)
     }
 
+    fn delete_files_under(
+        &self,
+        root_id: i64,
+        rel_dir: &str,
+    ) -> crust_fdsnws::index::BoxFuture<'_, Result<u64, crust_fdsnws::index::IndexError>> {
+        self.inner.delete_files_under(root_id, rel_dir)
+    }
+
     fn delete_files_not_in(
         &self,
         root_id: i64,
