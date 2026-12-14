@@ -411,6 +411,8 @@ pub struct ServerSession {
     current_slot: Option<ServerStationSlot>,
     /// Max `STATION` slots per session (`0` = unlimited).
     max_slots: usize,
+    /// Max v4 `AUTH` line length in bytes.
+    max_auth_line_bytes: usize,
     has_station_cmd: bool,
 }
 
@@ -429,6 +431,7 @@ impl ServerSession {
             slots: Vec::new(),
             current_slot: None,
             max_slots: 0,
+            max_auth_line_bytes: crate::command::DEFAULT_MAX_AUTH_LINE_BYTES,
             has_station_cmd: false,
         }
     }
@@ -436,6 +439,12 @@ impl ServerSession {
     /// Cap the number of `STATION` slots per session (`0` = unlimited).
     pub fn with_max_slots(mut self, max_slots: usize) -> Self {
         self.max_slots = max_slots;
+        self
+    }
+
+    /// Set the maximum v4 `AUTH` line length in bytes (default 8192).
+    pub fn with_max_auth_line_bytes(mut self, max_auth_line_bytes: usize) -> Self {
+        self.max_auth_line_bytes = max_auth_line_bytes;
         self
     }
 
@@ -475,16 +484,17 @@ impl ServerSession {
                 Some(self.protocol)
             }
         };
-        let cmd = match Command::parse(raw_line, parse_proto) {
-            Ok(c) => c,
-            Err(e) => {
-                return vec![ServerAction::SendReply(ServerReply::Error {
-                    code: Some(V4ErrorCode::Arguments),
-                    message: Some(e.to_string()),
-                    extended: Some(e.to_string()),
-                })];
-            }
-        };
+        let cmd =
+            match Command::parse_with_auth_limit(raw_line, parse_proto, self.max_auth_line_bytes) {
+                Ok(c) => c,
+                Err(e) => {
+                    return vec![ServerAction::SendReply(ServerReply::Error {
+                        code: Some(V4ErrorCode::Arguments),
+                        message: Some(e.to_string()),
+                        extended: Some(e.to_string()),
+                    })];
+                }
+            };
 
         if matches!(cmd, Command::Bye) {
             self.phase = ServerPhase::Closed;

@@ -103,6 +103,8 @@ pub struct ServerConfig {
     pub io_timeout_secs: u64,
     /// Max `STATION` slots per client session (`0` = unlimited).
     pub max_station_slots: usize,
+    /// Max `AUTH` line length in bytes for v4 sessions (255..=65536).
+    pub max_auth_line_bytes: usize,
 }
 
 impl Default for ServerConfig {
@@ -122,6 +124,7 @@ impl Default for ServerConfig {
             max_connections: 1024,
             io_timeout_secs: 30,
             max_station_slots: 10_000,
+            max_auth_line_bytes: 8192,
         }
     }
 }

@@ -22,6 +22,8 @@ max_connections = 1024
 io_timeout_secs = 30
 # Max STATION slots per client session (0 = unlimited).
 max_station_slots = 10000
+# Max AUTH line length in bytes for SeedLink v4 (255..=65536).
+max_auth_line_bytes = 8192
 
 [auth]
 users = []

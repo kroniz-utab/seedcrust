@@ -65,12 +65,21 @@ pub struct SeedcrustRuntimeSnapshot {
     pub io_timeout: Duration,
     pub max_connections: usize,
     pub max_station_slots: usize,
+    pub max_auth_line_bytes: usize,
     pub auth: Authenticator,
 }
 
 impl SeedcrustRuntimeSnapshot {
     pub fn from_config(cfg: &SeedcrustConfig) -> Result<Self, String> {
+        use crust_slink_proto::command::{MAX_MAX_AUTH_LINE_BYTES, MIN_MAX_AUTH_LINE_BYTES};
         let auth = Authenticator::from_config(cfg.server.require_auth, &cfg.auth)?;
+        let max_auth_line_bytes = cfg.server.max_auth_line_bytes;
+        if !(MIN_MAX_AUTH_LINE_BYTES..=MAX_MAX_AUTH_LINE_BYTES).contains(&max_auth_line_bytes) {
+            return Err(format!(
+                "server.max_auth_line_bytes must be between {MIN_MAX_AUTH_LINE_BYTES} and \
+                 {MAX_MAX_AUTH_LINE_BYTES} (got {max_auth_line_bytes})"
+            ));
+        }
         let single_station = if cfg.server.single_station.trim().is_empty() {
             None
         } else {
@@ -88,6 +97,7 @@ impl SeedcrustRuntimeSnapshot {
             io_timeout: Duration::from_secs(cfg.server.io_timeout_secs.max(1)),
             max_connections: cfg.server.max_connections.max(1),
             max_station_slots: cfg.server.max_station_slots,
+            max_auth_line_bytes,
             auth,
         })
     }
@@ -346,8 +356,9 @@ async fn handle_client_stream<S>(
         Err(_) => return,
     };
 
-    let mut session =
-        ServerSession::new(snapshot.auth.require_auth()).with_max_slots(snapshot.max_station_slots);
+    let mut session = ServerSession::new(snapshot.auth.require_auth())
+        .with_max_slots(snapshot.max_station_slots)
+        .with_max_auth_line_bytes(snapshot.max_auth_line_bytes);
     if let Some(single) = &snapshot.single_station {
         session = session.with_single_station(single.clone());
     }
@@ -1066,6 +1077,36 @@ where
 #[cfg(test)]
 mod ring_loss_tests {
     use super::*;
+
+    #[test]
+    fn auth_line_limit_config_bounds() {
+        let cfg = SeedcrustConfig::default();
+        assert_eq!(
+            SeedcrustRuntimeSnapshot::from_config(&cfg)
+                .unwrap()
+                .max_auth_line_bytes,
+            crust_slink_proto::command::DEFAULT_MAX_AUTH_LINE_BYTES
+        );
+        for ok in [255, 1024, 65_536] {
+            let mut cfg = SeedcrustConfig::default();
+            cfg.server.max_auth_line_bytes = ok;
+            assert_eq!(
+                SeedcrustRuntimeSnapshot::from_config(&cfg)
+                    .unwrap()
+                    .max_auth_line_bytes,
+                ok
+            );
+        }
+        for bad in [0, 254, 65_537] {
+            let mut cfg = SeedcrustConfig::default();
+            cfg.server.max_auth_line_bytes = bad;
+            let err = SeedcrustRuntimeSnapshot::from_config(&cfg).err().unwrap();
+            assert!(
+                err.contains("max_auth_line_bytes"),
+                "unexpected error: {err}"
+            );
+        }
+    }
 
     #[test]
     fn claiming_slot_picks_first_matching_pattern_and_caches_it() {
