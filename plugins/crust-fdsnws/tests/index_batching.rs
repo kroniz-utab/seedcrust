@@ -74,8 +74,11 @@ struct Counting {
     lists: AtomicUsize,
     /// `delete_files_not_in` calls, one per completed full-root reconcile.
     sweeps: AtomicUsize,
-    sweep_gate: Mutex<Option<(usize, Arc<(tokio::sync::Notify, tokio::sync::Notify)>)>>,
+    sweep_gate: Mutex<Option<(usize, Gate)>>,
 }
+
+/// Pair of notifies: (reached, release).
+type Gate = Arc<(tokio::sync::Notify, tokio::sync::Notify)>;
 
 impl Counting {
     async fn new() -> Arc<Self> {

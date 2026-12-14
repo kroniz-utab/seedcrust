@@ -41,9 +41,12 @@ struct HookDriver {
     sweeps: AtomicUsize,
     /// Delete this file when its state is looked up, i.e. between `metadata()` and `File::open()`.
     unlink_on_lookup: Mutex<Option<(String, PathBuf)>>,
-    restore_gate: Mutex<Option<(String, Arc<(tokio::sync::Notify, tokio::sync::Notify)>)>>,
+    restore_gate: Mutex<Option<(String, Gate)>>,
     deleted: tokio::sync::Notify,
 }
+
+/// Pair of notifies: (reached, release).
+type Gate = Arc<(tokio::sync::Notify, tokio::sync::Notify)>;
 
 impl HookDriver {
     async fn new() -> Arc<Self> {
