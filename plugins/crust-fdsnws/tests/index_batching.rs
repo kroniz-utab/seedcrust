@@ -57,9 +57,12 @@ fn append(path: &Path, bytes: &[u8]) {
 #[derive(Debug)]
 struct Counting {
     checkpoint_gate: Option<Arc<(tokio::sync::Notify, tokio::sync::Notify)>>,
+    checkpoint_gate_used: std::sync::atomic::AtomicBool,
+    fail_next_batch: std::sync::atomic::AtomicBool,
     inner: SqlAvailabilityIndexDriver,
     /// `apply_batch` calls.
     batches: AtomicUsize,
+    max_batch_writes: AtomicUsize,
     /// Per-file write calls, each its own commit.
     per_file: AtomicUsize,
     /// `list_files_for_root` calls: a full-root reconcile makes one.
@@ -75,7 +78,10 @@ impl Counting {
                 .await
                 .unwrap(),
             checkpoint_gate: None,
+            checkpoint_gate_used: std::sync::atomic::AtomicBool::new(false),
+            fail_next_batch: std::sync::atomic::AtomicBool::new(false),
             batches: AtomicUsize::new(0),
+            max_batch_writes: AtomicUsize::new(0),
             per_file: AtomicUsize::new(0),
             lists: AtomicUsize::new(0),
             sweeps: AtomicUsize::new(0),
@@ -132,6 +138,11 @@ impl AvailabilityIndexDriver for Counting {
     }
     fn apply_batch(&self, writes: Vec<IndexWrite>) -> BoxFuture<'_, Result<(), IndexError>> {
         self.batches.fetch_add(1, Ordering::SeqCst);
+        self.max_batch_writes
+            .fetch_max(writes.len(), Ordering::SeqCst);
+        if self.fail_next_batch.swap(false, Ordering::SeqCst) {
+            return Box::pin(async { Err(IndexError::Sql(sqlx::Error::PoolTimedOut)) });
+        }
         self.inner.apply_batch(writes)
     }
     fn delete_files_not_in(
@@ -159,7 +170,9 @@ impl AvailabilityIndexDriver for Counting {
     }
     fn checkpoint(&self) -> BoxFuture<'_, Result<(), IndexError>> {
         Box::pin(async {
-            if let Some(gate) = &self.checkpoint_gate {
+            if let Some(gate) = &self.checkpoint_gate
+                && !self.checkpoint_gate_used.swap(true, Ordering::SeqCst)
+            {
                 gate.0.notify_one();
                 gate.1.notified().await;
             }
@@ -327,8 +340,16 @@ async fn burst_touching_more_files_than_a_channel_holds_does_not_walk_the_archiv
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().join("arch");
     let files = write_days(&root, 2000);
-    let hook = Counting::new().await;
-    let _senders = spawn(&root, &hook, settings(400, 20_000));
+    let mut hook = Counting::new().await;
+    let mut index = settings(400, 20_000);
+    index.batch_max_files = 64;
+    let gate = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+    Arc::get_mut(&mut hook).unwrap().checkpoint_gate = Some(gate.clone());
+    let _senders = spawn(&root, &hook, index);
+    // The first checkpoint follows initial reconciliation. Watches are already installed,
+    // so releasing it gives the counting driver a deterministic startup readiness barrier.
+    gate.0.notified().await;
+    gate.1.notify_one();
     arm_watcher(&root, &hook).await;
 
     for (sta, path) in &files {
@@ -336,6 +357,73 @@ async fn burst_touching_more_files_than_a_channel_holds_does_not_walk_the_archiv
     }
     assert!(wait_until(async || covering(&hook, 20).await == 2000).await);
     assert_eq!((get(&hook.lists), get(&hook.sweeps)), (0, 0));
+    assert!(
+        get(&hook.max_batch_writes) <= 64,
+        "watcher commit exceeded batch_max_files"
+    );
+}
+
+#[tokio::test]
+async fn transient_watcher_batch_failure_recovers_without_new_events_or_sweep() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("arch");
+    let path = write_day(&root, "RETRY");
+    let hook = Counting::new().await;
+    let _senders = spawn(&root, &hook, settings(25, 100));
+    arm_watcher(&root, &hook).await;
+
+    hook.fail_next_batch.store(true, Ordering::SeqCst);
+    append(&path, &rec("RETRY", 10));
+    assert!(
+        wait_until(async || coverage(hook.as_ref(), "RETRY").await == (1, 20)).await,
+        "failed watcher batch was not recovered without another event"
+    );
+    assert_eq!(get(&hook.sweeps), 0, "periodic sweep masked missing retry");
+}
+
+#[tokio::test]
+async fn repeated_normalized_key_in_one_chunk_does_not_duplicate_gap_spans() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("arch");
+    let actual = root.join("a/b.mseed");
+    let alias = root.join(r"a\b.mseed");
+    fs::create_dir_all(actual.parent().unwrap()).unwrap();
+    fs::write(&actual, rec("ALIAS", 0)).unwrap();
+    fs::hard_link(&actual, &alias).unwrap();
+    let driver: Arc<dyn AvailabilityIndexDriver> = Arc::new(
+        SqlAvailabilityIndexDriver::connect_in_memory()
+            .await
+            .unwrap(),
+    );
+    let roots = ResolvedArchiveRoot::from_configs(&archives(&root), None);
+    reconcile_archive_root(&driver, &roots[0], 3600)
+        .await
+        .unwrap();
+    append(&actual, &rec("ALIAS", 100));
+    reconcile_archive_root(&driver, &roots[0], 3600)
+        .await
+        .unwrap();
+    assert_eq!(coverage(driver.as_ref(), "ALIAS").await, (2, 20));
+}
+
+#[tokio::test]
+async fn watcher_commit_respects_batch_max_files() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("arch");
+    let files = write_days(&root, 5);
+    let hook = Counting::new().await;
+    let mut index = settings(200, 10_000);
+    index.batch_max_files = 2;
+    let _senders = spawn(&root, &hook, index);
+    arm_watcher(&root, &hook).await;
+    for (station, path) in &files {
+        append(path, &rec(station, 10));
+    }
+    assert!(wait_until(async || covering(&hook, 20).await == 5).await);
+    assert!(
+        get(&hook.max_batch_writes) <= 2,
+        "watcher commit exceeded batch_max_files"
+    );
 }
 
 #[tokio::test]
@@ -586,4 +674,26 @@ fn zero_batching_settings_are_rejected() {
         assert!(cfg.validate().is_err(), "{:?}", cfg.index);
     }
     assert!(FdsnwsConfig::default().validate().is_ok());
+}
+
+#[test]
+fn wal_autocheckpoint_pages_fit_sqlite_pragma_integer() {
+    let accepted = FdsnwsConfig {
+        index: IndexConfig {
+            wal_autocheckpoint_pages: i32::MAX as u32,
+            ..IndexConfig::default()
+        },
+        ..Default::default()
+    };
+    assert!(accepted.validate().is_ok());
+    for pages in [i32::MAX as u32 + 1, u32::MAX] {
+        let cfg = FdsnwsConfig {
+            index: IndexConfig {
+                wal_autocheckpoint_pages: pages,
+                ..IndexConfig::default()
+            },
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_err(), "accepted WAL pages {pages}");
+    }
 }
