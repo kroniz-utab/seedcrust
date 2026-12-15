@@ -10,6 +10,16 @@ use crate::utils::{
 /// Maximum SeedLink v4 command line length in bytes including terminator.
 pub const V4_MAX_COMMAND_LEN: usize = 255;
 
+/// Default maximum length of an `AUTH` line (verb, arguments and whitespace, excluding
+/// CR/LF terminators) in SeedLink v4.
+pub const DEFAULT_MAX_AUTH_LINE_BYTES: usize = 8192;
+
+/// Minimum configurable `AUTH` line limit: the ordinary 255-byte command cap.
+pub const MIN_MAX_AUTH_LINE_BYTES: usize = V4_MAX_COMMAND_LEN;
+
+/// Maximum configurable `AUTH` line limit.
+pub const MAX_MAX_AUTH_LINE_BYTES: usize = 65_536;
+
 /// Sequence specifier for `DATA`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DataSeq {
@@ -110,15 +120,34 @@ impl Command {
     /// Parse a single SeedLink command line (with or without trailing `\r\n`, `\r`, `\n`).
     ///
     /// Enforces the 255-byte line length limit (line includes terminator) for every protocol
-    /// version. When `proto` is `Some(ProtocolVersion::V4_0)`, enforces v4-only command legality;
-    /// when `Some(V3_1)`, enforces v3-only command legality.
+    /// version and every command, except `AUTH` in an explicit v4 session, which may be up to
+    /// [`DEFAULT_MAX_AUTH_LINE_BYTES`]. When `proto` is `Some(ProtocolVersion::V4_0)`, enforces
+    /// v4-only command legality; when `Some(V3_1)`, enforces v3-only command legality.
     pub fn parse(raw_line: &str, proto: Option<ProtocolVersion>) -> Result<Self, ProtoError> {
+        Self::parse_with_auth_limit(raw_line, proto, DEFAULT_MAX_AUTH_LINE_BYTES)
+    }
+
+    /// [`Self::parse`] with a configurable `AUTH` line limit for explicit v4 sessions.
+    ///
+    /// Every other command, and every command before v4 negotiation or in v3, keeps the
+    /// 255-byte limit. `AUTH` counts raw payload bytes (verb, arguments and whitespace),
+    /// excluding only CR/LF terminators.
+    pub fn parse_with_auth_limit(
+        raw_line: &str,
+        proto: Option<ProtocolVersion>,
+        max_auth_line_bytes: usize,
+    ) -> Result<Self, ProtoError> {
         // v3 lines are capped too (a v3 client cannot send more than the v4 limit either).
-        if raw_line.len() > V4_MAX_COMMAND_LEN {
-            return Err(ProtoError::CommandTooLong {
-                len: raw_line.len(),
-                max: V4_MAX_COMMAND_LEN,
-            });
+        let payload = raw_line.trim_end_matches(['\r', '\n']);
+        // v4 AUTH counts payload bytes (verb, arguments, whitespace), excluding terminators.
+        let is_v4_auth = proto == Some(ProtocolVersion::V4_0) && first_token_is_auth(payload);
+        let (limit, len) = if is_v4_auth {
+            (max_auth_line_bytes, payload.len())
+        } else {
+            (V4_MAX_COMMAND_LEN, raw_line.len())
+        };
+        if len > limit {
+            return Err(ProtoError::CommandTooLong { len, max: limit });
         }
 
         let line = raw_line.trim_end_matches(['\r', '\n']);
@@ -551,14 +580,30 @@ impl Command {
             (_, Self::Bye) => "BYE\r\n".to_string(),
         };
 
-        if proto == ProtocolVersion::V4_0 && line.len() > V4_MAX_COMMAND_LEN {
-            return Err(ProtoError::CommandTooLong {
-                len: line.len(),
-                max: V4_MAX_COMMAND_LEN,
-            });
+        if proto == ProtocolVersion::V4_0 {
+            let (len, max) = if matches!(self, Self::Auth(_)) {
+                (
+                    line.trim_end_matches(['\r', '\n']).len(),
+                    DEFAULT_MAX_AUTH_LINE_BYTES,
+                )
+            } else {
+                (line.len(), V4_MAX_COMMAND_LEN)
+            };
+            if len > max {
+                return Err(ProtoError::CommandTooLong { len, max });
+            }
         }
         Ok(line)
     }
+}
+
+/// Whether the first whitespace-separated token is `AUTH` (case-insensitively).
+fn first_token_is_auth(payload: &str) -> bool {
+    let trimmed = payload.trim_start();
+    let verb = trimmed
+        .split_once(char::is_whitespace)
+        .map_or(trimmed, |(v, _)| v);
+    verb.eq_ignore_ascii_case("AUTH")
 }
 
 fn parse_data_args(rest: &str, proto: Option<ProtocolVersion>) -> Result<Command, ProtoError> {

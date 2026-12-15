@@ -12,10 +12,10 @@ pub mod scope;
 pub mod server;
 pub mod shm;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex as StdMutex, RwLock};
 #[cfg(not(target_os = "linux"))]
 use std::time::Duration;
 
@@ -30,8 +30,7 @@ use crate::drivers::DriverManager;
 use crate::ringbuffer::RingBuffer;
 use crate::scope::ScopeState;
 use crate::server::{
-    SeedcrustRuntimeSnapshot, ServerState, build_tls_acceptor, current_utc_iso, run_tcp_listener,
-    run_tls_listener,
+    SeedcrustRuntimeSnapshot, ServerState, build_tls_acceptor, current_utc_iso, run_listener,
 };
 use crate::shm::{IngestPipeline, ShmEgress};
 
@@ -92,6 +91,7 @@ impl SeedcrustService {
             scope: scope.clone(),
             config: Arc::clone(&runtime_snapshot),
             connections: Arc::new(RwLock::new(BTreeMap::new())),
+            per_ip: Arc::new(StdMutex::new(HashMap::new())),
             next_conn_id: Arc::new(AtomicU64::new(1)),
             started_iso,
         };
@@ -105,8 +105,9 @@ impl SeedcrustService {
             .map_err(|e| format!("failed to query TCP local addr: {e}"))?;
 
         let mut tasks = Vec::new();
-        tasks.push(tokio::spawn(run_tcp_listener(
+        tasks.push(tokio::spawn(run_listener(
             tcp_listener,
+            None,
             server_state.clone(),
             shutdown_rx.clone(),
         )));
@@ -128,9 +129,9 @@ impl SeedcrustService {
             let bound = tls_listener
                 .local_addr()
                 .map_err(|e| format!("failed to query TLS local addr: {e}"))?;
-            tasks.push(tokio::spawn(run_tls_listener(
+            tasks.push(tokio::spawn(run_listener(
                 tls_listener,
-                acceptor,
+                Some(acceptor),
                 server_state,
                 shutdown_rx.clone(),
             )));
