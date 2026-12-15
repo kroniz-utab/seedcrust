@@ -1004,14 +1004,20 @@ async fn diag_2a_shm_backfill_defers_state_checkpoint_until_yield() {
         "saved StateFile must record seq 3, never unyielded backfill seq 20"
     );
 
-    // Verify every subsequent yielded backfill record advances checkpoint by exactly 1.
+    // Verify every subsequent record advances checkpoint by exactly 1. Sequences the SHM ring
+    // still holds (17..=20 here) now come from the buffer as `Shm`; the rest from the backfill.
     for expected in 4..=20u64 {
         let rec = tokio::time::timeout(Duration::from_secs(2), rs.next_record())
             .await
             .expect("backfill record must arrive")
             .unwrap()
             .unwrap();
-        assert_eq!(rec.origin, StreamOrigin::Backfill);
+        let origin = if expected >= 17 {
+            StreamOrigin::Shm
+        } else {
+            StreamOrigin::Backfill
+        };
+        assert_eq!(rec.origin, origin, "seq {expected}");
         assert_eq!(rec.envelope.sequence, expected);
         assert_eq!(rs.last_sequence(), Some(expected));
         assert_eq!(rs.stream_progress()[0].last_seq, expected);
@@ -1194,14 +1200,20 @@ async fn diag_2c_shm_overrun_backfill_is_cancel_safe_under_tokio_select() {
     );
 
     // Resuming next_record() must keep the same backfill connection and deliver 5..=10 cleanly.
+    // 7..=10 are still in the ring, so they arrive from the buffer as `Shm`.
     let mut seqs = vec![1, 2, 3, 4];
-    for _ in 5..=10 {
+    for expected in 5..=10u64 {
         let rec = tokio::time::timeout(Duration::from_secs(2), rs.next_record())
             .await
             .expect("backfill seq must arrive after mid-stream cancel")
             .unwrap()
             .unwrap();
-        assert_eq!(rec.origin, StreamOrigin::Backfill);
+        let origin = if expected >= 7 {
+            StreamOrigin::Shm
+        } else {
+            StreamOrigin::Backfill
+        };
+        assert_eq!(rec.origin, origin, "seq {expected}");
         seqs.push(rec.envelope.sequence);
     }
     assert_eq!(seqs, (1..=10).collect::<Vec<u64>>());
@@ -1370,7 +1382,12 @@ async fn diag_2d_shm_backfill_retries_after_unexpected_eof_from_last_yielded_seq
             .expect("backfill must recover after UnexpectedEof retry")
             .unwrap()
             .unwrap();
-        assert_eq!(rec.origin, StreamOrigin::Backfill);
+        let origin = if expected >= 7 {
+            StreamOrigin::Shm
+        } else {
+            StreamOrigin::Backfill
+        };
+        assert_eq!(rec.origin, origin, "seq {expected}");
         assert_eq!(rec.envelope.sequence, expected);
         got.push(rec.envelope.sequence);
     }
@@ -1470,7 +1487,12 @@ async fn diag_2e_shm_post_backfill_does_not_thrash_spurious_overrun_gaps() {
             .expect("backfill record must arrive")
             .unwrap()
             .unwrap();
-        assert_eq!(rec.origin, StreamOrigin::Backfill);
+        let origin = if expected >= 7 {
+            StreamOrigin::Shm
+        } else {
+            StreamOrigin::Backfill
+        };
+        assert_eq!(rec.origin, origin, "seq {expected}");
         assert_eq!(rec.envelope.sequence, expected);
     }
     assert_eq!(rs.backfill_events(), 1);
@@ -1639,7 +1661,13 @@ async fn diag_2f_shm_startup_statefile_gap_triggers_backfill() {
             .expect("startup backfill record must arrive")
             .unwrap()
             .unwrap();
-        assert_eq!(rec.origin, StreamOrigin::Backfill);
+        // The ring still holds 7..=10; those arrive from the buffer as `Shm`.
+        let origin = if expected >= 7 {
+            StreamOrigin::Shm
+        } else {
+            StreamOrigin::Backfill
+        };
+        assert_eq!(rec.origin, origin, "seq {expected}");
         assert_eq!(rec.envelope.sequence, expected);
         got.push(rec.envelope.sequence);
     }
@@ -1955,6 +1983,7 @@ async fn shm_v3_backfill_handles_24bit_sequence_wraparound_above_16m() {
     }
 
     // All 7 records must yield from v3 backfill with reconstructed 64-bit sequences (no wraparound drop).
+    // The ring still holds the last four; those arrive from the buffer as `Shm`.
     let mut got = Vec::new();
     for expected in 0x00FF_FFFF..=0x0100_0005u64 {
         let rec = tokio::time::timeout(Duration::from_secs(2), rs.next_record())
@@ -1962,7 +1991,12 @@ async fn shm_v3_backfill_handles_24bit_sequence_wraparound_above_16m() {
             .expect("v3 wrapped backfill record must not be dropped")
             .unwrap()
             .unwrap();
-        assert_eq!(rec.origin, StreamOrigin::Backfill);
+        let origin = if expected >= 0x0100_0002 {
+            StreamOrigin::Shm
+        } else {
+            StreamOrigin::Backfill
+        };
+        assert_eq!(rec.origin, origin, "seq {expected:#x}");
         assert_eq!(rec.envelope.sequence, expected);
         got.push(rec.envelope.sequence);
     }

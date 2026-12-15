@@ -17,6 +17,8 @@ use crust_slink_proto::{
 const MAX_CRLF_LINE_BYTES: usize = 4 * 1024;
 const MAX_RECV_BUF_BYTES: usize = SL_HEAD_SIZE_V4 + 255 + SL_MAX_PAYLOAD_LEN_V4;
 const MAX_OVERRUN_PROBE_RETRIES: usize = 8;
+/// SHM frames read per `fill_buffer` call while a backfill runs.
+const MAX_FILL_PER_CALL: usize = 256;
 const V3_SEQ_MODULUS: u64 = 1 << 24;
 const V3_SEQ_MASK: u64 = V3_SEQ_MODULUS - 1;
 const V3_SEQ_HALF: u64 = V3_SEQ_MODULUS / 2;
@@ -57,6 +59,10 @@ pub struct StreamRecord {
 pub const DEFAULT_MAX_INFO_PENDING_RECORDS: usize = 1024;
 /// Default maximum cumulative waveform payload bytes buffered while waiting for an `INFO` reply.
 pub const DEFAULT_MAX_INFO_PENDING_BYTES: usize = 16 * 1024 * 1024;
+/// Default maximum SHM records buffered while a backfill runs (matches the default ring size).
+pub const DEFAULT_MAX_BACKFILL_BUFFER_RECORDS: usize = 4096;
+/// Default maximum SHM payload bytes buffered while a backfill runs.
+pub const DEFAULT_MAX_BACKFILL_BUFFER_BYTES: usize = 16 * 1024 * 1024;
 
 /// Configuration for opening a [`RecordStream`].
 #[derive(Debug, Clone)]
@@ -80,6 +86,11 @@ pub struct RecordStreamConfig {
     pub max_info_pending_records: usize,
     /// Maximum interleaved waveform payload bytes buffered during `request_info()`.
     pub max_info_pending_bytes: usize,
+    /// Maximum SHM records buffered while a backfill runs. Past it SHM reading pauses until the
+    /// buffer drains; nothing is dropped.
+    pub max_backfill_buffer_records: usize,
+    /// Maximum SHM payload bytes buffered while a backfill runs (may overshoot by one record).
+    pub max_backfill_buffer_bytes: usize,
     /// `shm://` with a backfill endpoint: ask the server for its ring identity (`INFO ID`
     /// `ring_epoch`) at start and after every SHM overrun. A changed epoch means the ring was
     /// recreated, so checkpoints are discarded and the stream resumes from the oldest packet.
@@ -104,6 +115,8 @@ impl RecordStreamConfig {
             shm_overrun_headroom: None,
             max_info_pending_records: DEFAULT_MAX_INFO_PENDING_RECORDS,
             max_info_pending_bytes: DEFAULT_MAX_INFO_PENDING_BYTES,
+            max_backfill_buffer_records: DEFAULT_MAX_BACKFILL_BUFFER_RECORDS,
+            max_backfill_buffer_bytes: DEFAULT_MAX_BACKFILL_BUFFER_BYTES,
             check_ring_epoch: false,
         }
     }
@@ -209,6 +222,8 @@ impl ShmStreamFilter {
 struct ShmBackfillState {
     pending: bool,
     episode_counted: bool,
+    /// The buffer-full WARN was already logged this episode.
+    buffer_full_warned: bool,
     conn: Option<ActiveSeedLinkConn>,
     connecting: Option<ConnectFuture>,
     backoff: BackoffState,
@@ -224,6 +239,7 @@ impl ShmBackfillState {
         Self {
             pending: false,
             episode_counted: false,
+            buffer_full_warned: false,
             conn: None,
             connecting: None,
             backoff: BackoffState::new(policy),
@@ -238,6 +254,7 @@ impl ShmBackfillState {
     fn start_episode(&mut self, start_seq: Option<u64>) {
         self.pending = true;
         self.episode_counted = false;
+        self.buffer_full_warned = false;
         self.conn = None;
         self.connecting = None;
         self.backoff.reset();
@@ -257,6 +274,7 @@ impl ShmBackfillState {
             .unwrap_or(0);
         self.pending = false;
         self.episode_counted = false;
+        self.buffer_full_warned = false;
         self.conn = None;
         self.connecting = None;
         self.backoff.reset();
@@ -272,12 +290,81 @@ struct ShmTransportState {
     backfill_endpoint: Option<SeedLinkEndpoint>,
     backfill: ShmBackfillState,
     filter: ShmStreamFilter,
-    lookahead: Option<WaveformEnvelope>,
+    /// SHM records read in order while a backfill runs, delivered after it.
+    buffer: VecDeque<WaveformEnvelope>,
+    /// Payload bytes held in `buffer`.
+    buffer_bytes: usize,
+    /// An `OverrunGap` seen while buffering, replayed once the buffer drains.
+    pending_overrun: Option<u64>,
     shm_synced: bool,
     last_seen_shm_seq: Option<u64>,
     epoch_probe_due: bool,
     /// Set after a failed probe so an unreachable server is retried once per backoff step, not per poll.
     epoch_probe_retry_at: Option<tokio::time::Instant>,
+}
+
+impl ShmTransportState {
+    fn push_buffered(&mut self, env: WaveformEnvelope) {
+        self.buffer_bytes = self.buffer_bytes.saturating_add(env.record.len());
+        self.buffer.push_back(env);
+    }
+
+    fn pop_buffered(&mut self) -> Option<WaveformEnvelope> {
+        let env = self.buffer.pop_front()?;
+        self.buffer_bytes = self.buffer_bytes.saturating_sub(env.record.len());
+        if self.buffer.is_empty() {
+            // Release the deque's capacity once drained.
+            self.buffer = VecDeque::new();
+            self.buffer_bytes = 0;
+        }
+        Some(env)
+    }
+
+    /// Read SHM into the buffer while a backfill runs, so the ring keeps draining and the
+    /// backfill only fetches what the ring no longer holds.
+    ///
+    /// Stops on `Empty`, on an overrun (stored in `pending_overrun` and replayed once the buffer
+    /// drains), and on a full buffer. Never appends after `pending_overrun` is set, so the buffer
+    /// stays contiguous from one SHM file. Overflow keeps the oldest records and drops nothing:
+    /// SHM reading just pauses until the buffer drains.
+    fn fill_buffer(
+        &mut self,
+        max_records: usize,
+        max_bytes: usize,
+    ) -> Result<(), RecordStreamError> {
+        if self.pending_overrun.is_some() {
+            return Ok(());
+        }
+        for _ in 0..MAX_FILL_PER_CALL {
+            if self.buffer.len() >= max_records || self.buffer_bytes >= max_bytes {
+                if !self.backfill.buffer_full_warned {
+                    self.backfill.buffer_full_warned = true;
+                    warn!(
+                        kind = "backfill_buffer_full",
+                        records = self.buffer.len(),
+                        bytes = self.buffer_bytes,
+                        max_records,
+                        max_bytes,
+                        "shm:// backfill buffer full; pausing SHM reads until it drains"
+                    );
+                }
+                break;
+            }
+            match self.reader.try_read()? {
+                ReadOutcome::Frame(frame) => {
+                    let env = WaveformEnvelope::from_ipc_frame(&frame)?;
+                    self.shm_synced = true;
+                    self.push_buffered(env);
+                }
+                ReadOutcome::Empty => break,
+                ReadOutcome::OverrunGap { missed } => {
+                    self.pending_overrun = Some(missed);
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 struct SeedLinkTransportState {
@@ -339,7 +426,9 @@ impl RecordStream {
                         backfill_endpoint: backfill.as_deref().cloned(),
                         backfill: ShmBackfillState::new(backoff_policy),
                         filter,
-                        lookahead: None,
+                        buffer: VecDeque::new(),
+                        buffer_bytes: 0,
+                        pending_overrun: None,
                         shm_synced: false,
                         last_seen_shm_seq: None,
                         epoch_probe_due: config.check_ring_epoch && backfill.is_some(),
@@ -366,7 +455,9 @@ impl RecordStream {
                             backfill_endpoint: Some(remote.clone()),
                             backfill: ShmBackfillState::new(backoff_policy),
                             filter,
-                            lookahead: None,
+                            buffer: VecDeque::new(),
+                            buffer_bytes: 0,
+                            pending_overrun: None,
                             shm_synced: false,
                             last_seen_shm_seq: None,
                             epoch_probe_due: config.check_ring_epoch,
@@ -866,13 +957,22 @@ impl RecordStream {
             };
 
             if backfill_pending {
-                if let Some(rec) = self.step_shm_backfill(io_timeout).await? {
+                if let TransportState::Shm(shm) = &mut self.transport {
+                    shm.fill_buffer(
+                        self.config.max_backfill_buffer_records,
+                        self.config.max_backfill_buffer_bytes,
+                    )?;
+                }
+                // Cancel-safe: connect, retry deadline and recv state live in the backfill state.
+                if let Ok(res) = timeout(poll_interval, self.step_shm_backfill(io_timeout)).await
+                    && let Some(rec) = res?
+                {
                     return Ok(Some(rec));
                 }
                 continue;
             }
 
-            // 2. Read from lookahead or local SHM ringbuffer.
+            // 2. Read from the backfill buffer or the local SHM ringbuffer.
             let should_sleep = {
                 let TransportState::Shm(shm) = &mut self.transport else {
                     return Err(RecordStreamError::InvalidConfig(
@@ -881,8 +981,17 @@ impl RecordStream {
                 };
 
                 let mut sleep = false;
-                let maybe_env = if let Some(env) = shm.lookahead.take() {
+                let pending_overrun = if shm.buffer.is_empty() {
+                    shm.pending_overrun.take()
+                } else {
+                    None
+                };
+                let maybe_env = if let Some(env) = shm.pop_buffered() {
                     Some(env)
+                } else if let Some(missed) = pending_overrun {
+                    // Replay an overrun seen while buffering, now that the buffer is drained.
+                    handle_shm_overrun(shm, missed, self.last_seq, self.config.check_ring_epoch)?;
+                    None
                 } else {
                     match shm.reader.try_read()? {
                         ReadOutcome::Frame(frame) => {
@@ -902,12 +1011,13 @@ impl RecordStream {
                                         "shm:// startup gap detected relative to checkpointed last_seq"
                                     );
                                     if let Some(ep) = shm.backfill_endpoint.as_ref() {
-                                        shm.lookahead = Some(env);
+                                        let (host, port, tls) = (ep.host.clone(), ep.port, ep.tls);
+                                        shm.push_buffered(env);
                                         shm.backfill.start_episode(self.last_seq);
                                         info!(
-                                            host = %ep.host,
-                                            port = ep.port,
-                                            tls = ep.tls,
+                                            host = %host,
+                                            port,
+                                            tls,
                                             last_seq = ?self.last_seq,
                                             "starting shm:// SeedLink backfill"
                                         );
@@ -932,96 +1042,12 @@ impl RecordStream {
                             None
                         }
                         ReadOutcome::OverrunGap { missed } => {
-                            // A recreated ring reattaches as an overrun; re-verify its identity.
-                            shm.epoch_probe_due =
-                                self.config.check_ring_epoch && shm.backfill_endpoint.is_some();
-                            let watermark =
-                                self.last_seq.into_iter().chain(shm.last_seen_shm_seq).max();
-                            let mut initiate_backfill = false;
-                            let mut total_missed = missed;
-                            let mut probe_retries = 0usize;
-
-                            loop {
-                                match shm.reader.try_read()? {
-                                    ReadOutcome::Frame(frame) => {
-                                        let env = WaveformEnvelope::from_ipc_frame(&frame)?;
-                                        shm.shm_synced = true;
-                                        if let Some(wm) = watermark {
-                                            if env.sequence > wm.saturating_add(1) {
-                                                warn!(
-                                                    missed = total_missed,
-                                                    last_seq = ?self.last_seq,
-                                                    shm_seq = env.sequence,
-                                                    "shm:// OverrunGap detected"
-                                                );
-                                                shm.lookahead = Some(env);
-                                                initiate_backfill = true;
-                                            } else {
-                                                info!(
-                                                    missed = total_missed,
-                                                    last_seq = ?self.last_seq,
-                                                    shm_seq = env.sequence,
-                                                    "shm:// OverrunGap already covered by last_seq; draining SHM without backfill"
-                                                );
-                                                shm.lookahead = Some(env);
-                                            }
-                                        } else {
-                                            warn!(
-                                                missed = total_missed,
-                                                last_seq = ?self.last_seq,
-                                                shm_seq = env.sequence,
-                                                "shm:// OverrunGap detected"
-                                            );
-                                            shm.lookahead = Some(env);
-                                            initiate_backfill = true;
-                                        }
-                                        break;
-                                    }
-                                    ReadOutcome::OverrunGap { missed: more } => {
-                                        total_missed = total_missed.saturating_add(more);
-                                        probe_retries += 1;
-                                        if probe_retries >= MAX_OVERRUN_PROBE_RETRIES {
-                                            shm.shm_synced = true;
-                                            warn!(
-                                                missed = total_missed,
-                                                last_seq = ?self.last_seq,
-                                                "shm:// OverrunGap detected under sustained write pressure"
-                                            );
-                                            initiate_backfill = true;
-                                            break;
-                                        }
-                                    }
-                                    ReadOutcome::Empty => {
-                                        shm.shm_synced = true;
-                                        warn!(
-                                            missed = total_missed,
-                                            last_seq = ?self.last_seq,
-                                            "shm:// OverrunGap detected"
-                                        );
-                                        initiate_backfill = true;
-                                        break;
-                                    }
-                                }
-                            }
-
-                            if initiate_backfill {
-                                if let Some(ep) = shm.backfill_endpoint.as_ref() {
-                                    shm.backfill.start_episode(self.last_seq);
-                                    info!(
-                                        host = %ep.host,
-                                        port = ep.port,
-                                        tls = ep.tls,
-                                        last_seq = ?self.last_seq,
-                                        "starting shm:// SeedLink backfill"
-                                    );
-                                } else {
-                                    warn!(
-                                        missed = total_missed,
-                                        last_seq = ?self.last_seq,
-                                        "shm:// OverrunGap cannot be backfilled: no backfill endpoint configured"
-                                    );
-                                }
-                            }
+                            handle_shm_overrun(
+                                shm,
+                                missed,
+                                self.last_seq,
+                                self.config.check_ring_epoch,
+                            )?;
                             None
                         }
                     }
@@ -1085,11 +1111,16 @@ impl RecordStream {
         if old == new {
             return;
         }
+        let buffered_dropped = match &self.transport {
+            TransportState::Shm(shm) => shm.buffer.len(),
+            _ => 0,
+        };
         warn!(
             kind = "ring_reset",
             old_epoch = %old,
             new_epoch = %new,
             last_seq = ?self.last_seq,
+            buffered_dropped,
             "ring_loss"
         );
         self.last_seq = None;
@@ -1105,6 +1136,14 @@ impl RecordStream {
         }
         if let TransportState::Shm(shm) = &mut self.transport {
             shm.last_seen_shm_seq = None;
+            // Frames buffered from the old ring carry its Sequences: keep none of them.
+            shm.buffer.clear();
+            shm.buffer_bytes = 0;
+            shm.pending_overrun = None;
+            // Skip whatever the old ring still holds unread; the replaced ring is read from its head.
+            if let Err(err) = shm.reader.seek_to_head() {
+                warn!(error = %err, "shm:// could not seek to the head of the recreated ring");
+            }
             shm.backfill.start_episode(None);
         }
     }
@@ -1281,16 +1320,8 @@ impl RecordStream {
 
         match pkt_res {
             Ok(RawPacket::End) => {
-                let last_seq = self.last_seq;
                 if let TransportState::Shm(shm) = &mut self.transport {
-                    let (recovered, duration_ms) = shm.backfill.finish_episode();
-                    clear_stale_lookahead(shm, last_seq);
-                    info!(
-                        recovered,
-                        duration_ms,
-                        last_seq = ?self.last_seq,
-                        "completed shm:// SeedLink backfill"
-                    );
+                    complete_shm_backfill(shm, self.last_seq);
                 }
                 Ok(None)
             }
@@ -1329,6 +1360,19 @@ impl RecordStream {
                                 "skipping corrupt miniSEED record during shm:// SeedLink backfill"
                             );
                             if let Some(seq) = resolved_seq {
+                                let hand_over = match &self.transport {
+                                    TransportState::Shm(shm) => shm
+                                        .buffer
+                                        .front()
+                                        .is_some_and(|front| seq >= front.sequence),
+                                    _ => false,
+                                };
+                                if hand_over {
+                                    if let TransportState::Shm(shm) = &mut self.transport {
+                                        complete_shm_backfill(shm, self.last_seq);
+                                    }
+                                    return Ok(None);
+                                }
                                 self.advance_skipped_sequence(seq, meta.station_id.as_deref());
                             }
                         }
@@ -1385,10 +1429,15 @@ impl RecordStream {
                     && !shm.backfill.gap_checked
                 {
                     shm.backfill.gap_checked = true;
+                    // Only count the gap up to the buffer's front: the buffer covers the rest.
+                    let gap_seq = shm
+                        .buffer
+                        .front()
+                        .map_or(resolved_seq, |front| resolved_seq.min(front.sequence));
                     if conn_proto == ProtocolVersion::V4_0
                         && is_plain_wildcard(&self.config.streams)
                         && let Some(resume) = shm.backfill.start_seq
-                        && let Some(skipped) = backfill_gap_skipped(resume, resolved_seq)
+                        && let Some(skipped) = backfill_gap_skipped(resume, gap_seq)
                     {
                         let total = record_ring_loss("backfill_gap", skipped);
                         warn!(
@@ -1396,12 +1445,23 @@ impl RecordStream {
                             skipped,
                             total,
                             resume_seq = resume,
-                            first_seq = resolved_seq,
+                            first_seq = gap_seq,
                             station_id = %rec.station_id,
                             protocol = "v4",
                             "ring_loss"
                         );
                     }
+                }
+
+                // The buffer already holds this Sequence and everything after it: hand over.
+                if let TransportState::Shm(shm) = &mut self.transport
+                    && shm
+                        .buffer
+                        .front()
+                        .is_some_and(|front| resolved_seq >= front.sequence)
+                {
+                    complete_shm_backfill(shm, self.last_seq);
+                    return Ok(None);
                 }
 
                 if !matches {
@@ -1832,15 +1892,19 @@ fn finish_shm_backfill_if_trailing_end(shm: &mut ShmTransportState, last_seq: Op
         && &conn.recv_buf[..3] == b"END"
     {
         conn.recv_buf.drain(..3);
-        let (recovered, duration_ms) = shm.backfill.finish_episode();
-        clear_stale_lookahead(shm, last_seq);
-        info!(
-            recovered,
-            duration_ms,
-            last_seq = ?last_seq,
-            "completed shm:// SeedLink backfill"
-        );
+        complete_shm_backfill(shm, last_seq);
     }
+}
+
+/// End the current backfill episode. The buffer stays: its records are still delivered next.
+fn complete_shm_backfill(shm: &mut ShmTransportState, last_seq: Option<u64>) {
+    let (recovered, duration_ms) = shm.backfill.finish_episode();
+    info!(
+        recovered,
+        duration_ms,
+        last_seq = ?last_seq,
+        "completed shm:// SeedLink backfill"
+    );
 }
 
 fn parse_header_meta(record: &[u8]) -> (char, Option<String>) {
@@ -2538,12 +2602,104 @@ fn note_seq_regressed(station_id: &str, seq: u64, last_seq: u64, path: &'static 
     }
 }
 
-fn clear_stale_lookahead(shm: &mut ShmTransportState, last_seq: Option<u64>) {
-    if let (Some(last), Some(env)) = (last_seq, shm.lookahead.as_ref())
-        && env.sequence <= last
-    {
-        shm.lookahead = None;
+/// An `OverrunGap` was seen: re-verify the ring identity, probe for the first surviving frame,
+/// and start a backfill when the gap is real.
+fn handle_shm_overrun(
+    shm: &mut ShmTransportState,
+    missed: u64,
+    last_seq: Option<u64>,
+    check_ring_epoch: bool,
+) -> Result<(), RecordStreamError> {
+    // A recreated ring reattaches as an overrun; re-verify its identity.
+    shm.epoch_probe_due = check_ring_epoch && shm.backfill_endpoint.is_some();
+    let watermark = last_seq.into_iter().chain(shm.last_seen_shm_seq).max();
+    let mut initiate_backfill = false;
+    let mut total_missed = missed;
+    let mut probe_retries = 0usize;
+
+    loop {
+        match shm.reader.try_read()? {
+            ReadOutcome::Frame(frame) => {
+                let env = WaveformEnvelope::from_ipc_frame(&frame)?;
+                shm.shm_synced = true;
+                if let Some(wm) = watermark {
+                    if env.sequence > wm.saturating_add(1) {
+                        warn!(
+                            missed = total_missed,
+                            last_seq = ?last_seq,
+                            shm_seq = env.sequence,
+                            "shm:// OverrunGap detected"
+                        );
+                        shm.push_buffered(env);
+                        initiate_backfill = true;
+                    } else {
+                        info!(
+                            missed = total_missed,
+                            last_seq = ?last_seq,
+                            shm_seq = env.sequence,
+                            "shm:// OverrunGap already covered by last_seq; draining SHM without backfill"
+                        );
+                        shm.push_buffered(env);
+                    }
+                } else {
+                    warn!(
+                        missed = total_missed,
+                        last_seq = ?last_seq,
+                        shm_seq = env.sequence,
+                        "shm:// OverrunGap detected"
+                    );
+                    shm.push_buffered(env);
+                    initiate_backfill = true;
+                }
+                break;
+            }
+            ReadOutcome::OverrunGap { missed: more } => {
+                total_missed = total_missed.saturating_add(more);
+                probe_retries += 1;
+                if probe_retries >= MAX_OVERRUN_PROBE_RETRIES {
+                    shm.shm_synced = true;
+                    warn!(
+                        missed = total_missed,
+                        last_seq = ?last_seq,
+                        "shm:// OverrunGap detected under sustained write pressure"
+                    );
+                    initiate_backfill = true;
+                    break;
+                }
+            }
+            ReadOutcome::Empty => {
+                shm.shm_synced = true;
+                warn!(
+                    missed = total_missed,
+                    last_seq = ?last_seq,
+                    "shm:// OverrunGap detected"
+                );
+                initiate_backfill = true;
+                break;
+            }
+        }
     }
+
+    if initiate_backfill {
+        if let Some(ep) = shm.backfill_endpoint.as_ref() {
+            let (host, port, tls) = (ep.host.clone(), ep.port, ep.tls);
+            shm.backfill.start_episode(last_seq);
+            info!(
+                host = %host,
+                port,
+                tls,
+                last_seq = ?last_seq,
+                "starting shm:// SeedLink backfill"
+            );
+        } else {
+            warn!(
+                missed = total_missed,
+                last_seq = ?last_seq,
+                "shm:// OverrunGap cannot be backfilled: no backfill endpoint configured"
+            );
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
