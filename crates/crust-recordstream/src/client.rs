@@ -2049,6 +2049,7 @@ async fn connect_and_negotiate(
     })?;
 
     // 2. SLPROTO / CAPABILITIES / USERAGENT / AUTH / BATCH
+    let mut batch_active = false;
     if proto == ProtocolVersion::V4_0 {
         let cmd = Command::SlProto { major: 4, minor: 0 }.to_wire(proto)?;
         write_all_timed(&mut stream, cmd.as_bytes(), io_timeout).await?;
@@ -2086,8 +2087,11 @@ async fn connect_and_negotiate(
         if hs.batch_mode && !hs.info_only {
             let batch_cmd = Command::Batch.to_wire(proto)?;
             write_all_timed(&mut stream, batch_cmd.as_bytes(), io_timeout).await?;
-            let _ =
+            let reply =
                 ServerReply::parse(&read_crlf_line(&mut stream, &mut recv_buf, io_timeout).await?)?;
+            // A rejected BATCH is not an error: the server stays in acknowledged mode and
+            // replies to every command, so keep reading acks (mirrors libslink).
+            batch_active = reply.is_ok();
         }
     }
 
@@ -2136,10 +2140,10 @@ async fn connect_and_negotiate(
                 let wire = cmd.to_wire(proto)?;
                 write_all_timed(&mut stream, wire.as_bytes(), io_timeout).await?;
                 let expects_ack = match cmd {
-                    Command::Select(_) => !hs.batch_mode || is_uni,
-                    Command::Station(_) => !hs.batch_mode,
+                    Command::Select(_) => !batch_active || is_uni,
+                    Command::Station(_) => !batch_active,
                     Command::Data { .. } | Command::Fetch { .. } | Command::Time { .. } => {
-                        !is_uni && !hs.batch_mode
+                        !is_uni && !batch_active
                     }
                     Command::End => false,
                     _ => false,
