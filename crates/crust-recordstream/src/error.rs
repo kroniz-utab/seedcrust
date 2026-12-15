@@ -24,6 +24,9 @@ pub enum RecordStreamError {
     #[error("invalid configuration (not retrying): {0}")]
     InvalidConfig(String),
 
+    #[error("SeedLink server accepted none of the configured stations: {0}")]
+    NoStationsAccepted(String),
+
     #[error("SeedLink protocol error: {0}")]
     Protocol(#[from] crust_slink_proto::ProtoError),
 
