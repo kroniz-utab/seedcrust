@@ -128,6 +128,8 @@ struct ActiveSeedLinkConn {
     recv_buf: Vec<u8>,
     read_deadline: Option<tokio::time::Instant>,
     pending_write: Option<PendingWrite>,
+    /// `(station id, server message)` of every `STATION` the server refused.
+    rejected: Vec<(String, String)>,
 }
 
 struct ShmStreamFilterEntry {
@@ -304,6 +306,8 @@ pub struct RecordStream {
     backfill_events: u64,
     /// Last known server ring identity (opaque string); persisted in the state file.
     ring_epoch: Option<String>,
+    /// Stations refused by the latest connection, so reconnects only log changes.
+    rejected_stations: Vec<String>,
 }
 
 impl RecordStream {
@@ -346,6 +350,7 @@ impl RecordStream {
                     last_seq: initial_last_seq,
                     backfill_events: 0,
                     ring_epoch: None,
+                    rejected_stations: Vec::new(),
                 })
             }
             StreamEndpoint::Auto { shm_path, remote } => {
@@ -372,6 +377,7 @@ impl RecordStream {
                         last_seq: initial_last_seq,
                         backfill_events: 0,
                         ring_epoch: None,
+                        rejected_stations: Vec::new(),
                     });
                 }
 
@@ -398,6 +404,7 @@ impl RecordStream {
                     last_seq: initial_last_seq,
                     backfill_events: 0,
                     ring_epoch: None,
+                    rejected_stations: Vec::new(),
                 };
                 stream.ensure_seedlink_connected(None).await?;
                 Ok(stream)
@@ -420,6 +427,7 @@ impl RecordStream {
                     last_seq: initial_last_seq,
                     backfill_events: 0,
                     ring_epoch: None,
+                    rejected_stations: Vec::new(),
                 };
                 stream.ensure_seedlink_connected(None).await?;
                 Ok(stream)
@@ -471,6 +479,7 @@ impl RecordStream {
             last_seq: None,
             backfill_events: 0,
             ring_epoch: None,
+            rejected_stations: Vec::new(),
         })
     }
 
@@ -557,6 +566,11 @@ impl RecordStream {
     /// Last known server ring identity, if any.
     pub fn ring_epoch(&self) -> Option<&str> {
         self.ring_epoch.as_deref()
+    }
+
+    /// Stations the upstream refused during the latest connection.
+    pub fn rejected_stations(&self) -> &[String] {
+        &self.rejected_stations
     }
 
     /// Export current per-stream progress as a [`StateFile`] and write it atomically to `path`.
@@ -1208,6 +1222,7 @@ impl RecordStream {
 
             match connect_res {
                 Ok(new_conn) => {
+                    note_rejected_stations(&mut self.rejected_stations, &new_conn.rejected);
                     let should_count = if let TransportState::Shm(shm) = &mut self.transport {
                         shm.backfill.conn = Some(new_conn);
                         if !shm.backfill.episode_counted {
@@ -1502,6 +1517,7 @@ impl RecordStream {
 
             match connect_res {
                 Ok(new_conn) => {
+                    note_rejected_stations(&mut self.rejected_stations, &new_conn.rejected);
                     self.session.protocol = Some(new_conn.protocol);
                     sl.next_retry_at = None;
                     sl.awaiting_keepalive = false;
@@ -1511,6 +1527,12 @@ impl RecordStream {
                 Err(e @ RecordStreamError::AuthFailed(_))
                 | Err(e @ RecordStreamError::InvalidConfig(_))
                 | Err(e @ RecordStreamError::TlsConfig(_)) => {
+                    return Err(e);
+                }
+                // At startup this is a configuration mistake; later it may be an upstream hiccup.
+                Err(e @ RecordStreamError::NoStationsAccepted(_))
+                    if self.session.protocol.is_none() =>
+                {
                     return Err(e);
                 }
                 Err(e) => {
@@ -1927,10 +1949,58 @@ async fn flush_pending_write(conn: &mut ActiveSeedLinkConn) -> Result<(), Record
 
 async fn connect_and_negotiate_owned(
     endpoint: SeedLinkEndpoint,
-    hs: ClientHandshake,
+    mut hs: ClientHandshake,
     io_timeout: Duration,
 ) -> Result<ActiveSeedLinkConn, RecordStreamError> {
-    connect_and_negotiate(&endpoint, &hs, io_timeout).await
+    let mut rejected = Vec::new();
+    loop {
+        let mut conn = connect_and_negotiate(&endpoint, &hs, io_timeout).await?;
+        // v3 skips a refused station in place; only v4 has to start over.
+        if conn.protocol == ProtocolVersion::V3_1 || conn.rejected.is_empty() {
+            conn.rejected.append(&mut rejected);
+            return Ok(conn);
+        }
+        // The pipelined SELECT/DATA of a refused v4 station may have changed the previous
+        // station's subscription, so negotiate the accepted ones on a clean connection.
+        hs.streams
+            .retain(|st| !conn.rejected.iter().any(|(id, _)| *id == st.station_id));
+        rejected.append(&mut conn.rejected);
+        if hs.streams.is_empty() {
+            return Err(no_stations_accepted(&rejected));
+        }
+    }
+}
+
+fn no_stations_accepted(rejected: &[(String, String)]) -> RecordStreamError {
+    let list: Vec<String> = rejected
+        .iter()
+        .map(|(id, reason)| format!("{id} ({reason})"))
+        .collect();
+    RecordStreamError::NoStationsAccepted(list.join(", "))
+}
+
+/// Log stations that became refused or accepted since the previous connection.
+fn note_rejected_stations(known: &mut Vec<String>, rejected: &[(String, String)]) {
+    for (station_id, reason) in rejected {
+        if !known.contains(station_id) {
+            warn!(%station_id, %reason, "SeedLink server rejected station; continuing without it");
+        }
+    }
+    for station_id in known.iter() {
+        if !rejected.iter().any(|(id, _)| id == station_id) {
+            info!(%station_id, "SeedLink server accepts station again");
+        }
+    }
+    *known = rejected.iter().map(|(id, _)| id.clone()).collect();
+}
+
+fn reject_reason(reply: ServerReply) -> Option<String> {
+    match reply {
+        ServerReply::Error {
+            message, extended, ..
+        } => Some(message.or(extended).unwrap_or_else(|| "ERROR".into())),
+        _ => None,
+    }
 }
 
 enum RawPacket {
@@ -2091,6 +2161,8 @@ async fn connect_and_negotiate(
         }
     }
 
+    let mut rejected: Vec<(String, String)> = Vec::new();
+
     // 3. Stream negotiation (STATION / SELECT / DATA / FETCH / TIME / END / ENDFETCH)
     if !hs.info_only {
         let commands = hs.build_stream_commands(proto)?;
@@ -2105,6 +2177,7 @@ async fn connect_and_negotiate(
                 (&commands[..], None)
             };
 
+            let mut skipping = false;
             for chunk in pipeline.chunks(100) {
                 let mut batch_wire = String::new();
                 for c in chunk {
@@ -2115,7 +2188,13 @@ async fn connect_and_negotiate(
                     let reply = ServerReply::parse(
                         &read_crlf_line(&mut stream, &mut recv_buf, io_timeout).await?,
                     )?;
-                    if let ServerReply::Error { code, message, .. } = reply {
+                    if let Command::Station(arg) = c {
+                        let reason = reject_reason(reply);
+                        skipping = reason.is_some();
+                        rejected.extend(reason.map(|r| (arg.to_station_id(), r)));
+                        continue;
+                    }
+                    if !skipping && let ServerReply::Error { code, message, .. } = reply {
                         return Err(RecordStreamError::Protocol(ProtoError::InvalidCommand(
                             format!("{c:?} rejected ({code:?}): {}", message.unwrap_or_default()),
                         )));
@@ -2123,7 +2202,9 @@ async fn connect_and_negotiate(
                 }
             }
 
-            if let Some(end_cmd) = terminator {
+            if rejected.is_empty()
+                && let Some(end_cmd) = terminator
+            {
                 let wire = end_cmd.to_wire(proto)?;
                 write_all_timed(&mut stream, wire.as_bytes(), io_timeout).await?;
             }
@@ -2132,7 +2213,19 @@ async fn connect_and_negotiate(
                 && !commands
                     .iter()
                     .any(|c| matches!(c, Command::Station(_) | Command::End));
+            let mut skipping = false;
+            let mut accepted = 0usize;
             for cmd in &commands {
+                match cmd {
+                    Command::Station(_) => skipping = false,
+                    Command::End if accepted == 0 && !rejected.is_empty() => {
+                        return Err(no_stations_accepted(&rejected));
+                    }
+                    Command::End => {}
+                    // Some servers would apply this to the previously accepted station.
+                    _ if skipping => continue,
+                    _ => {}
+                }
                 let wire = cmd.to_wire(proto)?;
                 write_all_timed(&mut stream, wire.as_bytes(), io_timeout).await?;
                 let expects_ack = match cmd {
@@ -2148,7 +2241,15 @@ async fn connect_and_negotiate(
                     let reply = ServerReply::parse(
                         &read_crlf_line(&mut stream, &mut recv_buf, io_timeout).await?,
                     )?;
-                    if !reply.is_ok()
+                    if let Command::Station(arg) = cmd {
+                        match reject_reason(reply) {
+                            Some(reason) => {
+                                skipping = true;
+                                rejected.push((arg.to_station_id(), reason));
+                            }
+                            None => accepted += 1,
+                        }
+                    } else if !reply.is_ok()
                         && matches!(
                             cmd,
                             Command::Select(_)
@@ -2172,6 +2273,7 @@ async fn connect_and_negotiate(
         recv_buf,
         read_deadline: None,
         pending_write: None,
+        rejected,
     })
 }
 
@@ -2503,6 +2605,7 @@ mod tests {
             recv_buf: Vec::new(),
             read_deadline: None,
             pending_write: None,
+            rejected: Vec::new(),
         };
         tokio::spawn(async move {
             let mut hdr = Vec::with_capacity(17);
@@ -2533,6 +2636,7 @@ mod tests {
             recv_buf: Vec::new(),
             read_deadline: None,
             pending_write: None,
+            rejected: Vec::new(),
         };
         let writer = tokio::spawn(async move {
             let mut hdr = Vec::with_capacity(17 + 255);

@@ -2,7 +2,8 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::symlink;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crust_mseed::{Encoding, NsTime, PackOptions, SampleSlice, SourceId, pack_v2, pack_v3};
 use seedcrust::SeedcrustService;
@@ -11,11 +12,14 @@ use seedcrust::config::{
     SeedcrustConfig,
 };
 use seedcrust::drivers::Driver;
+use seedcrust::drivers::chain::ChainDriver;
 use seedcrust::drivers::legacy_pipe::{
     LegacyPipeDriver, PLUGIN_FD, PLUGIN_HEADER_SIZE, PluginPacketHeader, PluginPacketType,
 };
 use seedcrust::drivers::mseedscan::MseedScanDriver;
 use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 
 static FD_LOCK: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
@@ -231,6 +235,82 @@ async fn chain_driver_cascades_from_upstream_seedcrust_with_statefile() {
 
 fn build_ms3_with_seq(sid_str: &str, tag: i32) -> Vec<u8> {
     make_ms3(sid_str, tag)
+}
+
+/// SeedLink v3 server that refuses every `STATION`; records each connection's instant.
+async fn spawn_rejecting_seedlink() -> (u16, Arc<std::sync::Mutex<Vec<Instant>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let attempts: Arc<std::sync::Mutex<Vec<Instant>>> = Arc::default();
+    let log = Arc::clone(&attempts);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            log.lock().unwrap().push(Instant::now());
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 1024];
+                loop {
+                    let Ok(n) = socket.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    while let Some(pos) = buf.windows(2).position(|w| w == b"\r\n") {
+                        let line: Vec<u8> = buf.drain(..pos + 2).collect();
+                        let line = String::from_utf8_lossy(&line);
+                        let reply = if line.starts_with("HELLO") {
+                            "SeedLink v3.3 (mock)\r\nmock\r\n"
+                        } else if line.starts_with("STATION") {
+                            "ERROR\r\n"
+                        } else {
+                            "OK\r\n"
+                        };
+                        if socket.write_all(reply.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (port, attempts)
+}
+
+#[tokio::test]
+async fn chain_driver_backs_off_exponentially_when_no_station_is_accepted() {
+    let (port, attempts) = spawn_rejecting_seedlink().await;
+    let cfg = ChainDriverConfig {
+        name: "rejected".into(),
+        enabled: true,
+        endpoint: format!("slink://127.0.0.1:{port}"),
+        protocol: "v3".into(),
+        stations: vec!["IA_BAD".into()],
+        backoff_initial_ms: 50,
+        backoff_max_ms: 2000,
+        ..Default::default()
+    };
+    let mut driver = ChainDriver::new(cfg);
+    let (tx, _rx) = tokio::sync::mpsc::channel(4);
+    driver.start(tx).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    driver.stop().await.unwrap();
+
+    let times = attempts.lock().unwrap().clone();
+    let gaps: Vec<Duration> = times.windows(2).map(|w| w[1] - w[0]).collect();
+    assert!(
+        gaps.first()
+            .is_some_and(|g| *g < Duration::from_millis(300)),
+        "first retry should use the configured initial backoff, not a fixed sleep: {gaps:?}"
+    );
+    assert!(
+        gaps.iter().any(|g| *g >= Duration::from_millis(400)),
+        "no exponential growth: {gaps:?}"
+    );
 }
 
 #[tokio::test]
