@@ -1272,16 +1272,8 @@ impl RecordStream {
 
         match pkt_res {
             Ok(RawPacket::End) => {
-                let last_seq = self.last_seq;
                 if let TransportState::Shm(shm) = &mut self.transport {
-                    let (recovered, duration_ms) = shm.backfill.finish_episode();
-                    clear_stale_buffer(shm, last_seq);
-                    info!(
-                        recovered,
-                        duration_ms,
-                        last_seq = ?self.last_seq,
-                        "completed shm:// SeedLink backfill"
-                    );
+                    complete_shm_backfill(shm, self.last_seq);
                 }
                 Ok(None)
             }
@@ -1320,6 +1312,19 @@ impl RecordStream {
                                 "skipping corrupt miniSEED record during shm:// SeedLink backfill"
                             );
                             if let Some(seq) = resolved_seq {
+                                let hand_over = match &self.transport {
+                                    TransportState::Shm(shm) => shm
+                                        .buffer
+                                        .front()
+                                        .is_some_and(|front| seq >= front.sequence),
+                                    _ => false,
+                                };
+                                if hand_over {
+                                    if let TransportState::Shm(shm) = &mut self.transport {
+                                        complete_shm_backfill(shm, self.last_seq);
+                                    }
+                                    return Ok(None);
+                                }
                                 self.advance_skipped_sequence(seq, meta.station_id.as_deref());
                             }
                         }
@@ -1376,10 +1381,15 @@ impl RecordStream {
                     && !shm.backfill.gap_checked
                 {
                     shm.backfill.gap_checked = true;
+                    // Only count the gap up to the buffer's front: the buffer covers the rest.
+                    let gap_seq = shm
+                        .buffer
+                        .front()
+                        .map_or(resolved_seq, |front| resolved_seq.min(front.sequence));
                     if conn_proto == ProtocolVersion::V4_0
                         && is_plain_wildcard(&self.config.streams)
                         && let Some(resume) = shm.backfill.start_seq
-                        && let Some(skipped) = backfill_gap_skipped(resume, resolved_seq)
+                        && let Some(skipped) = backfill_gap_skipped(resume, gap_seq)
                     {
                         let total = record_ring_loss("backfill_gap", skipped);
                         warn!(
@@ -1387,12 +1397,23 @@ impl RecordStream {
                             skipped,
                             total,
                             resume_seq = resume,
-                            first_seq = resolved_seq,
+                            first_seq = gap_seq,
                             station_id = %rec.station_id,
                             protocol = "v4",
                             "ring_loss"
                         );
                     }
+                }
+
+                // The buffer already holds this Sequence and everything after it: hand over.
+                if let TransportState::Shm(shm) = &mut self.transport
+                    && shm
+                        .buffer
+                        .front()
+                        .is_some_and(|front| resolved_seq >= front.sequence)
+                {
+                    complete_shm_backfill(shm, self.last_seq);
+                    return Ok(None);
                 }
 
                 if !matches {
@@ -1823,15 +1844,19 @@ fn finish_shm_backfill_if_trailing_end(shm: &mut ShmTransportState, last_seq: Op
         && &conn.recv_buf[..3] == b"END"
     {
         conn.recv_buf.drain(..3);
-        let (recovered, duration_ms) = shm.backfill.finish_episode();
-        clear_stale_buffer(shm, last_seq);
-        info!(
-            recovered,
-            duration_ms,
-            last_seq = ?last_seq,
-            "completed shm:// SeedLink backfill"
-        );
+        complete_shm_backfill(shm, last_seq);
     }
+}
+
+/// End the current backfill episode. The buffer stays: its records are still delivered next.
+fn complete_shm_backfill(shm: &mut ShmTransportState, last_seq: Option<u64>) {
+    let (recovered, duration_ms) = shm.backfill.finish_episode();
+    info!(
+        recovered,
+        duration_ms,
+        last_seq = ?last_seq,
+        "completed shm:// SeedLink backfill"
+    );
 }
 
 fn parse_header_meta(record: &[u8]) -> (char, Option<String>) {
@@ -2526,14 +2551,6 @@ fn note_seq_regressed(station_id: &str, seq: u64, last_seq: u64, path: &'static 
             kind = "seq_regressed",
             skipped, total, station_id, seq, last_seq, path, "ring_loss"
         );
-    }
-}
-
-fn clear_stale_buffer(shm: &mut ShmTransportState, last_seq: Option<u64>) {
-    if let Some(last) = last_seq
-        && shm.buffer.front().is_some_and(|env| env.sequence <= last)
-    {
-        shm.pop_buffered();
     }
 }
 
