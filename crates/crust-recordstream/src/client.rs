@@ -568,6 +568,11 @@ impl RecordStream {
         self.ring_epoch.as_deref()
     }
 
+    /// Stations the upstream refused during the latest connection.
+    pub fn rejected_stations(&self) -> &[String] {
+        &self.rejected_stations
+    }
+
     /// Export current per-stream progress as a [`StateFile`] and write it atomically to `path`.
     pub fn save_state(
         &self,
