@@ -19,7 +19,6 @@ const JWKS_HTTP_TIMEOUT_SECS: u64 = 10;
 
 #[derive(Debug, Clone)]
 pub(crate) enum JwkKeyMaterial {
-    Hs256(Vec<u8>),
     Ed25519(Vec<u8>),
     RsaPkcs1Der(Vec<u8>),
 }
@@ -49,6 +48,13 @@ pub(crate) struct JwksCache {
     refresh_lock: Mutex<()>,
 }
 
+fn client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(JWKS_HTTP_TIMEOUT_SECS))
+        // Also applies to every redirect hop.
+        .https_only(true)
+}
+
 impl JwksCache {
     pub(crate) fn new(
         jwks_urls: Vec<String>,
@@ -60,12 +66,9 @@ impl JwksCache {
         // never panics when transitive dependencies pull multiple providers.
         let _ = rustls::crypto::ring::default_provider().install_default();
 
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(JWKS_HTTP_TIMEOUT_SECS))
-            .build()
-            .map_err(|e| {
-                AuthError::InvalidConfig(format!("failed to build JWKS HTTP client: {e}"))
-            })?;
+        let client = client_builder().build().map_err(|e| {
+            AuthError::InvalidConfig(format!("failed to build JWKS HTTP client: {e}"))
+        })?;
 
         Ok(Self {
             jwks_urls,
@@ -126,15 +129,11 @@ impl JwksCache {
         let mut errors = Vec::new();
 
         for issuer in &self.oidc_issuers {
-            let trimmed = issuer.trim().trim_end_matches('/');
-            if trimmed.is_empty() {
-                continue;
-            }
-            let discovery_url = format!("{trimmed}/.well-known/openid-configuration");
+            let discovery_url = format!("{issuer}/.well-known/openid-configuration");
             match self.fetch_oidc_jwks_uri(&discovery_url).await {
                 Ok(jwks_uri) => target_urls.push(jwks_uri),
                 Err(err) => {
-                    warn!(issuer = trimmed, error = %err, "OIDC discovery fetch failed");
+                    warn!(issuer = %issuer, error = %err, "OIDC discovery fetch failed");
                     errors.push(err);
                 }
             }
@@ -144,17 +143,13 @@ impl JwksCache {
         let mut any_success = false;
 
         for url in &target_urls {
-            let trimmed = url.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            match self.fetch_jwks_url(trimmed).await {
+            match self.fetch_jwks_url(url).await {
                 Ok(mut keys) => {
                     any_success = true;
                     fetched_keys.append(&mut keys);
                 }
                 Err(err) => {
-                    warn!(jwks_url = trimmed, error = %err, "JWKS fetch failed");
+                    warn!(jwks_url = %url, error = %err, "JWKS fetch failed");
                     errors.push(err);
                 }
             }
@@ -199,8 +194,10 @@ impl JwksCache {
             .await
             .map_err(|e| format!("parse OIDC discovery {discovery_url}: {e}"))?;
         let uri = doc.jwks_uri.trim();
-        if uri.is_empty() {
-            return Err(format!("OIDC discovery {discovery_url} has empty jwks_uri"));
+        if !is_https(uri) {
+            return Err(format!(
+                "OIDC discovery {discovery_url} jwks_uri is not an https:// URL"
+            ));
         }
         Ok(uri.to_string())
     }
@@ -271,17 +268,10 @@ impl JwtVerifier {
             None => None,
         };
 
-        let jwks_urls: Vec<String> = cfg
-            .jwt_jwks_urls
+        let jwks_urls = https_urls("jwt_jwks_urls", &cfg.jwt_jwks_urls)?;
+        let oidc_issuers: Vec<String> = https_urls("jwt_oidc_issuers", &cfg.jwt_oidc_issuers)?
             .iter()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        let oidc_issuers: Vec<String> = cfg
-            .jwt_oidc_issuers
-            .iter()
-            .map(|s| s.trim().trim_end_matches('/').to_string())
-            .filter(|s| !s.is_empty())
+            .map(|s| s.trim_end_matches('/').to_string())
             .collect();
 
         let jwks = Arc::new(JwksCache::new(
@@ -539,10 +529,6 @@ fn verify_with_jwk_material(
     sig_bytes: &[u8],
 ) -> Result<(), ()> {
     match material {
-        JwkKeyMaterial::Hs256(secret) => {
-            let key = hmac::Key::new(hmac::HMAC_SHA256, secret);
-            hmac::verify(&key, signing_input, sig_bytes).map_err(|_| ())
-        }
         JwkKeyMaterial::Ed25519(pubkey) => UnparsedPublicKey::new(&ED25519, pubkey)
             .verify(signing_input, sig_bytes)
             .map_err(|_| ()),
@@ -575,7 +561,6 @@ struct JwkEntry {
     x: Option<String>,
     n: Option<String>,
     e: Option<String>,
-    k: Option<String>,
 }
 
 fn parse_jwk_entry(entry: JwkEntry) -> Result<Option<CachedJwk>, String> {
@@ -631,24 +616,8 @@ fn parse_jwk_entry(entry: JwkEntry) -> Result<Option<CachedJwk>, String> {
                 material: JwkKeyMaterial::Ed25519(x_bytes),
             }))
         }
-        "oct" => {
-            let alg = entry.alg.unwrap_or_else(|| "HS256".to_string());
-            if alg != "HS256" {
-                return Err(format!("unsupported oct JWK alg '{alg}'"));
-            }
-            let k_b64 = entry.k.ok_or_else(|| "oct JWK missing 'k'".to_string())?;
-            let k_bytes = URL_SAFE_NO_PAD
-                .decode(k_b64)
-                .map_err(|_| "oct JWK invalid 'k' base64url".to_string())?;
-            if k_bytes.is_empty() {
-                return Err("oct JWK 'k' is empty".to_string());
-            }
-            Ok(Some(CachedJwk {
-                kid: entry.kid,
-                alg,
-                material: JwkKeyMaterial::Hs256(k_bytes),
-            }))
-        }
+        // A symmetric key published by a remote endpoint is not a secret: never trust it.
+        "oct" => Ok(None),
         other => Err(format!("unsupported JWK kty '{other}'")),
     }
 }
@@ -738,6 +707,29 @@ struct JwtClaims {
     nbf: Option<u64>,
     stations: Option<Vec<String>>,
     memberof: Option<JwtMemberOf>,
+}
+
+fn is_https(url: &str) -> bool {
+    // `Url::parse` rejects an `https` URL without a host.
+    reqwest::Url::parse(url).is_ok_and(|u| u.scheme() == "https")
+}
+
+/// Trim configured key sources and require each one to be an absolute `https://` URL.
+fn https_urls(field: &str, raw: &[String]) -> Result<Vec<String>, AuthError> {
+    raw.iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let url = s.trim();
+            if is_https(url) {
+                Ok(url.to_string())
+            } else {
+                // The value is not echoed: it may carry userinfo credentials.
+                Err(AuthError::InvalidConfig(format!(
+                    "auth.{field}[{i}] must be an absolute https:// URL with a host"
+                )))
+            }
+        })
+        .collect()
 }
 
 fn non_empty(s: &str) -> Option<String> {
@@ -851,3 +843,7 @@ fn read_der_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8]), AuthError> {
     }
     Ok((tag, &input[hdr_len..end], &input[end..]))
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests;

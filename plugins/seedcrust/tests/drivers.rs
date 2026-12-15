@@ -696,6 +696,41 @@ async fn reload_with_only_auth_change_keeps_drivers_running() {
 }
 
 #[tokio::test]
+async fn reload_with_remote_auth_source_keeps_active_snapshot_and_drivers() {
+    let _fd_guard = FD_LOCK.read().await;
+    let dir = TempDir::new().unwrap();
+    let (svc, cfg, pid_file) = start_pid_driver_service(&dir, 600).await;
+    let pid = read_pid(&pid_file).await;
+
+    let mut local = cfg.clone();
+    local.auth.jwt_hs256_secret = "local-secret".into();
+    svc.reload(&local, None).await.unwrap();
+    let caps = |svc: &SeedcrustService| {
+        svc.runtime_snapshot
+            .read()
+            .unwrap()
+            .metadata("2024-01-01T00:00:00Z")
+            .capabilities
+    };
+    assert!(caps(&svc).iter().any(|c| c == "AUTH:JWT"));
+
+    let mut bad = local.clone();
+    bad.auth.jwt_jwks_urls = vec!["https://idp.example/jwks.json".into()];
+    let err = svc
+        .reload(&bad, None)
+        .await
+        .expect_err("remote auth source must be rejected on reload");
+    assert!(err.contains("jwt_jwks_urls"), "{err}");
+
+    // The failed reload replaced neither the auth snapshot nor the running driver.
+    assert!(caps(&svc).iter().any(|c| c == "AUTH:JWT"));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(read_pid(&pid_file).await, pid, "driver was restarted");
+    assert!(pid_alive(pid), "driver process was killed");
+    svc.shutdown().await;
+}
+
+#[tokio::test]
 async fn reload_with_changed_driver_config_restarts_drivers() {
     let _fd_guard = FD_LOCK.read().await;
     let dir = TempDir::new().unwrap();

@@ -705,6 +705,30 @@ async fn v4_json_info_schema_and_connections_xml_json() {
         "expected populated <connection> elements in XML INFO CONNECTIONS, got: {xml_str}"
     );
 
+    // Loopback stays fully served after #106: INFO ALL still carries connection rows and
+    // station rows, in both formats.
+    tcp_v4.write_all(b"INFO ALL\r\n").await.unwrap();
+    let all_json = read_v4_info_json(&mut tcp_v4).await;
+    assert!(
+        all_json["connections"]
+            .as_array()
+            .is_some_and(|c| !c.is_empty()),
+        "loopback INFO ALL must keep connection rows: {all_json}"
+    );
+    assert!(
+        all_json["station"]
+            .as_array()
+            .is_some_and(|s| !s.is_empty()),
+        "loopback INFO ALL must keep station rows: {all_json}"
+    );
+
+    tcp_v3.write_all(b"INFO ALL\r\n").await.unwrap();
+    let all_xml = read_v3_info_xml(&mut tcp_v3).await;
+    assert!(
+        all_xml.contains("<connection ") && all_xml.contains("<station "),
+        "loopback v3 INFO ALL must keep connection and station elements: {all_xml}"
+    );
+
     svc.shutdown().await;
 }
 
@@ -1723,6 +1747,160 @@ async fn v3_mixed_fetch_and_data_respects_per_slot_fetch_mode() {
     svc.shutdown().await;
 }
 
+/// #108: a FETCH slot must cross a run of rejected packets longer than the scan limit and still
+/// deliver the selected station's frame, then END. Guards the empty-batch branch: a filtered batch
+/// that scanned `STREAM_SCAN_LIMIT` non-matching entries is not "caught up".
+#[tokio::test]
+async fn fetch_for_one_station_crosses_more_than_scan_limit_rejected_packets() {
+    let dir = TempDir::new().unwrap();
+    let root = crust_config::CrustRoot::from_path(dir.path()).unwrap();
+    crust_config::init_root(&root).unwrap();
+    let svc =
+        start_slot_test_service(&root, SeedcrustConfig::default().server.max_station_slots).await;
+    for i in 0..3000 {
+        svc.pipeline
+            .ingest_record(&make_ms2("XX", "B", "BHZ", i + 1))
+            .unwrap();
+    }
+    svc.pipeline
+        .ingest_record(&make_ms2("XX", "A", "BHZ", 1))
+        .unwrap();
+
+    let mut tcp = TcpStream::connect(svc.tcp_addr).await.unwrap();
+    tcp.write_all(b"STATION A XX\r\nFETCH 000000\r\nEND\r\n")
+        .await
+        .unwrap();
+    let resp = read_until_end_within(&mut tcp, Duration::from_secs(10)).await;
+    let mut rem = resp.as_slice();
+    for _ in 0..2 {
+        rem = rem.strip_prefix(b"OK\r\n").unwrap();
+    }
+    let mut seqs = Vec::new();
+    while let Some((frame, used)) = V3Frame::try_decode(rem).unwrap() {
+        rem = &rem[used..];
+        match frame {
+            V3Frame::Data { seq, .. } => seqs.push(seq),
+            V3Frame::End => break,
+            other => panic!("unexpected v3 frame: {other:?}"),
+        }
+    }
+    assert_eq!(seqs, vec![3001]);
+    svc.shutdown().await;
+}
+
+/// #108: a live DATA client on one station gets the next selected packet even when it sits behind
+/// more than one scan limit of rejected packets. Guards against a CaughtUp stall.
+#[tokio::test]
+async fn live_client_receives_selected_station_after_long_rejected_run() {
+    let dir = TempDir::new().unwrap();
+    let root = crust_config::CrustRoot::from_path(dir.path()).unwrap();
+    crust_config::init_root(&root).unwrap();
+    let svc =
+        start_slot_test_service(&root, SeedcrustConfig::default().server.max_station_slots).await;
+
+    let mut tcp = TcpStream::connect(svc.tcp_addr).await.unwrap();
+    tcp.write_all(b"STATION A XX\r\nDATA\r\nEND\r\n")
+        .await
+        .unwrap();
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut ok_seen = 0usize;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while ok_seen < 2 && tokio::time::Instant::now() < deadline {
+        let n = tokio::time::timeout(Duration::from_secs(1), tcp.read(&mut chunk))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n > 0);
+        buf.extend_from_slice(&chunk[..n]);
+        while ok_seen < 2 {
+            if let Some(rest) = buf.strip_prefix(b"OK\r\n") {
+                buf = rest.to_vec();
+                ok_seen += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    assert_eq!(ok_seen, 2);
+
+    for i in 0..3000 {
+        svc.pipeline
+            .ingest_record(&make_ms2("XX", "B", "BHZ", i + 1))
+            .unwrap();
+    }
+    svc.pipeline
+        .ingest_record(&make_ms2("XX", "A", "BHZ", 1))
+        .unwrap();
+
+    let frame = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some((frame, used)) = V3Frame::try_decode(&buf).unwrap() {
+                buf.drain(..used);
+                break frame;
+            }
+            let n = tcp.read(&mut chunk).await.unwrap();
+            assert!(
+                n > 0,
+                "unexpected EOF while DATA slot should still be streaming"
+            );
+            buf.extend_from_slice(&chunk[..n]);
+        }
+    })
+    .await
+    .expect("selected station's frame did not arrive within 2 s");
+    match frame {
+        V3Frame::Data { seq, .. } => assert_eq!(seq, 3001),
+        other => panic!("expected DATA frame for A, got {other:?}"),
+    }
+    tcp.write_all(b"BYE\r\n").await.unwrap();
+    svc.shutdown().await;
+}
+
+/// #108: a bounded TIME window ends after a past-end selected packet that sits behind a long
+/// rejected run. Guards the `saw_past_end` rule in the filter closure.
+#[tokio::test]
+async fn time_window_slot_ends_after_past_end_packet_behind_rejected_run() {
+    let dir = TempDir::new().unwrap();
+    let root = crust_config::CrustRoot::from_path(dir.path()).unwrap();
+    crust_config::init_root(&root).unwrap();
+    let svc =
+        start_slot_test_service(&root, SeedcrustConfig::default().server.max_station_slots).await;
+
+    svc.pipeline
+        .ingest_record(&make_ms2("XX", "A", "BHZ", 5))
+        .unwrap();
+    for i in 0..2000 {
+        svc.pipeline
+            .ingest_record(&make_ms2("XX", "B", "BHZ", i % 40))
+            .unwrap();
+    }
+    svc.pipeline
+        .ingest_record(&make_ms2("XX", "A", "BHZ", 45))
+        .unwrap();
+
+    let mut tcp = TcpStream::connect(svc.tcp_addr).await.unwrap();
+    tcp.write_all(b"SLPROTO 4.0\r\nSTATION XX_A\r\nDATA ALL 2024-05-01T12:00:00Z 2024-05-01T12:00:10Z\r\nEND\r\n")
+        .await
+        .unwrap();
+    let resp = read_until_end_within(&mut tcp, Duration::from_secs(10)).await;
+    let mut rem = resp.as_slice();
+    for _ in 0..3 {
+        rem = rem.strip_prefix(b"OK\r\n").unwrap();
+    }
+    let mut seqs = Vec::new();
+    while !rem.is_empty() {
+        let (frame, used) = V4Frame::try_decode(rem).unwrap().unwrap();
+        rem = &rem[used..];
+        match frame {
+            V4Frame::Packet { seq, .. } => seqs.push(seq),
+            V4Frame::End => break,
+        }
+    }
+    assert_eq!(seqs, vec![1]);
+    svc.shutdown().await;
+}
+
 #[tokio::test]
 async fn split_crlf_across_tcp_reads_does_not_emit_spurious_error() {
     let dir = TempDir::new().unwrap();
@@ -2116,5 +2294,233 @@ async fn max_station_slots_config_rejects_extra_station_and_session_stays_usable
     tcp.write_all(b"END\r\n").await.unwrap();
     let rest = read_until_end_within(&mut tcp, Duration::from_secs(2)).await;
     assert!(rest.ends_with(b"END"));
+    svc.shutdown().await;
+}
+
+/// Write `HELLO` and return the reply, asserting it advertises v4.
+async fn hello_reply<S>(stream: &mut S) -> String
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    stream.write_all(b"HELLO\r\n").await.unwrap();
+    let mut buf = [0u8; 512];
+    let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf))
+        .await
+        .expect("HELLO reply timeout")
+        .expect("HELLO reply io");
+    assert!(n > 0, "connection closed before HELLO reply");
+    String::from_utf8_lossy(&buf[..n]).into_owned()
+}
+
+/// Local non-loopback IPv4 chosen by the routing table, or `None` when the host has no
+/// default route (the caller then skips: the refusal path is covered by the unit tests).
+fn non_loopback_local_ipv4() -> Option<std::net::Ipv4Addr> {
+    let probe = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    probe.connect("192.0.2.1:9").ok()?;
+    match probe.local_addr().ok()?.ip() {
+        std::net::IpAddr::V4(ip) if !ip.is_loopback() => Some(ip),
+        _ => None,
+    }
+}
+
+fn write_tls_fixture(dir: &TempDir) -> (String, String, Vec<u8>) {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let cert_path = dir.path().join("server.crt");
+    let key_path = dir.path().join("server.key");
+    fs::write(&cert_path, cert.cert.pem().as_bytes()).unwrap();
+    fs::write(&key_path, cert.key_pair.serialize_pem().as_bytes()).unwrap();
+    (
+        cert_path.to_string_lossy().into_owned(),
+        key_path.to_string_lossy().into_owned(),
+        cert.cert.der().to_vec(),
+    )
+}
+
+/// A TLS client speaking raw SeedLink over `tokio_rustls`, so tests can read one reply and
+/// then hold the connection open.
+async fn tls_seedlink_client(
+    addr: std::net::SocketAddr,
+    cert_der: &[u8],
+) -> tokio_rustls::client::TlsStream<TcpStream> {
+    let mut roots = tokio_rustls::rustls::RootCertStore::empty();
+    roots
+        .add(tokio_rustls::rustls::pki_types::CertificateDer::from(cert_der.to_vec()).into_owned())
+        .unwrap();
+    let config = tokio_rustls::rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
+    let server_name =
+        tokio_rustls::rustls::pki_types::ServerName::try_from("localhost".to_string()).unwrap();
+    connector
+        .connect(server_name, TcpStream::connect(addr).await.unwrap())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn connections_per_ip_exempts_loopback_on_tcp_and_tls() {
+    let dir = TempDir::new().unwrap();
+    let root = crust_config::CrustRoot::from_path(dir.path()).unwrap();
+    crust_config::init_root(&root).unwrap();
+    let (cert_path, key_path, cert_der) = write_tls_fixture(&dir);
+
+    let mut cfg = SeedcrustConfig::default();
+    cfg.server.bind_addr = "127.0.0.1".into();
+    cfg.server.port = 0;
+    cfg.server.tls_enabled = true;
+    cfg.server.tls_bind_addr = "127.0.0.1".into();
+    cfg.server.tls_port = 0;
+    cfg.server.tls_cert_path = cert_path;
+    cfg.server.tls_key_path = key_path;
+    cfg.server.connections_per_ip = 1;
+    cfg.ringbuffer.size_bytes = 64 * 1024;
+    cfg.shm.enabled = false;
+
+    let svc = SeedcrustService::start(cfg, &root, None).await.unwrap();
+    let tls_addr = svc.tls_addr.unwrap();
+
+    // 3 plain + 2 TLS local clients held open at once against a cap of 1.
+    let mut plain = Vec::new();
+    for _ in 0..3 {
+        let mut c = TcpStream::connect(svc.tcp_addr).await.unwrap();
+        assert!(hello_reply(&mut c).await.contains("SLPROTO:4.0"));
+        plain.push(c);
+    }
+    let mut secure = Vec::new();
+    for _ in 0..2 {
+        let mut c = tls_seedlink_client(tls_addr, &cert_der).await;
+        assert!(hello_reply(&mut c).await.contains("SLPROTO:4.0"));
+        secure.push(c);
+    }
+
+    svc.shutdown().await;
+}
+
+#[tokio::test]
+async fn connections_per_ip_refuses_over_cap_and_readmits_after_close() {
+    let Some(ip) = non_loopback_local_ipv4() else {
+        eprintln!("skip: no non-loopback IPv4");
+        return;
+    };
+    let dir = TempDir::new().unwrap();
+    let root = crust_config::CrustRoot::from_path(dir.path()).unwrap();
+    crust_config::init_root(&root).unwrap();
+
+    let mut cfg = SeedcrustConfig::default();
+    cfg.server.bind_addr = "0.0.0.0".into();
+    cfg.server.port = 0;
+    cfg.server.connections_per_ip = 2;
+    cfg.ringbuffer.size_bytes = 64 * 1024;
+    cfg.shm.enabled = false;
+
+    let svc = SeedcrustService::start(cfg, &root, None).await.unwrap();
+    let target = std::net::SocketAddr::new(std::net::IpAddr::V4(ip), svc.tcp_addr.port());
+    let connect_from_ip = || async move {
+        let sock = tokio::net::TcpSocket::new_v4().unwrap();
+        sock.bind(std::net::SocketAddr::new(std::net::IpAddr::V4(ip), 0))
+            .unwrap();
+        sock.connect(target).await.unwrap()
+    };
+
+    let mut c1 = connect_from_ip().await;
+    assert!(hello_reply(&mut c1).await.contains("SLPROTO:4.0"));
+    let mut c2 = connect_from_ip().await;
+    assert!(hello_reply(&mut c2).await.contains("SLPROTO:4.0"));
+
+    // Third connection from the same IP is refused: FIN, no bytes.
+    let mut c3 = connect_from_ip().await;
+    let _ = c3.write_all(b"HELLO\r\n").await;
+    let mut buf = [0u8; 64];
+    let res = tokio::time::timeout(Duration::from_millis(500), c3.read(&mut buf)).await;
+    assert!(
+        matches!(res, Ok(Ok(0)) | Ok(Err(_))),
+        "expected the over-cap connection to be rejected, got {res:?}"
+    );
+
+    // Another IP (loopback here) is still admitted.
+    let mut local = TcpStream::connect(svc.tcp_addr).await.unwrap();
+    assert!(hello_reply(&mut local).await.contains("SLPROTO:4.0"));
+
+    // Closing one held connection frees its slot for the same IP.
+    drop(c1);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut readmitted = false;
+    while tokio::time::Instant::now() < deadline {
+        let mut c = connect_from_ip().await;
+        if hello_reply(&mut c).await.contains("SLPROTO:4.0") {
+            readmitted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        readmitted,
+        "slot was not released after the connection closed"
+    );
+
+    drop(c2);
+    svc.shutdown().await;
+}
+
+#[tokio::test]
+async fn connections_per_ip_shared_across_tcp_and_tls() {
+    let Some(ip) = non_loopback_local_ipv4() else {
+        eprintln!("skip: no non-loopback IPv4");
+        return;
+    };
+    let dir = TempDir::new().unwrap();
+    let root = crust_config::CrustRoot::from_path(dir.path()).unwrap();
+    crust_config::init_root(&root).unwrap();
+    let (cert_path, key_path, _cert_der) = write_tls_fixture(&dir);
+
+    let mut cfg = SeedcrustConfig::default();
+    cfg.server.bind_addr = "0.0.0.0".into();
+    cfg.server.port = 0;
+    cfg.server.tls_enabled = true;
+    cfg.server.tls_bind_addr = "0.0.0.0".into();
+    cfg.server.tls_port = 0;
+    cfg.server.tls_cert_path = cert_path;
+    cfg.server.tls_key_path = key_path;
+    cfg.server.connections_per_ip = 1;
+    cfg.ringbuffer.size_bytes = 64 * 1024;
+    cfg.shm.enabled = false;
+
+    let svc = SeedcrustService::start(cfg, &root, None).await.unwrap();
+    let tls_port = svc.tls_addr.unwrap().port();
+
+    // Hold one plain connection from the IP.
+    let sock = tokio::net::TcpSocket::new_v4().unwrap();
+    sock.bind(std::net::SocketAddr::new(std::net::IpAddr::V4(ip), 0))
+        .unwrap();
+    let mut held = sock
+        .connect(std::net::SocketAddr::new(
+            std::net::IpAddr::V4(ip),
+            svc.tcp_addr.port(),
+        ))
+        .await
+        .unwrap();
+    assert!(hello_reply(&mut held).await.contains("SLPROTO:4.0"));
+
+    // The TLS listener shares the count: the raw TCP connect gets EOF before any TLS bytes.
+    let sock = tokio::net::TcpSocket::new_v4().unwrap();
+    sock.bind(std::net::SocketAddr::new(std::net::IpAddr::V4(ip), 0))
+        .unwrap();
+    let mut tls_probe = sock
+        .connect(std::net::SocketAddr::new(
+            std::net::IpAddr::V4(ip),
+            tls_port,
+        ))
+        .await
+        .unwrap();
+    let mut buf = [0u8; 64];
+    let res = tokio::time::timeout(Duration::from_millis(500), tls_probe.read(&mut buf)).await;
+    match res {
+        Ok(Ok(0)) => {}
+        Ok(Err(_)) => {}
+        other => panic!("expected EOF on the over-cap TLS connection, got {other:?}"),
+    }
+
+    drop(held);
     svc.shutdown().await;
 }

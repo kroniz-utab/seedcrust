@@ -447,6 +447,8 @@ async fn background_indexer_reconciles_non_blockingly_and_reacts_to_changes() {
             subindex_secs: 3600,
             sweep_interval_secs: 1,
             watch_enabled: true,
+            watch_debounce_ms: 200,
+            watch_flush_max_ms: 1000,
             read_pool_size: 2,
             ..IndexConfig::default()
         },
@@ -1831,6 +1833,8 @@ async fn stable_root_ids_orphan_pruning_deleted_dir_and_late_root_watch_upgrade(
             subindex_secs: 3600,
             sweep_interval_secs: 3600, // rely on notify watcher, not periodic sweep
             watch_enabled: true,
+            watch_debounce_ms: 200,
+            watch_flush_max_ms: 1000,
             read_pool_size: 1,
             ..IndexConfig::default()
         },
@@ -1974,6 +1978,14 @@ impl AvailabilityIndexDriver for CountingSqliteDriver {
         file_id: i64,
     ) -> crust_fdsnws::index::BoxFuture<'_, Result<(), crust_fdsnws::index::IndexError>> {
         self.inner.delete_file(file_id)
+    }
+
+    fn delete_files_under(
+        &self,
+        root_id: i64,
+        rel_dir: &str,
+    ) -> crust_fdsnws::index::BoxFuture<'_, Result<u64, crust_fdsnws::index::IndexError>> {
+        self.inner.delete_files_under(root_id, rel_dir)
     }
 
     fn delete_files_not_in(
@@ -2261,6 +2273,7 @@ async fn span_snapshot_lifecycle_mutations_sweep_and_reload_transitions() {
                 mtime_ns: indexed_file.mtime_ns,
                 inode: indexed_file.inode,
                 scanned_ns: indexed_file.scanned_ns,
+                replaces: crust_fdsnws::index::ExpectedRow::Any,
             },
             vec![NewSection {
                 network: "XX".to_string(),
@@ -2437,6 +2450,8 @@ async fn span_snapshot_live_appends_skip_per_flush_reload_and_refresh_on_sweep()
             subindex_secs: 3600,
             sweep_interval_secs: 3600,
             watch_enabled: true,
+            watch_debounce_ms: 200,
+            watch_flush_max_ms: 1000,
             read_pool_size: 2,
             ..IndexConfig::default()
         },
@@ -2564,6 +2579,7 @@ async fn span_snapshot_live_appends_skip_per_flush_reload_and_refresh_on_sweep()
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(reloaded, "config reload must refresh Span Snapshot");
+    let reloads_before_sweep = counting.query_spans_calls.load(Ordering::SeqCst);
 
     let chunk11 = make_mseed_v2_records(
         "IU",
@@ -2591,7 +2607,9 @@ async fn span_snapshot_live_appends_skip_per_flush_reload_and_refresh_on_sweep()
             .and_then(|c| c.snapshot())
         {
             let spans = snap.query(&SpanQuery::default());
-            if spans.iter().any(|s| s.end_ns >= expected_after_11_ns) {
+            if spans.iter().any(|s| s.end_ns >= expected_after_11_ns)
+                && counting.query_spans_calls.load(Ordering::SeqCst) > reloads_before_sweep
+            {
                 sweep_refreshed = true;
                 break;
             }
@@ -2802,6 +2820,8 @@ async fn span_snapshot_sweep_zero_refreshes_live_appends() {
             subindex_secs: 3600,
             sweep_interval_secs: 0,
             watch_enabled: true,
+            watch_debounce_ms: 200,
+            watch_flush_max_ms: 1000,
             read_pool_size: 2,
             ..IndexConfig::default()
         },
@@ -2907,6 +2927,7 @@ async fn span_snapshot_sweep_zero_refreshes_live_appends() {
     }
     assert!(sql_caught_up, "watcher must index live append into SQLite");
 
+    // Local publication can make the append visible before the periodic SQL refresh.
     let mut refreshed = false;
     for _ in 0..60 {
         if let Some(snap) = state
@@ -2916,7 +2937,9 @@ async fn span_snapshot_sweep_zero_refreshes_live_appends() {
             .and_then(|c| c.snapshot())
         {
             let spans = snap.query(&SpanQuery::default());
-            if spans.iter().any(|s| s.end_ns >= expected_end_ns) {
+            if spans.iter().any(|s| s.end_ns >= expected_end_ns)
+                && counting.query_spans_calls.load(Ordering::SeqCst) > reloads_after_startup
+            {
                 refreshed = true;
                 break;
             }
@@ -2926,10 +2949,6 @@ async fn span_snapshot_sweep_zero_refreshes_live_appends() {
     assert!(
         refreshed,
         "sweep_interval_secs = 0 must still refresh Span Snapshot on bounded cadence"
-    );
-    assert!(
-        counting.query_spans_calls.load(Ordering::SeqCst) > reloads_after_startup,
-        "sweep_interval_secs = 0 refresh cadence must reload Span Snapshot"
     );
 
     let _ = shutdown_tx.send(true);

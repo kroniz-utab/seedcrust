@@ -19,9 +19,17 @@ organization = "SeedCrust"
 require_auth = false
 single_station = ""
 max_connections = 1024
+# Max concurrent connections per remote IP across all listeners (0 = off; loopback exempt).
+connections_per_ip = 20
 io_timeout_secs = 30
 # Max STATION slots per client session (0 = unlimited).
 max_station_slots = 10000
+# Disconnect after this many consecutive failed AUTH attempts (0 = never).
+max_auth_failures = 3
+# Delay before each failed AUTH reply, in milliseconds (0 = none).
+auth_failure_delay_ms = 1000
+# Max AUTH line length in bytes for SeedLink v4 (255..=65536).
+max_auth_line_bytes = 8192
 
 [auth]
 users = []

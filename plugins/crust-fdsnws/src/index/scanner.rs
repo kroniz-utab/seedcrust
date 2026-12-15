@@ -4,18 +4,20 @@ use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crust_mseed::header::{MS2_FSDH_LEN, MS3_FSDH_LEN};
 use crust_mseed::{ParseOptions, detect_record_len, parse_header_with_options};
+use crust_plugin_sdk::log_structured;
 use tokio::sync::watch;
 
-use crate::config::ArchiveConfig;
+use crate::config::{ArchiveConfig, IndexConfig};
 use crate::index::driver::{
-    AppendFileUpdate, AvailabilityIndexDriver, FileIndexState, IndexError, NewArchiveFile,
-    NewSection, NewSpan, SectionExtension, SpanExtension, TimeIndexEntry, decode_timeindex,
-    encode_timeindex,
+    AppendFileUpdate, AvailabilityIndexDriver, ExpectedRow, FileIndexState, IndexError, IndexWrite,
+    NewArchiveFile, NewSection, NewSpan, SectionExtension, SpanExtension, TimeIndexEntry,
+    decode_timeindex, encode_timeindex,
 };
+use crate::runtime::resolve_plugin_name;
 
 const READ_CHUNK_BYTES: usize = 64 * 1024;
 const SAMPLE_RATE_REL_EPSILON: f64 = 1e-6;
@@ -113,6 +115,34 @@ pub fn sample_rates_equal(a: f64, b: f64) -> bool {
     (a - b).abs() <= SAMPLE_RATE_REL_EPSILON * scale
 }
 
+/// How a reconciliation reads and commits.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ScanSettings {
+    pub subindex_secs: u64,
+    /// Writes per commit.
+    pub batch_max_files: usize,
+    /// Sleep after each full commit, to throttle a first scan.
+    pub chunk_pause: Duration,
+}
+
+impl ScanSettings {
+    pub(crate) fn first_scan(config: &IndexConfig) -> Self {
+        Self {
+            subindex_secs: config.subindex_secs.max(1),
+            batch_max_files: config.batch_max_files,
+            chunk_pause: Duration::from_millis(config.scan_pause_ms),
+        }
+    }
+
+    fn new(subindex_secs: u64) -> Self {
+        Self {
+            subindex_secs,
+            batch_max_files: IndexConfig::default().batch_max_files,
+            chunk_pause: Duration::ZERO,
+        }
+    }
+}
+
 /// Reconcile every configured archive root incrementally against `driver`.
 pub async fn reconcile_all_archives(
     driver: &Arc<dyn AvailabilityIndexDriver>,
@@ -130,25 +160,49 @@ pub async fn reconcile_all_archives_with_shutdown(
     subindex_secs: u64,
     shutdown_rx: Option<&watch::Receiver<bool>>,
 ) -> Result<ScanReport, IndexError> {
+    reconcile_all(driver, roots, ScanSettings::new(subindex_secs), shutdown_rx).await
+}
+
+pub(crate) async fn reconcile_all(
+    driver: &Arc<dyn AvailabilityIndexDriver>,
+    roots: &[ResolvedArchiveRoot],
+    settings: ScanSettings,
+    shutdown_rx: Option<&watch::Receiver<bool>>,
+) -> Result<ScanReport, IndexError> {
     let mut total = ScanReport::default();
+    let mut first_error = None;
     for root in roots {
         if shutdown_rx.is_some_and(|rx| *rx.borrow()) {
-            return Ok(total);
+            break;
         }
-        let rep =
-            reconcile_archive_root_with_shutdown(driver, root, subindex_secs, shutdown_rx).await?;
+        // One broken root must not keep the others from catching up.
+        let rep = match reconcile_root(driver, root, settings, shutdown_rx).await {
+            Ok(rep) => rep,
+            Err(err) => {
+                log_structured(
+                    "WARN",
+                    &resolve_plugin_name(),
+                    &format!(
+                        "reconciliation failed for archive root '{}': {err}",
+                        root.name
+                    ),
+                );
+                first_error.get_or_insert(err);
+                continue;
+            }
+        };
         total.files_seen += rep.files_seen;
         total.files_skipped_unchanged += rep.files_skipped_unchanged;
         total.files_appended += rep.files_appended;
         total.files_reindexed += rep.files_reindexed;
         total.files_deleted += rep.files_deleted;
-        if shutdown_rx.is_some_and(|rx| *rx.borrow()) {
-            return Ok(total);
-        }
+    }
+    if shutdown_rx.is_some_and(|rx| *rx.borrow()) {
+        return first_error.map_or(Ok(total), Err);
     }
     let active_root_ids: HashSet<i64> = roots.iter().map(|r| r.root_id).collect();
     total.files_deleted += driver.delete_roots_not_in(&active_root_ids).await?;
-    Ok(total)
+    first_error.map_or(Ok(total), Err)
 }
 
 /// Reconcile a single archive root (`sds`, `bud`, `dlog`, or `custom` template) incrementally.
@@ -172,6 +226,15 @@ pub async fn reconcile_archive_root_with_shutdown(
     subindex_secs: u64,
     shutdown_rx: Option<&watch::Receiver<bool>>,
 ) -> Result<ScanReport, IndexError> {
+    reconcile_root(driver, root, ScanSettings::new(subindex_secs), shutdown_rx).await
+}
+
+pub(crate) async fn reconcile_root(
+    driver: &Arc<dyn AvailabilityIndexDriver>,
+    root: &ResolvedArchiveRoot,
+    settings: ScanSettings,
+    shutdown_rx: Option<&watch::Receiver<bool>>,
+) -> Result<ScanReport, IndexError> {
     let mut report = ScanReport::default();
     let root_path = root.root_path.clone();
 
@@ -179,9 +242,11 @@ pub async fn reconcile_archive_root_with_shutdown(
         return Ok(report);
     }
 
-    let root_is_dir = tokio::fs::metadata(&root_path)
-        .await
-        .is_ok_and(|m| m.is_dir());
+    let root_is_dir = match tokio::fs::metadata(&root_path).await {
+        Ok(meta) => meta.is_dir(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => return Err(err.into()),
+    };
     if !root_is_dir {
         let deleted = driver
             .delete_files_not_in(root.root_id, &HashSet::new())
@@ -191,25 +256,37 @@ pub async fn reconcile_archive_root_with_shutdown(
     }
 
     let existing_list = driver.list_files_for_root(root.root_id).await?;
-    let existing_map: HashMap<String, _> = existing_list
+    let mut existing_map: HashMap<String, _> = existing_list
         .into_iter()
         .map(|f| (f.rel_path.clone(), f))
         .collect();
 
-    let discovered = tokio::task::spawn_blocking(move || discover_archive_files(&root_path))
-        .await
-        .map_err(|e| IndexError::Io(std::io::Error::other(format!("scanner join error: {e}"))))??;
+    let stop_discovery = shutdown_rx.cloned();
+    let discovered = tokio::task::spawn_blocking(move || {
+        discover_archive_files(&root_path, stop_discovery.as_ref())
+    })
+    .await
+    .map_err(|e| IndexError::Io(std::io::Error::other(format!("scanner join error: {e}"))))??;
 
     let mut present_rel_paths = HashSet::with_capacity(discovered.len());
 
+    let mut writes = Vec::new();
+    let mut written_keys = HashSet::new();
     for entry in discovered {
         if shutdown_rx.is_some_and(|rx| *rx.borrow()) {
             // Return before delete_files_not_in so unvisited files are not falsely pruned.
+            commit_scan_writes(driver, writes, settings.subindex_secs).await?;
             return Ok(report);
         }
         report.files_seen += 1;
 
-        if let Some(prev) = existing_map.get(&entry.rel_path)
+        if written_keys.contains(&entry.rel_path) {
+            commit_scan_writes(driver, std::mem::take(&mut writes), settings.subindex_secs).await?;
+            written_keys.clear();
+            pause(settings.chunk_pause, shutdown_rx).await;
+        }
+
+        if let Some(prev) = existing_map.remove(&entry.rel_path)
             && prev.size_bytes == entry.meta.size_bytes
             && prev.mtime_ns == entry.meta.mtime_ns
             && prev.inode == entry.meta.inode
@@ -219,7 +296,28 @@ pub async fn reconcile_archive_root_with_shutdown(
             continue;
         }
 
-        let outcome = index_single_file(driver, root, &entry.abs_path, subindex_secs).await?;
+        let planned = plan_single_file(driver, root, &entry.abs_path, settings.subindex_secs).await;
+        let (outcome, write) = match planned {
+            Ok(planned) => planned,
+            Err(err) => {
+                // Keep what was planned: one bad file must not hold back the rest of its chunk.
+                commit_scan_writes(driver, writes, settings.subindex_secs).await?;
+                return Err(err);
+            }
+        };
+        if let Some(write) = write {
+            written_keys.insert(entry.rel_path.clone());
+            writes.push(FileWrite {
+                root,
+                path: entry.abs_path,
+                write,
+            });
+        }
+        if writes.len() >= settings.batch_max_files {
+            commit_scan_writes(driver, std::mem::take(&mut writes), settings.subindex_secs).await?;
+            written_keys.clear();
+            pause(settings.chunk_pause, shutdown_rx).await;
+        }
         match outcome {
             SingleFileOutcome::IndexedFull => {
                 present_rel_paths.insert(entry.rel_path);
@@ -237,6 +335,10 @@ pub async fn reconcile_archive_root_with_shutdown(
         }
     }
 
+    commit_scan_writes(driver, writes, settings.subindex_secs).await?;
+    if shutdown_rx.is_some_and(|rx| *rx.borrow()) {
+        return Ok(report);
+    }
     let deleted = driver
         .delete_files_not_in(root.root_id, &present_rel_paths)
         .await?;
@@ -254,31 +356,150 @@ pub enum SingleFileOutcome {
     Removed,
 }
 
-/// Incrementally index or remove a single file inside `root` (used by both reconciliation sweeps
-/// and the `notify` filesystem watcher).
+pub(crate) struct FileWrite<'a> {
+    pub root: &'a ResolvedArchiveRoot,
+    pub path: PathBuf,
+    pub write: IndexWrite,
+}
+
+#[derive(Default)]
+pub(crate) struct CommitResult {
+    pub failures: Vec<(Vec<PathBuf>, IndexError)>,
+    pub replanned: bool,
+}
+
+/// Apply the chunk, reprobe only stale writes, and preserve the identities of failed writes.
+pub(crate) async fn commit_file_writes(
+    driver: &Arc<dyn AvailabilityIndexDriver>,
+    writes: Vec<FileWrite<'_>>,
+    subindex_secs: u64,
+) -> CommitResult {
+    let mut result = CommitResult::default();
+    if writes.is_empty() {
+        return result;
+    }
+    let (files, writes): (Vec<_>, Vec<_>) = writes
+        .into_iter()
+        .map(|item| ((item.root, item.path), item.write))
+        .unzip();
+    let failures = match driver.apply_batch(writes).await {
+        Ok(()) => return result,
+        Err(IndexError::FailedWrites(failures)) => failures,
+        Err(IndexError::StaleBase) if files.len() == 1 => vec![(0, IndexError::StaleBase)],
+        Err(err) => {
+            result
+                .failures
+                .push((files.into_iter().map(|(_, path)| path).collect(), err));
+            return result;
+        }
+    };
+
+    for (position, err) in failures {
+        let Some((root, path)) = files.get(position) else {
+            result.failures.push((Vec::new(), err));
+            continue;
+        };
+        let applied = match err {
+            IndexError::StaleBase => {
+                result.replanned = true;
+                index_single_file(driver, root, path, subindex_secs)
+                    .await
+                    .map(|_| ())
+            }
+            err => Err(err),
+        };
+        if let Err(err) = applied {
+            result.failures.push((vec![path.clone()], err));
+        }
+    }
+    result
+}
+
+async fn commit_scan_writes(
+    driver: &Arc<dyn AvailabilityIndexDriver>,
+    writes: Vec<FileWrite<'_>>,
+    subindex_secs: u64,
+) -> Result<(), IndexError> {
+    if let Some((_, err)) = commit_file_writes(driver, writes, subindex_secs)
+        .await
+        .failures
+        .into_iter()
+        .next()
+    {
+        return Err(err);
+    }
+    Ok(())
+}
+
+async fn pause(duration: Duration, shutdown_rx: Option<&watch::Receiver<bool>>) {
+    if duration.is_zero() {
+        return;
+    }
+    match shutdown_rx.cloned() {
+        Some(mut rx) => tokio::select! {
+            () = tokio::time::sleep(duration) => {}
+            _ = rx.wait_for(|stop| *stop) => {}
+        },
+        None => tokio::time::sleep(duration).await,
+    }
+}
+
+/// Incrementally index or remove a single file inside `root`.
 pub async fn index_single_file(
     driver: &Arc<dyn AvailabilityIndexDriver>,
     root: &ResolvedArchiveRoot,
     abs_path: &Path,
     subindex_secs: u64,
 ) -> Result<SingleFileOutcome, IndexError> {
-    let Ok(rel) = abs_path.strip_prefix(&root.root_path) else {
-        return Ok(SingleFileOutcome::EmptyOrNonMseed);
+    for _ in 0..2 {
+        match apply_single_file(driver, root, abs_path, subindex_secs).await {
+            Err(IndexError::StaleBase) => {}
+            result => return result,
+        }
+    }
+    apply_single_file(driver, root, abs_path, subindex_secs).await
+}
+
+async fn apply_single_file(
+    driver: &Arc<dyn AvailabilityIndexDriver>,
+    root: &ResolvedArchiveRoot,
+    abs_path: &Path,
+    subindex_secs: u64,
+) -> Result<SingleFileOutcome, IndexError> {
+    let (outcome, write) = plan_single_file(driver, root, abs_path, subindex_secs).await?;
+    if let Some(write) = write {
+        crate::index::driver::apply_file_write(driver.as_ref(), write).await?;
+    }
+    Ok(outcome)
+}
+
+pub(crate) fn normalized_rel_path(root: &ResolvedArchiveRoot, path: &Path) -> Option<String> {
+    let rel = path.strip_prefix(&root.root_path).ok()?;
+    Some(rel.to_string_lossy().replace('\\', "/"))
+}
+
+/// Read `abs_path` and work out its index write without applying it. The plan is against committed
+/// state, so plan each file at most once per batch and apply the batch before planning it again.
+pub(crate) async fn plan_single_file(
+    driver: &Arc<dyn AvailabilityIndexDriver>,
+    root: &ResolvedArchiveRoot,
+    abs_path: &Path,
+    subindex_secs: u64,
+) -> Result<(SingleFileOutcome, Option<IndexWrite>), IndexError> {
+    let Some(rel_path) = normalized_rel_path(root, abs_path) else {
+        return Ok((SingleFileOutcome::EmptyOrNonMseed, None));
     };
-    let rel_path = rel.to_string_lossy().replace('\\', "/");
     if rel_path.is_empty() || should_skip_rel_path(&rel_path) {
-        return Ok(SingleFileOutcome::EmptyOrNonMseed);
+        return Ok((SingleFileOutcome::EmptyOrNonMseed, None));
     }
 
     let meta = match tokio::fs::metadata(abs_path).await {
         Ok(m) if m.is_file() => FileStat::from_metadata(&m),
-        Ok(_) => return Ok(SingleFileOutcome::EmptyOrNonMseed),
+        Ok(_) => return Ok((SingleFileOutcome::EmptyOrNonMseed, None)),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            if let Some(prev) = driver.get_file_state(root.root_id, &rel_path).await? {
-                driver.delete_file(prev.file.file_id).await?;
-                return Ok(SingleFileOutcome::Removed);
-            }
-            return Ok(SingleFileOutcome::Removed);
+            let prev = driver.get_file_state(root.root_id, &rel_path).await?;
+            let delete = prev.map(|p| IndexWrite::Delete(p.file.file_id));
+            return Ok((SingleFileOutcome::Removed, delete));
         }
         Err(err) => return Err(IndexError::Io(err)),
     };
@@ -289,7 +510,7 @@ pub async fn index_single_file(
         && state.file.mtime_ns == meta.mtime_ns
         && state.file.inode == meta.inode
     {
-        return Ok(SingleFileOutcome::Unchanged);
+        return Ok((SingleFileOutcome::Unchanged, None));
     }
 
     let subindex_ns = i64::try_from(subindex_secs)
@@ -327,28 +548,39 @@ pub async fn index_single_file(
                     subindex_ns,
                     &tail.records,
                 );
-                driver.append_file_index(append_update).await?;
-                return Ok(SingleFileOutcome::Appended);
+                let write = IndexWrite::Append(append_update);
+                return Ok((SingleFileOutcome::Appended, Some(write)));
             }
             if tail.records.is_empty() && tail.truncated_at_eof {
                 // Incomplete trailing record mid-flush; keep prior indexed prefix intact.
-                return Ok(SingleFileOutcome::Unchanged);
+                return Ok((SingleFileOutcome::Unchanged, None));
             }
         }
     }
 
     // Full scan fallback (new file, shrunk/truncated file, rotated inode, or rewritten tail).
     let path_owned = abs_path.to_path_buf();
-    let full = tokio::task::spawn_blocking(move || parse_mseed_records_from_offset(&path_owned, 0))
-        .await
-        .map_err(|e| IndexError::Io(std::io::Error::other(format!("scanner join error: {e}"))))??;
+    let parsed =
+        tokio::task::spawn_blocking(move || parse_mseed_records_from_offset(&path_owned, 0))
+            .await
+            .map_err(|e| {
+                IndexError::Io(std::io::Error::other(format!("scanner join error: {e}")))
+            })?;
+    let full = match parsed {
+        // Purged between metadata() and open(): gone, not a reason to abort the root's sweep.
+        Err(IndexError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+            let delete = existing_state.map(|p| IndexWrite::Delete(p.file.file_id));
+            return Ok((SingleFileOutcome::Removed, delete));
+        }
+        other => other?,
+    };
 
     if full.records.is_empty() {
         if let Some(prev) = existing_state {
-            driver.delete_file(prev.file.file_id).await?;
-            return Ok(SingleFileOutcome::Removed);
+            let delete = IndexWrite::Delete(prev.file.file_id);
+            return Ok((SingleFileOutcome::Removed, Some(delete)));
         }
-        return Ok(SingleFileOutcome::EmptyOrNonMseed);
+        return Ok((SingleFileOutcome::EmptyOrNonMseed, None));
     }
 
     let sections = build_sections_from_records(&full.records, subindex_ns, updated_ns);
@@ -359,9 +591,15 @@ pub async fn index_single_file(
         mtime_ns: meta.mtime_ns,
         inode: meta.inode,
         scanned_ns,
+        replaces: existing_state.map_or(ExpectedRow::Absent, |s| ExpectedRow::Base {
+            file_id: s.file.file_id,
+            size_bytes: s.file.size_bytes,
+            mtime_ns: s.file.mtime_ns,
+            inode: s.file.inode,
+        }),
     };
-    driver.replace_file_index(new_file, sections).await?;
-    Ok(SingleFileOutcome::IndexedFull)
+    let write = IndexWrite::Replace(new_file, sections);
+    Ok((SingleFileOutcome::IndexedFull, Some(write)))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -393,11 +631,27 @@ struct DiscoveredFile {
     meta: FileStat,
 }
 
-fn discover_archive_files(root: &Path) -> Result<Vec<DiscoveredFile>, IndexError> {
+/// The indexable files below `dir`, which may be any directory inside a root.
+pub(crate) async fn files_under(dir: PathBuf) -> Result<Vec<PathBuf>, IndexError> {
+    tokio::task::spawn_blocking(move || {
+        let files = discover_archive_files(&dir, None)?;
+        Ok(files.into_iter().map(|file| file.abs_path).collect())
+    })
+    .await
+    .map_err(|e| IndexError::Io(std::io::Error::other(format!("scanner join error: {e}"))))?
+}
+
+fn discover_archive_files(
+    root: &Path,
+    shutdown_rx: Option<&watch::Receiver<bool>>,
+) -> Result<Vec<DiscoveredFile>, IndexError> {
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
 
     while let Some(dir) = stack.pop() {
+        if shutdown_rx.is_some_and(|rx| *rx.borrow()) {
+            return Ok(out);
+        }
         let entries = match fs::read_dir(&dir) {
             Ok(rd) => rd,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
@@ -405,6 +659,9 @@ fn discover_archive_files(root: &Path) -> Result<Vec<DiscoveredFile>, IndexError
         };
 
         for entry_res in entries {
+            if shutdown_rx.is_some_and(|rx| *rx.borrow()) {
+                return Ok(out);
+            }
             let entry = match entry_res {
                 Ok(e) => e,
                 Err(_) => continue,
@@ -444,12 +701,15 @@ fn discover_archive_files(root: &Path) -> Result<Vec<DiscoveredFile>, IndexError
 }
 
 pub(crate) fn should_skip_rel_path(rel_path: &str) -> bool {
+    has_hidden_segment(rel_path) || has_ignored_extension(rel_path)
+}
+
+pub(crate) fn has_hidden_segment(rel_path: &str) -> bool {
+    rel_path.split('/').any(|seg| seg.starts_with('.'))
+}
+
+pub(crate) fn has_ignored_extension(rel_path: &str) -> bool {
     let lower = rel_path.to_ascii_lowercase();
-    for seg in rel_path.split('/') {
-        if seg.starts_with('.') {
-            return true;
-        }
-    }
     const IGNORED_EXTS: &[&str] = &[
         ".tmp", ".part", ".lock", ".db", ".db-wal", ".db-shm", ".sqlite", ".sqlite3", ".toml",
         ".json", ".xml", ".txt", ".md", ".log", ".rkyv",
@@ -899,6 +1159,9 @@ fn build_append_update(
 
     AppendFileUpdate {
         file_id: state.file.file_id,
+        previous_size_bytes: state.file.size_bytes,
+        previous_mtime_ns: state.file.mtime_ns,
+        previous_inode: state.file.inode,
         size_bytes: new_size_bytes,
         mtime_ns: new_mtime_ns,
         scanned_ns,
@@ -972,5 +1235,96 @@ mod tests {
             50.0,
             1_000_000_000
         ));
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_root_does_not_stop_the_others() {
+        use crate::index::sql::SqlAvailabilityIndexDriver;
+
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("file"), b"x").unwrap();
+        let root = |root_id, root_path| ResolvedArchiveRoot {
+            root_id,
+            name: format!("root{root_id}"),
+            layout: "sds".into(),
+            root_path,
+            template: String::new(),
+        };
+        // Below a regular file, so stat fails with ENOTDIR even when the tests run as root.
+        let broken = root(1, dir.path().join("file/sub"));
+        let healthy = root(2, dir.path().join("healthy"));
+        fs::create_dir(&healthy.root_path).unwrap();
+        let driver: Arc<dyn AvailabilityIndexDriver> = Arc::new(
+            SqlAvailabilityIndexDriver::connect_in_memory()
+                .await
+                .unwrap(),
+        );
+        let stale = NewArchiveFile {
+            root_id: 2,
+            rel_path: "gone".into(),
+            size_bytes: 1,
+            mtime_ns: 1,
+            inode: 1,
+            scanned_ns: 1,
+            replaces: ExpectedRow::Any,
+        };
+        driver.replace_file_index(stale, Vec::new()).await.unwrap();
+
+        let res = reconcile_all_archives(&driver, &[broken, healthy], 3600).await;
+
+        assert!(res.is_err(), "the unreadable root is still reported");
+        assert!(driver.list_files_for_root(2).await.unwrap().is_empty());
+    }
+
+    // Another process indexes a file between this process planning it as new and committing.
+    #[tokio::test]
+    async fn stale_insert_plan_is_replanned_against_the_newer_row() {
+        use crate::index::sql::SqlAvailabilityIndexDriver;
+        use crust_mseed::{Encoding, NsTime, PackOptions, SampleSlice, SourceId, pack_v2};
+
+        let record = |start: &str| {
+            let sid = SourceId::from_nslc("IU", "RACE", "00", "LHZ").unwrap();
+            let mut opts = PackOptions::new(sid, NsTime::parse_str(start).unwrap(), 1.0);
+            opts.encoding = Encoding::Int32;
+            opts.record_len = 512;
+            pack_v2(&opts, SampleSlice::I32(&[0; 10]))
+                .unwrap()
+                .0
+                .concat()
+        };
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("day");
+        fs::write(&path, record("2024-01-01T00:00:00Z")).unwrap();
+        let driver: Arc<dyn AvailabilityIndexDriver> = Arc::new(
+            SqlAvailabilityIndexDriver::connect_in_memory()
+                .await
+                .unwrap(),
+        );
+        let root = ResolvedArchiveRoot {
+            root_id: 1,
+            name: "arch".into(),
+            layout: "custom".into(),
+            root_path: tmp.path().to_path_buf(),
+            template: "day".into(),
+        };
+
+        let (_, stale) = plan_single_file(&driver, &root, &path, 3600).await.unwrap();
+        let mut grown = fs::read(&path).unwrap();
+        grown.extend(record("2024-01-01T00:01:40Z"));
+        fs::write(&path, grown).unwrap();
+        index_single_file(&driver, &root, &path, 3600)
+            .await
+            .unwrap();
+
+        let write = FileWrite {
+            root: &root,
+            path: path.clone(),
+            write: stale.unwrap(),
+        };
+        let commit = commit_file_writes(&driver, vec![write], 3600).await;
+
+        assert!(commit.replanned && commit.failures.is_empty());
+        let row = driver.get_file_state(1, "day").await.unwrap().unwrap().file;
+        assert_eq!(row.size_bytes, 1024, "stale plan regressed the newer row");
     }
 }

@@ -1,0 +1,524 @@
+//! Index watcher/scanner vs. concurrent archive purges (#90). No sleeps on the watcher's batch
+//! window: a test waits on what the indexer has done, so the debounce constants can change.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+use std::collections::HashSet;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use crust_fdsnws::config::{ArchiveConfig, FdsnwsConfig, IndexConfig};
+use crust_fdsnws::index::watcher::spawn_availability_indexer;
+use crust_fdsnws::index::*;
+use crust_fdsnws::runtime::FdsnwsState;
+use crust_mseed::{Encoding, NsTime, PackOptions, SampleSlice, SourceId, pack_v2};
+use tempfile::TempDir;
+use tokio::sync::watch;
+
+fn rec(sta: &str) -> Vec<u8> {
+    let sid = SourceId::from_nslc("IU", sta, "00", "LHZ").unwrap();
+    let mut o = PackOptions::new(sid, NsTime::parse_str("2024-01-01T00:00:00Z").unwrap(), 1.0);
+    o.encoding = Encoding::Int32;
+    o.record_len = 512;
+    let s: Vec<i32> = (0..10).collect();
+    pack_v2(&o, SampleSlice::I32(&s)).unwrap().0.concat()
+}
+
+fn write_day(root: &Path, sta: &str) -> PathBuf {
+    let dir = root.join("2024/IU").join(sta).join("LHZ.D");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("IU.{sta}.00.LHZ.D.2024.001"));
+    fs::write(&path, rec(sta)).unwrap();
+    path
+}
+
+#[derive(Debug)]
+struct HookDriver {
+    inner: SqlAvailabilityIndexDriver,
+    /// `delete_files_not_in` calls, one per completed full-root reconcile.
+    sweeps: AtomicUsize,
+    /// Delete this file when its state is looked up, i.e. between `metadata()` and `File::open()`.
+    unlink_on_lookup: Mutex<Option<(String, PathBuf)>>,
+    restore_gate: Mutex<Option<(String, Gate)>>,
+    prefix_delete_gate: Mutex<Option<(String, Gate)>>,
+    deleted: tokio::sync::Notify,
+}
+
+/// Pair of notifies: (reached, release).
+type Gate = Arc<(tokio::sync::Notify, tokio::sync::Notify)>;
+
+impl HookDriver {
+    async fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: SqlAvailabilityIndexDriver::connect_in_memory()
+                .await
+                .unwrap(),
+            sweeps: AtomicUsize::new(0),
+            unlink_on_lookup: Mutex::new(None),
+            restore_gate: Mutex::new(None),
+            prefix_delete_gate: Mutex::new(None),
+            deleted: tokio::sync::Notify::new(),
+        })
+    }
+    fn sweeps(&self) -> usize {
+        self.sweeps.load(Ordering::SeqCst)
+    }
+}
+
+impl AvailabilityIndexDriver for HookDriver {
+    fn backend_name(&self) -> &'static str {
+        self.inner.backend_name()
+    }
+    fn ensure_schema(&self) -> BoxFuture<'_, Result<(), IndexError>> {
+        self.inner.ensure_schema()
+    }
+    fn list_files_for_root(
+        &self,
+        root_id: i64,
+    ) -> BoxFuture<'_, Result<Vec<ArchiveFileRecord>, IndexError>> {
+        self.inner.list_files_for_root(root_id)
+    }
+    fn get_file_state(
+        &self,
+        root_id: i64,
+        rel_path: &str,
+    ) -> BoxFuture<'_, Result<Option<FileIndexState>, IndexError>> {
+        if let Some((_, path)) = self
+            .unlink_on_lookup
+            .lock()
+            .unwrap()
+            .take_if(|(rel, _)| rel == rel_path)
+        {
+            fs::remove_file(path).unwrap();
+        }
+        let gate = self
+            .restore_gate
+            .lock()
+            .unwrap()
+            .take_if(|(rel, _)| rel == rel_path)
+            .map(|(_, gate)| gate);
+        let rel_path = rel_path.to_owned();
+        Box::pin(async move {
+            let state = self.inner.get_file_state(root_id, &rel_path).await?;
+            if let Some(gate) = gate {
+                gate.0.notify_one();
+                gate.1.notified().await;
+            }
+            Ok(state)
+        })
+    }
+    fn replace_file_index(
+        &self,
+        file: NewArchiveFile,
+        sections: Vec<NewSection>,
+    ) -> BoxFuture<'_, Result<i64, IndexError>> {
+        self.inner.replace_file_index(file, sections)
+    }
+    fn append_file_index(&self, update: AppendFileUpdate) -> BoxFuture<'_, Result<(), IndexError>> {
+        self.inner.append_file_index(update)
+    }
+    fn delete_file(&self, file_id: i64) -> BoxFuture<'_, Result<(), IndexError>> {
+        Box::pin(async move {
+            self.deleted.notify_one();
+            self.inner.delete_file(file_id).await
+        })
+    }
+    fn delete_files_under(
+        &self,
+        root_id: i64,
+        rel_dir: &str,
+    ) -> BoxFuture<'_, Result<u64, IndexError>> {
+        let rel_dir = rel_dir.to_owned();
+        let gate = self
+            .prefix_delete_gate
+            .lock()
+            .unwrap()
+            .take_if(|(rel, _)| rel == &rel_dir)
+            .map(|(_, gate)| gate);
+        Box::pin(async move {
+            if let Some(gate) = gate {
+                gate.0.notify_one();
+                gate.1.notified().await;
+            }
+            self.inner.delete_files_under(root_id, &rel_dir).await
+        })
+    }
+
+    fn delete_files_not_in(
+        &self,
+        root_id: i64,
+        present: &HashSet<String>,
+    ) -> BoxFuture<'_, Result<u64, IndexError>> {
+        self.sweeps.fetch_add(1, Ordering::SeqCst);
+        self.inner.delete_files_not_in(root_id, present)
+    }
+    fn delete_roots_not_in(&self, active: &HashSet<i64>) -> BoxFuture<'_, Result<u64, IndexError>> {
+        self.inner.delete_roots_not_in(active)
+    }
+    fn count_spans(&self) -> BoxFuture<'_, Result<u64, IndexError>> {
+        self.inner.count_spans()
+    }
+    fn query_spans(&self, query: &SpanQuery) -> BoxFuture<'_, Result<Vec<SpanRecord>, IndexError>> {
+        self.inner.query_spans(query)
+    }
+    fn query_sections(
+        &self,
+        query: &SpanQuery,
+    ) -> BoxFuture<'_, Result<Vec<SectionWithFile>, IndexError>> {
+        self.inner.query_sections(query)
+    }
+    fn checkpoint(&self) -> BoxFuture<'_, Result<(), IndexError>> {
+        self.inner.checkpoint()
+    }
+}
+
+fn archives(root: &Path) -> Vec<ArchiveConfig> {
+    vec![ArchiveConfig {
+        name: "a".into(),
+        layout: "sds".into(),
+        path: root.to_string_lossy().into_owned(),
+        template: String::new(),
+    }]
+}
+
+async fn stations(driver: &HookDriver) -> HashSet<String> {
+    driver
+        .query_spans(&SpanQuery::default())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|s| s.station)
+        .collect()
+}
+
+fn spawn(root: &Path, hook: &Arc<HookDriver>) -> (watch::Sender<u64>, watch::Sender<bool>) {
+    let (reload_tx, shutdown_tx, _) = spawn_with_handle(root, hook);
+    (reload_tx, shutdown_tx)
+}
+
+fn spawn_with_handle(
+    root: &Path,
+    hook: &Arc<HookDriver>,
+) -> (
+    watch::Sender<u64>,
+    watch::Sender<bool>,
+    tokio::task::JoinHandle<()>,
+) {
+    let cfg = FdsnwsConfig {
+        archives: archives(root),
+        index: IndexConfig {
+            database_url: "sqlite::memory:".into(),
+            sweep_interval_secs: 3600, // the periodic sweep must not mask the watcher
+            watch_enabled: true,
+            read_pool_size: 1,
+            ..IndexConfig::default()
+        },
+        ..Default::default()
+    };
+    let driver: Arc<dyn AvailabilityIndexDriver> = hook.clone();
+    let state = FdsnwsState::with_availability_index(cfg, Arc::clone(&driver)).unwrap();
+    let (reload_tx, reload_rx) = watch::channel(0u64);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let handle =
+        spawn_availability_indexer("t".into(), None, state, driver, reload_rx, shutdown_rx);
+    (reload_tx, shutdown_tx, handle)
+}
+
+async fn wait_until(mut done: impl AsyncFnMut() -> bool) -> bool {
+    for _ in 0..100 {
+        if done().await {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
+}
+
+/// Write a new file straight into the root until the watcher indexes it: the watcher is then armed,
+/// and the indexer loop handles one batch at a time, so earlier batches are on their way through.
+async fn sync_watcher(root: &Path, hook: &HookDriver, sta: &str) {
+    for _ in 0..5 {
+        fs::write(root.join(sta), rec(sta)).unwrap();
+        if wait_until(async || stations(hook).await.contains(sta)).await {
+            return;
+        }
+    }
+    panic!("watcher never indexed {sta}");
+}
+
+// Item 1: removing an empty directory must not walk the whole root.
+#[tokio::test]
+async fn removing_an_empty_dir_does_not_sweep_the_root() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("arch");
+    write_day(&root, "KEEP");
+    let empty = root.join("2023/IU/OLD/LHZ.D");
+    fs::create_dir_all(&empty).unwrap();
+    let hook = HookDriver::new().await;
+    let _senders = spawn(&root, &hook);
+    sync_watcher(&root, &hook, "ARMED").await;
+    let before = hook.sweeps();
+
+    fs::remove_dir(&empty).unwrap();
+    // The rmdir may share a batch with S1, whose sweep could then pick up S2; S3 is past it.
+    for sta in ["S1", "S2", "S3"] {
+        sync_watcher(&root, &hook, sta).await;
+    }
+    assert_eq!(hook.sweeps(), before, "empty rmdir swept the whole root");
+}
+
+// Guard for item 1: a directory that leaves with its indexed files (one event) is still pruned.
+#[tokio::test]
+async fn moving_an_indexed_dir_away_still_prunes_it() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("arch");
+    write_day(&root, "MOVED");
+    let hook = HookDriver::new().await;
+    let _senders = spawn(&root, &hook);
+    sync_watcher(&root, &hook, "ARMED").await;
+
+    fs::rename(root.join("2024/IU/MOVED"), tmp.path().join("elsewhere")).unwrap();
+    assert!(
+        wait_until(async || !stations(&hook).await.contains("MOVED")).await,
+        "rows under a moved-away dir were not pruned"
+    );
+}
+
+#[tokio::test]
+async fn returning_directory_before_purge_preserves_its_rows() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("arch");
+    let original = root.join("2024/IU/BACK");
+    write_day(&root, "BACK");
+    let hook = HookDriver::new().await;
+    let cfg = FdsnwsConfig {
+        archives: archives(&root),
+        index: IndexConfig {
+            sweep_interval_secs: 3600,
+            watch_enabled: true,
+            watch_debounce_ms: 1000,
+            watch_flush_max_ms: 1000,
+            ..IndexConfig::default()
+        },
+        ..Default::default()
+    };
+    let driver: Arc<dyn AvailabilityIndexDriver> = hook.clone();
+    let state = FdsnwsState::with_availability_index(cfg, driver.clone()).unwrap();
+    let (reload_tx, reload_rx) = watch::channel(0u64);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let handle = spawn_availability_indexer(
+        "returning-dir".into(),
+        None,
+        state,
+        driver,
+        reload_rx,
+        shutdown_rx,
+    );
+    assert!(wait_until(async || stations(&hook).await.contains("BACK")).await);
+
+    // Hold the prefix-delete call itself: the delete may commit, but the flush must re-index the
+    // returned directory before it completes (rows only missing inside that one flush).
+    let gate = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+    *hook.prefix_delete_gate.lock().unwrap() = Some(("2024/IU/BACK".into(), gate.clone()));
+    let moved = tmp.path().join("moved-return");
+    fs::rename(&original, &moved).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), gate.0.notified())
+        .await
+        .expect("watcher did not reach the prefix delete");
+    fs::rename(&moved, &original).unwrap();
+    gate.1.notify_one();
+    let before_sweep = hook.sweeps();
+    let _ = reload_tx.send(1);
+    assert!(wait_until(async || hook.sweeps() > before_sweep).await);
+
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(6), handle)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        stations(&hook).await.contains("BACK"),
+        "restored directory rows were purged"
+    );
+}
+
+#[tokio::test]
+async fn directory_returned_while_prefix_delete_is_held_keeps_its_spans() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("arch");
+    let original = root.join("2024/IU/HELD");
+    write_day(&root, "HELD");
+    let hook = HookDriver::new().await;
+    let (_reload_tx, shutdown_tx, handle) = spawn_with_handle(&root, &hook);
+    assert!(wait_until(async || stations(&hook).await.contains("HELD")).await);
+
+    let gate = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+    *hook.prefix_delete_gate.lock().unwrap() = Some(("2024/IU/HELD".into(), gate.clone()));
+    let moved = tmp.path().join("held-away");
+    fs::rename(&original, &moved).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), gate.0.notified())
+        .await
+        .expect("watcher did not reach the prefix delete");
+
+    fs::rename(&moved, &original).unwrap();
+    gate.1.notify_one();
+    // A later indexed file proves the loop processed a subsequent watch flush without a full
+    // sweep that could repair the row we are checking.
+    sync_watcher(&root, &hook, "AFTER").await;
+    let held_spans = hook
+        .query_spans(&SpanQuery {
+            exact_stations: Some(vec!["HELD".into()]),
+            ..SpanQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        held_spans.len(),
+        1,
+        "returned directory's spans were lost after the held prefix delete"
+    );
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("indexer did not stop")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn directory_replaced_by_symlink_while_prefix_delete_is_held_is_not_reindexed() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("arch");
+    let original = root.join("2024/IU/LINK");
+    write_day(&root, "LINK");
+    let hook = HookDriver::new().await;
+    let (_reload_tx, shutdown_tx, handle) = spawn_with_handle(&root, &hook);
+    assert!(wait_until(async || stations(&hook).await.contains("LINK")).await);
+
+    let gate = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+    *hook.prefix_delete_gate.lock().unwrap() = Some(("2024/IU/LINK".into(), gate.clone()));
+    let moved = tmp.path().join("held-away");
+    fs::rename(&original, &moved).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), gate.0.notified())
+        .await
+        .expect("watcher did not reach the prefix delete");
+
+    // The regular scanner skips directory symlinks, so the repair must not follow one either.
+    std::os::unix::fs::symlink(&moved, &original).unwrap();
+    gate.1.notify_one();
+    // A later indexed file proves the loop processed a subsequent watch flush without a full
+    // sweep that could repair the row we are checking.
+    sync_watcher(&root, &hook, "AFTER").await;
+    let held_spans = hook
+        .query_spans(&SpanQuery {
+            exact_stations: Some(vec!["LINK".into()]),
+            ..SpanQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        held_spans.len(),
+        0,
+        "a directory symlink was re-indexed by the post-delete repair"
+    );
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("indexer did not stop")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_during_held_prefix_delete_preserves_rows_for_restart() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("arch");
+    let original = root.join("2024/IU/SHUT");
+    write_day(&root, "SHUT");
+    let hook = HookDriver::new().await;
+    let (_reload_tx, shutdown_tx, handle) = spawn_with_handle(&root, &hook);
+    assert!(wait_until(async || stations(&hook).await.contains("SHUT")).await);
+
+    let gate = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+    *hook.prefix_delete_gate.lock().unwrap() = Some(("2024/IU/SHUT".into(), gate.clone()));
+    let moved = tmp.path().join("shutdown-away");
+    fs::rename(&original, &moved).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), gate.0.notified())
+        .await
+        .expect("watcher did not reach the prefix delete");
+    fs::rename(&moved, &original).unwrap();
+    let _ = shutdown_tx.send(true);
+    gate.1.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("indexer did not stop")
+        .unwrap();
+
+    assert_eq!(
+        hook.count_spans().await.unwrap(),
+        1,
+        "shutdown committed a stale prefix delete after the directory returned"
+    );
+
+    let (_reload_tx, shutdown_tx, restart) = spawn_with_handle(&root, &hook);
+    assert!(wait_until(async || stations(&hook).await.contains("SHUT")).await);
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(5), restart)
+        .await
+        .expect("restarted indexer did not stop")
+        .unwrap();
+    assert_eq!(hook.count_spans().await.unwrap(), 1);
+}
+
+// Item 3: a watch() error part-way through a recursive watch must be retried. The vanished-dir
+// race cannot be forced from the filesystem, so EACCES takes the same error path.
+#[tokio::test]
+async fn failed_recursive_watch_is_retried() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("arch");
+    let dir = root.join("2024/IU/LOCK/LHZ.D");
+    fs::create_dir_all(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read_dir(&dir).is_ok() {
+        return; // running as root: permissions are ignored
+    }
+    let hook = HookDriver::new().await;
+    let _senders = spawn(&root, &hook);
+    sync_watcher(&root, &hook, "ARMED").await;
+    let before = hook.sweeps();
+
+    // The chmod is seen by the watched parent: a directory event, hence a sweep and a retry.
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(wait_until(async || hook.sweeps() > before).await);
+    write_day(&root, "LOCK");
+    assert!(
+        wait_until(async || stations(&hook).await.contains("LOCK")).await,
+        "dir that failed watch registration is still unwatched"
+    );
+}
+
+// Item 2: a file unlinked between metadata() and File::open() must not abort the root reconcile.
+#[tokio::test]
+async fn file_vanishing_before_open_does_not_abort_the_reconcile() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("arch");
+    let purged_earlier = write_day(&root, "GONE");
+    write_day(&root, "KEEP");
+    let hook = HookDriver::new().await;
+    let driver: Arc<dyn AvailabilityIndexDriver> = hook.clone();
+    let roots = ResolvedArchiveRoot::from_configs(&archives(&root), None);
+    reconcile_archive_root(&driver, &roots[0], 3600)
+        .await
+        .unwrap();
+    assert!(stations(&hook).await.contains("GONE"));
+
+    fs::remove_file(purged_earlier).unwrap();
+    let racer = write_day(&root, "RACE");
+    let rel = racer.strip_prefix(&root).unwrap().to_string_lossy().into();
+    *hook.unlink_on_lookup.lock().unwrap() = Some((rel, racer));
+
+    reconcile_archive_root(&driver, &roots[0], 3600)
+        .await
+        .expect("root reconcile aborted");
+    assert_eq!(stations(&hook).await, HashSet::from(["KEEP".to_string()]));
+}

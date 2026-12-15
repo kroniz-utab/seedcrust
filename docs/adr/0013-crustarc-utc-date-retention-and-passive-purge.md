@@ -29,4 +29,4 @@ status: accepted
 
 - Existing `crustarc` deployments experience zero behavioral change unless `retention_days > 0` is explicitly configured in TOML.
 - Historical files backfilled with a `YYYY.DDD` date older than `today_utc - N` are preserved while open in `ArchiveSet`, then pruned on a subsequent sweep once closed — a deliberate deviation from SeisComP's `mtime`-based `purge_datafiles`.
-- `crust-fdsnws` availability reflects purged files within ~200 ms–1 s under `notify` (or <=60 s on fallback sweep) without cross-Plugin coordination.
+- `crust-fdsnws` availability reflects purged files within ~200 ms–1 s under `notify` (on fallback, by the end of the first sweep that starts after the removal: at most one `sweep_interval_secs` plus that sweep's duration) without cross-Plugin coordination.

@@ -1,11 +1,14 @@
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use crust_plugin_sdk::log_structured;
 
 use crate::config::IndexConfig;
-use crate::index::driver::{AvailabilityIndexDriver, IndexError, SpanQuery, SpanRecord};
+use crate::index::driver::{
+    AvailabilityIndexDriver, IndexError, SpanExtension, SpanQuery, SpanRecord,
+};
 use crate::runtime::FdsnwsRuntimeSnapshot;
 
 /// Immutable in-memory snapshot of `AvailabilityIndexDriver` `spans` rows.
@@ -256,6 +259,32 @@ impl AvailabilitySpanCache {
         self.snapshot.load().as_ref().clone()
     }
 
+    /// Publish committed changes to existing spans without reloading rows from SQL.
+    pub(crate) fn extend_spans(&self, extensions: &HashMap<i64, SpanExtension>) -> bool {
+        let current = self.snapshot.load_full();
+        let Some(snapshot) = current.as_ref() else {
+            return false;
+        };
+        let mut snapshot = (**snapshot).clone();
+        let mut applied = 0;
+        for span in &mut snapshot.spans {
+            if let Some(extension) = extensions.get(&span.span_id) {
+                span.start_ns = extension.start_ns;
+                span.end_ns = extension.end_ns;
+                span.updated_ns = extension.updated_ns;
+                applied += 1;
+            }
+        }
+        if applied != extensions.len() {
+            return false;
+        }
+        snapshot.spans.sort_by(CachedSpan::cmp_sql_order);
+        let previous = self
+            .snapshot
+            .compare_and_swap(&current, Arc::new(Some(Arc::new(snapshot))));
+        Arc::ptr_eq(&current, &previous)
+    }
+
     /// Clear the active snapshot immediately (`None`).
     pub fn clear(&self) {
         self.snapshot.store(Arc::new(None));
@@ -361,7 +390,7 @@ pub async fn query_spans_cached(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::index::driver::{NewArchiveFile, NewSection, NewSpan};
+    use crate::index::driver::{ExpectedRow, NewArchiveFile, NewSection, NewSpan};
     use crate::index::sql::SqlAvailabilityIndexDriver;
 
     async fn seed_sqlite_fixture() -> SqlAvailabilityIndexDriver {
@@ -375,6 +404,7 @@ mod tests {
             mtime_ns: 1_700_000_000_000_000_000,
             inode: 101,
             scanned_ns: 1_700_000_000_000_000_000,
+            replaces: ExpectedRow::Any,
         };
         let sections = vec![
             NewSection {
@@ -645,6 +675,7 @@ mod tests {
                     mtime_ns: 200,
                     inode: 202,
                     scanned_ns: 200,
+                    replaces: ExpectedRow::Any,
                 },
                 vec![NewSection {
                     network: "IU".to_string(),
@@ -750,6 +781,14 @@ mod tests {
             file_id: i64,
         ) -> crate::index::driver::BoxFuture<'_, Result<(), IndexError>> {
             self.inner.delete_file(file_id)
+        }
+
+        fn delete_files_under(
+            &self,
+            root_id: i64,
+            rel_dir: &str,
+        ) -> crate::index::driver::BoxFuture<'_, Result<u64, IndexError>> {
+            self.inner.delete_files_under(root_id, rel_dir)
         }
 
         fn delete_files_not_in(
@@ -939,6 +978,7 @@ mod tests {
             mtime_ns: 200,
             inode: 202,
             scanned_ns: 200,
+            replaces: ExpectedRow::Any,
         };
         driver
             .replace_file_index(
