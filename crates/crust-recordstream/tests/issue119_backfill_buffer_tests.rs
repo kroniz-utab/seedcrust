@@ -175,6 +175,11 @@ async fn spawn_gated_server(
                                             }
                                         }
                                     }
+                                    if conn_idx == 1 && first_conn_max.is_some() {
+                                        // An unexpected EOF: the client must retry after the last
+                                        // yielded Sequence.
+                                        return;
+                                    }
                                     if fetch_only {
                                         let _ = tcp.write_all(b"END").await;
                                     }
@@ -921,4 +926,131 @@ async fn epoch_change_while_buffering_discards_old_ring_frames() {
 
     srv.abort();
     gate.notify_one();
+}
+
+#[tokio::test]
+async fn disconnect_while_buffering_resumes_after_last_yielded() {
+    let dir = TempDir::new().unwrap();
+    let shm_path = dir.path().join("disconnect.shm");
+    let mut writer = ShmRingWriter::create(&shm_path, 16, 4352).unwrap();
+
+    let all_records = stored_records(40);
+    let gate = Arc::new(Notify::new());
+    let requested = Arc::new(std::sync::Mutex::new(Vec::new()));
+    // The first connection delivers 1..=4 then stops without END (an unexpected EOF); the
+    // second must resume after the last yielded Sequence.
+    let (port, _conns, srv) = spawn_gated_server(
+        all_records.clone(),
+        ServerOpts {
+            first_conn_max: Some(4),
+            ..ServerOpts::default()
+        },
+        Arc::clone(&gate),
+        Arc::clone(&requested),
+    )
+    .await;
+
+    write_frames(&mut writer, &all_records, 1..=2);
+    let mut rs = RecordStream::connect(shm_cfg(&shm_path, port))
+        .await
+        .unwrap();
+    let mut got = Vec::new();
+    for _ in 0..2 {
+        got.push(
+            tokio::time::timeout(Duration::from_secs(2), rs.next_record())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .envelope
+                .sequence,
+        );
+    }
+
+    // Overrun so the backfill starts, then buffer the surviving ring frames.
+    write_frames(&mut writer, &all_records, 3..=30);
+    while got.len() < 30 {
+        let rec = tokio::time::timeout(Duration::from_secs(5), rs.next_record())
+            .await
+            .unwrap_or_else(|_| panic!("timed out at {}, got {got:?}", got.len() + 1))
+            .unwrap()
+            .unwrap();
+        got.push(rec.envelope.sequence);
+    }
+    assert_eq!(got, (1..=30).collect::<Vec<u64>>());
+
+    // The retry resumed after the last yielded record, not from the buffer's front.
+    let starts = requested.lock().unwrap().clone();
+    assert!(
+        starts.len() >= 2 && starts[1] > 4,
+        "the retry must resume after the last yielded Sequence: {starts:?}"
+    );
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn buffering_survives_select_cancellation() {
+    let dir = TempDir::new().unwrap();
+    let shm_path = dir.path().join("cancel.shm");
+    let mut writer = ShmRingWriter::create(&shm_path, 16, 4352).unwrap();
+
+    let all_records = stored_records(40);
+    let gate = Arc::new(Notify::new());
+    let requested = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (port, conns, srv) = spawn_gated_server(
+        all_records.clone(),
+        ServerOpts {
+            gate_after: Some(10),
+            ..ServerOpts::default()
+        },
+        Arc::clone(&gate),
+        requested,
+    )
+    .await;
+
+    write_frames(&mut writer, &all_records, 1..=2);
+    let mut rs = RecordStream::connect(shm_cfg(&shm_path, port))
+        .await
+        .unwrap();
+    let mut got = Vec::new();
+    for _ in 0..2 {
+        got.push(
+            tokio::time::timeout(Duration::from_secs(2), rs.next_record())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .envelope
+                .sequence,
+        );
+    }
+
+    write_frames(&mut writer, &all_records, 3..=30);
+    // Cancel next_record() every 5 ms while the backfill runs: no record may be lost or repeated.
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(res) = tokio::time::timeout(Duration::from_millis(5), rs.next_record()).await
+            && let Some(rec) = res.unwrap()
+        {
+            got.push(rec.envelope.sequence);
+        }
+    }
+    gate.notify_one();
+    while got.len() < 30 {
+        let rec = tokio::time::timeout(Duration::from_secs(5), rs.next_record())
+            .await
+            .unwrap_or_else(|_| panic!("timed out at {}, got {got:?}", got.len() + 1))
+            .unwrap()
+            .unwrap();
+        got.push(rec.envelope.sequence);
+    }
+    assert_eq!(got, (1..=30).collect::<Vec<u64>>());
+    assert_eq!(
+        conns.load(Ordering::SeqCst),
+        1,
+        "cancellation must not reconnect"
+    );
+
+    srv.abort();
 }
