@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{Ordering, fence};
 
 use crust_mseed::{NsTime, SourceId, crc32c, parse_header};
@@ -54,19 +55,76 @@ pub struct RingPacket {
     pub raw: Vec<u8>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StreamId(u32);
+
+/// Interned stream identity shared by every index entry of one `SourceId`.
+#[derive(Debug)]
+pub(crate) struct StreamMeta {
+    pub(crate) source_id: Arc<SourceId>,
+    pub(crate) station_id: String,
+}
+
+/// Append-only interner of stream identities for one [`RingBuffer`] instance.
+/// IDs are process-local and rebuilt on every open.
+#[derive(Debug, Default)]
+struct StreamInterner {
+    metas: Vec<StreamMeta>,
+    /// Keyed by `SourceId` (lookups go through `Arc<SourceId>: Borrow<SourceId>`); the `Arc`
+    /// lets the meta share the one allocation instead of cloning the id per stream.
+    by_sid: HashMap<Arc<SourceId>, StreamId>,
+}
+
+impl StreamInterner {
+    fn intern(&mut self, sid: &SourceId) -> StreamId {
+        if let Some(id) = self.by_sid.get(sid) {
+            return *id;
+        }
+        let id = StreamId(self.metas.len() as u32);
+        let shared = Arc::new(sid.clone());
+        self.metas.push(StreamMeta {
+            source_id: Arc::clone(&shared),
+            station_id: format!("{}_{}", sid.network(), sid.station()),
+        });
+        self.by_sid.insert(shared, id);
+        id
+    }
+
+    fn get(&self, id: StreamId) -> &StreamMeta {
+        &self.metas[id.0 as usize]
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.metas.len()
+    }
+}
+
+/// Fixed-size index entry: the stream identity is interned, so no entry owns heap.
+#[derive(Debug, Clone, Copy)]
 pub struct RingIndexEntry {
     pub seq: u64,
+    /// Ring-virtual slot position; the physical offset is `virt_pos % data_capacity`.
     pub virt_pos: u64,
-    pub phys_off: usize,
-    pub aligned_len: usize,
-    pub record_len: usize,
-    pub mseed_version: u8,
-    pub data_type: char,
-    pub source_id: SourceId,
-    pub station_id: String,
     pub start_time: NsTime,
     pub end_time: NsTime,
+    pub record_len: u32,
+    pub stream: StreamId,
+    /// Per-record quality, not part of the interned key.
+    pub data_type: char,
+    pub mseed_version: u8,
+}
+
+/// Borrowed view of one index entry passed to a filtered read: the interned ids resolved by
+/// reference plus the copy fields, so a filter never touches the entry's storage directly.
+#[derive(Debug, Clone, Copy)]
+pub struct RingEntryView<'a> {
+    pub seq: u64,
+    pub start_time: NsTime,
+    pub end_time: NsTime,
+    pub station_id: &'a str,
+    pub source_id: &'a SourceId,
+    pub data_type: char,
 }
 
 #[derive(Debug, Clone)]
@@ -99,7 +157,7 @@ struct StreamWindow {
     max_end: VecDeque<(u64, NsTime)>,
 }
 
-type StreamWindowKey = (String, String, String, char);
+type StreamWindowKey = (StreamId, char);
 
 /// Persistent `mmap`-backed circular miniSEED packet store (`ring.bin`).
 pub struct RingBuffer {
@@ -115,6 +173,7 @@ pub struct RingBuffer {
     header_dirty: bool,
     header_is_clean: bool,
     entries: VecDeque<RingIndexEntry>,
+    streams: StreamInterner,
     stations: BTreeMap<String, StationRingStats>,
     stream_windows: BTreeMap<StreamWindowKey, StreamWindow>,
     /// Per station: (last evicted seq, packets evicted since start). One entry per station; feeds ring-loss reporting only.
@@ -202,6 +261,7 @@ impl RingBuffer {
                 header_dirty: false,
                 header_is_clean: false,
                 entries: VecDeque::new(),
+                streams: StreamInterner::default(),
                 stations: BTreeMap::new(),
                 stream_windows: BTreeMap::new(),
                 evicted: HashMap::new(),
@@ -243,6 +303,7 @@ impl RingBuffer {
             header_dirty: false,
             header_is_clean: false,
             entries: VecDeque::new(),
+            streams: StreamInterner::default(),
             stations: BTreeMap::new(),
             stream_windows: BTreeMap::new(),
             evicted: HashMap::new(),
@@ -403,18 +464,15 @@ impl RingBuffer {
         let entry = RingIndexEntry {
             seq,
             virt_pos: slot_virt_pos,
-            phys_off: slot_phys_off,
-            aligned_len,
-            record_len,
+            record_len: record_len as u32,
             mseed_version: hdr.format_version,
             data_type,
-            source_id: hdr.source_id.clone(),
-            station_id: station_id.clone(),
+            stream: self.streams.intern(&hdr.source_id),
             start_time,
             end_time,
         };
 
-        self.entries.push_back(entry.clone());
+        self.entries.push_back(entry);
         self.record_station_entry(&entry);
 
         Ok(RingPacket {
@@ -454,6 +512,19 @@ impl RingBuffer {
 
     /// Read up to `limit` packets starting at `start_seq`, returning `(packets, next_cursor_seq)`.
     pub fn read_from(&self, start_seq: u64, limit: usize) -> (Vec<RingPacket>, u64) {
+        self.read_from_filtered(start_seq, limit, limit, |_| true)
+    }
+
+    /// Read up to `limit` packets that `keep` accepts, scanning at most `scan_limit` index entries
+    /// from `start_seq`. `keep` runs under the caller's ring lock and only accepted entries'
+    /// payloads are copied. The cursor moves past every scanned entry, accepted or not.
+    pub fn read_from_filtered(
+        &self,
+        start_seq: u64,
+        limit: usize,
+        scan_limit: usize,
+        mut keep: impl FnMut(&RingEntryView<'_>) -> bool,
+    ) -> (Vec<RingPacket>, u64) {
         let Some(first) = self.entries.front() else {
             return (Vec::new(), self.next_seq);
         };
@@ -464,22 +535,67 @@ impl RingBuffer {
         let start_idx = (effective_start - first.seq) as usize;
         let mut out = Vec::new();
         let mut cursor = effective_start;
-        for entry in self.entries.iter().skip(start_idx).take(limit) {
-            let abs = RING_HEADER_SIZE + entry.phys_off + SLOT_HEADER_SIZE;
-            let raw = self.mmap[abs..abs + entry.record_len].to_vec();
+        for entry in self.entries.iter().skip(start_idx).take(scan_limit) {
+            if out.len() >= limit {
+                break;
+            }
+            cursor = entry.seq + 1;
+            let meta = self.streams.get(entry.stream);
+            let view = RingEntryView {
+                seq: entry.seq,
+                start_time: entry.start_time,
+                end_time: entry.end_time,
+                station_id: &meta.station_id,
+                source_id: &meta.source_id,
+                data_type: entry.data_type,
+            };
+            if !keep(&view) {
+                continue;
+            }
+            let abs = RING_HEADER_SIZE + self.phys_of(entry) + SLOT_HEADER_SIZE;
+            let raw = self.mmap[abs..abs + entry.record_len as usize].to_vec();
             out.push(RingPacket {
                 seq: entry.seq,
                 mseed_version: entry.mseed_version,
                 data_type: entry.data_type,
-                source_id: entry.source_id.clone(),
-                station_id: entry.station_id.clone(),
+                source_id: (*meta.source_id).clone(),
+                station_id: meta.station_id.clone(),
                 start_time: entry.start_time,
                 end_time: entry.end_time,
                 raw,
             });
-            cursor = entry.seq + 1;
         }
         (out, cursor)
+    }
+
+    /// Physical ring offset of an entry's slot, derived from its virtual position.
+    fn phys_of(&self, e: &RingIndexEntry) -> usize {
+        (e.virt_pos % self.data_capacity as u64) as usize
+    }
+
+    /// Interned stream identity count; ids are per-instance and rebuilt on open.
+    #[cfg(test)]
+    fn interned_stream_count(&self) -> usize {
+        self.streams.len()
+    }
+
+    /// Bytes held by the ring index (`entries` buffer, not its live-entry count).
+    #[doc(hidden)]
+    pub fn index_heap_bytes(&self) -> usize {
+        self.entries.capacity() * std::mem::size_of::<RingIndexEntry>()
+    }
+
+    /// Bytes held by the per-stream window deques.
+    #[doc(hidden)]
+    pub fn stream_window_heap_bytes(&self) -> usize {
+        self.stream_windows
+            .values()
+            .map(|w| {
+                w.seqs.capacity() * std::mem::size_of::<u64>()
+                    + w.min_start.capacity() * std::mem::size_of::<(u64, NsTime)>()
+                    + w.max_end.capacity() * std::mem::size_of::<(u64, NsTime)>()
+            })
+            .sum()
     }
 
     /// Flush newly dirtied mmap ranges asynchronously during periodic checkpoints.
@@ -715,7 +831,7 @@ impl RingBuffer {
             if magic != SLOT_MAGIC_PKCR {
                 return false;
             }
-            let Some(entry) = self.validate_slot_at(phys_off, pos) else {
+            let Some((mut entry, sid)) = self.validate_slot_at(phys_off, pos) else {
                 return false;
             };
             if let Some(exp) = expected_seq
@@ -724,7 +840,8 @@ impl RingBuffer {
                 return false;
             }
             expected_seq = Some(entry.seq + 1);
-            pos += entry.aligned_len as u64;
+            pos += aligned_len_of(entry.record_len) as u64;
+            entry.stream = self.streams.intern(&sid);
             self.record_station_entry(&entry);
             self.entries.push_back(entry);
         }
@@ -775,7 +892,7 @@ impl RingBuffer {
                 return false;
             }
             if magic == SLOT_MAGIC_PKCR
-                && let Some(extra) = self.validate_slot_at(probe_off, probe_pos)
+                && let Some((extra, _)) = self.validate_slot_at(probe_off, probe_pos)
                 && extra.seq == expected_next_seq
             {
                 return false;
@@ -789,7 +906,7 @@ impl RingBuffer {
         self.stations.clear();
         self.stream_windows.clear();
 
-        let mut found: Vec<RingIndexEntry> = Vec::new();
+        let mut found: Vec<(RingIndexEntry, usize)> = Vec::new();
         let mut phys_off = 0usize;
 
         while phys_off + 8 <= self.data_capacity {
@@ -819,10 +936,11 @@ impl RingBuffer {
             }
             if magic == SLOT_MAGIC_PKCR
                 && phys_off + SLOT_HEADER_SIZE <= self.data_capacity
-                && let Some(entry) = self.validate_slot_at(phys_off, 0)
+                && let Some((mut entry, sid)) = self.validate_slot_at(phys_off, 0)
             {
-                let step = entry.aligned_len;
-                found.push(entry);
+                let step = aligned_len_of(entry.record_len);
+                entry.stream = self.streams.intern(&sid);
+                found.push((entry, phys_off));
                 phys_off += step;
                 continue;
             }
@@ -837,40 +955,40 @@ impl RingBuffer {
         }
 
         // Sort descending by monotonic sequence and keep the newest contiguous run.
-        found.sort_by_key(|a| std::cmp::Reverse(a.seq));
+        found.sort_by_key(|(a, _)| std::cmp::Reverse(a.seq));
         let mut contiguous = Vec::new();
-        let mut expected_seq = found[0].seq;
+        let mut expected_seq = found[0].0.seq;
         for slot in found {
-            if slot.seq == expected_seq {
+            if slot.0.seq == expected_seq {
                 contiguous.push(slot);
                 if expected_seq == 0 {
                     break;
                 }
                 expected_seq -= 1;
-            } else if slot.seq < expected_seq {
+            } else if slot.0.seq < expected_seq {
                 break;
             }
         }
         contiguous.reverse();
 
         // Reconstruct virtual coordinates preserving wrap-around distances.
-        let first_phys = contiguous[0].phys_off as u64;
+        let first_phys = contiguous[0].1 as u64;
         let mut base = 0u64;
-        let mut prev_phys = contiguous[0].phys_off;
-        for entry in &mut contiguous {
-            if entry.phys_off < prev_phys {
+        let mut prev_phys = contiguous[0].1;
+        for (entry, phys) in &mut contiguous {
+            if *phys < prev_phys {
                 base += self.data_capacity as u64;
             }
-            entry.virt_pos = base + entry.phys_off as u64;
-            prev_phys = entry.phys_off;
+            entry.virt_pos = base + *phys as u64;
+            prev_phys = *phys;
         }
 
-        let last = &contiguous[contiguous.len() - 1];
+        let (last, _) = &contiguous[contiguous.len() - 1];
         self.oldest_pos = first_phys;
-        self.write_pos = last.virt_pos + last.aligned_len as u64;
+        self.write_pos = last.virt_pos + aligned_len_of(last.record_len) as u64;
         self.next_seq = last.seq + 1;
 
-        for entry in contiguous {
+        for (entry, _) in contiguous {
             self.record_station_entry(&entry);
             self.entries.push_back(entry);
         }
@@ -878,16 +996,20 @@ impl RingBuffer {
         Ok(())
     }
 
-    fn validate_slot_at(&self, phys_off: usize, virt_pos: u64) -> Option<RingIndexEntry> {
+    fn validate_slot_at(
+        &self,
+        phys_off: usize,
+        virt_pos: u64,
+    ) -> Option<(RingIndexEntry, SourceId)> {
         if phys_off + SLOT_HEADER_SIZE > self.data_capacity {
             return None;
         }
         let abs = RING_HEADER_SIZE + phys_off;
-        let record_len = u32::from_le_bytes(self.mmap[abs + 4..abs + 8].try_into().ok()?) as usize;
+        let record_len = u32::from_le_bytes(self.mmap[abs + 4..abs + 8].try_into().ok()?);
         if !(40..=10_485_760).contains(&record_len) {
             return None;
         }
-        let aligned_len = (SLOT_HEADER_SIZE + record_len + 7) & !7;
+        let aligned_len = aligned_len_of(record_len);
         if phys_off + aligned_len > self.data_capacity {
             return None;
         }
@@ -899,38 +1021,35 @@ impl RingBuffer {
         let start_ns = i64::from_le_bytes(self.mmap[abs + 16..abs + 24].try_into().ok()?);
         let end_ns = i64::from_le_bytes(self.mmap[abs + 24..abs + 32].try_into().ok()?);
         let stored_crc = u32::from_le_bytes(self.mmap[abs + 32..abs + 36].try_into().ok()?);
-        let payload = &self.mmap[abs + SLOT_HEADER_SIZE..abs + SLOT_HEADER_SIZE + record_len];
-        let computed_crc = compute_slot_crc(seq, start_ns, end_ns, record_len as u32, payload);
+        let payload =
+            &self.mmap[abs + SLOT_HEADER_SIZE..abs + SLOT_HEADER_SIZE + record_len as usize];
+        let computed_crc = compute_slot_crc(seq, start_ns, end_ns, record_len, payload);
         if stored_crc != computed_crc {
             return None;
         }
 
         let hdr = parse_header(payload).ok()?;
         let data_type = hdr.v2.as_ref().map(|v| v.data_quality).unwrap_or('D');
-        let station_id = format!("{}_{}", hdr.source_id.network(), hdr.source_id.station());
 
-        Some(RingIndexEntry {
+        let entry = RingIndexEntry {
             seq,
             virt_pos,
-            phys_off,
-            aligned_len,
             record_len,
             mseed_version: hdr.format_version,
             data_type,
-            source_id: hdr.source_id,
-            station_id,
+            stream: StreamId(0), // filled by the caller after interning
             start_time: NsTime(start_ns),
             end_time: NsTime(end_ns),
-        })
+        };
+        Some((entry, hdr.source_id))
     }
 
     fn record_station_entry(&mut self, entry: &RingIndexEntry) {
-        update_station_stats(&mut self.stations, entry);
-        let loc = entry.source_id.location().to_string();
-        let cha = entry.source_id.channel_code();
+        let meta = &self.streams.metas[entry.stream.0 as usize];
+        update_station_stats(&mut self.stations, meta, entry);
         let win = self
             .stream_windows
-            .entry((entry.station_id.clone(), loc, cha, entry.data_type))
+            .entry((entry.stream, entry.data_type))
             .or_default();
         win.seqs.push_back(entry.seq);
         while let Some(&(_, t)) = win.min_start.back() {
@@ -952,21 +1071,16 @@ impl RingBuffer {
     }
 
     fn evict_station_entry(&mut self, entry: &RingIndexEntry) {
-        match self.evicted.get_mut(&entry.station_id) {
+        let meta = &self.streams.metas[entry.stream.0 as usize];
+        match self.evicted.get_mut(&meta.station_id) {
             Some(e) => *e = (entry.seq, e.1 + 1),
             None => {
-                self.evicted
-                    .insert(entry.station_id.clone(), (entry.seq, 1));
+                self.evicted.insert(meta.station_id.clone(), (entry.seq, 1));
             }
         }
-        let loc = entry.source_id.location().to_string();
-        let cha = entry.source_id.channel_code();
-        let wkey = (
-            entry.station_id.clone(),
-            loc.clone(),
-            cha.clone(),
-            entry.data_type,
-        );
+        let loc = meta.source_id.location().to_string();
+        let cha = meta.source_id.channel_code();
+        let wkey = (entry.stream, entry.data_type);
         let skey = (loc, cha, entry.data_type);
 
         let mut stream_empty = false;
@@ -997,7 +1111,7 @@ impl RingBuffer {
         }
 
         let mut remove_station = false;
-        if let Some(st) = self.stations.get_mut(&entry.station_id) {
+        if let Some(st) = self.stations.get_mut(&meta.station_id) {
             if stream_empty {
                 st.streams.remove(&skey);
             } else if let Some((b_seq, e_seq, b_time, e_time, count)) = next_stream_stats
@@ -1017,9 +1131,13 @@ impl RingBuffer {
             }
         }
         if remove_station {
-            self.stations.remove(&entry.station_id);
+            self.stations.remove(&meta.station_id);
         }
     }
+}
+
+fn aligned_len_of(record_len: u32) -> usize {
+    (SLOT_HEADER_SIZE + record_len as usize + 7) & !7
 }
 
 fn compute_slot_crc(seq: u64, start_ns: i64, end_ns: i64, record_len: u32, payload: &[u8]) -> u32 {
@@ -1032,13 +1150,17 @@ fn compute_slot_crc(seq: u64, start_ns: i64, end_ns: i64, record_len: u32, paylo
     crc32c(&buf, 0)
 }
 
-fn update_station_stats(stations: &mut BTreeMap<String, StationRingStats>, entry: &RingIndexEntry) {
+fn update_station_stats(
+    stations: &mut BTreeMap<String, StationRingStats>,
+    meta: &StreamMeta,
+    entry: &RingIndexEntry,
+) {
     let st = stations
-        .entry(entry.station_id.clone())
+        .entry(meta.station_id.clone())
         .or_insert_with(|| StationRingStats {
-            station_id: entry.station_id.clone(),
-            network: entry.source_id.network().to_string(),
-            station: entry.source_id.station().to_string(),
+            station_id: meta.station_id.clone(),
+            network: meta.source_id.network().to_string(),
+            station: meta.source_id.station().to_string(),
             begin_seq: entry.seq,
             end_seq: entry.seq,
             streams: BTreeMap::new(),
@@ -1047,13 +1169,13 @@ fn update_station_stats(stations: &mut BTreeMap<String, StationRingStats>, entry
     st.end_seq = st.end_seq.max(entry.seq);
 
     let key = (
-        entry.source_id.location().to_string(),
-        entry.source_id.channel_code(),
+        meta.source_id.location().to_string(),
+        meta.source_id.channel_code(),
         entry.data_type,
     );
     let stream = st.streams.entry(key).or_insert_with(|| StreamRingStats {
-        location: entry.source_id.location().to_string(),
-        channel: entry.source_id.channel_code(),
+        location: meta.source_id.location().to_string(),
+        channel: meta.source_id.channel_code(),
         data_type: entry.data_type,
         mseed_version: entry.mseed_version,
         begin_time: entry.start_time,
@@ -1087,7 +1209,7 @@ fn new_epoch() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crust_mseed::{Encoding, PackOptions, SampleSlice, pack_v2};
+    use crust_mseed::{Encoding, PackOptions, SampleSlice, pack_v2, pack_v3, parse_header};
     use tempfile::TempDir;
 
     #[test]
@@ -1363,5 +1485,351 @@ mod tests {
         assert_eq!(pkts[0].seq, 5);
         assert_eq!(pkts[0].raw, big_rec);
         assert_eq!(next, 6);
+    }
+
+    fn mixed_record(spec: &str, t_sec: u8) -> (Vec<u8>, SourceId, NsTime) {
+        // A spec with a FDSN prefix is packed as v3; a legacy NET_STA_LOC_CHA one as v2.
+        let is_v3 = spec.starts_with("FDSN:");
+        let sid = if is_v3 {
+            SourceId::parse(spec).unwrap()
+        } else {
+            let p: Vec<&str> = spec.split('_').collect();
+            SourceId::from_nslc(p[0], p[1], p[2], &p[3..].join("_")).unwrap()
+        };
+        let t = NsTime::from_ymd_hms_ns(2024, 5, 1, 0, 0, t_sec, 0).unwrap();
+        let mut opts = PackOptions::new(sid.clone(), t, 100.0);
+        opts.encoding = Encoding::Steim2;
+        opts.record_len = 512;
+        let raw = if is_v3 {
+            pack_v3(&opts, SampleSlice::I32(&[3, 1, 4]))
+                .unwrap()
+                .0
+                .pop()
+                .unwrap()
+        } else {
+            pack_v2(&opts, SampleSlice::I32(&[3, 1, 4]))
+                .unwrap()
+                .0
+                .pop()
+                .unwrap()
+        };
+        (raw, sid, t)
+    }
+
+    #[test]
+    fn read_from_roundtrips_ids_mixed_versions() {
+        let dir = TempDir::new().unwrap();
+        let mut rb = RingBuffer::open_or_create(dir.path().join("mixed.bin"), 64 * 1024).unwrap();
+        // v2 and v3, empty and "00" locations, 2 networks.
+        let specs = [
+            "FDSN:IU_ANMO_00_B_H_Z",
+            "FDSN:IU_ANMO__B_H_Z",
+            "XX_TEST_00_BHZ",
+            "XX_TEST__BHZ",
+            "GE_APE_00_H_H_N",
+            "GE_APE__H_H_N",
+        ];
+        let mut expected = Vec::new();
+        for (i, spec) in specs.iter().enumerate() {
+            let (raw, sid, t) = mixed_record(spec, (i * 5) as u8);
+            let hdr = parse_header(&raw).unwrap();
+            let pkt = rb.append(&raw).unwrap();
+            assert_eq!(pkt.source_id, sid);
+            assert_eq!(
+                pkt.station_id,
+                format!("{}_{}", sid.network(), sid.station())
+            );
+            assert_eq!(pkt.start_time, t);
+            assert_eq!(pkt.end_time, hdr.end_time());
+            assert_eq!(pkt.mseed_version, hdr.format_version);
+            expected.push((pkt.seq, sid, t, hdr.end_time(), hdr.format_version, raw));
+        }
+        let oldest = rb.oldest_seq().unwrap();
+        let (pkts, _) = rb.read_from(oldest, usize::MAX);
+        assert_eq!(pkts.len(), expected.len());
+        for (p, (seq, sid, st, et, ver, raw)) in pkts.iter().zip(&expected) {
+            assert_eq!(p.seq, *seq);
+            assert_eq!(&p.source_id, sid);
+            assert_eq!(p.station_id, format!("{}_{}", sid.network(), sid.station()));
+            assert_eq!(p.start_time, *st);
+            assert_eq!(p.end_time, *et);
+            assert_eq!(p.mseed_version, *ver);
+            assert_eq!(&p.raw, raw);
+        }
+    }
+
+    #[test]
+    fn index_entry_is_fixed_size_and_copy() {
+        fn _c<T: Copy>() {}
+        _c::<RingIndexEntry>();
+        _c::<StreamId>();
+        assert!(
+            std::mem::size_of::<RingIndexEntry>() <= 48,
+            "RingIndexEntry is {} B",
+            std::mem::size_of::<RingIndexEntry>()
+        );
+    }
+
+    fn station_record(net: &str, sta: &str, cha: &str, t_sec: u8) -> Vec<u8> {
+        let sid = SourceId::from_nslc(net, sta, "00", cha).unwrap();
+        let t = NsTime::from_ymd_hms_ns(2024, 7, 1, 0, 0, t_sec, 0).unwrap();
+        let mut opts = PackOptions::new(sid, t, 100.0);
+        opts.encoding = Encoding::Steim2;
+        opts.record_len = 512;
+        pack_v2(&opts, SampleSlice::I32(&[1, 2, 3]))
+            .unwrap()
+            .0
+            .pop()
+            .unwrap()
+    }
+
+    #[test]
+    fn interner_dedups_streams() {
+        let (_dir, mut rb) = filtered_test_ring();
+        // 3 streams across 2 stations, repeated to 3,000 appends.
+        let recs = [
+            station_record("XX", "AAA", "BHZ", 1),
+            station_record("XX", "AAA", "HHN", 2),
+            station_record("YY", "BBB", "BHZ", 3),
+        ];
+        for k in 0..3000 {
+            rb.append(&recs[k % recs.len()]).unwrap();
+        }
+        assert_eq!(rb.interned_stream_count(), 3);
+    }
+
+    #[test]
+    fn stream_reappearing_after_full_eviction_reuses_id() {
+        let dir = TempDir::new().unwrap();
+        // 16 KiB ring: a handful of 512 B slots per revolution.
+        let mut rb = RingBuffer::open_or_create(dir.path().join("reuse.bin"), 16 * 1024).unwrap();
+        let a = station_record("XX", "REUSE", "BHZ", 1);
+        let filler = station_record("ZZ", "FILL", "BHZ", 2);
+        rb.append(&a).unwrap();
+        let count = rb.interned_stream_count();
+        // Evict the A stream completely.
+        for _ in 0..60 {
+            rb.append(&filler).unwrap();
+        }
+        assert!(!rb.station_stats().contains_key("XX_REUSE"));
+        rb.append(&a).unwrap();
+        assert_eq!(rb.interned_stream_count(), count + 1); // only ZZ_FILL was new
+        assert!(rb.station_stats().contains_key("XX_REUSE"));
+    }
+
+    #[test]
+    fn scan_recovery_rebuilds_interner() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("scan_interner.bin");
+        let recs = [
+            station_record("XX", "SCAN", "BHZ", 1),
+            station_record("XX", "SCAN", "HHN", 2),
+            station_record("YY", "OTHER", "BHZ", 3),
+        ];
+        let mut originals = Vec::new();
+        {
+            let mut rb = RingBuffer::open_or_create(&path, 32 * 1024).unwrap();
+            for rec in recs.iter().cycle().take(12) {
+                let pkt = rb.append(rec).unwrap();
+                originals.push((pkt.seq, pkt.station_id, pkt.raw));
+            }
+            // Drop without graceful_shutdown: header stays FLAG_DIRTY.
+        }
+        let rb = RingBuffer::open_or_create(&path, 32 * 1024).unwrap();
+        assert!(rb.recovered_from_scan());
+        assert_eq!(rb.interned_stream_count(), 3);
+        let oldest = rb.oldest_seq().unwrap();
+        let (pkts, _) = rb.read_from(oldest, usize::MAX);
+        for p in &pkts {
+            let orig = originals
+                .iter()
+                .find(|(seq, _, _)| *seq == p.seq)
+                .expect("seq roundtrip");
+            assert_eq!(p.station_id, orig.1);
+            assert_eq!(p.raw, orig.2);
+        }
+
+        // Clean reopen path: graceful shutdown then reopen (fast walk, not scan).
+        drop(rb);
+        let mut rb = RingBuffer::open_or_create(&path, 32 * 1024).unwrap();
+        rb.graceful_shutdown().unwrap();
+        drop(rb);
+        let rb = RingBuffer::open_or_create(&path, 32 * 1024).unwrap();
+        assert!(!rb.recovered_from_scan());
+        assert_eq!(rb.interned_stream_count(), 3);
+        let (pkts2, _) = rb.read_from(oldest, usize::MAX);
+        assert_eq!(
+            pkts2.iter().map(|p| p.seq).collect::<Vec<_>>(),
+            pkts.iter().map(|p| p.seq).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn phys_off_derived_from_virt_pos_across_skip_wrap() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("derive.bin");
+        // 12 KiB data capacity with mixed record sizes forces SKIP slots and several wraps.
+        let mut appended = Vec::new();
+        {
+            let mut rb = RingBuffer::open_or_create(&path, 16 * 1024).unwrap();
+            for k in 0..120u8 {
+                let reclen = if k % 5 == 0 { 2048 } else { 512 };
+                let sid = SourceId::from_nslc("XX", "DER", "00", "BHZ").unwrap();
+                let t = NsTime::from_ymd_hms_ns(2024, 8, 1, 0, k % 60, k % 60, 0).unwrap();
+                let mut opts = PackOptions::new(sid, t, 100.0);
+                opts.encoding = Encoding::Steim2;
+                opts.record_len = reclen;
+                let rec = pack_v2(&opts, SampleSlice::I32(&[k as i32]))
+                    .unwrap()
+                    .0
+                    .pop()
+                    .unwrap();
+                rb.append(&rec).unwrap();
+                appended.push((rb.newest_seq().unwrap(), rec));
+            }
+            // Live: every retained entry's payload at the derived offset equals the appended bytes.
+            let oldest = rb.oldest_seq().unwrap();
+            let (pkts, _) = rb.read_from(oldest, usize::MAX);
+            for p in &pkts {
+                let (_, rec) = appended.iter().find(|(s, _)| *s == p.seq).unwrap();
+                assert_eq!(&p.raw, rec, "live seq {}", p.seq);
+            }
+            // Drop ungracefully so the next open scans and re-derives virt_pos from phys_off.
+        }
+        let rb = RingBuffer::open_or_create(&path, 16 * 1024).unwrap();
+        assert!(rb.recovered_from_scan());
+        let oldest = rb.oldest_seq().unwrap();
+        let (pkts, _) = rb.read_from(oldest, usize::MAX);
+        assert!(!pkts.is_empty());
+        for p in &pkts {
+            let (_, rec) = appended.iter().find(|(s, _)| *s == p.seq).unwrap();
+            assert_eq!(&p.raw, rec, "recovered seq {}", p.seq);
+        }
+    }
+
+    fn filtered_test_record(sta: &str) -> Vec<u8> {
+        let sid = SourceId::from_nslc("XX", sta, "00", "BHZ").unwrap();
+        let t = NsTime::from_ymd_hms_ns(2024, 4, 1, 0, 0, 0, 0).unwrap();
+        let mut opts = PackOptions::new(sid, t, 100.0);
+        opts.encoding = Encoding::Steim2;
+        opts.record_len = 512;
+        pack_v2(&opts, SampleSlice::I32(&[1, 2, 3]))
+            .unwrap()
+            .0
+            .pop()
+            .unwrap()
+    }
+
+    fn filtered_test_ring() -> (TempDir, RingBuffer) {
+        let dir = TempDir::new().unwrap();
+        let rb = RingBuffer::open_or_create(dir.path().join("filtered.bin"), 64 * 1024).unwrap();
+        (dir, rb)
+    }
+
+    #[test]
+    fn filtered_read_returns_only_matching_and_moves_cursor_past_rejected() {
+        let (_dir, mut rb) = filtered_test_ring();
+        let a = filtered_test_record("A");
+        let b = filtered_test_record("B");
+        for rec in [&a, &b, &a, &b, &b] {
+            rb.append(rec).unwrap();
+        }
+        let (pkts, cursor) = rb.read_from_filtered(1, 64, 64, |e| e.station_id == "XX_A");
+        assert_eq!(pkts.iter().map(|p| p.seq).collect::<Vec<_>>(), vec![1, 3]);
+        assert_eq!(cursor, 6);
+        let (empty, head_cursor) = rb.read_from_filtered(6, 64, 64, |e| e.station_id == "XX_A");
+        assert!(empty.is_empty());
+        assert_eq!(head_cursor, 6);
+    }
+
+    #[test]
+    fn filtered_read_does_not_copy_rejected_payloads() {
+        let (_dir, mut rb) = filtered_test_ring();
+        let a = filtered_test_record("A");
+        let b = filtered_test_record("B");
+        for rec in [&a, &b, &a] {
+            rb.append(rec).unwrap();
+        }
+        // Any slice or copy of entry 2 panics: the filter must reject it before the payload copy.
+        rb.entries[1].record_len = u32::MAX / 2;
+        let (pkts, cursor) = rb.read_from_filtered(1, 64, 64, |e| e.station_id == "XX_A");
+        assert_eq!(pkts.iter().map(|p| p.seq).collect::<Vec<_>>(), vec![1, 3]);
+        assert_eq!(
+            pkts.iter().map(|p| p.raw.clone()).collect::<Vec<_>>(),
+            vec![a.clone(), a.clone()]
+        );
+        assert_eq!(cursor, 4);
+    }
+
+    #[test]
+    fn filtered_read_scans_at_most_scan_limit_entries() {
+        let (_dir, mut rb) = filtered_test_ring();
+        let b = filtered_test_record("B");
+        let a = filtered_test_record("A");
+        for _ in 0..10 {
+            rb.append(&b).unwrap();
+        }
+        rb.append(&a).unwrap();
+        let mut calls = 0;
+        let (pkts, cursor) = rb.read_from_filtered(1, 64, 4, |e| {
+            calls += 1;
+            e.station_id == "XX_A"
+        });
+        assert!(pkts.is_empty());
+        assert_eq!(calls, 4);
+        assert_eq!(cursor, 5);
+        // Third call starting at 9 reaches A (seq 11).
+        let (pkts, cursor) = rb.read_from_filtered(9, 64, 4, |e| e.station_id == "XX_A");
+        assert_eq!(pkts.iter().map(|p| p.seq).collect::<Vec<_>>(), vec![11]);
+        assert_eq!(cursor, 12);
+    }
+
+    #[test]
+    fn filtered_read_stops_at_limit_without_skipping_unscanned() {
+        let (_dir, mut rb) = filtered_test_ring();
+        let a = filtered_test_record("A");
+        for _ in 0..5 {
+            rb.append(&a).unwrap();
+        }
+        let mut calls = 0;
+        let (pkts, cursor) = rb.read_from_filtered(1, 2, 64, |_| {
+            calls += 1;
+            true
+        });
+        assert_eq!(pkts.iter().map(|p| p.seq).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(cursor, 3);
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn filtered_read_clamps_evicted_start_and_handles_head() {
+        let (_dir, mut rb) = filtered_test_ring();
+        let a = filtered_test_record("A");
+        // 64 KiB ring, 512 B records: wrap and evict the first entries.
+        for _ in 0..200 {
+            rb.append(&a).unwrap();
+        }
+        let oldest = rb.oldest_seq().unwrap();
+        let head = rb.next_seq();
+        assert!(oldest > 1);
+        // A start below oldest reads from oldest.
+        let (pkts, _) = rb.read_from_filtered(0, 4, 4, |_| true);
+        assert_eq!(pkts.first().map(|p| p.seq), Some(oldest));
+        // A start at or past the head reads nothing and returns the head.
+        for start in [head, head + 10] {
+            let (pkts, cursor) = rb.read_from_filtered(start, 4, 4, |_| true);
+            assert!(pkts.is_empty());
+            assert_eq!(cursor, head);
+        }
+        // Keep-all with scan_limit == limit is exactly read_from, including limit 0.
+        for (start, limit) in [(oldest, 3), (oldest + 5, 7), (oldest, 0)] {
+            let filtered = rb.read_from_filtered(start, limit, limit, |_| true);
+            let plain = rb.read_from(start, limit);
+            assert_eq!(
+                filtered.0.iter().map(|p| p.seq).collect::<Vec<_>>(),
+                plain.0.iter().map(|p| p.seq).collect::<Vec<_>>()
+            );
+            assert_eq!(filtered.1, plain.1);
+        }
     }
 }

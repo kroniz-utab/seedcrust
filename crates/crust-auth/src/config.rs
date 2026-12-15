@@ -101,9 +101,11 @@ pub struct AuthConfig {
     pub jwt_rs256_public_key_path: String,
     pub jwt_issuer: String,
     pub jwt_audience: String,
-    /// Direct JWKS endpoint URLs (`https://.../.well-known/jwks.json`).
+    /// Direct JWKS endpoint URLs (`https://.../.well-known/jwks.json`). `https` is required;
+    /// symmetric (`oct`) keys served by them are ignored.
     pub jwt_jwks_urls: Vec<String>,
     /// OIDC issuer base URLs whose `/.well-known/openid-configuration` exposes `jwks_uri`.
+    /// Both the issuer and the discovered `jwks_uri` must be `https`.
     pub jwt_oidc_issuers: Vec<String>,
     /// Minimum seconds between JWKS refresh attempts (default 300).
     pub jwt_jwks_update_min_secs: u64,

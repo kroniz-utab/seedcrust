@@ -15,7 +15,6 @@ mod config;
 mod digest;
 mod eida;
 mod error;
-mod glob;
 mod jwt;
 
 pub use authenticator::{AuthIdentity, Authenticator};
@@ -25,6 +24,7 @@ pub use config::{
     compute_digest_ha1, format_digest_ha1_entry, hash_password_sha256, hash_password_sha256_salted,
     parse_htdigest, parse_htdigest_line,
 };
+pub use crust_slink_proto::glob_match;
 pub use digest::{
     DigestAuthorization, DigestChallenge, DigestQop, compute_digest_response,
     verify_digest_response_with_ha1,
@@ -34,4 +34,3 @@ pub use eida::{
     verify_eida_digest_ha1,
 };
 pub use error::AuthError;
-pub use glob::glob_match;

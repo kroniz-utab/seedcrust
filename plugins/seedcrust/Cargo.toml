@@ -38,3 +38,4 @@ base64 = { workspace = true }
 rcgen = "0.13"
 ring = { workspace = true }
 tempfile = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }

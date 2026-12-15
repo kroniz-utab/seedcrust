@@ -687,6 +687,77 @@ fn v3_command_line_over_255_bytes_is_rejected() {
         srv.handle_command(&long)[0],
         ServerAction::SendReply(ServerReply::Error { .. })
     ));
+
+    // v4 keeps the ordinary 255-byte cap for non-AUTH commands.
+    let long_v4 = format!("STATION {} \r\n", "A".repeat(300));
+    assert!(matches!(
+        Command::parse(&long_v4, Some(ProtocolVersion::V4_0)),
+        Err(crust_slink_proto::ProtoError::CommandTooLong { max: 255, .. })
+    ));
+    // A verb that merely starts with AUTH does not get the exception.
+    let auth_like = format!("AUTHX {}\r\n", "A".repeat(300));
+    assert!(matches!(
+        Command::parse(&auth_like, Some(ProtocolVersion::V4_0)),
+        Err(crust_slink_proto::ProtoError::CommandTooLong { max: 255, .. })
+    ));
+    // AUTH before v4 negotiation (proto unknown) or in v3 stays at 255 bytes.
+    let auth_300 = format!("AUTH JWT {}\r\n", "a".repeat(300));
+    for proto in [Some(ProtocolVersion::V3_1), None] {
+        assert!(matches!(
+            Command::parse(&auth_300, proto),
+            Err(crust_slink_proto::ProtoError::CommandTooLong { max: 255, .. })
+        ));
+    }
+}
+
+#[test]
+fn v4_auth_round_trips_at_8192_bytes() {
+    const MAX: usize = crust_slink_proto::command::DEFAULT_MAX_AUTH_LINE_BYTES;
+    assert_eq!(MAX, 8192);
+
+    let token = "T".repeat(MAX - "AUTH JWT ".len());
+    let creds = AuthCredentials::Jwt(token.clone());
+    let wire = Command::Auth(creds.clone())
+        .to_wire(ProtocolVersion::V4_0)
+        .unwrap();
+    assert_eq!(wire.trim_end_matches("\r\n").len(), MAX);
+
+    // Mixed-case verb and scheme on input still parse to the same credentials.
+    let mixed = format!("aUtH jWt {token}");
+    assert_eq!(
+        Command::parse(&mixed, Some(ProtocolVersion::V4_0)),
+        Ok(Command::Auth(creds.clone()))
+    );
+    assert_eq!(
+        Command::parse(&format!("{mixed}\r\n"), Some(ProtocolVersion::V4_0)),
+        Ok(Command::Auth(creds.clone()))
+    );
+    // v3 has no AUTH exception.
+    assert!(matches!(
+        Command::parse(&mixed, Some(ProtocolVersion::V3_1)),
+        Err(crust_slink_proto::ProtoError::CommandTooLong { max: 255, .. })
+    ));
+
+    // The server session accepts an in-limit AUTH after v4 negotiation.
+    let mut srv = ServerSession::new(false);
+    srv.handle_command("SLPROTO 4.0\r\n");
+    let actions = srv.handle_command(&format!("AUTH JWT {token}\r\n"));
+    assert!(
+        matches!(actions.as_slice(), [ServerAction::VerifyAuth(AuthCredentials::Jwt(t))] if t == &token)
+    );
+
+    // One byte over is rejected by both codec directions.
+    let long_token = "T".repeat(MAX - "AUTH JWT ".len() + 1);
+    let long = format!("AUTH JWT {long_token}");
+    assert_eq!(long.len(), MAX + 1);
+    assert!(matches!(
+        Command::parse(&long, Some(ProtocolVersion::V4_0)),
+        Err(crust_slink_proto::ProtoError::CommandTooLong { len, max }) if len == MAX + 1 && max == MAX
+    ));
+    assert!(matches!(
+        Command::Auth(AuthCredentials::Jwt(long_token)).to_wire(ProtocolVersion::V4_0),
+        Err(crust_slink_proto::ProtoError::CommandTooLong { len, max }) if len == MAX + 1 && max == MAX
+    ));
 }
 
 #[test]
