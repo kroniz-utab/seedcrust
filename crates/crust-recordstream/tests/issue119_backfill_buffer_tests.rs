@@ -7,7 +7,8 @@ use std::time::Duration;
 use crust_ipc::ShmRingWriter;
 use crust_mseed::{Encoding, NsTime, PackOptions, SampleSlice, SourceId, pack_v3};
 use crust_recordstream::{
-    RecordStream, RecordStreamConfig, SeedLinkEndpoint, StreamEndpoint, WaveformEnvelope,
+    RecordStream, RecordStreamConfig, SeedLinkEndpoint, StateEntry, StateFile, StreamEndpoint,
+    WaveformEnvelope,
 };
 use crust_slink_proto::{HelloResponse, ServerAction, ServerSession, StreamConfig, V4Frame};
 use tempfile::TempDir;
@@ -40,31 +41,42 @@ fn stored_records(stored_max: u64) -> Vec<(u64, String, Vec<u8>)> {
         .collect()
 }
 
-/// A v4 mock that sends every stored record at or above the requested sequence.
-///
-/// After `gate_after` it waits for `gate` before sending the rest, so the client sits in a
-/// backfill with nothing to read from the server. `requested` collects each connection's
-/// start sequence.
-async fn spawn_gated_server(
-    stored: Vec<(u64, String, Vec<u8>)>,
+/// Knobs for [`spawn_gated_server`].
+#[derive(Default)]
+struct ServerOpts {
+    /// Wait for the gate before sending this Sequence and everything after it.
     gate_after: Option<u64>,
-    gate: Arc<Notify>,
-    requested: Arc<std::sync::Mutex<Vec<u64>>>,
-) -> (u16, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
-    spawn_gated_server_limited(stored, gate_after, None, None, gate, requested).await
+    /// The first connection stops after this Sequence and sends `END`.
+    first_conn_max: Option<u64>,
+    /// Send this Sequence as a truncated miniSEED frame instead of the stored record.
+    corrupt_at: Option<u64>,
+    /// Advertised `ring_epoch` in `INFO` replies.
+    ring_epoch: Option<&'static str>,
+    /// Drop this many connections right after accept.
+    fail_first_conns: usize,
+    /// Wait for the gate before the first `StartTransfer` sends anything.
+    gate_first_request: bool,
 }
 
-/// As [`spawn_gated_server`], but the first connection stops after `first_conn_max` and sends
-/// `END`, so a second backfill is needed for the rest. A `corrupt_at` Sequence is sent as a
-/// truncated miniSEED frame instead of the stored record.
-async fn spawn_gated_server_limited(
+/// A v4 mock that sends every stored record at or above the requested sequence.
+///
+/// While gated the client sits in a backfill with nothing to read from the server.
+/// `requested` collects each connection's start sequence.
+async fn spawn_gated_server(
     stored: Vec<(u64, String, Vec<u8>)>,
-    gate_after: Option<u64>,
-    first_conn_max: Option<u64>,
-    corrupt_at: Option<u64>,
+    opts: ServerOpts,
     gate: Arc<Notify>,
     requested: Arc<std::sync::Mutex<Vec<u64>>>,
 ) -> (u16, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    let ServerOpts {
+        gate_after,
+        first_conn_max,
+        corrupt_at,
+        ring_epoch,
+        fail_first_conns,
+        gate_first_request,
+    } = opts;
+    let transfers = Arc::new(AtomicUsize::new(0));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let conns = Arc::new(AtomicUsize::new(0));
@@ -72,9 +84,14 @@ async fn spawn_gated_server_limited(
     let handle = tokio::spawn(async move {
         while let Ok((mut tcp, _)) = listener.accept().await {
             let conn_idx = conns_bg.fetch_add(1, Ordering::SeqCst) + 1;
+            if conn_idx <= fail_first_conns {
+                drop(tcp);
+                continue;
+            }
             let stored = stored.clone();
             let gate = Arc::clone(&gate);
             let requested = Arc::clone(&requested);
+            let transfers = Arc::clone(&transfers);
             tokio::spawn(async move {
                 let mut session = ServerSession::new(false).with_single_station("XX_TEST");
                 let mut buf = Vec::new();
@@ -102,6 +119,19 @@ async fn spawn_gated_server_limited(
                                         return;
                                     }
                                 }
+                                ServerAction::SendInfo { level, .. } => {
+                                    let epoch = ring_epoch
+                                        .map(|e| format!(",\"ring_epoch\":\"{e}\""))
+                                        .unwrap_or_default();
+                                    let json = format!(
+                                        "{{\"software\":\"mock/1.0\",\"organization\":\"Test\",\"item\":\"{level}\"{epoch}}}"
+                                    );
+                                    let bytes =
+                                        V4Frame::json_info(1, json.into_bytes()).encode().unwrap();
+                                    if tcp.write_all(&bytes).await.is_err() {
+                                        return;
+                                    }
+                                }
                                 ServerAction::StartTransfer { fetch_only } => {
                                     let min_seq = session
                                         .slots
@@ -109,6 +139,11 @@ async fn spawn_gated_server_limited(
                                         .and_then(|s| s.start_seq)
                                         .unwrap_or(0);
                                     requested.lock().unwrap().push(min_seq);
+                                    if gate_first_request
+                                        && transfers.fetch_add(1, Ordering::SeqCst) == 0
+                                    {
+                                        gate.notified().await;
+                                    }
                                     for (seq, sta, raw) in &stored {
                                         if *seq < min_seq {
                                             continue;
@@ -145,9 +180,7 @@ async fn spawn_gated_server_limited(
                                     }
                                 }
                                 ServerAction::Close => return,
-                                ServerAction::VerifyAuth(_)
-                                | ServerAction::SendInfo { .. }
-                                | ServerAction::SendCat => {}
+                                ServerAction::VerifyAuth(_) | ServerAction::SendCat => {}
                             }
                         }
                     }
@@ -228,8 +261,16 @@ async fn shm_is_read_while_backfill_is_waiting() {
     let server_records = stored_records(30);
     let gate = Arc::new(Notify::new());
     let requested = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let (port, _conns, srv) =
-        spawn_gated_server(server_records, Some(10), Arc::clone(&gate), requested).await;
+    let (port, _conns, srv) = spawn_gated_server(
+        server_records,
+        ServerOpts {
+            gate_after: Some(10),
+            ..ServerOpts::default()
+        },
+        Arc::clone(&gate),
+        requested,
+    )
+    .await;
 
     write_frames(&mut writer, &all_records, 1..=2);
     let mut rs = RecordStream::connect(shm_cfg(&shm_path, port))
@@ -285,11 +326,13 @@ async fn overrun_while_buffering_is_backfilled_after_the_buffer_drains() {
     let all_records = stored_records(60);
     let gate = Arc::new(Notify::new());
     let requested = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let (port, _conns, srv) = spawn_gated_server_limited(
+    let (port, _conns, srv) = spawn_gated_server(
         all_records.clone(),
-        Some(10),
-        Some(30),
-        None,
+        ServerOpts {
+            gate_after: Some(10),
+            first_conn_max: Some(30),
+            ..ServerOpts::default()
+        },
         Arc::clone(&gate),
         requested,
     )
@@ -355,11 +398,12 @@ async fn backfill_hands_over_at_first_buffered_record() {
     let gate = Arc::new(Notify::new());
     let requested = Arc::new(std::sync::Mutex::new(Vec::new()));
     // The server sends 1..=40 but never END: only the handover can end the episode.
-    let (port, _conns, srv) = spawn_gated_server_limited(
+    let (port, _conns, srv) = spawn_gated_server(
         all_records.clone(),
-        Some(40),
-        None,
-        None,
+        ServerOpts {
+            gate_after: Some(40),
+            ..ServerOpts::default()
+        },
         Arc::clone(&gate),
         requested,
     )
@@ -408,8 +452,16 @@ async fn server_lapped_mid_backfill_keeps_buffered_records() {
     let all_records = stored_records(30);
     let gate = Arc::new(Notify::new());
     let requested = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let (port, _conns, srv) =
-        spawn_gated_server(all_records.clone(), Some(5), Arc::clone(&gate), requested).await;
+    let (port, _conns, srv) = spawn_gated_server(
+        all_records.clone(),
+        ServerOpts {
+            gate_after: Some(5),
+            ..ServerOpts::default()
+        },
+        Arc::clone(&gate),
+        requested,
+    )
+    .await;
 
     write_frames(&mut writer, &all_records, 1..=2);
     let mut rs = RecordStream::connect(shm_cfg(&shm_path, port))
@@ -465,11 +517,12 @@ async fn corrupt_backfill_record_past_the_front_does_not_skip_buffered_records()
     let gate = Arc::new(Notify::new());
     let requested = Arc::new(std::sync::Mutex::new(Vec::new()));
     // Seq 25 is past the SHM front (18) and comes back corrupt.
-    let (port, _conns, srv) = spawn_gated_server_limited(
+    let (port, _conns, srv) = spawn_gated_server(
         all_records.clone(),
-        None,
-        None,
-        Some(25),
+        ServerOpts {
+            corrupt_at: Some(25),
+            ..ServerOpts::default()
+        },
         Arc::clone(&gate),
         requested,
     )
@@ -533,11 +586,9 @@ async fn backfill_gap_counts_only_up_to_the_buffer_front() {
         .collect();
     let gate = Arc::new(Notify::new());
     let requested = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let (port, _conns, srv) = spawn_gated_server_limited(
+    let (port, _conns, srv) = spawn_gated_server(
         server_records,
-        None,
-        None,
-        None,
+        ServerOpts::default(),
         Arc::clone(&gate),
         requested,
     )
@@ -610,8 +661,16 @@ async fn full_buffer_pauses_shm_and_recovers() {
     let gate = Arc::new(Notify::new());
     let requested = Arc::new(std::sync::Mutex::new(Vec::new()));
     // The server delivers 3..=198 then waits at 199, so the buffer has plenty of time to fill.
-    let (port, _conns, srv) =
-        spawn_gated_server(all_records.clone(), Some(199), Arc::clone(&gate), requested).await;
+    let (port, _conns, srv) = spawn_gated_server(
+        all_records.clone(),
+        ServerOpts {
+            gate_after: Some(199),
+            ..ServerOpts::default()
+        },
+        Arc::clone(&gate),
+        requested,
+    )
+    .await;
 
     write_frames(&mut writer, &all_records, 1..=2);
     let mut cfg = shm_cfg(&shm_path, port);
@@ -683,8 +742,16 @@ async fn buffer_is_bounded_by_bytes() {
     let payload = one_rec.record.len();
     let gate = Arc::new(Notify::new());
     let requested = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let (port, _conns, srv) =
-        spawn_gated_server(all_records.clone(), Some(199), Arc::clone(&gate), requested).await;
+    let (port, _conns, srv) = spawn_gated_server(
+        all_records.clone(),
+        ServerOpts {
+            gate_after: Some(199),
+            ..ServerOpts::default()
+        },
+        Arc::clone(&gate),
+        requested,
+    )
+    .await;
 
     write_frames(&mut writer, &all_records, 1..=2);
     let mut cfg = shm_cfg(&shm_path, port);
@@ -733,4 +800,125 @@ async fn buffer_is_bounded_by_bytes() {
     );
 
     srv.abort();
+}
+
+#[tokio::test]
+async fn epoch_change_while_buffering_discards_old_ring_frames() {
+    let logs = LogBuf::default();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+    let dir = TempDir::new().unwrap();
+    let shm_path = dir.path().join("epoch_buffer.shm");
+    let mut writer = ShmRingWriter::create(&shm_path, 16, 4352).unwrap();
+
+    // The old ring holds Sequences around 5,000,000.
+    let base = 5_000_000u64;
+    let old_records: Vec<(u64, String, Vec<u8>)> = (0..=40u64)
+        .map(|i| {
+            (
+                base + i,
+                "XX_TEST".to_string(),
+                build_ms3("FDSN:XX_TEST_00_B_H_Z", i as i32),
+            )
+        })
+        .collect();
+    write_frames(&mut writer, &old_records, base..=base + 2);
+
+    // The backfill server gates its first transfer, so the backfill stays pending while SHM is
+    // buffered. It advertises the new epoch and the first probe connection is dropped.
+    let gate = Arc::new(Notify::new());
+    let requested = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (port, _conns, srv) = spawn_gated_server(
+        old_records.clone(),
+        ServerOpts {
+            gate_first_request: true,
+            ring_epoch: Some("e2e2e2e2e2e2e2e2"),
+            fail_first_conns: 1,
+            ..ServerOpts::default()
+        },
+        Arc::clone(&gate),
+        requested,
+    )
+    .await;
+
+    let mut cfg = shm_cfg(&shm_path, port);
+    cfg.check_ring_epoch = true;
+    // Long enough that the failed probe is not retried before the ring is replaced.
+    cfg.backoff.initial = Duration::from_secs(2);
+    let mut rs = RecordStream::connect(cfg).await.unwrap();
+    // A checkpoint well below the ring makes the first read a startup gap: it buffers the frame
+    // and starts a backfill, which then stays pending on the gate.
+    let mut state = StateFile::new(vec![StateEntry {
+        station_id: "XX_TEST".into(),
+        sequence: Some(base - 10),
+        timestamp: None,
+    }]);
+    state.ring_epoch = Some("e1e1e1e1e1e1e1e1".into());
+    rs.apply_state_file(&state);
+
+    // The backfill is pending from here on, so SHM frames are buffered rather than yielded.
+    for _ in 0..3 {
+        let _ = tokio::time::timeout(Duration::from_millis(20), rs.next_record()).await;
+    }
+    write_frames(&mut writer, &old_records, base + 3..=base + 40);
+    for _ in 0..5 {
+        let _ = tokio::time::timeout(Duration::from_millis(20), rs.next_record()).await;
+    }
+
+    // The ring is recreated at the same path; the epoch probe retry now sees the new epoch.
+    let mut new_writer = ShmRingWriter::create(&shm_path, 16, 4352).unwrap();
+    let new_records = stored_records(5);
+    write_frames(&mut new_writer, &new_records, 1..=5);
+
+    // Once the probe retries, old-ring buffered frames must be discarded and only the recreated
+    // ring's 1..=5 delivered.
+    let mut tail = Vec::new();
+    while tail.len() < 5 {
+        let rec = tokio::time::timeout(Duration::from_secs(8), rs.next_record())
+            .await
+            .unwrap_or_else(|_| panic!("timed out, tail {tail:?}"))
+            .unwrap()
+            .unwrap();
+        tail.push(rec.envelope.sequence);
+    }
+    assert_eq!(tail, (1..=5).collect::<Vec<u64>>());
+
+    // A live record of the recreated ring still arrives.
+    let env =
+        WaveformEnvelope::from_mseed_record(6, build_ms3("FDSN:XX_TEST_00_B_H_Z", 6)).unwrap();
+    new_writer
+        .write_frame(&env.to_ipc_frame().unwrap())
+        .unwrap();
+    let live = tokio::time::timeout(Duration::from_secs(8), rs.next_record())
+        .await
+        .expect("live record of the recreated ring must arrive")
+        .unwrap()
+        .unwrap();
+    assert_eq!(live.envelope.sequence, 6);
+
+    let text = String::from_utf8(logs.snapshot()).unwrap();
+    let line = text
+        .lines()
+        .find(|l| l.contains("ring_reset"))
+        .expect("WARN ring_loss kind=ring_reset");
+    let dropped: usize = line
+        .split("buffered_dropped=")
+        .nth(1)
+        .and_then(|rest| {
+            rest.split(|c: char| !c.is_ascii_digit())
+                .next()
+                .and_then(|n| n.parse().ok())
+        })
+        .expect("ring_reset WARN must report buffered_dropped");
+    assert!(
+        dropped > 0,
+        "frames buffered from the old ring must be discarded: {line}"
+    );
+
+    srv.abort();
+    gate.notify_one();
 }

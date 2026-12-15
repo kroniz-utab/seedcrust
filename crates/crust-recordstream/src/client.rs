@@ -1114,11 +1114,16 @@ impl RecordStream {
         if old == new {
             return;
         }
+        let buffered_dropped = match &self.transport {
+            TransportState::Shm(shm) => shm.buffer.len(),
+            _ => 0,
+        };
         warn!(
             kind = "ring_reset",
             old_epoch = %old,
             new_epoch = %new,
             last_seq = ?self.last_seq,
+            buffered_dropped,
             "ring_loss"
         );
         self.last_seq = None;
@@ -1134,6 +1139,14 @@ impl RecordStream {
         }
         if let TransportState::Shm(shm) = &mut self.transport {
             shm.last_seen_shm_seq = None;
+            // Frames buffered from the old ring carry its Sequences: keep none of them.
+            shm.buffer.clear();
+            shm.buffer_bytes = 0;
+            shm.pending_overrun = None;
+            // Skip whatever the old ring still holds unread; the replaced ring is read from its head.
+            if let Err(err) = shm.reader.seek_to_head() {
+                warn!(error = %err, "shm:// could not seek to the head of the recreated ring");
+            }
             shm.backfill.start_episode(None);
         }
     }
