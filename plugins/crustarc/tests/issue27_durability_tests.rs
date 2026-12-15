@@ -1,8 +1,8 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crust_config::{CrustRoot, init_root};
@@ -180,7 +180,7 @@ fn regression_two_phase_flush_writes_all_buffers_before_any_sync() {
         assert_eq!(fs::metadata(path).unwrap().len(), 0);
     }
 
-    let mut synced_paths: HashSet<PathBuf> = HashSet::new();
+    let synced_paths = Mutex::new(HashSet::<PathBuf>::new());
     set.flush_all_with_sync_hook(true, |synced_path| {
         // On EVERY sync_data() call (including the very first!), Phase 1 must have already
         // written all 6 buffers to disk across both archive targets.
@@ -193,11 +193,14 @@ fn regression_two_phase_flush_writes_all_buffers_before_any_sync() {
                 synced_path.display()
             );
         }
-        synced_paths.insert(synced_path.to_path_buf());
+        synced_paths
+            .lock()
+            .unwrap()
+            .insert(synced_path.to_path_buf());
     })
     .unwrap();
 
-    assert_eq!(synced_paths.len(), 6);
+    assert_eq!(synced_paths.lock().unwrap().len(), 6);
     assert_eq!(set.last_sync_count(), 6);
     assert_eq!(set.dirty_fd_count(), 0);
 }

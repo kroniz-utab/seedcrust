@@ -25,9 +25,12 @@ use crustarc::archive::{ArchiveLayout, ArchiveTarget, OverlapFilterConfig};
 use crustarc::config::{
     ArchiverRunConfig, DEFAULT_PURGE_INTERVAL_SECS, DEFAULT_RETENTION_DAYS, SyncMode,
 };
-use crustarc::stream::run_archiver;
+use crustarc::error::CrustArcError;
+use crustarc::stream::{ArchiverSummary, run_archiver};
 use tempfile::TempDir;
+use tokio::runtime::Handle;
 use tokio::sync::Notify;
+use tokio::task::JoinHandle;
 
 const REC: usize = 512;
 const STALL_FILE: &str = "2024/XX/STALL/BHZ.D/XX.STALL.00.BHZ.D.2024.167";
@@ -174,6 +177,17 @@ async fn wait_for(what: &str, secs: u64, mut ok: impl FnMut() -> bool) {
     }
 }
 
+/// Run the archiver off the worker threads, as `run_daemon` does with `block_on`. A wedged write
+/// on a worker can leave no thread driving timers, which hangs the test instead of the writer.
+fn spawn_archiver(
+    rt: &Handle,
+    cfg: ArchiverRunConfig,
+    shutdown: Arc<Notify>,
+) -> JoinHandle<Result<ArchiverSummary, CrustArcError>> {
+    let handle = rt.clone();
+    rt.spawn_blocking(move || handle.block_on(run_archiver(cfg, None, shutdown)))
+}
+
 /// Stall the writer for `stall` while `frames` records arrive at one per `interval` into a ring
 /// of `slots`. Returns how many records reached the (recovered) disk.
 async fn run_stall(
@@ -191,7 +205,7 @@ async fn run_stall(
     cfg.queue_records = queue_records;
 
     let shutdown = Arc::new(Notify::new());
-    let task = tokio::spawn(run_archiver(cfg, None, Arc::clone(&shutdown)));
+    let task = spawn_archiver(&Handle::current(), cfg, Arc::clone(&shutdown));
     let started = Instant::now();
     for seq in 0..frames {
         send(&mut ring, seq, "STALL");
@@ -308,7 +322,7 @@ fn checkpoint_never_exceeds_archived_records_and_crash_restart_has_no_gap() {
         .build()
         .unwrap();
     let cfg = shm_cfg(&shm, &sds, Some(state.clone()), 1);
-    rt.spawn(run_archiver(cfg, None, Arc::new(Notify::new())));
+    spawn_archiver(rt.handle(), cfg, Arc::new(Notify::new()));
     for (seq, sta) in &plan {
         send(&mut ring, *seq, sta);
     }
