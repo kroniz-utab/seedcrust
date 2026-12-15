@@ -592,3 +592,145 @@ async fn backfill_gap_counts_only_up_to_the_buffer_front() {
 
     srv.abort();
 }
+
+#[tokio::test]
+async fn full_buffer_pauses_shm_and_recovers() {
+    let logs = LogBuf::default();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+    let dir = TempDir::new().unwrap();
+    let shm_path = dir.path().join("full_buffer.shm");
+    let mut writer = ShmRingWriter::create(&shm_path, 16, 4352).unwrap();
+
+    let all_records = stored_records(200);
+    let gate = Arc::new(Notify::new());
+    let requested = Arc::new(std::sync::Mutex::new(Vec::new()));
+    // The server delivers 3..=198 then waits at 199, so the buffer has plenty of time to fill.
+    let (port, _conns, srv) =
+        spawn_gated_server(all_records.clone(), Some(199), Arc::clone(&gate), requested).await;
+
+    write_frames(&mut writer, &all_records, 1..=2);
+    let mut cfg = shm_cfg(&shm_path, port);
+    cfg.max_backfill_buffer_records = 8;
+    let mut rs = RecordStream::connect(cfg).await.unwrap();
+    let mut got = Vec::new();
+    for _ in 0..2 {
+        got.push(
+            tokio::time::timeout(Duration::from_secs(2), rs.next_record())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .envelope
+                .sequence,
+        );
+    }
+
+    // One burst laps the 16-slot ring: the buffer takes what survives and then pauses, so the
+    // ring is not read any further and nothing is lost.
+    write_frames(&mut writer, &all_records, 3..=200);
+
+    // Consume the backfill up to 50; by then the 8-record buffer is certainly full and paused.
+    while got.len() < 50 {
+        let rec = tokio::time::timeout(Duration::from_secs(5), rs.next_record())
+            .await
+            .unwrap_or_else(|_| panic!("timed out at {}, got {got:?}", got.len() + 1))
+            .unwrap()
+            .unwrap();
+        got.push(rec.envelope.sequence);
+    }
+    gate.notify_one();
+
+    while got.len() < 200 {
+        let rec = tokio::time::timeout(Duration::from_secs(5), rs.next_record())
+            .await
+            .unwrap_or_else(|_| panic!("timed out at {}, got {got:?}", got.len() + 1))
+            .unwrap()
+            .unwrap();
+        got.push(rec.envelope.sequence);
+    }
+    assert_eq!(got, (1..=200).collect::<Vec<u64>>());
+    let text = String::from_utf8(logs.snapshot()).unwrap();
+    assert_eq!(
+        text.matches("backfill_buffer_full").count(),
+        1,
+        "exactly one WARN per episode: {text}"
+    );
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn buffer_is_bounded_by_bytes() {
+    let logs = LogBuf::default();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+    let dir = TempDir::new().unwrap();
+    let shm_path = dir.path().join("bounded_bytes.shm");
+    let mut writer = ShmRingWriter::create(&shm_path, 16, 4352).unwrap();
+
+    let all_records = stored_records(200);
+    // One envelope's payload size bounds how many fit.
+    let one_rec = WaveformEnvelope::from_mseed_record(1, all_records[0].2.clone()).unwrap();
+    let payload = one_rec.record.len();
+    let gate = Arc::new(Notify::new());
+    let requested = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (port, _conns, srv) =
+        spawn_gated_server(all_records.clone(), Some(199), Arc::clone(&gate), requested).await;
+
+    write_frames(&mut writer, &all_records, 1..=2);
+    let mut cfg = shm_cfg(&shm_path, port);
+    cfg.max_backfill_buffer_records = 1_000_000;
+    // Room for two records: a third must not be buffered.
+    cfg.max_backfill_buffer_bytes = payload * 2;
+    let mut rs = RecordStream::connect(cfg).await.unwrap();
+    let mut got = Vec::new();
+    for _ in 0..2 {
+        got.push(
+            tokio::time::timeout(Duration::from_secs(2), rs.next_record())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .envelope
+                .sequence,
+        );
+    }
+
+    write_frames(&mut writer, &all_records, 3..=200);
+
+    while got.len() < 50 {
+        let rec = tokio::time::timeout(Duration::from_secs(5), rs.next_record())
+            .await
+            .unwrap_or_else(|_| panic!("timed out at {}, got {got:?}", got.len() + 1))
+            .unwrap()
+            .unwrap();
+        got.push(rec.envelope.sequence);
+    }
+    gate.notify_one();
+
+    while got.len() < 200 {
+        let rec = tokio::time::timeout(Duration::from_secs(5), rs.next_record())
+            .await
+            .unwrap_or_else(|_| panic!("timed out at {}, got {got:?}", got.len() + 1))
+            .unwrap()
+            .unwrap();
+        got.push(rec.envelope.sequence);
+    }
+    assert_eq!(got, (1..=200).collect::<Vec<u64>>());
+    let text = String::from_utf8(logs.snapshot()).unwrap();
+    assert!(
+        text.contains("backfill_buffer_full"),
+        "the byte limit must trigger the same pause: {text}"
+    );
+
+    srv.abort();
+}

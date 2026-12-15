@@ -59,6 +59,10 @@ pub struct StreamRecord {
 pub const DEFAULT_MAX_INFO_PENDING_RECORDS: usize = 1024;
 /// Default maximum cumulative waveform payload bytes buffered while waiting for an `INFO` reply.
 pub const DEFAULT_MAX_INFO_PENDING_BYTES: usize = 16 * 1024 * 1024;
+/// Default maximum SHM records buffered while a backfill runs (matches the default ring size).
+pub const DEFAULT_MAX_BACKFILL_BUFFER_RECORDS: usize = 4096;
+/// Default maximum SHM payload bytes buffered while a backfill runs.
+pub const DEFAULT_MAX_BACKFILL_BUFFER_BYTES: usize = 16 * 1024 * 1024;
 
 /// Configuration for opening a [`RecordStream`].
 #[derive(Debug, Clone)]
@@ -82,6 +86,11 @@ pub struct RecordStreamConfig {
     pub max_info_pending_records: usize,
     /// Maximum interleaved waveform payload bytes buffered during `request_info()`.
     pub max_info_pending_bytes: usize,
+    /// Maximum SHM records buffered while a backfill runs. Past it SHM reading pauses until the
+    /// buffer drains; nothing is dropped.
+    pub max_backfill_buffer_records: usize,
+    /// Maximum SHM payload bytes buffered while a backfill runs (may overshoot by one record).
+    pub max_backfill_buffer_bytes: usize,
     /// `shm://` with a backfill endpoint: ask the server for its ring identity (`INFO ID`
     /// `ring_epoch`) at start and after every SHM overrun. A changed epoch means the ring was
     /// recreated, so checkpoints are discarded and the stream resumes from the oldest packet.
@@ -106,6 +115,8 @@ impl RecordStreamConfig {
             shm_overrun_headroom: None,
             max_info_pending_records: DEFAULT_MAX_INFO_PENDING_RECORDS,
             max_info_pending_bytes: DEFAULT_MAX_INFO_PENDING_BYTES,
+            max_backfill_buffer_records: DEFAULT_MAX_BACKFILL_BUFFER_RECORDS,
+            max_backfill_buffer_bytes: DEFAULT_MAX_BACKFILL_BUFFER_BYTES,
             check_ring_epoch: false,
         }
     }
@@ -211,6 +222,8 @@ impl ShmStreamFilter {
 struct ShmBackfillState {
     pending: bool,
     episode_counted: bool,
+    /// The buffer-full WARN was already logged this episode.
+    buffer_full_warned: bool,
     conn: Option<ActiveSeedLinkConn>,
     connecting: Option<ConnectFuture>,
     backoff: BackoffState,
@@ -226,6 +239,7 @@ impl ShmBackfillState {
         Self {
             pending: false,
             episode_counted: false,
+            buffer_full_warned: false,
             conn: None,
             connecting: None,
             backoff: BackoffState::new(policy),
@@ -240,6 +254,7 @@ impl ShmBackfillState {
     fn start_episode(&mut self, start_seq: Option<u64>) {
         self.pending = true;
         self.episode_counted = false;
+        self.buffer_full_warned = false;
         self.conn = None;
         self.connecting = None;
         self.backoff.reset();
@@ -259,6 +274,7 @@ impl ShmBackfillState {
             .unwrap_or(0);
         self.pending = false;
         self.episode_counted = false;
+        self.buffer_full_warned = false;
         self.conn = None;
         self.connecting = None;
         self.backoff.reset();
@@ -309,12 +325,31 @@ impl ShmTransportState {
     ///
     /// Stops on `Empty`, on an overrun (stored in `pending_overrun` and replayed once the buffer
     /// drains), and on a full buffer. Never appends after `pending_overrun` is set, so the buffer
-    /// stays contiguous from one SHM file.
-    fn fill_buffer(&mut self) -> Result<(), RecordStreamError> {
+    /// stays contiguous from one SHM file. Overflow keeps the oldest records and drops nothing:
+    /// SHM reading just pauses until the buffer drains.
+    fn fill_buffer(
+        &mut self,
+        max_records: usize,
+        max_bytes: usize,
+    ) -> Result<(), RecordStreamError> {
         if self.pending_overrun.is_some() {
             return Ok(());
         }
         for _ in 0..MAX_FILL_PER_CALL {
+            if self.buffer.len() >= max_records || self.buffer_bytes >= max_bytes {
+                if !self.backfill.buffer_full_warned {
+                    self.backfill.buffer_full_warned = true;
+                    warn!(
+                        kind = "backfill_buffer_full",
+                        records = self.buffer.len(),
+                        bytes = self.buffer_bytes,
+                        max_records,
+                        max_bytes,
+                        "shm:// backfill buffer full; pausing SHM reads until it drains"
+                    );
+                }
+                break;
+            }
             match self.reader.try_read()? {
                 ReadOutcome::Frame(frame) => {
                     let env = WaveformEnvelope::from_ipc_frame(&frame)?;
@@ -923,7 +958,10 @@ impl RecordStream {
 
             if backfill_pending {
                 if let TransportState::Shm(shm) = &mut self.transport {
-                    shm.fill_buffer()?;
+                    shm.fill_buffer(
+                        self.config.max_backfill_buffer_records,
+                        self.config.max_backfill_buffer_bytes,
+                    )?;
                 }
                 match timeout(poll_interval, self.step_shm_backfill(io_timeout)).await {
                     Ok(res) => {
