@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use crust_plugin_sdk::{ScopeFilter, ScopeRule, ScopedStation, log_structured};
 use crust_recordstream::{
-    RecordStream, RecordStreamError, StateEntry, StateFile, StateFileFormat, StreamRecord,
+    RecordStream, RecordStreamConfig, RecordStreamError, StateEntry, StateFile, StateFileFormat,
+    StreamRecord,
 };
 use tokio::sync::{Notify, mpsc};
 use tokio::time::{Instant as TokioInstant, MissedTickBehavior};
@@ -905,6 +906,18 @@ pub async fn run_archiver(
     Ok(summary)
 }
 
+/// Cap on SHM payload buffered while a backfill runs, on top of the archive queue.
+const MAX_BACKFILL_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+
+/// The recordstream config for this run: the archive queue depth bounds the backfill SHM
+/// buffer by records, plus a fixed payload cap. Shared by the daemon, the CLI and reload.
+pub fn reader_config(config: &ArchiverRunConfig) -> RecordStreamConfig {
+    let mut stream_cfg = config.stream_config.clone();
+    stream_cfg.max_backfill_buffer_records = config.queue_records;
+    stream_cfg.max_backfill_buffer_bytes = MAX_BACKFILL_BUFFER_BYTES;
+    stream_cfg
+}
+
 async fn connect_with_state(config: &ArchiverRunConfig) -> Result<RecordStream, CrustArcError> {
     let loaded_state = match config.state_file.as_deref() {
         Some(path) => match StateFile::load(path)? {
@@ -924,7 +937,7 @@ async fn connect_with_state(config: &ArchiverRunConfig) -> Result<RecordStream, 
         None => None,
     };
 
-    let mut stream_cfg = config.stream_config.clone();
+    let mut stream_cfg = reader_config(config);
     if let Some(state) = loaded_state.as_ref() {
         state.apply_to_streams(&mut stream_cfg.streams);
     }

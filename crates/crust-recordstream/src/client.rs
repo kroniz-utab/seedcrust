@@ -963,14 +963,11 @@ impl RecordStream {
                         self.config.max_backfill_buffer_bytes,
                     )?;
                 }
-                match timeout(poll_interval, self.step_shm_backfill(io_timeout)).await {
-                    Ok(res) => {
-                        if let Some(rec) = res? {
-                            return Ok(Some(rec));
-                        }
-                    }
-                    // Cancel-safe: connect, retry deadline and recv state live in the backfill state.
-                    Err(_) => {}
+                // Cancel-safe: connect, retry deadline and recv state live in the backfill state.
+                if let Ok(res) = timeout(poll_interval, self.step_shm_backfill(io_timeout)).await
+                    && let Some(rec) = res?
+                {
+                    return Ok(Some(rec));
                 }
                 continue;
             }
