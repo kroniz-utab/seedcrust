@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -222,6 +222,9 @@ impl ShmStreamFilter {
 struct ShmBackfillState {
     pending: bool,
     episode_counted: bool,
+    /// Stations refused by any connection of this episode: one accepted later resumes past the
+    /// records the other stations already advanced over.
+    rejected: BTreeSet<String>,
     /// The buffer-full WARN was already logged this episode.
     buffer_full_warned: bool,
     conn: Option<ActiveSeedLinkConn>,
@@ -239,6 +242,7 @@ impl ShmBackfillState {
         Self {
             pending: false,
             episode_counted: false,
+            rejected: BTreeSet::new(),
             buffer_full_warned: false,
             conn: None,
             connecting: None,
@@ -254,6 +258,7 @@ impl ShmBackfillState {
     fn start_episode(&mut self, start_seq: Option<u64>) {
         self.pending = true;
         self.episode_counted = false;
+        self.rejected.clear();
         self.buffer_full_warned = false;
         self.conn = None;
         self.connecting = None;
@@ -1276,6 +1281,9 @@ impl RecordStream {
                 Ok(new_conn) => {
                     note_rejected_stations(&mut self.rejected_stations, &new_conn.rejected);
                     let should_count = if let TransportState::Shm(shm) = &mut self.transport {
+                        shm.backfill
+                            .rejected
+                            .extend(new_conn.rejected.iter().map(|(id, _)| id.clone()));
                         shm.backfill.conn = Some(new_conn);
                         if !shm.backfill.episode_counted {
                             shm.backfill.episode_counted = true;
@@ -1912,14 +1920,12 @@ fn finish_shm_backfill_if_trailing_end(shm: &mut ShmTransportState, last_seq: Op
 /// End the current backfill episode. The buffer stays: its records are still delivered next.
 fn complete_shm_backfill(shm: &mut ShmTransportState, last_seq: Option<u64>) {
     // Waiting for a refused station would stall every other one, so report its hole every time.
-    if let Some(conn) = &shm.backfill.conn
-        && !conn.rejected.is_empty()
-    {
+    if !shm.backfill.rejected.is_empty() {
         warn!(
             kind = "backfill_station_rejected",
-            stations = ?conn.rejected,
+            stations = ?shm.backfill.rejected,
             resume_seq = ?shm.backfill.start_seq,
-            "shm:// backfill finished without rejected stations; their missed records are not recovered"
+            "shm:// backfill finished, but the server rejected stations during it; their missed records may not be recovered"
         );
     }
     let (recovered, duration_ms) = shm.backfill.finish_episode();

@@ -63,6 +63,8 @@ struct ServerOpts {
     lapped: Option<std::ops::RangeInclusive<u64>>,
     /// Answer `ERROR` to the `STATION` of this id.
     reject_station: Option<&'static str>,
+    /// Cut the first transfer after Sequence 5 and accept `reject_station` from then on.
+    accept_after_first_transfer: bool,
 }
 
 /// A v4 mock that sends every stored record at or above the requested sequence.
@@ -84,6 +86,7 @@ async fn spawn_gated_server(
         gate_first_request,
         lapped,
         reject_station,
+        accept_after_first_transfer,
     } = opts;
     let transfers = Arc::new(AtomicUsize::new(0));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -113,7 +116,9 @@ async fn spawn_gated_server(
                         let line = String::from_utf8_lossy(line_bytes).into_owned();
                         buf.drain(..consumed);
                         let refused = line.starts_with("STATION")
-                            && reject_station.is_some_and(|id| line.contains(id));
+                            && reject_station.is_some_and(|id| line.contains(id))
+                            && !(accept_after_first_transfer
+                                && !requested.lock().unwrap().is_empty());
                         let actions = if refused {
                             vec![ServerAction::SendReply(ServerReply::Error {
                                 code: Some(V4ErrorCode::Arguments),
@@ -160,7 +165,11 @@ async fn spawn_gated_server(
                                         .and_then(|s| s.start_seq)
                                         .filter(|s| *s != SL_ALL_DATA_SEQUENCE)
                                         .unwrap_or(0);
-                                    requested.lock().unwrap().push(min_seq);
+                                    let first_transfer = {
+                                        let mut requested = requested.lock().unwrap();
+                                        requested.push(min_seq);
+                                        requested.len() == 1
+                                    };
                                     if gate_first_request
                                         && transfers.fetch_add(1, Ordering::SeqCst) == 0
                                     {
@@ -173,6 +182,10 @@ async fn spawn_gated_server(
                                         if conn_idx == 1 && first_conn_max.is_some_and(|m| *seq > m)
                                         {
                                             continue;
+                                        }
+                                        if accept_after_first_transfer && first_transfer && *seq > 5
+                                        {
+                                            return;
                                         }
                                         if lapped.as_ref().is_some_and(|l| l.contains(seq)) {
                                             continue;
@@ -1171,6 +1184,66 @@ async fn every_backfill_reports_stations_it_could_not_recover() {
         text.matches("backfill_station_rejected").count(),
         2,
         "one report per backfill: {text}"
+    );
+
+    srv.abort();
+}
+
+/// A station refused first and accepted on the retry resumes after the records the others already
+/// passed, so the finished backfill must still report it.
+#[tokio::test]
+async fn station_accepted_only_on_a_backfill_retry_is_still_reported() {
+    let logs = LogBuf::default();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+    let dir = TempDir::new().unwrap();
+    let shm_path = dir.path().join("accepted_late.shm");
+    let mut writer = ShmRingWriter::create(&shm_path, 16, 4352).unwrap();
+    let records = stored_records(30);
+    let (port, _conns, srv) = spawn_gated_server(
+        records.clone(),
+        ServerOpts {
+            reject_station: Some("XX_LATE"),
+            accept_after_first_transfer: true,
+            ..ServerOpts::default()
+        },
+        Arc::new(Notify::new()),
+        Arc::default(),
+    )
+    .await;
+
+    let mut cfg = shm_cfg(&shm_path, port);
+    cfg.backoff.initial = Duration::from_millis(20);
+    let mut late = cfg.streams[0].clone();
+    late.station_id = "XX_LATE".into();
+    cfg.streams.push(late);
+    let mut rs = RecordStream::connect(cfg).await.unwrap();
+
+    let mut got = Vec::new();
+    for (burst, upto) in [(1..=2, 2), (3..=30, 30)] {
+        write_frames(&mut writer, &records, burst);
+        while got.len() < upto {
+            let rec = tokio::time::timeout(Duration::from_secs(5), rs.next_record())
+                .await
+                .unwrap_or_else(|_| panic!("timed out, got {got:?}"))
+                .unwrap()
+                .unwrap();
+            got.push(rec.envelope.sequence);
+        }
+    }
+    assert_eq!(got, (1..=30).collect::<Vec<u64>>());
+    assert!(
+        rs.rejected_stations().is_empty(),
+        "the retry accepted every station"
+    );
+    let text = String::from_utf8(logs.snapshot()).unwrap();
+    assert!(
+        text.contains("backfill_station_rejected") && text.contains("XX_LATE"),
+        "the hole must be reported: {text}"
     );
 
     srv.abort();
