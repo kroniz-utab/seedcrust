@@ -1188,6 +1188,10 @@ pub struct ArchiveSet {
     simulated_fd_limit: Option<usize>,
     max_open_files: usize,
     access_seq: u64,
+    /// Sticky for the run: an archive flush or sync failed. Linux reports a writeback error only
+    /// once per fd, so a retry can succeed and hide it; the State File must not advance past
+    /// records that may be lost.
+    sync_failed: bool,
 }
 
 impl ArchiveSet {
@@ -1210,6 +1214,20 @@ impl ArchiveSet {
             simulated_fd_limit: None,
             max_open_files,
             access_seq: 0,
+            sync_failed: false,
+        }
+    }
+
+    /// Whether the State File may advance on exit: `save_on_exit` and no archive flush or sync
+    /// has failed in this run.
+    pub fn may_save_state_on_exit(&self, save_on_exit: bool) -> bool {
+        save_on_exit && !self.sync_failed
+    }
+
+    /// Keeps [`Self::sync_failed`] set once an archive flush or sync fails.
+    fn note_failure<T>(&mut self, res: &Result<T, CrustArcError>) {
+        if res.is_err() {
+            self.sync_failed = true;
         }
     }
 
@@ -1299,11 +1317,15 @@ impl ArchiveSet {
     /// Close all open stream files across every archive target idle longer than `idle_timeout_secs` at `now`.
     pub fn close_idle_at(&mut self, now: Instant) -> Result<usize, CrustArcError> {
         let mut total_closed = 0usize;
-        for stream in &mut self.streams {
-            let timeout = stream.idle_timeout_secs;
-            total_closed += stream.close_idle_at(timeout, None, now)?;
-        }
-        Ok(total_closed)
+        let res = (|| {
+            for stream in &mut self.streams {
+                let timeout = stream.idle_timeout_secs;
+                total_closed += stream.close_idle_at(timeout, None, now)?;
+            }
+            Ok(total_closed)
+        })();
+        self.note_failure(&res);
+        res
     }
 
     /// Write one raw miniSEED record to every configured archive target.
@@ -1334,13 +1356,15 @@ impl ArchiveSet {
                 if total_open >= self.max_open_files {
                     let needed = total_open + 1 - self.max_open_files;
                     let batch_target = needed.max((self.max_open_files / 16).clamp(1, 64));
-                    let _ = evict_priority_batch_slice(
+                    let evicted = evict_priority_batch_slice(
                         &mut self.streams,
                         needed,
                         batch_target,
                         record_day,
                         Some((idx, &def_key)),
-                    )?;
+                    );
+                    self.note_failure(&evicted);
+                    evicted?;
                 }
 
                 let (resolved_path, file) = open_rendered_file_with_recovery_slice(
@@ -1367,7 +1391,9 @@ impl ArchiveSet {
             self.streams[idx].open_counter = (self.streams[idx].open_counter + 1) % 100;
             if self.streams[idx].open_counter == 0 {
                 let timeout = self.streams[idx].idle_timeout_secs;
-                self.streams[idx].close_idle_at(timeout, Some(&def_key), now)?;
+                let closed = self.streams[idx].close_idle_at(timeout, Some(&def_key), now);
+                self.note_failure(&closed);
+                closed?;
             }
 
             let seq = self.next_access_seq();
@@ -1385,11 +1411,15 @@ impl ArchiveSet {
     pub fn flush_buffers(&mut self) -> Result<usize, CrustArcError> {
         let now = Instant::now();
         let mut flushed = 0usize;
-        for stream in &mut self.streams {
-            flushed += stream.flush_buffers(now)?;
-            stream.last_sync_count = 0;
-        }
-        Ok(flushed)
+        let res = (|| {
+            for stream in &mut self.streams {
+                flushed += stream.flush_buffers(now)?;
+                stream.last_sync_count = 0;
+            }
+            Ok(flushed)
+        })();
+        self.note_failure(&res);
+        res
     }
 
     /// Flush all buffered data across every archive stream to disk using 3-phase write-before-sync
@@ -1407,6 +1437,16 @@ impl ArchiveSet {
     where
         F: Fn(&Path) + Sync,
     {
+        let res = self.flush_all_inner(sync, &on_sync);
+        self.note_failure(&res);
+        res
+    }
+
+    fn flush_all_inner(
+        &mut self,
+        sync: bool,
+        on_sync: &(dyn Fn(&Path) + Sync),
+    ) -> Result<(), CrustArcError> {
         let now = Instant::now();
         // Phase 1: write all non-empty RAM buffers across all archive targets into OS page cache.
         for stream in &mut self.streams {
@@ -1419,7 +1459,7 @@ impl ArchiveSet {
             }
             // Phase 3: sync_data only dirty FDs across all archive targets.
             for stream in &mut self.streams {
-                stream.sync_dirty_with_hook(&on_sync)?;
+                stream.sync_dirty_with_hook(on_sync)?;
             }
         } else {
             for stream in &mut self.streams {
@@ -1431,11 +1471,14 @@ impl ArchiveSet {
 
     /// Flush, sync, and close all open files across every archive stream using two-phase ordering.
     pub fn shutdown(&mut self) -> Result<(), CrustArcError> {
-        self.flush_all(true)?;
-        for stream in &mut self.streams {
-            stream.groups.clear();
+        let res = self.flush_all_inner(true, &|_| {});
+        self.note_failure(&res);
+        if res.is_ok() {
+            for stream in &mut self.streams {
+                stream.groups.clear();
+            }
         }
-        Ok(())
+        res
     }
 }
 
@@ -1889,5 +1932,54 @@ mod tests {
         assert!(g.dirty);
         assert_eq!(g.buf.len(), 512);
         assert_eq!(fs::metadata(&path).unwrap().len(), 1024);
+    }
+
+    #[test]
+    fn sync_failure_stays_sticky_after_a_successful_retry() {
+        use std::io::pipe;
+        use std::os::fd::OwnedFd;
+
+        let dir = TempDir::new().unwrap();
+        let mut set = ArchiveSet::new(
+            vec![ArchiveTarget {
+                layout: ArchiveLayout::Sds,
+                path: dir.path().to_string_lossy().into_owned(),
+                retention_days: None,
+            }],
+            10,
+            300,
+            OverlapFilterConfig::default(),
+        );
+        let rec = make_record("STKY", 0);
+        assert!(set.archive_record(&rec).unwrap());
+        assert!(set.may_save_state_on_exit(true));
+
+        // A pipe fd rejects fdatasync with EINVAL, like a file whose writeback failed.
+        let key = set.streams[0].groups.keys().next().unwrap().clone();
+        let path = set.streams[0].groups[&key].path.clone();
+        let (reader, writer) = pipe().unwrap();
+        let fd: OwnedFd = writer.into();
+        let group = set.streams[0].groups.get_mut(&key).unwrap();
+        group.file = File::from(fd);
+        group.dirty = true;
+
+        assert!(set.flush_all(true).is_err());
+        assert!(!set.may_save_state_on_exit(true));
+        drop(reader);
+
+        // Linux reports a writeback error only once per fd, so a retry on a healthy file succeeds.
+        let group = set.streams[0].groups.get_mut(&key).unwrap();
+        group.file = OpenOptions::new().append(true).open(&path).unwrap();
+        group.dirty = true;
+        set.flush_all(true).unwrap();
+        assert_eq!(set.dirty_fd_count(), 0);
+        assert!(
+            !set.may_save_state_on_exit(true),
+            "a later successful sync must not clear the sticky failure"
+        );
+
+        // Exit path: shutdown succeeds, yet the State File must still not be advanced.
+        set.shutdown().unwrap();
+        assert!(!set.may_save_state_on_exit(true));
     }
 }

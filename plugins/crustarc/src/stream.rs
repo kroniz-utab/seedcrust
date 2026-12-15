@@ -875,15 +875,18 @@ pub async fn run_archiver(
     // Strict durability ordering on shutdown (including error exit):
     // flush + sync all open archive buffers -> close -> atomic State File save.
     let shutdown_res = archives.shutdown();
-    let state_res: Result<(), CrustArcError> = if shutdown_res.is_ok() && save_state_on_exit {
-        if let Some(state_path) = config.state_file.as_deref() {
-            checkpoint.save(state_path, config.state_format)
+    // A sync that failed earlier may succeed on retry (Linux reports a writeback error only once
+    // per fd), so the State File must not advance past records that may be lost.
+    let state_res: Result<(), CrustArcError> =
+        if shutdown_res.is_ok() && archives.may_save_state_on_exit(save_state_on_exit) {
+            if let Some(state_path) = config.state_file.as_deref() {
+                checkpoint.save(state_path, config.state_format)
+            } else {
+                Ok(())
+            }
         } else {
             Ok(())
-        }
-    } else {
-        Ok(())
-    };
+        };
 
     if let Some(err) = loop_err {
         if let Err(ref shutdown_err) = shutdown_res {
