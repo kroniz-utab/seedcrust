@@ -252,7 +252,7 @@ fn server_single_station_prior_exclusion_and_select_negation() {
     srv.handle_command("SELECT\r\n"); // reset
     srv.handle_command("SELECT 00_B_H_?:decim\r\n");
     srv.handle_command("SELECT !00_B_H_N\r\n");
-    srv.handle_command("DATA 000005\r\n");
+    srv.handle_command("DATA 5\r\n");
     srv.handle_command("STATION XX_*\r\n");
     srv.handle_command("DATA\r\n");
     srv.handle_command("END\r\n");
