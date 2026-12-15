@@ -498,6 +498,7 @@ async fn handle_client_stream<S>(
                 &cur_snap.auth,
                 identity.as_ref(),
             ) {
+                session.note_station_rejected();
                 if !session.batch_mode {
                     let wire = match session.protocol {
                         ProtocolVersion::V3_1 => rejection.to_wire_v3(),
