@@ -74,6 +74,20 @@ impl SeedcrustService {
                     .map_err(|e| format!("failed to initialize shm:// egress: {e}"))?;
             Some(Arc::new(egress))
         } else {
+            // A ring left by an earlier run would feed readers old Sequences as if they were live.
+            let shm_path = cfg.shm_path(root);
+            if let Err(err) = std::fs::remove_file(&shm_path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                log_structured(
+                    "WARN",
+                    "seedcrust",
+                    &format!(
+                        "could not remove stale shm:// ring {}: {err}",
+                        shm_path.display()
+                    ),
+                );
+            }
             None
         };
 

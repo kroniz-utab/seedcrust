@@ -832,3 +832,28 @@ async fn reload_with_changed_driver_config_restarts_drivers() {
     assert!(!pid_alive(pid), "old driver process still running");
     svc.shutdown().await;
 }
+
+/// Readers must not be able to attach to the ring of an earlier run once `shm` is switched off.
+#[tokio::test]
+async fn disabled_shm_removes_the_ring_of_an_earlier_run() {
+    let _fd_guard = FD_LOCK.read().await;
+    let dir = TempDir::new().unwrap();
+    let root = crust_config::CrustRoot::from_path(dir.path()).unwrap();
+    crust_config::init_root(&root).unwrap();
+    let mut cfg = SeedcrustConfig::default();
+    cfg.server.bind_addr = "127.0.0.1".to_string();
+    cfg.server.port = 0;
+    cfg.ringbuffer.size_bytes = 64 * 1024;
+    cfg.shm.path = dir.path().join("stale.shm").to_string_lossy().into_owned();
+
+    let svc = SeedcrustService::start(cfg.clone(), &root, None)
+        .await
+        .unwrap();
+    svc.shutdown().await;
+    assert!(dir.path().join("stale.shm").exists());
+
+    cfg.shm.enabled = false;
+    let svc = SeedcrustService::start(cfg, &root, None).await.unwrap();
+    assert!(!dir.path().join("stale.shm").exists());
+    svc.shutdown().await;
+}
