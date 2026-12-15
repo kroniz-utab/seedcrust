@@ -732,7 +732,6 @@ pub async fn run_archiver(
                             loop_err = Some(err);
                             break;
                         }
-                        summary.backfill_events += reader.stats.backfill_events.load(Ordering::Relaxed);
                         // Reconnect can block forever on an unreachable endpoint; shutdown must win.
                         let reconnect = tokio::select! {
                             biased;
@@ -745,6 +744,9 @@ pub async fn run_archiver(
                                 break;
                             }
                             Some(Ok(new_stream)) => {
+                                // The exit path counts the reader that is current when the loop ends.
+                                summary.backfill_events +=
+                                    reader.stats.backfill_events.load(Ordering::Relaxed);
                                 (checkpoint, reader) = spawn_reader(new_stream, config.queue_records);
                             }
                             Some(Err(err)) => {
