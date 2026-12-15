@@ -251,26 +251,30 @@ async fn setup_indexed_state(
 async fn spawn_mock_seedlink_server(
     packets: Vec<(String, u64, Vec<u8>)>,
 ) -> (String, tokio::task::JoinHandle<()>) {
-    spawn_mock_seedlink_server_rejecting(packets, Vec::new()).await
+    spawn_mock_seedlink_server_rejecting(packets, Vec::new(), false).await
 }
 
 /// Like [`spawn_mock_seedlink_server`], but answers `ERROR` to the `STATION` of each id in
-/// `rejected`.
+/// `rejected`. With `drop_first`, nothing is refused until the first transfer was cut before
+/// `END`, so the stations are only refused on the reconnect.
 async fn spawn_mock_seedlink_server_rejecting(
     packets: Vec<(String, u64, Vec<u8>)>,
     rejected: Vec<String>,
+    drop_first: bool,
 ) -> (String, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let url = format!("slink://{addr}");
 
     let handle = tokio::spawn(async move {
+        let cut_next = Arc::new(std::sync::atomic::AtomicBool::new(drop_first));
         loop {
             let Ok((mut socket, _)) = listener.accept().await else {
                 break;
             };
             let pkts = packets.clone();
             let rejected = rejected.clone();
+            let cut_next = Arc::clone(&cut_next);
             tokio::spawn(async move {
                 let mut session = ServerSession::new(false);
                 let mut buf = Vec::with_capacity(4096);
@@ -304,7 +308,10 @@ async fn spawn_mock_seedlink_server_rejecting(
                             .split_ascii_whitespace()
                             .nth(1)
                             .is_some_and(|id| rejected.iter().any(|r| r == id));
-                        let actions = if refused && line.starts_with("STATION") {
+                        let actions = if refused
+                            && line.starts_with("STATION")
+                            && !cut_next.load(std::sync::atomic::Ordering::SeqCst)
+                        {
                             vec![ServerAction::SendReply(
                                 crust_slink_proto::ServerReply::Error {
                                     code: Some(crust_slink_proto::V4ErrorCode::Arguments),
@@ -346,6 +353,9 @@ async fn spawn_mock_seedlink_server_rejecting(
                                                 let _ = socket.write_all(&frame.bytes).await;
                                             }
                                         }
+                                    }
+                                    if cut_next.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                                        return;
                                     }
                                     if fetch_only {
                                         let end_bytes = match session.protocol {
@@ -2463,6 +2473,15 @@ async fn hot_collection_stops_at_dataselect_max_bytes() {
 
 #[tokio::test]
 async fn hot_tail_rejected_station_is_never_a_complete_result() {
+    assert_rejected_station_is_unavailable(false).await;
+}
+
+#[tokio::test]
+async fn hot_tail_station_rejected_on_reconnect_is_never_a_complete_result() {
+    assert_rejected_station_is_unavailable(true).await;
+}
+
+async fn assert_rejected_station_is_unavailable(drop_first: bool) {
     let dir = TempDir::new().unwrap();
     let now = current_utc_nstime();
     let sec_align = (now.as_nanos() / 1_000_000_000) * 1_000_000_000;
@@ -2480,6 +2499,7 @@ async fn hot_tail_rejected_station_is_never_a_complete_result() {
     let (seedlink_url, _server) = spawn_mock_seedlink_server_rejecting(
         vec![("IU_ANMO".to_string(), 1, pkt)],
         vec!["IU_BAD".to_string()],
+        drop_first,
     )
     .await;
 

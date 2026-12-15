@@ -620,12 +620,6 @@ pub async fn fetch_seedlink_time_tail(
     let max_bytes = snap.config.limits.dataselect_max_bytes;
     let collected = match tokio::time::timeout(io_timeout, async {
         let mut stream = RecordStream::connect(rs_cfg).await?;
-        // The handler contract is that a 200 never silently omits hot data, and a refused
-        // station is not visible in the records the server does send.
-        let rejected = stream.rejected_stations().to_vec();
-        if !rejected.is_empty() {
-            return Ok(Err(rejected));
-        }
         let mut raw_records = Vec::new();
         let mut bytes = 0u64;
         while let Some(rec) = stream.next_record().await? {
@@ -639,6 +633,12 @@ pub async fn fetch_seedlink_time_tail(
                 }
                 raw_records.push(entry);
             }
+        }
+        // The handler contract is that a 200 never silently omits hot data, and a refused station
+        // is not visible in the records received. Checked last: a reconnect can refuse one too.
+        let rejected = stream.rejected_stations().to_vec();
+        if !rejected.is_empty() {
+            return Ok(Err(rejected));
         }
         Ok::<
             Result<Option<Vec<HotWaveformRecord>>, Vec<String>>,
