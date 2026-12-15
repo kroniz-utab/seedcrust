@@ -4,6 +4,8 @@ use std::io::{Read, Seek, SeekFrom, Write};
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use crust_mseed::{Endian, RecordHeader, parse_header};
@@ -28,6 +30,117 @@ pub const DEFAULT_FD_HEADROOM: usize = 256;
 const MAX_HEADER_SCAN_LEN: usize = 128;
 const MAX_RLIMIT_NOFILE_CAP: usize = 1_048_576;
 const MAX_REACTIVE_EMFILE_RETRIES: usize = 3;
+/// Threads used to sync dirty archive files together. A serial `fdatasync` loop waits for one
+/// journal commit per file; concurrent syncs share commits (measured on ~2,900 files: 29-56 s
+/// serial vs 1-7 s with 128 threads, while 16 was still too few).
+const SYNC_THREADS: usize = 128;
+
+/// Runs `work` over consecutive chunks of `items` on up to [`SYNC_THREADS`] threads and returns
+/// `false` if any worker panicked. A chunk whose worker cannot be spawned runs inline on the
+/// calling thread instead of failing.
+fn run_on_sync_threads<T: Sync>(items: &[T], work: &(dyn Fn(&[T]) + Sync)) -> bool {
+    let chunk_len = items.len().div_ceil(SYNC_THREADS).max(1);
+    let mut clean = true;
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for chunk in items.chunks(chunk_len) {
+            match std::thread::Builder::new().spawn_scoped(scope, || work(chunk)) {
+                Ok(handle) => handles.push(handle),
+                Err(_) => work(chunk),
+            }
+        }
+        for handle in handles {
+            if handle.join().is_err() {
+                clean = false;
+            }
+        }
+    });
+    clean
+}
+
+fn record_sync_error(slot: &Mutex<Option<CrustArcError>>, err: CrustArcError) {
+    let mut guard = match slot.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if guard.is_none() {
+        *guard = Some(err);
+    }
+}
+
+/// Syncs every `(path, file)` pair concurrently, calling `on_sync` right before each `sync_data`.
+/// Returns one success flag per entry plus the first error (a worker panic becomes an error too);
+/// every worker is joined before returning. A single file is synced on the calling thread.
+fn sync_files_concurrently(
+    files: &[(&Path, &File)],
+    on_sync: &(dyn Fn(&Path) + Sync),
+) -> (Vec<bool>, Option<CrustArcError>) {
+    if files.len() <= 1 {
+        let mut synced = Vec::with_capacity(files.len());
+        for (path, file) in files {
+            on_sync(path);
+            match file.sync_data() {
+                Ok(()) => synced.push(true),
+                Err(err) => return (synced, Some(CrustArcError::Io(err))),
+            }
+        }
+        return (synced, None);
+    }
+
+    let indexed: Vec<(usize, &Path, &File)> = files
+        .iter()
+        .enumerate()
+        .map(|(idx, (path, file))| (idx, *path, *file))
+        .collect();
+    let synced: Vec<AtomicUsize> = files.iter().map(|_| AtomicUsize::new(0)).collect();
+    let first_err: Mutex<Option<CrustArcError>> = Mutex::new(None);
+    let clean = run_on_sync_threads(&indexed, &|chunk| {
+        for (idx, path, file) in chunk {
+            on_sync(path);
+            match file.sync_data() {
+                Ok(()) => synced[*idx].store(1, Ordering::Relaxed),
+                Err(err) => record_sync_error(&first_err, CrustArcError::Io(err)),
+            }
+        }
+    });
+    if !clean {
+        record_sync_error(
+            &first_err,
+            CrustArcError::Io(std::io::Error::other("archive sync worker panicked")),
+        );
+    }
+    let flags = synced
+        .iter()
+        .map(|s| s.load(Ordering::Relaxed) == 1)
+        .collect();
+    let err = match first_err.into_inner() {
+        Ok(err) => err,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    (flags, err)
+}
+
+/// Issues `sync_file_range(SYNC_FILE_RANGE_WRITE)` on every `(path, file)` pair concurrently so
+/// kernel writeback runs across all dirty FDs before the `sync_data` durability barrier.
+fn prefetch_files_concurrently(files: &[(&Path, &File)]) {
+    if files.len() <= 1 {
+        prefetch_files_chunk(files);
+        return;
+    }
+    let _ = run_on_sync_threads(files, &prefetch_files_chunk);
+}
+
+fn prefetch_files_chunk(files: &[(&Path, &File)]) {
+    #[cfg(target_os = "linux")]
+    for (_, file) in files {
+        // SAFETY: `file` owns a valid open fd; `offset = 0`, `nbytes = 0` initiates
+        // non-blocking background writeback over the file before `sync_data()`.
+        let _ =
+            unsafe { libc::sync_file_range(file.as_raw_fd(), 0, 0, libc::SYNC_FILE_RANGE_WRITE) };
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = files;
+}
 
 /// Archive directory and filename scheme matching `slarchive` (`archive.c`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -739,25 +852,15 @@ impl ArchiveDataStream {
 
     /// Phase 2 of 3-phase flush: hint kernel writeback asynchronously across all dirty FDs
     /// (`sync_file_range(SYNC_FILE_RANGE_WRITE)`) so SSD/kernel queues batch dirty pages in
-    /// parallel before sequential `sync_data()` (`fdatasync`) durability barriers.
+    /// parallel before the `sync_data()` (`fdatasync`) durability barriers.
     pub fn prefetch_writeback_dirty(&self) {
-        #[cfg(target_os = "linux")]
-        {
-            for group in self.groups.values() {
-                if group.dirty {
-                    // SAFETY: `group.file` owns a valid open fd; `offset = 0`, `nbytes = 0`
-                    // initiates non-blocking background writeback over the file before `sync_data()`.
-                    let _ = unsafe {
-                        libc::sync_file_range(
-                            group.file.as_raw_fd(),
-                            0,
-                            0,
-                            libc::SYNC_FILE_RANGE_WRITE,
-                        )
-                    };
-                }
-            }
-        }
+        let files: Vec<(&Path, &File)> = self
+            .groups
+            .values()
+            .filter(|group| group.dirty)
+            .map(|group| (group.path.as_path(), &group.file))
+            .collect();
+        prefetch_files_concurrently(&files);
     }
 
     /// Phase 3 of 3-phase flush: call `sync_data()` only on dirty FDs, clearing `dirty = false`.
@@ -765,22 +868,36 @@ impl ArchiveDataStream {
         self.sync_dirty_with_hook(|_| {})
     }
 
+    /// Syncs dirty FDs concurrently (see [`SYNC_THREADS`]) and counts only successful syncs. A
+    /// failed file stays `dirty` and the first error is returned after every worker joined.
     #[doc(hidden)]
-    pub fn sync_dirty_with_hook<F>(&mut self, mut on_sync: F) -> Result<usize, CrustArcError>
+    pub fn sync_dirty_with_hook<F>(&mut self, on_sync: F) -> Result<usize, CrustArcError>
     where
-        F: FnMut(&Path),
+        F: Fn(&Path) + Sync,
     {
-        self.last_sync_count = 0;
-        for group in self.groups.values_mut() {
+        let on_sync: &(dyn Fn(&Path) + Sync) = &on_sync;
+        let mut dirty_keys: Vec<String> = Vec::new();
+        let mut files: Vec<(&Path, &File)> = Vec::new();
+        for (key, group) in &self.groups {
             if group.dirty {
-                on_sync(&group.path);
-                group.file.sync_data()?;
-                group.dirty = false;
-                self.last_sync_count += 1;
-                self.total_sync_calls = self.total_sync_calls.saturating_add(1);
+                dirty_keys.push(key.clone());
+                files.push((group.path.as_path(), &group.file));
             }
         }
-        Ok(self.last_sync_count)
+        let (synced, err) = sync_files_concurrently(&files, on_sync);
+        let mut count = 0usize;
+        for (key, ok) in dirty_keys.iter().zip(synced) {
+            if ok && let Some(group) = self.groups.get_mut(key) {
+                group.dirty = false;
+                count += 1;
+            }
+        }
+        self.total_sync_calls = self.total_sync_calls.saturating_add(count as u64);
+        self.last_sync_count = count;
+        match err {
+            Some(err) => Err(err),
+            None => Ok(count),
+        }
     }
 
     /// Flush all buffered records across open files using 3-phase write-before-sync ordering:
@@ -799,7 +916,7 @@ impl ArchiveDataStream {
         on_sync: F,
     ) -> Result<(), CrustArcError>
     where
-        F: FnMut(&Path),
+        F: Fn(&Path) + Sync,
     {
         self.flush_buffers(now)?;
         if sync {
@@ -847,33 +964,39 @@ impl ArchiveDataStream {
     }
 
     fn prefetch_group_writeback_for_keys(&self, keys: &[String]) {
-        #[cfg(target_os = "linux")]
+        let files: Vec<(&Path, &File)> = keys
+            .iter()
+            .filter_map(|key| self.groups.get(key))
+            .filter(|group| group.dirty)
+            .map(|group| (group.path.as_path(), &group.file))
+            .collect();
+        prefetch_files_concurrently(&files);
+    }
+
+    fn sync_group_dirty_for_keys(&mut self, keys: &[String]) -> Result<(), CrustArcError> {
+        let mut dirty_keys: Vec<String> = Vec::new();
+        let mut files: Vec<(&Path, &File)> = Vec::new();
         for key in keys {
             if let Some(group) = self.groups.get(key)
                 && group.dirty
             {
-                // SAFETY: `group.file` owns a valid open fd; `offset = 0`, `nbytes = 0` hints
-                // writeback across the entire dirty file before `sync_data()`.
-                let _ = unsafe {
-                    libc::sync_file_range(group.file.as_raw_fd(), 0, 0, libc::SYNC_FILE_RANGE_WRITE)
-                };
+                dirty_keys.push(key.clone());
+                files.push((group.path.as_path(), &group.file));
             }
         }
-        #[cfg(not(target_os = "linux"))]
-        let _ = keys;
-    }
-
-    fn sync_group_dirty_for_keys(&mut self, keys: &[String]) -> Result<(), CrustArcError> {
-        for key in keys {
-            if let Some(group) = self.groups.get_mut(key)
-                && group.dirty
-            {
-                group.file.sync_data()?;
+        let (synced, err) = sync_files_concurrently(&files, &|_| {});
+        let mut count = 0u64;
+        for (key, ok) in dirty_keys.iter().zip(synced) {
+            if ok && let Some(group) = self.groups.get_mut(key) {
                 group.dirty = false;
-                self.total_sync_calls = self.total_sync_calls.saturating_add(1);
+                count += 1;
             }
         }
-        Ok(())
+        self.total_sync_calls = self.total_sync_calls.saturating_add(count);
+        match err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     fn remove_group_keys(&mut self, keys: &[String]) -> usize {
@@ -1279,10 +1402,10 @@ impl ArchiveSet {
     pub fn flush_all_with_sync_hook<F>(
         &mut self,
         sync: bool,
-        mut on_sync: F,
+        on_sync: F,
     ) -> Result<(), CrustArcError>
     where
-        F: FnMut(&Path),
+        F: Fn(&Path) + Sync,
     {
         let now = Instant::now();
         // Phase 1: write all non-empty RAM buffers across all archive targets into OS page cache.
@@ -1296,7 +1419,7 @@ impl ArchiveSet {
             }
             // Phase 3: sync_data only dirty FDs across all archive targets.
             for stream in &mut self.streams {
-                stream.sync_dirty_with_hook(&mut on_sync)?;
+                stream.sync_dirty_with_hook(&on_sync)?;
             }
         } else {
             for stream in &mut self.streams {

@@ -53,7 +53,9 @@ impl PluginHooks for CrustArcHooks {
 
     fn on_shutdown(&mut self) {
         let _ = self.tx.send(DaemonControlEvent::Shutdown);
-        self.shutdown.notify_waiters();
+        // `notify_one` keeps a permit when no one is waiting yet (e.g. while the initial connect
+        // retries), unlike `notify_waiters` which drops the signal. Exactly one task waits here.
+        self.shutdown.notify_one();
     }
 }
 
@@ -114,7 +116,7 @@ pub fn run_daemon(
         .spawn(move || {
             let res = runtime.run().map_err(CrustArcError::from);
             let _ = tx.send(DaemonControlEvent::Shutdown);
-            rt_shutdown.notify_waiters();
+            rt_shutdown.notify_one();
             res
         })?;
     let _control_shutdown_guard = ShutdownOnDrop {

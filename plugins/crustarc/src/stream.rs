@@ -525,8 +525,16 @@ pub async fn run_archiver(
     .with_max_open_files(config.max_open_files);
     let mut visibility = StationVisibility::from_config(&config);
 
-    let (mut checkpoint, mut reader) =
-        spawn_reader(connect_with_state(&config).await?, config.queue_records);
+    // The initial connect retries forever while the server is unreachable; SIGTERM must still exit.
+    let stream = tokio::select! {
+        biased;
+        _ = shutdown.notified() => {
+            info!("crustarc shutdown requested during startup");
+            return Ok(ArchiverSummary::default());
+        }
+        res = connect_with_state(&config) => res?,
+    };
+    let (mut checkpoint, mut reader) = spawn_reader(stream, config.queue_records);
     let mut summary = ArchiverSummary::default();
     let mut interval_packets: u64 = 0;
     let start_now = TokioInstant::now();
@@ -724,11 +732,21 @@ pub async fn run_archiver(
                             break;
                         }
                         summary.backfill_events += reader.stats.backfill_events.load(Ordering::Relaxed);
-                        match connect_with_state(&config).await {
-                            Ok(new_stream) => {
+                        // Reconnect can block forever on an unreachable endpoint; shutdown must win.
+                        let reconnect = tokio::select! {
+                            biased;
+                            _ = shutdown.notified() => None,
+                            res = connect_with_state(&config) => Some(res),
+                        };
+                        match reconnect {
+                            None => {
+                                info!("crustarc shutdown requested during reconnect");
+                                break;
+                            }
+                            Some(Ok(new_stream)) => {
                                 (checkpoint, reader) = spawn_reader(new_stream, config.queue_records);
                             }
-                            Err(err) => {
+                            Some(Err(err)) => {
                                 loop_err = Some(err);
                                 break;
                             }
