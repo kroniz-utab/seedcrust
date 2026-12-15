@@ -2524,3 +2524,213 @@ async fn connections_per_ip_shared_across_tcp_and_tls() {
     drop(held);
     svc.shutdown().await;
 }
+
+/// A station the server rejects (restricted here) must not hand later stream commands to the
+/// previous station's slot. v3 variant: two visible stations with one rejected one in between.
+#[tokio::test]
+async fn v3_stream_commands_after_rejected_station_keep_each_station_isolated() {
+    let dir = TempDir::new().unwrap();
+    let root = crust_config::CrustRoot::from_path(dir.path()).unwrap();
+    crust_config::init_root(&root).unwrap();
+
+    let mut cfg = SeedcrustConfig::default();
+    cfg.server.bind_addr = "127.0.0.1".into();
+    cfg.server.port = 0;
+    cfg.server.io_timeout_secs = 5;
+    cfg.auth.restricted_stations = vec!["XX_HIDD".into()];
+    cfg.ringbuffer.size_bytes = 64 * 1024;
+    cfg.shm.enabled = false;
+
+    let svc = SeedcrustService::start(cfg, &root, None).await.unwrap();
+    for (sta, tag) in [("A", 1), ("HIDD", 2), ("B", 3)] {
+        svc.pipeline
+            .ingest_record(&make_ms2("XX", sta, "BHZ", tag))
+            .unwrap();
+    }
+
+    let mut tcp = TcpStream::connect(svc.tcp_addr).await.unwrap();
+    tcp.write_all(
+        b"STATION A XX\r\nSELECT BHZ\r\nFETCH 000000\r\n\
+          STATION HIDD XX\r\nSELECT LHZ\r\nDATA 000009\r\n\
+          STATION B XX\r\nSELECT BHZ\r\nFETCH 000000\r\nEND\r\n",
+    )
+    .await
+    .unwrap();
+
+    let resp = read_until_end_within(&mut tcp, Duration::from_secs(5)).await;
+    let mut rem = resp.as_slice();
+    let reply_line = |rem: &mut &[u8], prefix: &[u8]| {
+        let pos = rem
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .expect("reply line terminator");
+        let line = &rem[..pos];
+        assert!(
+            line.starts_with(prefix),
+            "expected a {:?} reply, got {:?}",
+            String::from_utf8_lossy(prefix),
+            String::from_utf8_lossy(line)
+        );
+        *rem = &rem[pos + 2..];
+    };
+    for _ in 0..3 {
+        reply_line(&mut rem, b"OK");
+    }
+    reply_line(&mut rem, b"ERROR");
+    reply_line(&mut rem, b"ERROR");
+    reply_line(&mut rem, b"ERROR");
+    for _ in 0..3 {
+        reply_line(&mut rem, b"OK");
+    }
+
+    let mut stations = Vec::new();
+    let mut seqs = Vec::new();
+    while let Some((frame, used)) = V3Frame::try_decode(rem).unwrap() {
+        rem = &rem[used..];
+        match frame {
+            V3Frame::Data { seq, payload } => {
+                stations.push(
+                    parse_header(&payload)
+                        .unwrap()
+                        .source_id
+                        .station()
+                        .to_string(),
+                );
+                seqs.push(seq);
+            }
+            V3Frame::End => break,
+            other => panic!("unexpected v3 frame: {other:?}"),
+        }
+    }
+    assert_eq!(
+        stations,
+        vec!["A".to_string(), "B".to_string()],
+        "each station delivers only its own data"
+    );
+    assert_eq!(
+        seqs,
+        vec![1, 3],
+        "each station starts from its own sequence"
+    );
+
+    svc.shutdown().await;
+}
+
+/// v4 variant of the isolation test above.
+#[tokio::test]
+async fn v4_stream_commands_after_rejected_station_keep_each_station_isolated() {
+    let dir = TempDir::new().unwrap();
+    let root = crust_config::CrustRoot::from_path(dir.path()).unwrap();
+    crust_config::init_root(&root).unwrap();
+
+    let mut cfg = SeedcrustConfig::default();
+    cfg.server.bind_addr = "127.0.0.1".into();
+    cfg.server.port = 0;
+    cfg.server.io_timeout_secs = 5;
+    cfg.auth.restricted_stations = vec!["XX_HIDD".into()];
+    cfg.ringbuffer.size_bytes = 64 * 1024;
+    cfg.shm.enabled = false;
+
+    let svc = SeedcrustService::start(cfg, &root, None).await.unwrap();
+    for (sta, tag) in [("A", 1), ("HIDD", 2), ("B", 3)] {
+        svc.pipeline
+            .ingest_record(&make_ms2("XX", sta, "BHZ", tag))
+            .unwrap();
+    }
+
+    let mut tcp = TcpStream::connect(svc.tcp_addr).await.unwrap();
+    tcp.write_all(
+        b"SLPROTO 4.0\r\nSTATION XX_A\r\nDATA 0\r\n\
+          STATION XX_HIDD\r\nDATA 9\r\n\
+          STATION XX_B\r\nDATA 0\r\nENDFETCH\r\n",
+    )
+    .await
+    .unwrap();
+
+    let resp = read_until_end_within(&mut tcp, Duration::from_secs(5)).await;
+    let mut rem = resp.as_slice();
+    rem = rem.strip_prefix(b"OK\r\n").expect("SLPROTO OK");
+    rem = rem.strip_prefix(b"OK\r\n").expect("A STATION OK");
+    rem = rem.strip_prefix(b"OK\r\n").expect("A DATA OK");
+    assert!(
+        rem.starts_with(b"ERROR UNAUTHORIZED"),
+        "expected the STATION rejection, got {:?}",
+        String::from_utf8_lossy(&rem[..40.min(rem.len())])
+    );
+    let pos = rem
+        .windows(2)
+        .position(|w| w == b"\r\n")
+        .expect("ERROR line terminator");
+    rem = &rem[pos + 2..];
+    assert!(
+        rem.starts_with(b"ERROR UNEXPECTED"),
+        "expected ERROR UNEXPECTED for DATA after a rejected STATION, got {:?}",
+        String::from_utf8_lossy(&rem[..40.min(rem.len())])
+    );
+    let pos = rem
+        .windows(2)
+        .position(|w| w == b"\r\n")
+        .expect("ERROR line terminator");
+    rem = &rem[pos + 2..];
+    rem = rem.strip_prefix(b"OK\r\n").expect("B STATION OK");
+    rem = rem.strip_prefix(b"OK\r\n").expect("B DATA OK");
+
+    let mut stations = Vec::new();
+    while let Some((frame, used)) = V4Frame::try_decode(rem).unwrap() {
+        rem = &rem[used..];
+        match frame {
+            V4Frame::Packet {
+                station_id, seq, ..
+            } => {
+                stations.push((station_id, seq));
+            }
+            V4Frame::End => break,
+        }
+    }
+    assert_eq!(
+        stations,
+        vec![("XX_A".to_string(), 1), ("XX_B".to_string(), 3)]
+    );
+
+    svc.shutdown().await;
+}
+
+/// v3 BATCH with every STATION rejected, then TIME + END: the transfer must finish promptly
+/// with an empty reply ending in END instead of idling until the client times out.
+#[tokio::test]
+async fn v3_batch_all_stations_rejected_then_time_end_finishes_promptly() {
+    let dir = TempDir::new().unwrap();
+    let root = crust_config::CrustRoot::from_path(dir.path()).unwrap();
+    crust_config::init_root(&root).unwrap();
+
+    let mut cfg = SeedcrustConfig::default();
+    cfg.server.bind_addr = "127.0.0.1".into();
+    cfg.server.port = 0;
+    cfg.server.io_timeout_secs = 30;
+    cfg.auth.restricted_stations = vec!["XX_HIDD".into()];
+    cfg.ringbuffer.size_bytes = 64 * 1024;
+    cfg.shm.enabled = false;
+
+    let svc = SeedcrustService::start(cfg, &root, None).await.unwrap();
+    svc.pipeline
+        .ingest_record(&make_ms2("XX", "HIDD", "BHZ", 1))
+        .unwrap();
+
+    let mut tcp = TcpStream::connect(svc.tcp_addr).await.unwrap();
+    tcp.write_all(b"BATCH\r\nSTATION HIDD XX\r\nTIME 2024-05-01T12:00:00Z\r\nEND\r\n")
+        .await
+        .unwrap();
+
+    let started = std::time::Instant::now();
+    let resp = read_until_end_within(&mut tcp, Duration::from_secs(5)).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "empty hot-tail query waited {:?} instead of finishing",
+        started.elapsed()
+    );
+    let mut rem = resp.as_slice();
+    rem = rem.strip_prefix(b"OK\r\n").expect("BATCH OK");
+    assert_eq!(rem, b"END", "expected an empty transfer ending in END");
+
+    svc.shutdown().await;
+}
