@@ -1935,6 +1935,30 @@ mod tests {
     }
 
     #[test]
+    fn panicking_sync_worker_becomes_an_error() {
+        let dir = TempDir::new().unwrap();
+        let mut set = ArchiveSet::new(
+            vec![ArchiveTarget {
+                layout: ArchiveLayout::Sds,
+                path: dir.path().to_string_lossy().into_owned(),
+                retention_days: None,
+            }],
+            10,
+            300,
+            OverlapFilterConfig::default(),
+        );
+        for i in 0..8u8 {
+            let rec = make_record(&format!("PN{i:02}"), i);
+            assert!(set.archive_record(&rec).unwrap());
+        }
+        assert_eq!(set.flush_buffers().unwrap(), 8);
+        // One file per worker, so the hook panics on a worker thread, not the caller.
+        let res = set.streams_mut()[0].sync_dirty_with_hook(|_| panic!("boom"));
+        assert!(res.is_err(), "a worker panic must become an error");
+        assert_eq!(set.dirty_fd_count(), 8, "nothing was synced");
+    }
+
+    #[test]
     fn sync_failure_stays_sticky_after_a_successful_retry() {
         use std::io::pipe;
         use std::os::fd::OwnedFd;
