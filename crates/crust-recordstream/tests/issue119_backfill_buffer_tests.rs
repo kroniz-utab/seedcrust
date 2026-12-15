@@ -10,7 +10,10 @@ use crust_recordstream::{
     RecordStream, RecordStreamConfig, SeedLinkEndpoint, StateEntry, StateFile, StreamEndpoint,
     WaveformEnvelope,
 };
-use crust_slink_proto::{HelloResponse, ServerAction, ServerSession, StreamConfig, V4Frame};
+use crust_slink_proto::{
+    HelloResponse, SL_ALL_DATA_SEQUENCE, ServerAction, ServerReply, ServerSession, StreamConfig,
+    V4ErrorCode, V4Frame,
+};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -56,6 +59,10 @@ struct ServerOpts {
     fail_first_conns: usize,
     /// Wait for the gate before the first `StartTransfer` sends anything.
     gate_first_request: bool,
+    /// Sequences the server's ring lost before it could send them.
+    lapped: Option<std::ops::RangeInclusive<u64>>,
+    /// Answer `ERROR` to the `STATION` of this id.
+    reject_station: Option<&'static str>,
 }
 
 /// A v4 mock that sends every stored record at or above the requested sequence.
@@ -75,6 +82,8 @@ async fn spawn_gated_server(
         ring_epoch,
         fail_first_conns,
         gate_first_request,
+        lapped,
+        reject_station,
     } = opts;
     let transfers = Arc::new(AtomicUsize::new(0));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -92,6 +101,7 @@ async fn spawn_gated_server(
             let gate = Arc::clone(&gate);
             let requested = Arc::clone(&requested);
             let transfers = Arc::clone(&transfers);
+            let lapped = lapped.clone();
             tokio::spawn(async move {
                 let mut session = ServerSession::new(false).with_single_station("XX_TEST");
                 let mut buf = Vec::new();
@@ -102,7 +112,18 @@ async fn spawn_gated_server(
                     {
                         let line = String::from_utf8_lossy(line_bytes).into_owned();
                         buf.drain(..consumed);
-                        for act in session.handle_command(&line) {
+                        let refused = line.starts_with("STATION")
+                            && reject_station.is_some_and(|id| line.contains(id));
+                        let actions = if refused {
+                            vec![ServerAction::SendReply(ServerReply::Error {
+                                code: Some(V4ErrorCode::Arguments),
+                                message: Some("unknown station".into()),
+                                extended: None,
+                            })]
+                        } else {
+                            session.handle_command(&line)
+                        };
+                        for act in actions {
                             match act {
                                 ServerAction::SendHello => {
                                     let hello = HelloResponse {
@@ -137,6 +158,7 @@ async fn spawn_gated_server(
                                         .slots
                                         .first()
                                         .and_then(|s| s.start_seq)
+                                        .filter(|s| *s != SL_ALL_DATA_SEQUENCE)
                                         .unwrap_or(0);
                                     requested.lock().unwrap().push(min_seq);
                                     if gate_first_request
@@ -152,27 +174,23 @@ async fn spawn_gated_server(
                                         {
                                             continue;
                                         }
+                                        if lapped.as_ref().is_some_and(|l| l.contains(seq)) {
+                                            continue;
+                                        }
                                         if gate_after == Some(*seq) {
                                             gate.notified().await;
                                         }
-                                        let bytes = V4Frame::mseed_data(3, *seq, sta, raw.clone())
+                                        let mut raw = raw.clone();
+                                        if corrupt_at == Some(*seq) {
+                                            // A header that claims more bytes than it carries.
+                                            raw.truncate(8);
+                                        }
+                                        let bytes = V4Frame::mseed_data(3, *seq, sta, raw)
                                             .unwrap()
                                             .encode()
                                             .unwrap();
                                         if tcp.write_all(&bytes).await.is_err() {
                                             return;
-                                        }
-                                        if corrupt_at == Some(*seq) {
-                                            // A frame whose header claims more bytes than it carries.
-                                            let mut bad = raw.clone();
-                                            bad.truncate(8);
-                                            let bytes = V4Frame::mseed_data(3, *seq, sta, bad)
-                                                .unwrap()
-                                                .encode()
-                                                .unwrap();
-                                            if tcp.write_all(&bytes).await.is_err() {
-                                                return;
-                                            }
                                         }
                                     }
                                     if conn_idx == 1 && first_conn_max.is_some() {
@@ -461,6 +479,7 @@ async fn server_lapped_mid_backfill_keeps_buffered_records() {
         all_records.clone(),
         ServerOpts {
             gate_after: Some(5),
+            lapped: Some(6..=24),
             ..ServerOpts::default()
         },
         Arc::clone(&gate),
@@ -497,9 +516,10 @@ async fn server_lapped_mid_backfill_keeps_buffered_records() {
     }
     assert_eq!(got, (1..=4).collect::<Vec<u64>>());
 
-    // The server's ring laps while it waits: the buffer stays and is delivered after the backfill.
+    // The server's ring lapped 6..=24 while it waited. 6..=18 are gone everywhere; 19..=24 survive
+    // only in the buffer and must still be delivered.
     gate.notify_one();
-    while got.len() < 30 {
+    while got.len() < 17 {
         let rec = tokio::time::timeout(Duration::from_secs(5), rs.next_record())
             .await
             .unwrap_or_else(|_| panic!("timed out at {}, got {got:?}", got.len() + 1))
@@ -507,7 +527,7 @@ async fn server_lapped_mid_backfill_keeps_buffered_records() {
             .unwrap();
         got.push(rec.envelope.sequence);
     }
-    assert_eq!(got, (1..=30).collect::<Vec<u64>>());
+    assert_eq!(got, (1..=5).chain(19..=30).collect::<Vec<u64>>());
 
     srv.abort();
 }
@@ -521,11 +541,11 @@ async fn corrupt_backfill_record_past_the_front_does_not_skip_buffered_records()
     let all_records = stored_records(40);
     let gate = Arc::new(Notify::new());
     let requested = Arc::new(std::sync::Mutex::new(Vec::new()));
-    // Seq 25 is past the SHM front (18) and comes back corrupt.
+    // Seq 19 is the SHM front, so the first backfill packet to reach it is corrupt.
     let (port, _conns, srv) = spawn_gated_server(
         all_records.clone(),
         ServerOpts {
-            corrupt_at: Some(25),
+            corrupt_at: Some(19),
             ..ServerOpts::default()
         },
         Arc::clone(&gate),
@@ -1050,6 +1070,107 @@ async fn buffering_survives_select_cancellation() {
         conns.load(Ordering::SeqCst),
         1,
         "cancellation must not reconnect"
+    );
+
+    srv.abort();
+}
+
+/// The reader is already on the recreated ring when the probe finds a new epoch, and the server's
+/// own ring holds less than SHM: every frame SHM still has must be delivered.
+#[tokio::test]
+async fn epoch_change_at_startup_keeps_frames_only_shm_still_holds() {
+    let dir = TempDir::new().unwrap();
+    let shm_path = dir.path().join("epoch_startup.shm");
+    let mut writer = ShmRingWriter::create(&shm_path, 16, 4352).unwrap();
+    let records = stored_records(5);
+    write_frames(&mut writer, &records, 1..=5);
+    let (port, _conns, srv) = spawn_gated_server(
+        records[3..].to_vec(),
+        ServerOpts {
+            ring_epoch: Some("e2e2e2e2e2e2e2e2"),
+            ..ServerOpts::default()
+        },
+        Arc::new(Notify::new()),
+        Arc::default(),
+    )
+    .await;
+
+    let mut cfg = shm_cfg(&shm_path, port);
+    cfg.check_ring_epoch = true;
+    let mut rs = RecordStream::connect(cfg).await.unwrap();
+    let mut state = StateFile::new(vec![StateEntry {
+        station_id: "XX_TEST".into(),
+        sequence: Some(5_000_000),
+        timestamp: None,
+    }]);
+    state.ring_epoch = Some("e1e1e1e1e1e1e1e1".into());
+    rs.apply_state_file(&state);
+
+    let mut got = Vec::new();
+    while got.len() < 5 {
+        let rec = tokio::time::timeout(Duration::from_secs(5), rs.next_record())
+            .await
+            .unwrap_or_else(|_| panic!("timed out, got {got:?}"))
+            .unwrap()
+            .unwrap();
+        got.push(rec.envelope.sequence);
+    }
+    assert_eq!(got, (1..=5).collect::<Vec<u64>>());
+
+    srv.abort();
+}
+
+/// A station the backfill server refuses must not stall the others, and its hole must be reported
+/// by every backfill, not only when the refusal is new.
+#[tokio::test]
+async fn every_backfill_reports_stations_it_could_not_recover() {
+    let logs = LogBuf::default();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+    let dir = TempDir::new().unwrap();
+    let shm_path = dir.path().join("rejected.shm");
+    let mut writer = ShmRingWriter::create(&shm_path, 16, 4352).unwrap();
+    let records = stored_records(60);
+    let (port, _conns, srv) = spawn_gated_server(
+        records.clone(),
+        ServerOpts {
+            reject_station: Some("XX_GONE"),
+            ..ServerOpts::default()
+        },
+        Arc::new(Notify::new()),
+        Arc::default(),
+    )
+    .await;
+
+    let mut cfg = shm_cfg(&shm_path, port);
+    let mut gone = cfg.streams[0].clone();
+    gone.station_id = "XX_GONE".into();
+    cfg.streams.push(gone);
+    let mut rs = RecordStream::connect(cfg).await.unwrap();
+
+    let mut got = Vec::new();
+    for (burst, upto) in [(1..=2, 2), (3..=30, 30), (31..=60, 60)] {
+        write_frames(&mut writer, &records, burst);
+        while got.len() < upto {
+            let rec = tokio::time::timeout(Duration::from_secs(5), rs.next_record())
+                .await
+                .unwrap_or_else(|_| panic!("timed out, got {got:?}"))
+                .unwrap()
+                .unwrap();
+            got.push(rec.envelope.sequence);
+        }
+    }
+    assert_eq!(got, (1..=60).collect::<Vec<u64>>());
+    assert_eq!(rs.backfill_events(), 2);
+    let text = String::from_utf8(logs.snapshot()).unwrap();
+    assert_eq!(
+        text.matches("backfill_station_rejected").count(),
+        2,
+        "one report per backfill: {text}"
     );
 
     srv.abort();

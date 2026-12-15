@@ -1134,15 +1134,28 @@ impl RecordStream {
             st.last_seq = Some(SL_ALL_DATA_SEQUENCE);
             st.last_timestamp = None;
         }
-        if let TransportState::Shm(shm) = &mut self.transport {
+        let shm_path = match &self.config.endpoint {
+            StreamEndpoint::Shm { path, .. } => Some(path),
+            StreamEndpoint::Auto { shm_path, .. } => Some(shm_path),
+            StreamEndpoint::SeedLink(_) => None,
+        };
+        if let (TransportState::Shm(shm), Some(path)) = (&mut self.transport, shm_path) {
             shm.last_seen_shm_seq = None;
             // Frames buffered from the old ring carry its Sequences: keep none of them.
-            shm.buffer.clear();
+            shm.buffer = VecDeque::new();
             shm.buffer_bytes = 0;
             shm.pending_overrun = None;
-            // Skip whatever the old ring still holds unread; the replaced ring is read from its head.
-            if let Err(err) = shm.reader.seek_to_head() {
-                warn!(error = %err, "shm:// could not seek to the head of the recreated ring");
+            // The server recreates its SHM file before it listens, so the path already names the
+            // new ring. Read it from its oldest frame: the server's ring may hold less.
+            match open_shm_reader(path, self.config.shm_overrun_headroom) {
+                Ok(reader) => shm.reader = reader,
+                Err(err) => {
+                    warn!(error = %err, "shm:// could not reopen the recreated ring");
+                    // Never deliver what is left of the old ring under the new epoch.
+                    if let Err(err) = shm.reader.seek_to_head() {
+                        warn!(error = %err, "shm:// could not skip the old ring");
+                    }
+                }
             }
             shm.backfill.start_episode(None);
         }
@@ -1898,6 +1911,17 @@ fn finish_shm_backfill_if_trailing_end(shm: &mut ShmTransportState, last_seq: Op
 
 /// End the current backfill episode. The buffer stays: its records are still delivered next.
 fn complete_shm_backfill(shm: &mut ShmTransportState, last_seq: Option<u64>) {
+    // Waiting for a refused station would stall every other one, so report its hole every time.
+    if let Some(conn) = &shm.backfill.conn
+        && !conn.rejected.is_empty()
+    {
+        warn!(
+            kind = "backfill_station_rejected",
+            stations = ?conn.rejected,
+            resume_seq = ?shm.backfill.start_seq,
+            "shm:// backfill finished without rejected stations; their missed records are not recovered"
+        );
+    }
     let (recovered, duration_ms) = shm.backfill.finish_episode();
     info!(
         recovered,
