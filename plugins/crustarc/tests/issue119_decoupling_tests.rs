@@ -384,8 +384,7 @@ fn reader_config_uses_queue_records_for_the_backfill_buffer() {
 }
 
 /// A minimal gated v4 backfill server: sends every stored record at or above the requested
-/// Sequence, waiting on `gate` after `gate_after`. The first connection stops after
-/// `first_conn_max` and drops.
+/// Sequence, waiting on `gate` before `gate_after`.
 async fn spawn_backfill_server(
     stored: Vec<(u64, String, Vec<u8>)>,
     gate_after: Option<u64>,
@@ -534,11 +533,17 @@ async fn stalled_writer_during_backfill_loses_nothing() {
     }
     // Let the backfill deliver 1..=2, gate, and the buffer fill up to its 4-record bound.
     tokio::time::sleep(Duration::from_millis(500)).await;
-    disk.drain();
 
     let back_file = sds.join("2024/XX/BACK/BHZ.D/XX.BACK.00.BHZ.D.2024.167");
-    // Release the backfill: it reaches 11, hands over to the buffer, and the ring drains.
+    // Release the backfill while the disk is still wedged: it reaches 11 and hands over to the
+    // buffer, whose first record blocks the writer on the FIFO.
     gate.notify_one();
+    wait_for("the backfill to be archived", 10, || {
+        back_file_len(&back_file) == 10 * REC as u64
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    disk.drain();
     let end = Instant::now() + Duration::from_secs(20);
     while (disk.drained.load(Ordering::Relaxed) < 4096 + 40 * REC
         || back_file_len(&back_file) < 10 * REC as u64)
@@ -569,9 +574,10 @@ fn back_file_len(p: &Path) -> u64 {
     fs::metadata(p).map_or(0, |m| m.len())
 }
 
-/// Crash mid-backfill: the State File never names an unarchived record, and the restart archives
-/// every record exactly once. The first run is wedged on the disk (FIFO) while the SHM frames sit
-/// in the backfill buffer, so the "crash" leaves it stuck and unable to interfere with the restart.
+/// Crash mid-backfill: the State File names exactly what was archived, and the restart archives
+/// every other record exactly once. The first run archives 1..=5, then wedges on the disk (FIFO)
+/// with the backfill still open and the SHM frames in its buffer, so the "crash" leaves it stuck
+/// and unable to interfere with the restart.
 #[test]
 fn crash_mid_backfill_restarts_without_a_gap() {
     let dir = TempDir::new().unwrap();
@@ -586,14 +592,15 @@ fn crash_mid_backfill_restarts_without_a_gap() {
         .build()
         .unwrap();
 
-    // The server holds 1..=40 for XX_BACK and gates before 11.
+    // The server holds 1..=40, of which 6..=10 belong to the wedged station, and gates before 11.
     let all: Vec<(u64, String, Vec<u8>)> = (1..=40u64)
         .map(|seq| {
-            (
-                seq,
-                "XX_BACK".to_string(),
-                build_ms2("BACK", (seq % 60) as u8),
-            )
+            let sta = if (6..=10).contains(&seq) {
+                "STALL"
+            } else {
+                "BACK"
+            };
+            (seq, format!("XX_{sta}"), build_ms2(sta, seq as u8))
         })
         .collect();
     let gate = Arc::new(Notify::new());
@@ -615,24 +622,27 @@ fn crash_mid_backfill_restarts_without_a_gap() {
     initial.ring_epoch = None;
     initial.write_atomic(&state, StateFileFormat::V2).unwrap();
 
-    // The disk is wedged: the first archive write blocks forever, so nothing is ever checkpointed.
-    let mut _disk = StalledDisk::create(&back_file);
+    let stall_file = sds.join(STALL_FILE);
+    let mut _disk = StalledDisk::create(&stall_file);
     let cfg = shm_cfg_with_backfill(&shm, &sds, Some(state.clone()), 1, port);
     spawn_archiver(rt.handle(), cfg, Arc::new(Notify::new()));
-    rt.block_on(async {
-        // Give the reader time to take the backfill's 1..=10 and buffer the ring's 21..=40.
-        tokio::time::sleep(Duration::from_millis(800)).await
-    });
+    rt.block_on(wait_for("1..=5 archived and checkpointed", 10, || {
+        state_seq(&state, "XX_BACK") == Some(5)
+    }));
+    // Give the reader time to take 6..=10 and buffer the ring's 21..=40.
+    std::thread::sleep(Duration::from_millis(800));
 
-    // Crash: the runtime goes away while the writer is wedged. The state file may not name
+    // Crash: the runtime goes away while the writer is wedged on 6. The state file may not name
     // anything the archive does not hold.
     assert_eq!(
         state_seq(&state, "XX_BACK"),
-        Some(0),
+        Some(5),
         "checkpoint ran ahead of the archive writer"
     );
+    assert_eq!(state_seq(&state, "XX_STALL"), None);
+    assert_eq!(back_file_len(&back_file), 5 * REC as u64);
     rt.shutdown_background();
-    fs::remove_file(&back_file).unwrap();
+    fs::remove_file(&stall_file).unwrap();
 
     // Restart: a fresh server (no gate) and a real SDS directory.
     let gate2 = Arc::new(Notify::new());
@@ -642,15 +652,16 @@ fn crash_mid_backfill_restarts_without_a_gap() {
     let shutdown = Arc::new(Notify::new());
     let task = rt2.spawn(run_archiver(cfg2, None, Arc::clone(&shutdown)));
     rt2.block_on(wait_for("restart to archive the rest", 20, || {
-        fs::metadata(&back_file).map_or(0, |m| m.len()) == 40 * REC as u64
+        back_file_len(&back_file) == 35 * REC as u64 && back_file_len(&stall_file) == 5 * REC as u64
     }));
     shutdown.notify_one();
     rt2.block_on(task).unwrap().unwrap();
     assert_eq!(
-        fs::metadata(&back_file).unwrap().len(),
-        40 * REC as u64,
+        (back_file_len(&back_file), back_file_len(&stall_file)),
+        (35 * REC as u64, 5 * REC as u64),
         "gap or duplicate after restart"
     );
+    assert_eq!(state_seq(&state, "XX_BACK"), Some(40));
     srv.abort();
     srv2.abort();
 }
