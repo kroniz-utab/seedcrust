@@ -425,7 +425,7 @@ pub struct ServerSession {
     /// Max v4 `AUTH` line length in bytes.
     max_auth_line_bytes: usize,
     has_station_cmd: bool,
-    /// Set while the latest `STATION` was rejected (visibility, limit or parse error): stream
+    /// Set while the latest `STATION` was rejected (auth, visibility, limit or parse error): stream
     /// commands change no slot until the next accepted `STATION`.
     station_rejected: bool,
 }
@@ -590,6 +590,7 @@ impl ServerSession {
             }
             Command::Station(arg) => {
                 if !self.authenticated {
+                    self.station_rejected = true;
                     return vec![ServerAction::SendReply(ServerReply::Error {
                         code: Some(V4ErrorCode::Unauthorized),
                         message: Some("authentication required".into()),

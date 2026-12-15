@@ -876,3 +876,21 @@ fn rejected_station_without_any_accepted_station_ends_as_empty_fetch() {
     let end = srv.handle_command("END\r\n");
     assert_eq!(end, vec![ServerAction::StartTransfer { fetch_only: false }]);
 }
+
+/// A `STATION` refused for missing authentication is a rejected `STATION`: logging in afterwards
+/// must not let its `DATA` open a default slot.
+#[test]
+fn station_before_auth_does_not_open_a_default_slot_after_login() {
+    let mut srv = ServerSession::new(true);
+    srv.handle_command("STATION XX_A\r\n");
+    srv.authenticated = true;
+    assert!(matches!(
+        srv.handle_command("DATA\r\n").as_slice(),
+        [ServerAction::SendReply(ServerReply::Error { .. })]
+    ));
+    srv.handle_command("STATION XX_A\r\n");
+    srv.handle_command("DATA\r\n");
+    srv.handle_command("END\r\n");
+    assert_eq!(srv.slots.len(), 1);
+    assert_eq!(srv.slots[0].station_pattern, "XX_A");
+}
