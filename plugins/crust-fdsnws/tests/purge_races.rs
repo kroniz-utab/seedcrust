@@ -206,11 +206,23 @@ fn spawn_with_handle(
     watch::Sender<bool>,
     tokio::task::JoinHandle<()>,
 ) {
+    spawn_with_sweep_interval(root, hook, 3600)
+}
+
+fn spawn_with_sweep_interval(
+    root: &Path,
+    hook: &Arc<HookDriver>,
+    sweep_interval_secs: u64,
+) -> (
+    watch::Sender<u64>,
+    watch::Sender<bool>,
+    tokio::task::JoinHandle<()>,
+) {
     let cfg = FdsnwsConfig {
         archives: archives(root),
         index: IndexConfig {
             database_url: "sqlite::memory:".into(),
-            sweep_interval_secs: 3600, // the periodic sweep must not mask the watcher
+            sweep_interval_secs,
             watch_enabled: true,
             read_pool_size: 1,
             ..IndexConfig::default()
@@ -283,6 +295,42 @@ async fn moving_an_indexed_dir_away_still_prunes_it() {
     assert!(
         wait_until(async || !stations(&hook).await.contains("MOVED")).await,
         "rows under a moved-away dir were not pruned"
+    );
+}
+
+#[tokio::test]
+async fn moving_an_indexed_ignored_extension_dir_away_prunes_it() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("arch");
+    write_day(&root.join("incoming.tmp"), "MOVED");
+    write_day(&root.join("plain"), "PLAIN");
+    let hook = HookDriver::new().await;
+    let (_reload_tx, shutdown_tx, handle) = spawn_with_sweep_interval(&root, &hook, 0);
+    // Startup registers the watcher before reconciling the root.
+    assert!(wait_until(async || hook.sweeps() == 1).await);
+    assert_eq!(
+        stations(&hook).await,
+        HashSet::from(["MOVED".into(), "PLAIN".into()])
+    );
+
+    fs::rename(root.join("incoming.tmp"), tmp.path().join("away-tmp")).unwrap();
+    // The later plain rename proves the watcher has processed the move-out events.
+    fs::rename(root.join("plain"), tmp.path().join("away-plain")).unwrap();
+    assert!(
+        wait_until(async || !stations(&hook).await.contains("PLAIN")).await,
+        "watcher did not purge the plain directory moved after incoming.tmp"
+    );
+    shutdown_tx.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("indexer did not stop")
+        .unwrap();
+
+    assert_eq!(hook.sweeps(), 1, "a reconciliation masked watcher behavior");
+    assert_eq!(
+        stations(&hook).await,
+        HashSet::new(),
+        "stale spans survived the move-out of incoming.tmp"
     );
 }
 
