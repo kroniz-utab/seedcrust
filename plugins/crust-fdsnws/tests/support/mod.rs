@@ -44,17 +44,6 @@ impl Backend {
     pub fn is_sqlite(self) -> bool {
         matches!(self, Self::Sqlite)
     }
-
-    /// MySQL and MariaDB share the driver dialect, including its case-insensitive default
-    /// collation.
-    pub fn is_mysql_family(self) -> bool {
-        matches!(self, Self::Mysql | Self::Mariadb)
-    }
-}
-
-/// The selected backend, read once from the environment.
-pub fn backend() -> Backend {
-    backend_config().0
 }
 
 fn backend_config() -> &'static (Backend, Option<String>) {
