@@ -171,4 +171,4 @@ jobs:
         env:
           SEEDCRUST_TEST_DATABASE_BACKEND: ${{ matrix.backend }}
           SEEDCRUST_TEST_DATABASE_URL: ${{ matrix.url }}
-        run: cargo test --locked -p crust-fdsnws --test index_batching --test purge_races
+        run: cargo test --locked -p crust-fdsnws --test index_batching --test purge_races --test cancel_safe_root_purge
