@@ -980,6 +980,39 @@ async fn process_changed_paths(
             Err(err) => result.errors.push((vec![path], err)),
         }
     }
+    // A delete planned while the file was missing can commit after the file returned, and a
+    // shutdown drain handles no event of that return, so recheck each committed delete. One
+    // pass: a delete planned by this recheck is not rechecked again.
+    for (root, path) in std::mem::take(&mut result.deleted) {
+        match tokio::fs::symlink_metadata(&path).await {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => continue,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                continue;
+            }
+            Err(err) => {
+                result.errors.push((vec![path], err.into()));
+                continue;
+            }
+        }
+        match plan_single_file(driver, &root, &path, scan.subindex_secs).await {
+            Ok((_, Some(write))) => {
+                let mut writes = vec![FileWrite {
+                    root: &root,
+                    path,
+                    write,
+                }];
+                result.commit(driver, &mut writes, scan.subindex_secs).await;
+            }
+            Ok((_, None)) => {}
+            Err(err) => result.errors.push((vec![path], err)),
+        }
+    }
     let Some(shutdown_rx) = sweep_shutdown_rx.filter(|rx| !*rx.borrow()) else {
         result.deferred_sweep = !sweep_roots.is_empty();
         return result;
@@ -1023,6 +1056,8 @@ struct FlushResult {
     recovery_failed: bool,
     /// A root needed a disk walk that was not run.
     deferred_sweep: bool,
+    /// Paths whose committed file delete must be rechecked for a return.
+    deleted: Vec<(ResolvedArchiveRoot, PathBuf)>,
     errors: Vec<(Vec<PathBuf>, IndexError)>,
 }
 
@@ -1046,7 +1081,20 @@ impl FlushResult {
             })
             .collect::<Option<Vec<_>>>();
         let count = writes.len();
+        // A Delete carries no expected base, so it never replans as another write; any delete
+        // absent from the failures has committed as a delete.
+        let deletes: Vec<_> = writes
+            .iter()
+            .filter(|file| matches!(file.write, IndexWrite::Delete(_)))
+            .map(|file| (file.root.clone(), file.path.clone()))
+            .collect();
         let commit = commit_file_writes(driver, std::mem::take(writes), subindex_secs).await;
+        self.deleted.extend(deletes.into_iter().filter(|(_, path)| {
+            !commit
+                .failures
+                .iter()
+                .any(|(failed, _)| failed.contains(path))
+        }));
         if count
             > commit
                 .failures
@@ -1293,5 +1341,126 @@ mod tests {
         assert!(result.refresh_snapshot, "the purge never removed rows");
         let spans = driver.query_spans(&SpanQuery::default()).await.unwrap();
         assert_eq!(spans.len(), 1, "returned directory lost its rows");
+    }
+
+    // A Delete planned while the file was missing commits after the file returned, and the
+    // drain handles no event of that return, so the flush must repair the rows itself.
+    #[tokio::test]
+    async fn a_file_returning_before_its_delete_commits_keeps_its_rows() {
+        assert_returning_file_keeps_its_rows(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_file_returning_before_its_delete_commits_keeps_its_rows_on_a_flush() {
+        assert_returning_file_keeps_its_rows(true).await;
+    }
+
+    async fn assert_returning_file_keeps_its_rows(flush: bool) {
+        use crate::config::{ArchiveConfig, IndexConfig};
+        use crate::index::driver::{SectionWithFile, SpanQuery, SpanRecord};
+        use crate::index::sql::SqlAvailabilityIndexDriver;
+        use crust_mseed::{Encoding, NsTime, PackOptions, SampleSlice, SourceId, pack_v2};
+
+        fn without_ids(mut span: SpanRecord) -> SpanRecord {
+            span.span_id = 0;
+            span.section_id = 0;
+            span
+        }
+
+        fn without_ids_section(mut section: SectionWithFile) -> SectionWithFile {
+            section.section.section_id = 0;
+            section.section.file_id = 0;
+            section
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("arch");
+        let station = root.join("2024/IU/BACK");
+        std::fs::create_dir_all(station.join("LHZ.D")).unwrap();
+        let sid = SourceId::from_nslc("IU", "BACK", "00", "LHZ").unwrap();
+        let start = NsTime::parse_str("2024-01-01T00:00:00Z").unwrap();
+        let mut opts = PackOptions::new(sid, start, 1.0);
+        opts.encoding = Encoding::Int32;
+        opts.record_len = 512;
+        let record = pack_v2(&opts, SampleSlice::I32(&[0; 10])).unwrap().0;
+        let file = station.join("LHZ.D/IU.BACK.00.LHZ.D.2024.001");
+        std::fs::write(&file, record.concat()).unwrap();
+
+        let url = format!("sqlite://{}", tmp.path().join("index.db").display());
+        let config = IndexConfig {
+            database_url: url,
+            ..IndexConfig::default()
+        };
+        let driver: Arc<dyn AvailabilityIndexDriver> = Arc::new(
+            SqlAvailabilityIndexDriver::connect(&config, None)
+                .await
+                .unwrap(),
+        );
+        driver.ensure_schema().await.unwrap();
+        let roots = ResolvedArchiveRoot::from_configs(
+            &[ArchiveConfig {
+                name: "a".into(),
+                layout: "sds".into(),
+                path: root.to_string_lossy().into_owned(),
+                template: String::new(),
+            }],
+            None,
+        );
+        let mut scan = ScanSettings::first_scan(&config);
+        scan.batch_max_files = 2;
+        reconcile_root(&driver, &roots[0], scan, None)
+            .await
+            .unwrap();
+        let spans_before = driver.query_spans(&SpanQuery::default()).await.unwrap();
+        let sections_before = driver.query_sections(&SpanQuery::default()).await.unwrap();
+        assert_eq!(spans_before.len(), 1);
+        assert_eq!(sections_before.len(), 1);
+
+        let moved = tmp.path().join("moved");
+        std::fs::rename(&file, &moved).unwrap();
+        // The iterator resumes only after the delete was planned and restores the file before
+        // the batch applies it, the gap a commit waiting on the writer lock covers.
+        let mut restored = false;
+        let paths = std::iter::once(file.clone()).chain(std::iter::from_fn(|| {
+            assert!(!restored);
+            std::fs::rename(&moved, &file).unwrap();
+            restored = true;
+            None::<PathBuf>
+        }));
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let result = process_changed_paths(
+            &driver,
+            &roots,
+            paths,
+            scan,
+            "t",
+            flush.then_some(&shutdown_rx),
+        )
+        .await;
+        assert!(restored && file.is_file());
+
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert!(result.refresh_snapshot, "the delete never committed");
+        let spans = driver.query_spans(&SpanQuery::default()).await.unwrap();
+        let sections = driver.query_sections(&SpanQuery::default()).await.unwrap();
+        assert_eq!(
+            spans.into_iter().map(without_ids).collect::<Vec<_>>(),
+            spans_before
+                .into_iter()
+                .map(without_ids)
+                .collect::<Vec<_>>(),
+            "returned file lost or changed its spans"
+        );
+        assert_eq!(
+            sections
+                .into_iter()
+                .map(without_ids_section)
+                .collect::<Vec<_>>(),
+            sections_before
+                .into_iter()
+                .map(without_ids_section)
+                .collect::<Vec<_>>(),
+            "returned file lost or changed its sections"
+        );
     }
 }
