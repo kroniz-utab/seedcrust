@@ -902,7 +902,20 @@ async fn process_changed_paths(
             written_keys.clear();
         }
         let write = if key.1.is_empty() {
-            sweep_roots.insert(root.root_id);
+            // A present root needs the walk. An absent or replaced root is purged in this batch,
+            // so a shutdown drain can finish it without the sweep it cannot run.
+            match tokio::fs::metadata(&path).await {
+                Ok(meta) if meta.is_dir() => {
+                    sweep_roots.insert(root.root_id);
+                }
+                Ok(_) => {
+                    missing.insert(key);
+                }
+                Err(err) if path_is_absent(&err) => {
+                    missing.insert(key);
+                }
+                Err(err) => result.errors.push((vec![path], err.into())),
+            }
             continue;
         } else if has_hidden_segment(&key.1) {
             continue;
@@ -912,11 +925,13 @@ async fn process_changed_paths(
                     sweep_roots.insert(root.root_id);
                     continue;
                 }
-                _ if has_ignored_extension(&key.1) => continue,
+                Ok(_) if has_ignored_extension(&key.1) => continue,
                 Ok(_) => plan_single_file(driver, root, &path, scan.subindex_secs)
                     .await
                     .map(|(_, write)| write),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => driver
+                // A vanished ignored-extension path was not skipped: it may have been an
+                // indexed directory, whose rows this batch must purge.
+                Err(err) if path_is_absent(&err) => driver
                     .get_file_state(root.root_id, &key.1)
                     .await
                     .map(|state| {
@@ -927,6 +942,7 @@ async fn process_changed_paths(
                             None
                         }
                     }),
+                Err(_) if has_ignored_extension(&key.1) => continue,
                 Err(err) => Err(err.into()),
             }
         };
@@ -944,25 +960,28 @@ async fn process_changed_paths(
         }
     }
     result.commit(driver, &mut writes, scan.subindex_secs).await;
-    // Rows under a vanished directory need no disk walk, so shutdown drains delete them too.
+    // Rows under a vanished directory or root need no disk walk, so shutdown drains delete them too.
     for (root_id, rel_dir) in missing {
         let Some(root) = roots.iter().find(|r| r.root_id == root_id) else {
             continue;
         };
-        let path = root.root_path.join(&rel_dir);
+        let root_wide = rel_dir.is_empty();
+        let path = if root_wide {
+            root.root_path.clone()
+        } else {
+            root.root_path.join(&rel_dir)
+        };
+        // Configured roots follow symlinks like the scanner's read_dir; nested entries keep its
+        // symlink-skipping rule.
+        let follow_links = root_wide;
         // Checked again right before the delete: a directory that is back keeps its rows.
-        // symlink_metadata: a directory symlink is skipped like the scanner's entry check does.
-        let deleted = match tokio::fs::symlink_metadata(&path).await {
+        let deleted = match stat_path(&path, follow_links).await {
             Ok(meta) if meta.is_dir() => continue,
-            Err(err)
-                if !matches!(
-                    err.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) =>
-            {
-                Err(err.into())
+            Ok(_) => delete_missing_path(driver, root_id, &rel_dir, root_wide).await,
+            Err(err) if path_is_absent(&err) => {
+                delete_missing_path(driver, root_id, &rel_dir, root_wide).await
             }
-            _ => driver.delete_files_under(root_id, &rel_dir).await,
+            Err(err) => Err(err.into()),
         };
         match deleted {
             Ok(0) => {}
@@ -970,7 +989,7 @@ async fn process_changed_paths(
                 result.refresh_snapshot = true;
                 // The delete can wait on the write lock while the directory returns, and a
                 // shutdown drain handles no event of that return.
-                if tokio::fs::symlink_metadata(&path)
+                if stat_path(&path, follow_links)
                     .await
                     .is_ok_and(|meta| meta.is_dir())
                 {
@@ -1022,6 +1041,37 @@ async fn process_changed_paths(
     result.recovery_failed =
         !reconcile_roots(driver, roots, sweep_roots, scan, plugin_name, shutdown_rx).await;
     result
+}
+
+/// Delete the rows of a missing path: every row of a configured root, or a directory subtree.
+async fn delete_missing_path(
+    driver: &Arc<dyn AvailabilityIndexDriver>,
+    root_id: i64,
+    rel_dir: &str,
+    root_wide: bool,
+) -> Result<u64, IndexError> {
+    if root_wide {
+        driver.delete_files_not_in(root_id, &HashSet::new()).await
+    } else {
+        driver.delete_files_under(root_id, rel_dir).await
+    }
+}
+
+fn path_is_absent(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
+}
+
+/// Configured roots are followed like the scanner's `read_dir`, so a root symlink to a
+/// directory stays a directory; nested entries keep the scanner's symlink-skipping rule.
+async fn stat_path(path: &Path, follow_links: bool) -> std::io::Result<std::fs::Metadata> {
+    if follow_links {
+        tokio::fs::metadata(path).await
+    } else {
+        tokio::fs::symlink_metadata(path).await
+    }
 }
 
 fn schedule_failures(
@@ -1268,6 +1318,303 @@ mod tests {
         // Later removals and appends do not postpone it; a shorter debounce still wins.
         assert_eq!(push(true, 250), (at(300), at(150)));
         assert_eq!(push(false, 280).0, at(300));
+    }
+
+    struct DrainFixture {
+        tmp: tempfile::TempDir,
+        roots: Vec<ResolvedArchiveRoot>,
+        driver: Arc<dyn AvailabilityIndexDriver>,
+        settings: IndexSettings,
+        url: String,
+    }
+
+    impl DrainFixture {
+        /// One configured root per `(directory name, station)`; an empty station stays empty.
+        async fn new(archives: &[(&str, &str)]) -> Self {
+            use crate::config::{ArchiveConfig, IndexConfig};
+            use crate::index::sql::SqlAvailabilityIndexDriver;
+
+            let tmp = tempfile::TempDir::new().unwrap();
+            let configs = archives
+                .iter()
+                .enumerate()
+                .map(|(id, (dir, station))| {
+                    let path = tmp.path().join(dir);
+                    if !station.is_empty() {
+                        write_station(&path, station);
+                    }
+                    ArchiveConfig {
+                        name: format!("r{id}"),
+                        layout: "sds".into(),
+                        path: path.to_string_lossy().into_owned(),
+                        template: String::new(),
+                    }
+                })
+                .collect::<Vec<_>>();
+            let url = format!("sqlite://{}", tmp.path().join("index.db").display());
+            let config = IndexConfig {
+                database_url: url.clone(),
+                ..IndexConfig::default()
+            };
+            let driver: Arc<dyn AvailabilityIndexDriver> = Arc::new(
+                SqlAvailabilityIndexDriver::connect(&config, None)
+                    .await
+                    .unwrap(),
+            );
+            driver.ensure_schema().await.unwrap();
+            let roots = ResolvedArchiveRoot::from_configs(&configs, None);
+            let scan = ScanSettings::first_scan(&config);
+            for root in &roots {
+                reconcile_root(&driver, root, scan, None).await.unwrap();
+            }
+            let settings = IndexSettings {
+                roots: roots.clone(),
+                scan,
+                first_scan: scan,
+                sweep_secs: 0,
+                watch_enabled: true,
+                debounce: Duration::from_millis(10),
+                flush_max: Duration::from_millis(100),
+                queue_capacity: 8,
+            };
+            Self {
+                tmp,
+                roots,
+                driver,
+                settings,
+                url,
+            }
+        }
+    }
+
+    fn write_station(root: &Path, station: &str) -> PathBuf {
+        use crust_mseed::{Encoding, NsTime, PackOptions, SampleSlice, SourceId, pack_v2};
+
+        let dir = root.join("2024/IU").join(station).join("LHZ.D");
+        std::fs::create_dir_all(&dir).unwrap();
+        let sid = SourceId::from_nslc("IU", station, "00", "LHZ").unwrap();
+        let start = NsTime::parse_str("2024-01-01T00:00:00Z").unwrap();
+        let mut opts = PackOptions::new(sid, start, 1.0);
+        opts.encoding = Encoding::Int32;
+        opts.record_len = 512;
+        let record = pack_v2(&opts, SampleSlice::I32(&[0; 10])).unwrap().0;
+        let path = dir.join(format!("IU.{station}.00.LHZ.D.2024.001"));
+        std::fs::write(&path, record.concat()).unwrap();
+        path
+    }
+
+    async fn stations(driver: &Arc<dyn AvailabilityIndexDriver>) -> HashSet<String> {
+        use crate::index::driver::SpanQuery;
+
+        driver
+            .query_spans(&SpanQuery::default())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|span| span.station)
+            .collect()
+    }
+
+    fn rename_event(path: &Path) -> Event {
+        Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::From)))
+            .add_path(path.to_path_buf())
+    }
+
+    /// Submit through the watcher callback's admission path and return the queued event.
+    async fn admit(
+        events: &WatchEvents,
+        rx: &mut mpsc::Receiver<PathEvent>,
+        event: Event,
+    ) -> PathEvent {
+        events.submit(Ok(event));
+        rx.recv().await.unwrap()
+    }
+
+    async fn drain_events(fixture: &DrainFixture, paths: &[PathBuf]) -> bool {
+        let (events, mut rx) = WatchEvents::channel(8, Arc::new(AtomicBool::new(false)));
+        let mut pending = PendingPaths::default();
+        for path in paths {
+            pending.insert(admit(&events, &mut rx, rename_event(path)).await);
+        }
+        rx.close();
+        let mut retries = RetryPaths::new();
+        drain_admitted(
+            &fixture.driver,
+            &fixture.settings,
+            "test",
+            &mut rx,
+            &mut pending,
+            &mut retries,
+        )
+        .await
+    }
+
+    // A directory removal admitted through the watcher callback is drained before shutdown returns.
+    #[tokio::test]
+    async fn shutdown_drains_an_admitted_directory_removal() {
+        let fixture = DrainFixture::new(&[("arch", "DRAIN")]).await;
+        let day = fixture.roots[0].root_path.join("2024/IU/DRAIN");
+        std::fs::rename(&day, fixture.tmp.path().join("drain-away")).unwrap();
+
+        let deferred = drain_events(&fixture, std::slice::from_ref(&day)).await;
+
+        assert!(!deferred, "the directory purge was deferred to a sweep");
+        assert!(stations(&fixture.driver).await.is_empty());
+    }
+
+    // The root event was deferred to a sweep, and a shutdown drain cannot run that sweep.
+    #[tokio::test]
+    async fn shutdown_drains_an_admitted_root_removal() {
+        let fixture = DrainFixture::new(&[("arch", "MOVED"), ("keep", "KEEP")]).await;
+        let root = fixture.roots[0].root_path.clone();
+        std::fs::rename(&root, fixture.tmp.path().join("arch-away")).unwrap();
+
+        let deferred = drain_events(&fixture, std::slice::from_ref(&root)).await;
+
+        assert!(!deferred, "the root purge was deferred to a sweep");
+        assert_eq!(
+            stations(&fixture.driver).await,
+            HashSet::from(["KEEP".to_owned()]),
+            "the purge was not scoped to the moved root"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_root_returning_before_the_drain_keeps_its_rows() {
+        let fixture = DrainFixture::new(&[("arch", "BACK")]).await;
+        let root = fixture.roots[0].root_path.clone();
+        let moved = fixture.tmp.path().join("arch-away");
+        std::fs::rename(&root, &moved).unwrap();
+        let (events, mut rx) = WatchEvents::channel(8, Arc::new(AtomicBool::new(false)));
+        let mut pending = PendingPaths::default();
+        pending.insert(admit(&events, &mut rx, rename_event(&root)).await);
+        std::fs::rename(&moved, &root).unwrap();
+        rx.close();
+
+        let mut retries = RetryPaths::new();
+        drain_admitted(
+            &fixture.driver,
+            &fixture.settings,
+            "test",
+            &mut rx,
+            &mut pending,
+            &mut retries,
+        )
+        .await;
+
+        assert_eq!(
+            stations(&fixture.driver).await,
+            HashSet::from(["BACK".to_owned()])
+        );
+    }
+
+    // The root-scoped delete waits on the writer lock while the root returns with a new file.
+    #[tokio::test]
+    async fn a_root_returning_during_its_purge_is_indexed_anew() {
+        use sqlx::Connection;
+
+        let fixture = DrainFixture::new(&[("arch", "BACK")]).await;
+        let root = fixture.roots[0].root_path.clone();
+        let moved = fixture.tmp.path().join("arch-away");
+        std::fs::rename(&root, &moved).unwrap();
+        let (events, mut rx) = WatchEvents::channel(8, Arc::new(AtomicBool::new(false)));
+        let mut pending = PendingPaths::default();
+        pending.insert(admit(&events, &mut rx, rename_event(&root)).await);
+        rx.close();
+
+        let mut locker = sqlx::SqliteConnection::connect(&fixture.url).await.unwrap();
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut locker)
+            .await
+            .unwrap();
+        let mut retries = RetryPaths::new();
+        let (deferred, ()) = tokio::join!(
+            drain_admitted(
+                &fixture.driver,
+                &fixture.settings,
+                "test",
+                &mut rx,
+                &mut pending,
+                &mut retries,
+            ),
+            async {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                write_station(&root, "NEXT");
+                sqlx::query("ROLLBACK").execute(&mut locker).await.unwrap();
+            }
+        );
+
+        assert!(!deferred, "the root purge was deferred to a sweep");
+        assert_eq!(
+            stations(&fixture.driver).await,
+            HashSet::from(["NEXT".to_owned()]),
+            "a root that returned during its purge was not indexed anew"
+        );
+    }
+
+    // watch_root and the scanner follow a configured root symlink, so its root event is a sweep.
+    #[tokio::test]
+    async fn a_symlink_root_resolving_to_a_directory_keeps_its_rows() {
+        use crate::config::{ArchiveConfig, IndexConfig};
+        use crate::index::sql::SqlAvailabilityIndexDriver;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let real = tmp.path().join("real");
+        write_station(&real, "BACK");
+        let link = tmp.path().join("arch");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let config = IndexConfig::default();
+        let driver: Arc<dyn AvailabilityIndexDriver> = Arc::new(
+            SqlAvailabilityIndexDriver::connect_in_memory()
+                .await
+                .unwrap(),
+        );
+        driver.ensure_schema().await.unwrap();
+        let roots = ResolvedArchiveRoot::from_configs(
+            &[ArchiveConfig {
+                name: "a".into(),
+                layout: "sds".into(),
+                path: link.to_string_lossy().into_owned(),
+                template: String::new(),
+            }],
+            None,
+        );
+        let scan = ScanSettings::first_scan(&config);
+        reconcile_root(&driver, &roots[0], scan, None)
+            .await
+            .unwrap();
+        assert_eq!(stations(&driver).await, HashSet::from(["BACK".to_owned()]));
+
+        let (events, mut rx) = WatchEvents::channel(8, Arc::new(AtomicBool::new(false)));
+        let mut pending = PendingPaths::default();
+        pending.insert(admit(&events, &mut rx, rename_event(&link)).await);
+        rx.close();
+        let settings = IndexSettings {
+            roots: roots.clone(),
+            scan,
+            first_scan: scan,
+            sweep_secs: 0,
+            watch_enabled: true,
+            debounce: Duration::from_millis(10),
+            flush_max: Duration::from_millis(100),
+            queue_capacity: 8,
+        };
+        let mut retries = RetryPaths::new();
+        let deferred = drain_admitted(
+            &driver,
+            &settings,
+            "test",
+            &mut rx,
+            &mut pending,
+            &mut retries,
+        )
+        .await;
+
+        assert!(
+            deferred,
+            "a root symlink to a directory still needs the sweep"
+        );
+        assert_eq!(stations(&driver).await, HashSet::from(["BACK".to_owned()]));
     }
 
     // The prefix delete can wait on the writer lock long enough for the directory to return.

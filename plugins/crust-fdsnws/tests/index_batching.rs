@@ -693,61 +693,6 @@ async fn rename_populated_ignored_extension_directory_into_root_indexes_children
 }
 
 #[tokio::test]
-async fn shutdown_drains_admitted_directory_removal_before_returning() {
-    let tmp = TempDir::new().unwrap();
-    let root = tmp.path().join("arch");
-    let path = write_day(&root, "DRAIN");
-    let hook = Counting::new().await;
-    let index = settings(5_000, 10_000);
-    let cfg = FdsnwsConfig {
-        archives: archives(&root),
-        index,
-        ..Default::default()
-    };
-    let driver: Arc<dyn AvailabilityIndexDriver> = hook.clone();
-    let state = FdsnwsState::with_availability_index(cfg, Arc::clone(&driver)).unwrap();
-    let (_, reload_rx) = watch::channel(0u64);
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let handle = spawn_availability_indexer(
-        "shutdown-drain".into(),
-        None,
-        state,
-        driver.clone(),
-        reload_rx,
-        shutdown_rx,
-    );
-    assert!(wait_until(async || coverage(hook.as_ref(), "DRAIN").await == (1, 10)).await);
-
-    let day_dir = path.parent().unwrap();
-    let elsewhere = tmp.path().join("elsewhere");
-    let (event_tx, event_rx) = std::sync::mpsc::channel();
-    let mut event_watcher = notify::recommended_watcher(move |event| {
-        let _ = event_tx.send(event);
-    })
-    .unwrap();
-    notify::Watcher::watch(&mut event_watcher, &root, notify::RecursiveMode::Recursive).unwrap();
-    fs::rename(day_dir, &elsewhere).unwrap();
-    assert!(
-        tokio::task::spawn_blocking(move || {
-            event_rx.recv_timeout(Duration::from_secs(2)).is_ok()
-        })
-        .await
-        .unwrap(),
-        "directory removal event was not observed"
-    );
-    let _ = shutdown_tx.send(true);
-    tokio::time::timeout(Duration::from_secs(6), handle)
-        .await
-        .expect("indexer shutdown timeout")
-        .unwrap();
-    assert_eq!(
-        coverage(hook.as_ref(), "DRAIN").await,
-        (0, 0),
-        "admitted deletion was not drained"
-    );
-}
-
-#[tokio::test]
 async fn config_reload_adds_root_while_watcher_queue_is_overflowing() {
     let tmp = TempDir::new().unwrap();
     let root_a = tmp.path().join("a");

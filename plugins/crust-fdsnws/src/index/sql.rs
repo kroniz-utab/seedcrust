@@ -539,6 +539,15 @@ async fn sqlite_delete_files_not_in(
     present: &HashSet<String>,
 ) -> Result<u64, IndexError> {
     let mut tx = pool.begin().await?;
+    if present.is_empty() {
+        // An empty set means every indexed file of the root: delete them without listing rows.
+        let res = sqlx::query("DELETE FROM archive_files WHERE root_id = ?")
+            .bind(root_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        return Ok(res.rows_affected());
+    }
     let rows = sqlx::query("SELECT file_id, rel_path FROM archive_files WHERE root_id = ?")
         .bind(root_id)
         .fetch_all(&mut *tx)
@@ -613,6 +622,15 @@ async fn pg_delete_files_not_in(
     present: &HashSet<String>,
 ) -> Result<u64, IndexError> {
     let mut tx = pool.begin().await?;
+    if present.is_empty() {
+        // An empty set means every indexed file of the root: delete them without listing rows.
+        let res = sqlx::query("DELETE FROM archive_files WHERE root_id = $1")
+            .bind(root_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        return Ok(res.rows_affected());
+    }
     let rows = sqlx::query("SELECT file_id, rel_path FROM archive_files WHERE root_id = $1")
         .bind(root_id)
         .fetch_all(&mut *tx)
@@ -683,6 +701,15 @@ async fn mysql_delete_files_not_in(
     present: &HashSet<String>,
 ) -> Result<u64, IndexError> {
     let mut tx = pool.begin().await?;
+    if present.is_empty() {
+        // An empty set means every indexed file of the root: delete them without listing rows.
+        let res = sqlx::query("DELETE FROM archive_files WHERE root_id = ?")
+            .bind(root_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        return Ok(res.rows_affected());
+    }
     let rows = sqlx::query("SELECT file_id, rel_path FROM archive_files WHERE root_id = ?")
         .bind(root_id)
         .fetch_all(&mut *tx)
@@ -2550,5 +2577,32 @@ mod tests {
         let mut expected = kept.map(String::from);
         expected.sort();
         assert_eq!(left, expected);
+    }
+
+    #[tokio::test]
+    async fn delete_files_not_in_an_empty_set_removes_only_that_root() {
+        let driver = driver_with_rows(&["a", "b/c", "d"]).await;
+        for rel_path in ["keep", "keep/dir"] {
+            let file = NewArchiveFile {
+                root_id: 2,
+                rel_path: (*rel_path).into(),
+                size_bytes: 1,
+                mtime_ns: 1,
+                inode: 1,
+                scanned_ns: 1,
+                replaces: ExpectedRow::Absent,
+            };
+            driver.replace_file_index(file, Vec::new()).await.unwrap();
+        }
+
+        assert_eq!(
+            driver
+                .delete_files_not_in(1, &HashSet::new())
+                .await
+                .unwrap(),
+            3
+        );
+        assert!(driver.list_files_for_root(1).await.unwrap().is_empty());
+        assert_eq!(driver.list_files_for_root(2).await.unwrap().len(), 2);
     }
 }
