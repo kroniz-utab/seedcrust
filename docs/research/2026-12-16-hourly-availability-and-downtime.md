@@ -14,7 +14,7 @@ Evaluate every channel active in Inventory for the station at the evaluation tim
 
 For each watcher transition, persist the station, affected SourceIds, threshold, status, and timestamps for when data last advanced and when the monitor observed the transition. Use Data Latency for the threshold and keep Feed Latency or upstream polling errors as supporting evidence. Record an explicit evidence gap when the watcher lacks a valid observation or there is no known active Inventory. That keeps the incident history to the two agreed statuses. Use Inventory or observation start to bound the earliest outage a never-seen channel can establish. Polling cadence limits the accuracy of transition timestamps.
 
-For archive history, keep the waveform gap boundaries from the index, the time the gap was computed, and freshness or watermark information. Apply the threshold to the duration of continuous per-channel loss and aggregate only the times where the expected channel set meets the selected station status. Recompute affected ranges after backfill or a metadata correction. A recent result can be provisional while the archive or index catches up.
+For archive history, keep the waveform gap boundaries from the index, the time the gap was computed, and freshness or watermark information. Apply the threshold to the duration of continuous per-channel loss and aggregate only the times where the expected channel set meets the selected station status. Mark recent hours `provisional` while the archive or index catches up. After backfill or a metadata correction, recalculate the affected percentages and archive gap intervals. The watcher retains the original feed interruption independently.
 
 ## Hourly availability
 

@@ -101,7 +101,7 @@ The aggregated health status of a station derived from its monitored streams usi
 _Avoid_: Station ping, heartbeat summary
 
 **Station Downtime**:
-An interval in which at least one channel expected by Inventory exceeds the station's maximum permitted Data Latency. A station is `down` when every expected channel exceeds the threshold and `degraded` when some channels exceed it and some do not.
+An interval in which at least one channel expected by Inventory exceeds the station's maximum permitted Data Latency. A station is `down` when every expected channel exceeds the threshold and `degraded` when only a subset exceeds it.
 
 **Archive Gap**:
 An interval of expected waveform coverage absent from the indexed archive when evaluated. Backfill can shorten or remove an Archive Gap.
