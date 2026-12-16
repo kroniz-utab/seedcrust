@@ -11,9 +11,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crust_fdsnws::config::{ArchiveConfig, FdsnwsConfig, IndexConfig};
+use crust_fdsnws::index::watcher::{
+    RootWatchRegistration, spawn_availability_indexer_with_root_registration,
+};
 use crust_fdsnws::index::*;
 use crust_fdsnws::runtime::FdsnwsState;
 use crust_mseed::{Encoding, NsTime, PackOptions, SampleSlice, SourceId, pack_v2};
+use notify::Watcher;
 use tempfile::TempDir;
 use tokio::sync::watch;
 
@@ -797,15 +801,157 @@ async fn removal_is_visible_during_continuous_appends() {
     );
 }
 
-// Requires a test-only registration hook that pauses between recursive watch registration steps,
-// allowing the test to remove one child directory and force notify::ErrorKind::PathNotFound.
-// With that hook, assert a later create in a surviving child is indexed after root recovery.
+/// One-shot seam for the vanished-child race. The first root registration walks the directories
+/// itself, as `notify` does internally, and removes `doomed` once the children that sort before it
+/// are watched, so `notify` reports the genuine `PathNotFound` mid-walk. Every later call,
+/// including the watcher retry, takes the production recursive registration.
+struct RegistrationRace {
+    doomed: PathBuf,
+    calls: AtomicUsize,
+    registered: AtomicUsize,
+    /// `notify::ErrorKind` is not comparable, so the test records the one kind it must see.
+    path_not_found: std::sync::atomic::AtomicBool,
+}
+
+impl RegistrationRace {
+    fn new(doomed: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            doomed,
+            calls: AtomicUsize::new(0),
+            registered: AtomicUsize::new(0),
+            path_not_found: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    fn registration(self: &Arc<Self>) -> RootWatchRegistration {
+        let race = Arc::clone(self);
+        Arc::new(
+            move |watcher: &mut notify::RecommendedWatcher, root: &Path| {
+                if race.calls.fetch_add(1, Ordering::SeqCst) > 0 {
+                    return watcher.watch(root, notify::RecursiveMode::Recursive);
+                }
+                for dir in sorted_dirs(root) {
+                    if dir == race.doomed {
+                        fs::remove_dir_all(&race.doomed).unwrap();
+                        let result =
+                            watcher.watch(&race.doomed, notify::RecursiveMode::NonRecursive);
+                        race.path_not_found.store(
+                            result.as_ref().is_err_and(|err| {
+                                matches!(&err.kind, notify::ErrorKind::PathNotFound)
+                            }),
+                            Ordering::SeqCst,
+                        );
+                        return result;
+                    }
+                    watcher.watch(&dir, notify::RecursiveMode::NonRecursive)?;
+                    race.registered.fetch_add(1, Ordering::SeqCst);
+                }
+                panic!(
+                    "doomed directory '{}' was not in the root walk",
+                    race.doomed.display()
+                );
+            },
+        )
+    }
+}
+
+/// The root and every directory below it, sorted so the doomed child deterministically precedes
+/// the child that survives.
+fn sorted_dirs(root: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![root.to_path_buf()];
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                dirs.push(path.clone());
+                stack.push(path);
+            }
+        }
+    }
+    dirs.sort();
+    dirs
+}
+
+// A child that vanishes while `notify` walks the root makes the recursive registration fail with
+// PathNotFound after some children are already watched. The watcher retry must register the root
+// again, so an append under a child the failed walk never reached is indexed without a periodic
+// sweep and without creating a directory that would force a root sweep.
 #[tokio::test]
-#[ignore = "requires deterministic watch-registration race hook"]
 async fn path_not_found_during_recursive_registration_keeps_root_watched() {
-    // Smallest required hook: a one-shot callback in setup_watcher after each child watch attempt.
-    // The callback removes a not-yet-registered child, then the test writes a control file to a
-    // surviving child and waits for its indexed span.
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("arch");
+    let survivor = write_day(&root, "SURV");
+    let doomed = root.join("2024/IU/AAA");
+    fs::create_dir_all(doomed.join("LHZ.D")).unwrap();
+    let hook = Counting::new().await;
+    let race = RegistrationRace::new(doomed);
+    let cfg = FdsnwsConfig {
+        archives: archives(&root),
+        index: settings(20, 100), // the periodic sweep is an hour away
+        ..Default::default()
+    };
+    let driver: Arc<dyn AvailabilityIndexDriver> = hook.clone();
+    let state = FdsnwsState::with_availability_index(cfg, Arc::clone(&driver)).unwrap();
+    let (_reload_tx, reload_rx) = watch::channel(0u64);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let handle = spawn_availability_indexer_with_root_registration(
+        "registration-race".into(),
+        None,
+        state,
+        driver,
+        reload_rx,
+        shutdown_rx,
+        race.registration(),
+    );
+
+    // Startup reconciliation indexes SURV, then the retry re-registers the root and catches up.
+    assert!(
+        wait_until(async || get(&hook.sweeps) >= 2).await,
+        "the failed root registration was not retried"
+    );
+    assert!(
+        race.path_not_found.load(Ordering::SeqCst),
+        "registration did not fail with PathNotFound"
+    );
+    assert!(
+        race.registered.load(Ordering::SeqCst) > 0,
+        "no child was registered before the failure"
+    );
+    assert!(
+        race.calls.load(Ordering::SeqCst) >= 2,
+        "the retry did not call the registration again"
+    );
+    assert_eq!(
+        get(&hook.lists),
+        2,
+        "the root was reconciled by a recovery, not by the watch retry"
+    );
+    assert_eq!(coverage(hook.as_ref(), "SURV").await, (1, 10));
+    let sweeps_before = get(&hook.sweeps);
+
+    append(&survivor, &rec("SURV", 10)); // contiguous: extends the one span to 20 s
+
+    let indexed = wait_until_for(Duration::from_secs(2), async || {
+        coverage(hook.as_ref(), "SURV").await == (1, 20)
+    })
+    .await;
+    assert!(
+        indexed,
+        "an append under the surviving child was not watched after the retry"
+    );
+    assert_eq!(
+        get(&hook.sweeps),
+        sweeps_before,
+        "a later sweep indexed the append instead of the watch"
+    );
+
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(6), handle)
+        .await
+        .expect("indexer shutdown timeout")
+        .unwrap();
 }
 
 #[tokio::test]

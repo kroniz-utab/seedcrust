@@ -218,6 +218,17 @@ struct IndexSettings {
 /// Roots still to (re-)watch; `true` once a failure was logged, so retries stay quiet.
 type PendingWatches = HashMap<i64, bool>;
 
+/// How `watch_root` registers a root subtree. Production registers the whole tree in one
+/// recursive `notify` call; a test can register the children itself and collect the same
+/// `PathNotFound` that `notify` returns when a child vanishes mid-walk.
+#[doc(hidden)]
+pub type RootWatchRegistration =
+    Arc<dyn Fn(&mut RecommendedWatcher, &Path) -> notify::Result<()> + Send + Sync>;
+
+fn recursive_registration() -> RootWatchRegistration {
+    Arc::new(|watcher, path| watcher.watch(path, RecursiveMode::Recursive))
+}
+
 /// Override for tests only: Span Snapshot refresh cadence (ms) when `sweep_interval_secs = 0`.
 #[doc(hidden)]
 pub static SWEEP_ZERO_REFRESH_MS: AtomicU64 = AtomicU64::new(60_000);
@@ -233,7 +244,29 @@ pub fn spawn_availability_indexer(
     state: SharedState,
     driver: Arc<dyn AvailabilityIndexDriver>,
     reload_rx: watch::Receiver<u64>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    spawn_availability_indexer_with_root_registration(
+        plugin_name,
+        base_dir,
+        state,
+        driver,
+        reload_rx,
+        shutdown_rx,
+        recursive_registration(),
+    )
+}
+
+/// `spawn_availability_indexer` with a replaceable root registration call.
+#[doc(hidden)]
+pub fn spawn_availability_indexer_with_root_registration(
+    plugin_name: String,
+    base_dir: Option<PathBuf>,
+    state: SharedState,
+    driver: Arc<dyn AvailabilityIndexDriver>,
+    reload_rx: watch::Receiver<u64>,
     mut shutdown_rx: watch::Receiver<bool>,
+    root_registration: RootWatchRegistration,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let stopping = Arc::new(AtomicBool::new(false));
@@ -245,6 +278,7 @@ pub fn spawn_availability_indexer(
             state,
             driver,
             shutdown_rx: shutdown_rx.clone(),
+            root_registration,
         };
         let (events, event_rx) =
             WatchEvents::channel(indexer.settings.queue_capacity, Arc::clone(&stopping));
@@ -276,6 +310,7 @@ struct Indexer {
     span_cache: Arc<AvailabilitySpanCache>,
     settings: IndexSettings,
     shutdown_rx: watch::Receiver<bool>,
+    root_registration: RootWatchRegistration,
 }
 
 /// Watch-side state that recovery, reload and shutdown replace together.
@@ -298,8 +333,13 @@ impl Indexer {
         events: WatchEvents,
         event_rx: mpsc::Receiver<PathEvent>,
     ) {
-        let (watcher, pending_root_watches) =
-            register_watches(&self.settings, &events, &self.plugin_name).await;
+        let (watcher, pending_root_watches) = register_watches(
+            &self.settings,
+            &events,
+            &self.plugin_name,
+            &self.root_registration,
+        )
+        .await;
         let mut w = WatchState {
             events,
             event_rx,
@@ -424,6 +464,7 @@ impl Indexer {
                     } else {
                         let upgraded = upgrade_pending_watches_async(
                             &mut w.watcher, &self.settings.roots, &mut w.pending_root_watches, &self.plugin_name,
+                            &self.root_registration,
                         ).await;
                         let catch_up = !upgraded.is_empty();
                         if !reconcile_roots(
@@ -472,8 +513,13 @@ impl Indexer {
         // Take loss before registration so losses during recovery request another pass.
         w.events.loss.pending.swap(false, Ordering::AcqRel);
         drop(w.watcher.take());
-        (w.watcher, w.pending_root_watches) =
-            register_watches(&self.settings, &w.events, &self.plugin_name).await;
+        (w.watcher, w.pending_root_watches) = register_watches(
+            &self.settings,
+            &w.events,
+            &self.plugin_name,
+            &self.root_registration,
+        )
+        .await;
         w.watch_retry_at = Instant::now() + w.watch_retry;
         if self.settings.watch_enabled && w.watcher.is_none() {
             w.events.loss.signal();
@@ -536,8 +582,13 @@ impl Indexer {
         w.retries = RetryPaths::new();
         (w.events, w.event_rx) =
             WatchEvents::channel(self.settings.queue_capacity, Arc::clone(&w.events.stopping));
-        (w.watcher, w.pending_root_watches) =
-            register_watches(&self.settings, &w.events, &self.plugin_name).await;
+        (w.watcher, w.pending_root_watches) = register_watches(
+            &self.settings,
+            &w.events,
+            &self.plugin_name,
+            &self.root_registration,
+        )
+        .await;
         w.watch_retry = WATCH_RETRY_MIN;
         w.watch_retry_at = Instant::now() + w.watch_retry;
         w.recover_at = Instant::now();
@@ -735,6 +786,7 @@ async fn register_watches(
     settings: &IndexSettings,
     events: &WatchEvents,
     plugin_name: &str,
+    root_registration: &RootWatchRegistration,
 ) -> (Option<RecommendedWatcher>, PendingWatches) {
     if !settings.watch_enabled || events.stopping.load(Ordering::Acquire) {
         return (None, PendingWatches::new());
@@ -742,9 +794,12 @@ async fn register_watches(
     let roots = settings.roots.clone();
     let events = events.clone();
     let plugin_name = plugin_name.to_owned();
-    tokio::task::spawn_blocking(move || setup_watcher(&roots, events, &plugin_name))
-        .await
-        .unwrap_or_default()
+    let root_registration = Arc::clone(root_registration);
+    tokio::task::spawn_blocking(move || {
+        setup_watcher(&roots, events, &plugin_name, &root_registration)
+    })
+    .await
+    .unwrap_or_default()
 }
 
 fn watch_nearest_ancestor(watcher: &mut impl Watcher, path: &Path) {
@@ -756,12 +811,16 @@ fn watch_nearest_ancestor(watcher: &mut impl Watcher, path: &Path) {
     }
 }
 
-fn watch_root(watcher: &mut impl Watcher, path: &Path) -> notify::Result<bool> {
+fn watch_root(
+    watcher: &mut RecommendedWatcher,
+    path: &Path,
+    root_registration: &RootWatchRegistration,
+) -> notify::Result<bool> {
     if !path.is_dir() {
         watch_nearest_ancestor(watcher, path);
         return Ok(false);
     }
-    let result = watcher.watch(path, RecursiveMode::Recursive);
+    let result = root_registration(watcher, path);
     if result.as_ref().is_err_and(|err| match &err.kind {
         notify::ErrorKind::PathNotFound => true,
         notify::ErrorKind::Io(err) => err.kind() == std::io::ErrorKind::NotFound,
@@ -776,6 +835,7 @@ fn setup_watcher(
     roots: &[ResolvedArchiveRoot],
     events: WatchEvents,
     plugin_name: &str,
+    root_registration: &RootWatchRegistration,
 ) -> (Option<RecommendedWatcher>, PendingWatches) {
     let stopping = Arc::clone(&events.stopping);
     let mut watcher = match notify::recommended_watcher(move |event| events.submit(event)) {
@@ -795,7 +855,7 @@ fn setup_watcher(
         if stopping.load(Ordering::Acquire) {
             break;
         }
-        match watch_root(&mut watcher, &root.root_path) {
+        match watch_root(&mut watcher, &root.root_path, root_registration) {
             Ok(true) => {}
             Ok(false) => {
                 pending_root_watches.insert(root.root_id, false);
@@ -824,6 +884,7 @@ async fn upgrade_pending_watches_async(
     roots: &[ResolvedArchiveRoot],
     pending_root_watches: &mut PendingWatches,
     plugin_name: &str,
+    root_registration: &RootWatchRegistration,
 ) -> HashSet<i64> {
     let Some(mut w) = watcher.take() else {
         return HashSet::new();
@@ -831,6 +892,7 @@ async fn upgrade_pending_watches_async(
     let roots_owned = roots.to_vec();
     let mut pending_owned = std::mem::take(pending_root_watches);
     let plugin_owned = plugin_name.to_string();
+    let registration = Arc::clone(root_registration);
 
     let res = tokio::task::spawn_blocking(move || {
         let mut upgraded = HashSet::new();
@@ -838,7 +900,7 @@ async fn upgrade_pending_watches_async(
             if !pending_owned.contains_key(&root.root_id) {
                 continue;
             }
-            match watch_root(&mut w, &root.root_path) {
+            match watch_root(&mut w, &root.root_path, &registration) {
                 Ok(true) => {
                     pending_owned.remove(&root.root_id);
                     upgraded.insert(root.root_id);
