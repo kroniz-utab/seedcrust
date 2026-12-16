@@ -12,7 +12,15 @@ Treat `site` as the existing station identity (`network.station`, corresponding 
 
 Evaluate every channel active in Inventory for the station at the evaluation time. A channel becomes unavailable when the age of its newest waveform sample exceeds the configured threshold. The default threshold is 1,800 seconds. A station is `down` when every expected channel exceeds the threshold and `degraded` when some do. At the exact threshold, the channel has yet to exceed it. For station AAAA with channel ages of 31 minutes (HNZ), 29 minutes (HNE), and 32 minutes (HNN), the rolled-up status is `degraded`, with HNZ and HNN affected.
 
-For each watcher transition, persist the station, affected SourceIds, threshold, status, and timestamps for when data last advanced and when the monitor observed the transition. Use Data Latency for the threshold and keep Feed Latency or upstream polling errors as supporting evidence. Record an explicit evidence gap when the watcher lacks a valid observation or there is no known active Inventory. That keeps the incident history to the two agreed statuses. Use Inventory or observation start to bound the earliest outage a never-seen channel can establish. Polling cadence limits the accuracy of transition timestamps.
+Proposed watcher configuration:
+
+```toml
+[downtime]
+enabled = false
+threshold_secs = 1800
+```
+
+The JSON history should carry the station, affected SourceIds, threshold, status, evidence source, start and end of the interval, and when the observation was made. An open interval has no `ended_at`. For each watcher transition, persist when data last advanced and when the monitor observed the transition. Use Data Latency for the threshold and keep Feed Latency or upstream polling errors as supporting evidence. Record an explicit evidence gap when the watcher lacks a valid observation or there is no known active Inventory. That keeps the incident history to the two agreed statuses. Use Inventory or observation start to bound the earliest outage a never-seen channel can establish. Polling cadence limits the accuracy of transition timestamps.
 
 For archive history, keep the waveform gap boundaries from the index, the time the gap was computed, and freshness or watermark information. Apply the threshold to the duration of continuous per-channel loss and aggregate only the times where the expected channel set meets the selected station status. Mark recent hours `provisional` while the archive or index catches up. After backfill or a metadata correction, recalculate the affected percentages and archive gap intervals. The watcher retains the original feed interruption independently.
 
@@ -54,7 +62,7 @@ Late data should repair historical results: recompute from the current span unio
 | FDSN index only | Best available source for persisted archive coverage | Can lag live receipt and archive scan/index publication | Archive presence is not expected inventory; a recent apparent gap can be late data or stale index |
 | Cooperation (recommended) | FDSN-derived intervals and hourly percentages | Durable watcher transitions with latest latency observations | Requires monitoring persistence, provenance and freshness fields |
 
-A durable watcher store should persist transitions and recover an open interval across restart. Include target and observation method (live stream, polling, or upstream gap report) so callers can interpret transition certainty. Keep the hourly JSON under an opt-in Plugin endpoint with the existing Scope and authorization checks. The standard FDSN `/query` and `/extent` contracts continue to serve standards-compliant segments and extents.
+A durable watcher store should persist transitions and recover an open interval across restart. Include target and observation method (live stream, polling, or upstream gap report) so callers can interpret transition certainty. Expose the watcher history under its versioned station API. Expose archive gaps and hourly JSON in an opt-in `crust-fdsnws` extension endpoint that applies the existing Scope and authorization checks. The standard FDSN `/query` and `/extent` contracts continue to serve standards-compliant segments and extents.
 
 ## Database recommendation
 
