@@ -44,7 +44,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - name: Check out SeedCrust
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: seedcrust
           persist-credentials: false
@@ -57,7 +57,7 @@ jobs:
             exit 1
           fi
       - name: Check out CrustComP
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: kroniz-utab/crustcomp
           ref: f3502433ba508c22e48163b9c1b74d68aaf36c06
@@ -65,15 +65,18 @@ jobs:
           token: ${{ secrets.CRUSTCOMP_READ_TOKEN }}
           persist-credentials: false
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: seedcrust -> target
       - name: Run index batching and purge race tests
         env:
           SEEDCRUST_TEST_DATABASE_BACKEND: sqlite
         run: cargo test --locked -p crust-fdsnws --test index_batching --test purge_races
+      # Unit tests use their own SQLite/in-memory fixtures (they ignore SEEDCRUST_TEST_DATABASE_URL), so --lib runs on SQLite only.
+      - name: Run crust-fdsnws unit tests
+        run: cargo test --locked -p crust-fdsnws --lib
 
   external:
     name: external database (${{ matrix.backend }})
@@ -122,7 +125,7 @@ jobs:
           --health-retries 24
     steps:
       - name: Check out SeedCrust
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: seedcrust
           persist-credentials: false
@@ -135,7 +138,7 @@ jobs:
             exit 1
           fi
       - name: Check out CrustComP
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: kroniz-utab/crustcomp
           ref: f3502433ba508c22e48163b9c1b74d68aaf36c06
@@ -143,9 +146,9 @@ jobs:
           token: ${{ secrets.CRUSTCOMP_READ_TOKEN }}
           persist-credentials: false
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: seedcrust -> target
       - name: Verify the database service is reachable
