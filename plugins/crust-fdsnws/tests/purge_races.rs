@@ -683,8 +683,6 @@ async fn shutdown_during_held_prefix_delete_preserves_rows_for_restart() {
     assert_eq!(hook.count_spans().await.unwrap(), 1);
 }
 
-// Item 3: a watch() error part-way through a recursive watch must be retried. The vanished-dir
-// race cannot be forced from the filesystem, so EACCES takes the same error path.
 // A root-wide delete waiting on the writer lock must not commit once the root is back: the
 // reindex that would repair it ignores shutdown and loses rows to the 5 s shutdown deadline.
 #[tokio::test]
@@ -807,6 +805,8 @@ async fn reconcile_abandons_a_root_delete_when_the_root_returns() {
     assert_eq!(stations(&hook).await, HashSet::from(["HELD".to_owned()]));
 }
 
+// Item 3: a watch() error part-way through a recursive watch must be retried. The vanished-dir
+// race cannot be forced from the filesystem, so EACCES takes the same error path.
 #[tokio::test]
 async fn failed_recursive_watch_is_retried() {
     let tmp = TempDir::new().unwrap();
