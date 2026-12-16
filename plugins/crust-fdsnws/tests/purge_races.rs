@@ -68,11 +68,25 @@ struct HookDriver {
     unlink_on_lookup: Mutex<Option<(String, PathBuf)>>,
     restore_gate: Mutex<Option<(String, Gate)>>,
     prefix_delete_gate: Mutex<Option<(String, Gate)>>,
+    /// Holds the next root-wide delete (an empty `present` set) until released.
+    root_delete_gate: Mutex<Option<Gate>>,
+    /// Notified when a held root-wide delete is dropped before it ran.
+    root_delete_abandoned: tokio::sync::Notify,
+    /// Root-wide deletes that reached the database.
+    root_deletes: AtomicUsize,
     /// Planned section and span rows of each `apply_batch` call, in commit order.
     batch_rows: Mutex<Vec<usize>>,
     deleted: tokio::sync::Notify,
     /// Disposable database behind `inner`; declared after it so the driver drops first.
     db: TestDatabase,
+}
+
+struct NotifyOnDrop<'a>(&'a tokio::sync::Notify);
+
+impl Drop for NotifyOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
 }
 
 /// Pair of notifies: (reached, release).
@@ -88,6 +102,9 @@ impl HookDriver {
             unlink_on_lookup: Mutex::new(None),
             restore_gate: Mutex::new(None),
             prefix_delete_gate: Mutex::new(None),
+            root_delete_gate: Mutex::new(None),
+            root_delete_abandoned: tokio::sync::Notify::new(),
+            root_deletes: AtomicUsize::new(0),
             batch_rows: Mutex::new(Vec::new()),
             deleted: tokio::sync::Notify::new(),
             db,
@@ -214,7 +231,21 @@ impl AvailabilityIndexDriver for HookDriver {
         present: &HashSet<String>,
     ) -> BoxFuture<'_, Result<u64, IndexError>> {
         self.sweeps.fetch_add(1, Ordering::SeqCst);
-        self.inner.delete_files_not_in(root_id, present)
+        let root_wide = present.is_empty();
+        let present = present.clone();
+        let gate = self.root_delete_gate.lock().unwrap().take_if(|_| root_wide);
+        Box::pin(async move {
+            if let Some(gate) = gate {
+                let abandoned = NotifyOnDrop(&self.root_delete_abandoned);
+                gate.0.notify_one();
+                gate.1.notified().await;
+                std::mem::forget(abandoned);
+            }
+            if root_wide {
+                self.root_deletes.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner.delete_files_not_in(root_id, &present).await
+        })
     }
     fn delete_roots_not_in(&self, active: &HashSet<i64>) -> BoxFuture<'_, Result<u64, IndexError>> {
         self.inner.delete_roots_not_in(active)
@@ -654,6 +685,128 @@ async fn shutdown_during_held_prefix_delete_preserves_rows_for_restart() {
 
 // Item 3: a watch() error part-way through a recursive watch must be retried. The vanished-dir
 // race cannot be forced from the filesystem, so EACCES takes the same error path.
+// A root-wide delete waiting on the writer lock must not commit once the root is back: the
+// reindex that would repair it ignores shutdown and loses rows to the 5 s shutdown deadline.
+#[tokio::test]
+async fn root_returned_while_root_delete_is_held_keeps_its_rows() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("arch");
+    write_day(&root, "HELD");
+    let hook = HookDriver::new().await;
+    let (_reload_tx, shutdown_tx, handle) = spawn_with_handle(&root, &hook);
+    assert!(wait_until(async || stations(&hook).await.contains("HELD")).await);
+
+    let gate = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+    *hook.root_delete_gate.lock().unwrap() = Some(gate.clone());
+    let moved = tmp.path().join("arch-away");
+    fs::rename(&root, &moved).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), gate.0.notified())
+        .await
+        .expect("watcher did not reach the root delete");
+
+    fs::rename(&moved, &root).unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        hook.root_delete_abandoned.notified(),
+    )
+    .await
+    .expect("the root delete kept waiting after the root returned");
+    let stopped = std::time::Instant::now();
+    let _ = shutdown_tx.send(true);
+    gate.1.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("indexer did not stop")
+        .unwrap();
+
+    assert!(stopped.elapsed() < Duration::from_secs(2));
+    assert_eq!(hook.root_deletes.load(Ordering::SeqCst), 0);
+    assert_eq!(stations(&hook).await, HashSet::from(["HELD".to_owned()]));
+}
+
+// Removals queued while the loop is busy are not flushed by it: stopping must drain them, or the
+// rows of folders that are already gone survive until the next startup.
+#[tokio::test]
+async fn shutdown_drains_removals_queued_behind_a_busy_flush() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("arch");
+    write_day(&root, "GONE");
+    write_day(&root.join("incoming.tmp"), "TMPG");
+    write_day(&root, "KEEP");
+    let hook = HookDriver::new().await;
+    let (_reload_tx, shutdown_tx, handle) = spawn_with_handle(&root, &hook);
+    assert!(wait_until(async || stations(&hook).await.len() == 3).await);
+
+    // Hold the first flush inside its file lookup, so the removals queue behind it.
+    let gate = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+    *hook.restore_gate.lock().unwrap() = Some(("TRIGGER".into(), gate.clone()));
+    fs::write(root.join("TRIGGER"), rec("TRIG")).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), gate.0.notified())
+        .await
+        .expect("watcher did not flush the trigger file");
+    fs::rename(root.join("2024/IU/GONE"), tmp.path().join("gone-away")).unwrap();
+    fs::rename(root.join("incoming.tmp"), tmp.path().join("tmp-away")).unwrap();
+    // Nothing observable says the watcher callback admitted them; they are only inotify events.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let _ = shutdown_tx.send(true);
+    gate.1.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("indexer did not stop")
+        .unwrap();
+
+    let left = stations(&hook).await;
+    assert!(left.contains("KEEP"), "{left:?}");
+    assert!(!left.contains("GONE"), "the removed folder kept its rows");
+    assert!(
+        !left.contains("TMPG"),
+        "the removed .tmp folder kept its rows"
+    );
+}
+
+// The same race through the reconcile that recovery, reload and the periodic sweep run.
+#[tokio::test]
+async fn reconcile_abandons_a_root_delete_when_the_root_returns() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("arch");
+    write_day(&root, "HELD");
+    let hook = HookDriver::new().await;
+    let driver: Arc<dyn AvailabilityIndexDriver> = hook.clone();
+    reconcile_archive_root(
+        &driver,
+        &ResolvedArchiveRoot::from_configs(&archives(&root), None)[0],
+        3600,
+    )
+    .await
+    .unwrap();
+    assert_eq!(hook.count_spans().await.unwrap(), 1);
+
+    let gate = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+    *hook.root_delete_gate.lock().unwrap() = Some(gate.clone());
+    let moved = tmp.path().join("arch-away");
+    fs::rename(&root, &moved).unwrap();
+    let rid = ResolvedArchiveRoot::from_configs(&archives(&root), None)[0].clone();
+    let reconcile = tokio::spawn({
+        let driver = driver.clone();
+        async move { reconcile_archive_root(&driver, &rid, 3600).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), gate.0.notified())
+        .await
+        .expect("reconcile did not reach the root delete");
+    fs::rename(&moved, &root).unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        hook.root_delete_abandoned.notified(),
+    )
+    .await
+    .expect("the root delete kept waiting after the root returned");
+    let report = reconcile.await.unwrap().unwrap();
+
+    assert_eq!(report.files_deleted, 0);
+    assert_eq!(hook.root_deletes.load(Ordering::SeqCst), 0);
+    assert_eq!(stations(&hook).await, HashSet::from(["HELD".to_owned()]));
+}
+
 #[tokio::test]
 async fn failed_recursive_watch_is_retried() {
     let tmp = TempDir::new().unwrap();

@@ -12,9 +12,9 @@ use tokio::time::Instant;
 
 use crate::index::driver::{AvailabilityIndexDriver, IndexError, IndexWrite, SpanExtension};
 use crate::index::scanner::{
-    FileWrite, PlannedWrites, ResolvedArchiveRoot, ScanSettings, commit_file_writes, files_under,
-    has_hidden_segment, has_ignored_extension, normalized_rel_path, plan_single_file,
-    reconcile_all, reconcile_root,
+    FileWrite, PlannedWrites, ResolvedArchiveRoot, ScanSettings, commit_file_writes,
+    delete_root_rows, files_under, has_hidden_segment, has_ignored_extension, normalized_rel_path,
+    plan_single_file, reconcile_all, reconcile_root,
 };
 use crate::index::span_cache::AvailabilitySpanCache;
 use crate::runtime::SharedState;
@@ -440,7 +440,7 @@ impl Indexer {
                     }
                     let mut result = process_changed_paths(
                         &self.driver, &self.settings.roots, batch.paths.into_keys(), self.settings.scan,
-                        &self.plugin_name, (!invalidated).then_some(&self.shutdown_rx),
+                        &self.plugin_name, Some(&self.shutdown_rx), !invalidated,
                     ).await;
                     schedule_failures(&mut result, &mut w.retries, &w.events, &self.settings, &self.plugin_name);
                     result.publish(&self.state, &self.driver, &self.span_cache, &self.plugin_name, &self.shutdown_rx).await;
@@ -448,7 +448,7 @@ impl Indexer {
                 _ = tokio::time::sleep_until(w.retries.at), if !w.retries.paths.is_empty() => {
                     let mut result = process_changed_paths(
                         &self.driver, &self.settings.roots, std::mem::take(&mut w.retries.paths), self.settings.scan,
-                        &self.plugin_name, Some(&self.shutdown_rx),
+                        &self.plugin_name, Some(&self.shutdown_rx), true,
                     ).await;
                     w.retries.delay = (w.retries.delay * 2).min(WATCH_RETRY_MAX);
                     schedule_failures(&mut result, &mut w.retries, &w.events, &self.settings, &self.plugin_name);
@@ -572,6 +572,7 @@ impl Indexer {
             &mut w.event_rx,
             &mut w.pending,
             &mut w.retries,
+            Some(&self.shutdown_rx),
         )
         .await;
         if *self.shutdown_rx.borrow() {
@@ -630,6 +631,7 @@ impl Indexer {
             &mut w.event_rx,
             &mut w.pending,
             &mut w.retries,
+            Some(&self.shutdown_rx),
         )
         .await;
         if deferred_sweep || w.events.loss.pending.load(Ordering::Acquire) {
@@ -650,6 +652,7 @@ async fn drain_admitted(
     event_rx: &mut mpsc::Receiver<PathEvent>,
     pending: &mut PendingPaths,
     retries: &mut RetryPaths,
+    stop: Option<&watch::Receiver<bool>>,
 ) -> bool {
     let mut deferred_sweep = false;
     loop {
@@ -668,7 +671,8 @@ async fn drain_admitted(
             std::mem::take(pending).paths.into_keys(),
             settings.scan,
             plugin_name,
-            None,
+            stop,
+            false,
         )
         .await;
         deferred_sweep |= result.deferred_sweep;
@@ -681,7 +685,8 @@ async fn drain_admitted(
             std::mem::take(&mut retries.paths),
             settings.scan,
             plugin_name,
-            None,
+            stop,
+            false,
         )
         .await;
         deferred_sweep |= result.deferred_sweep;
@@ -944,7 +949,8 @@ async fn process_changed_paths(
     paths: impl IntoIterator<Item = PathBuf>,
     scan: ScanSettings,
     plugin_name: &str,
-    sweep_shutdown_rx: Option<&watch::Receiver<bool>>,
+    stop: Option<&watch::Receiver<bool>>,
+    sweep: bool,
 ) -> FlushResult {
     let mut result = FlushResult::default();
     let mut writes = PlannedWrites::new(scan.budget());
@@ -1052,23 +1058,32 @@ async fn process_changed_paths(
         // Checked again right before the delete: a directory that is back keeps its rows.
         let deleted = match stat_path(&path, follow_links).await {
             Ok(meta) if meta.is_dir() => continue,
-            Ok(_) => delete_missing_path(driver, root_id, &rel_dir, root_wide).await,
+            Ok(_) => delete_missing_path(driver, root_id, &rel_dir, &path).await,
             Err(err) if path_is_absent(&err) => {
-                delete_missing_path(driver, root_id, &rel_dir, root_wide).await
+                delete_missing_path(driver, root_id, &rel_dir, &path).await
             }
             Err(err) => Err(err.into()),
         };
         match deleted {
-            Ok(0) => {}
-            Ok(_) => {
-                result.refresh_snapshot = true;
+            Ok(Some(0)) => {}
+            // `None`: the root returned and its delete was abandoned; `Some`: rows were deleted.
+            Ok(deleted) => {
+                result.refresh_snapshot |= deleted.is_some();
                 // The delete can wait on the write lock while the directory returns, and a
                 // shutdown drain handles no event of that return.
                 if stat_path(&path, follow_links)
                     .await
                     .is_ok_and(|meta| meta.is_dir())
                 {
-                    result.reindex_dir(driver, root, path, scan).await;
+                    if root_wide {
+                        // Honours `stop`; a stopped repair leaves the rest to the next startup.
+                        result.refresh_snapshot = true;
+                        if let Err(err) = reconcile_root(driver, root, scan, stop).await {
+                            result.errors.push((vec![path], err));
+                        }
+                    } else {
+                        result.reindex_dir(driver, root, path, scan).await;
+                    }
                 }
             }
             Err(err) => result.errors.push((vec![path], err)),
@@ -1081,14 +1096,7 @@ async fn process_changed_paths(
         match tokio::fs::symlink_metadata(&path).await {
             Ok(meta) if meta.is_file() => {}
             Ok(_) => continue,
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) =>
-            {
-                continue;
-            }
+            Err(err) if path_is_absent(&err) => continue,
             Err(err) => {
                 result.errors.push((vec![path], err.into()));
                 continue;
@@ -1107,7 +1115,7 @@ async fn process_changed_paths(
             Err(err) => result.errors.push((vec![path], err)),
         }
     }
-    let Some(shutdown_rx) = sweep_shutdown_rx.filter(|rx| !*rx.borrow()) else {
+    let Some(shutdown_rx) = stop.filter(|rx| sweep && !*rx.borrow()) else {
         result.deferred_sweep = !sweep_roots.is_empty();
         return result;
     };
@@ -1118,17 +1126,19 @@ async fn process_changed_paths(
     result
 }
 
-/// Delete the rows of a missing path: every row of a configured root, or a directory subtree.
+/// Delete the rows of a missing path: every row of a configured root (empty `rel_dir`), or a
+/// directory subtree. `None`: the root returned while its delete waited, and the delete was
+/// abandoned.
 async fn delete_missing_path(
     driver: &Arc<dyn AvailabilityIndexDriver>,
     root_id: i64,
     rel_dir: &str,
-    root_wide: bool,
-) -> Result<u64, IndexError> {
-    if root_wide {
-        driver.delete_files_not_in(root_id, &HashSet::new()).await
+    path: &Path,
+) -> Result<Option<u64>, IndexError> {
+    if rel_dir.is_empty() {
+        delete_root_rows(driver, root_id, path).await
     } else {
-        driver.delete_files_under(root_id, rel_dir).await
+        driver.delete_files_under(root_id, rel_dir).await.map(Some)
     }
 }
 
@@ -1527,6 +1537,7 @@ mod tests {
             &mut rx,
             &mut pending,
             &mut retries,
+            None,
         )
         .await
     }
@@ -1581,6 +1592,7 @@ mod tests {
             &mut rx,
             &mut pending,
             &mut retries,
+            None,
         )
         .await;
 
@@ -1618,6 +1630,7 @@ mod tests {
                 &mut rx,
                 &mut pending,
                 &mut retries,
+                None,
             ),
             async {
                 tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1689,6 +1702,7 @@ mod tests {
             &mut rx,
             &mut pending,
             &mut retries,
+            None,
         )
         .await;
 
@@ -1758,7 +1772,7 @@ mod tests {
             .unwrap();
         // No shutdown receiver: the drain path, which runs no root walk.
         let (result, ()) = tokio::join!(
-            process_changed_paths(&driver, &roots, [station.clone()], scan, "t", None),
+            process_changed_paths(&driver, &roots, [station.clone()], scan, "t", None, false),
             async {
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 std::fs::rename(&moved, &station).unwrap();
@@ -1857,15 +1871,9 @@ mod tests {
             None::<PathBuf>
         }));
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
-        let result = process_changed_paths(
-            &driver,
-            &roots,
-            paths,
-            scan,
-            "t",
-            flush.then_some(&shutdown_rx),
-        )
-        .await;
+        let result =
+            process_changed_paths(&driver, &roots, paths, scan, "t", Some(&shutdown_rx), flush)
+                .await;
         assert!(restored && file.is_file());
 
         assert!(result.errors.is_empty(), "{:?}", result.errors);
