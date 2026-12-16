@@ -405,13 +405,18 @@ impl AvailabilityIndexDriver for SqlAvailabilityIndexDriver {
                 .execute(pool)
                 .await?
                 .rows_affected(),
+                // The BINARY casts keep the comparison byte-exact but hide the column from the
+                // (root_id, rel_path) index; the collation-insensitive LIKE prefilter is a
+                // superset of the range and restores the index range scan.
                 SqlBackend::Mysql(pool) => sqlx::query(
                     "DELETE FROM archive_files
                      WHERE root_id = ?
+                       AND rel_path LIKE ?
                        AND CAST(rel_path AS BINARY) >= CAST(? AS BINARY)
                        AND CAST(rel_path AS BINARY) < CAST(? AS BINARY)",
                 )
                 .bind(root_id)
+                .bind(like_prefix(&from))
                 .bind(from)
                 .bind(to)
                 .execute(pool)
@@ -900,6 +905,19 @@ async fn ensure_postgres_schema(pool: &PgPool) -> Result<(), IndexError> {
         sqlx::query(stmt).execute(pool).await?;
     }
     Ok(())
+}
+
+/// `prefix%` as a LIKE pattern with `\\`, `%` and `_` taken literally.
+fn like_prefix(prefix: &str) -> String {
+    let mut pattern = String::with_capacity(prefix.len() + 1);
+    for c in prefix.chars() {
+        if matches!(c, '\\' | '%' | '_') {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+    pattern.push('%');
+    pattern
 }
 
 async fn ensure_mysql_schema(pool: &MySqlPool) -> Result<(), IndexError> {

@@ -1689,6 +1689,44 @@ async fn prefix_delete_removes_only_descendants_of_this_root_and_returns_their_c
     assert_eq!(driver.delete_files_under(1, "held").await.unwrap(), 0);
 }
 
+/// LIKE metacharacters and case in directory names must neither over- nor under-delete:
+/// MySQL prefilters with an escaped LIKE, which must stay a superset of the byte-exact range.
+#[tokio::test]
+async fn prefix_delete_treats_like_metacharacters_and_case_literally() {
+    let db = TestDatabase::new().await;
+    let driver = db.driver().await;
+    let below = ["a_b/f", "a%b/f", "a\\b/f", "a_b/Sub/g"];
+    let kept = [
+        "axb/f", "aXXb/f", "a_bc/f", "a_b0/f", "a%bc/f", "Z_b/f", "a/b/f",
+    ];
+    for rel in below.iter().chain(kept.iter()) {
+        driver
+            .replace_file_index(archive_file(1, rel), Vec::new())
+            .await
+            .unwrap();
+    }
+    // Each directory name deletes exactly its own descendants, in turn; `z_b` differs from
+    // `Z_b` only by case, which a case-insensitive collation would not see.
+    for (dir, count) in [("a_b", 2), ("a%b", 1), ("a\\b", 1), ("z_b", 0)] {
+        assert_eq!(
+            driver.delete_files_under(1, dir).await.unwrap(),
+            count,
+            "{dir}"
+        );
+    }
+    let mut left: Vec<String> = driver
+        .list_files_for_root(1)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|file| file.rel_path)
+        .collect();
+    left.sort();
+    let mut expected: Vec<String> = kept.iter().map(|rel| (*rel).to_string()).collect();
+    expected.sort();
+    assert_eq!(left, expected);
+}
+
 /// Shared root-scoped delete contract: `delete_roots_not_in` removes every file of an
 /// inactive root, and an empty active set removes all rows of the index.
 #[tokio::test]
