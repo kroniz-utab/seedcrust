@@ -17,6 +17,9 @@ use crust_mseed::{Encoding, NsTime, PackOptions, SampleSlice, SourceId, pack_v2}
 use tempfile::TempDir;
 use tokio::sync::watch;
 
+mod support;
+use support::TestDatabase;
+
 fn rec(sta: &str) -> Vec<u8> {
     rec_at(sta, 0)
 }
@@ -68,6 +71,8 @@ struct HookDriver {
     /// Planned section and span rows of each `apply_batch` call, in commit order.
     batch_rows: Mutex<Vec<usize>>,
     deleted: tokio::sync::Notify,
+    /// Disposable database behind `inner`; declared after it so the driver drops first.
+    db: TestDatabase,
 }
 
 /// Pair of notifies: (reached, release).
@@ -75,16 +80,17 @@ type Gate = Arc<(tokio::sync::Notify, tokio::sync::Notify)>;
 
 impl HookDriver {
     async fn new() -> Arc<Self> {
+        let db = TestDatabase::new().await;
+        let inner = db.driver().await;
         Arc::new(Self {
-            inner: SqlAvailabilityIndexDriver::connect_in_memory()
-                .await
-                .unwrap(),
+            inner,
             sweeps: AtomicUsize::new(0),
             unlink_on_lookup: Mutex::new(None),
             restore_gate: Mutex::new(None),
             prefix_delete_gate: Mutex::new(None),
             batch_rows: Mutex::new(Vec::new()),
             deleted: tokio::sync::Notify::new(),
+            db,
         })
     }
     fn sweeps(&self) -> usize {
@@ -276,13 +282,12 @@ fn spawn_with_sweep_interval(
 ) {
     let cfg = FdsnwsConfig {
         archives: archives(root),
-        index: IndexConfig {
-            database_url: "sqlite::memory:".into(),
+        index: hook.db.index_settings(IndexConfig {
             sweep_interval_secs,
             watch_enabled: true,
             read_pool_size: 1,
             ..IndexConfig::default()
-        },
+        }),
         ..Default::default()
     };
     let driver: Arc<dyn AvailabilityIndexDriver> = hook.clone();
@@ -399,13 +404,13 @@ async fn returning_directory_before_purge_preserves_its_rows() {
     let hook = HookDriver::new().await;
     let cfg = FdsnwsConfig {
         archives: archives(&root),
-        index: IndexConfig {
+        index: hook.db.index_settings(IndexConfig {
             sweep_interval_secs: 3600,
             watch_enabled: true,
             watch_debounce_ms: 1000,
             watch_flush_max_ms: 1000,
             ..IndexConfig::default()
-        },
+        }),
         ..Default::default()
     };
     let driver: Arc<dyn AvailabilityIndexDriver> = hook.clone();
@@ -460,14 +465,14 @@ async fn returned_directory_reindex_commits_within_the_section_and_span_cap() {
     let hook = HookDriver::new().await;
     let cfg = FdsnwsConfig {
         archives: archives(&root),
-        index: IndexConfig {
+        index: hook.db.index_settings(IndexConfig {
             sweep_interval_secs: 3600,
             watch_enabled: true,
             watch_debounce_ms: 1000,
             watch_flush_max_ms: 1000,
             batch_max_sections_and_spans: 5,
             ..IndexConfig::default()
-        },
+        }),
         ..Default::default()
     };
     let driver: Arc<dyn AvailabilityIndexDriver> = hook.clone();

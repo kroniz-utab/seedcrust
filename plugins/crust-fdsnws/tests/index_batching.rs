@@ -21,6 +21,9 @@ use notify::Watcher;
 use tempfile::TempDir;
 use tokio::sync::watch;
 
+mod support;
+use support::TestDatabase;
+
 /// One 512-byte record of 10 s of `sta` starting `start_secs` into the day.
 fn rec(sta: &str, start_secs: u32) -> Vec<u8> {
     let sid = SourceId::from_nslc("IU", sta, "00", "LHZ").unwrap();
@@ -93,6 +96,8 @@ struct Counting {
     /// `delete_files_not_in` calls, one per completed full-root reconcile.
     sweeps: AtomicUsize,
     sweep_gate: Mutex<Option<(usize, Gate)>>,
+    /// Disposable database behind `inner`; declared after it so the driver drops first.
+    db: TestDatabase,
 }
 
 /// Pair of notifies: (reached, release).
@@ -100,10 +105,10 @@ type Gate = Arc<(tokio::sync::Notify, tokio::sync::Notify)>;
 
 impl Counting {
     async fn new() -> Arc<Self> {
+        let db = TestDatabase::new().await;
+        let inner = db.driver().await;
         Arc::new(Self {
-            inner: SqlAvailabilityIndexDriver::connect_in_memory()
-                .await
-                .unwrap(),
+            inner,
             checkpoint_gate: None,
             checkpoint_gate_used: std::sync::atomic::AtomicBool::new(false),
             fail_next_batch: std::sync::atomic::AtomicBool::new(false),
@@ -118,7 +123,12 @@ impl Counting {
             lists: AtomicUsize::new(0),
             sweeps: AtomicUsize::new(0),
             sweep_gate: Mutex::new(None),
+            db,
         })
+    }
+
+    fn backend(&self) -> support::Backend {
+        self.db.backend()
     }
 
     fn reset(&self) {
@@ -327,6 +337,8 @@ fn archive(name: &str, root: &Path) -> ArchiveConfig {
     }
 }
 
+/// Index settings for one test. The `database_url` is a placeholder: every test that spawns
+/// the indexer overrides it with its fixture's URL, and tests that never connect ignore it.
 fn settings(debounce_ms: u64, flush_max_ms: u64) -> IndexConfig {
     IndexConfig {
         database_url: "sqlite::memory:".into(),
@@ -344,7 +356,7 @@ fn spawn(
 ) -> (watch::Sender<u64>, watch::Sender<bool>) {
     let cfg = FdsnwsConfig {
         archives: archives(root),
-        index,
+        index: hook.db.index_settings(index),
         ..Default::default()
     };
     let driver: Arc<dyn AvailabilityIndexDriver> = hook.clone();
@@ -453,16 +465,13 @@ async fn first_scan_commits_per_chunk_and_pauses_between_them() {
     write_days(&root, 600);
     let hook = Counting::new().await;
     let started = Instant::now();
-    let _senders = spawn(
-        &root,
-        &hook,
-        IndexConfig {
-            watch_enabled: false,
-            batch_max_files: 256,
-            scan_pause_ms: 300,
-            ..settings(100, 1_000)
-        },
-    );
+    let index = IndexConfig {
+        watch_enabled: false,
+        batch_max_files: 256,
+        scan_pause_ms: 300,
+        ..settings(100, 1_000)
+    };
+    let _senders = spawn(&root, &hook, index);
     assert!(wait_until(async || hook.count_spans().await.unwrap() == 600).await);
     assert_eq!((get(&hook.batches), get(&hook.per_file)), (3, 0));
     // Two full chunks, each followed by a pause, come before the last one.
@@ -478,15 +487,12 @@ async fn fragmented_scan_commits_within_the_section_and_span_cap() {
         write_fragmented(&root, &format!("F{i:04}"), 12);
     }
     let hook = Counting::new().await;
-    let _senders = spawn(
-        &root,
-        &hook,
-        IndexConfig {
-            watch_enabled: false,
-            batch_max_sections_and_spans: 26,
-            ..settings(100, 1_000)
-        },
-    );
+    let index = IndexConfig {
+        watch_enabled: false,
+        batch_max_sections_and_spans: 26,
+        ..settings(100, 1_000)
+    };
+    let _senders = spawn(&root, &hook, index);
     assert!(wait_until(async || hook.count_spans().await.unwrap() == 60).await);
     // Each file is one section of 12 spans, so 13 planned rows: two fit in 26, the third flushes.
     assert_eq!(
@@ -506,16 +512,13 @@ async fn zero_row_cap_keeps_the_file_cap() {
         write_fragmented(&root, &format!("Z{i:04}"), 12);
     }
     let hook = Counting::new().await;
-    let _senders = spawn(
-        &root,
-        &hook,
-        IndexConfig {
-            watch_enabled: false,
-            batch_max_files: 2,
-            batch_max_sections_and_spans: 0,
-            ..settings(100, 1_000)
-        },
-    );
+    let index = IndexConfig {
+        watch_enabled: false,
+        batch_max_files: 2,
+        batch_max_sections_and_spans: 0,
+        ..settings(100, 1_000)
+    };
+    let _senders = spawn(&root, &hook, index);
     assert!(wait_until(async || hook.count_spans().await.unwrap() == 60).await);
     assert_eq!(
         *hook.batch_rows.lock().unwrap(),
@@ -532,15 +535,12 @@ async fn a_file_over_the_row_cap_commits_alone_after_the_pending_batch() {
     write_fragmented(&root, "AA", 1);
     write_fragmented(&root, "ZZ", 40);
     let hook = Counting::new().await;
-    let _senders = spawn(
-        &root,
-        &hook,
-        IndexConfig {
-            watch_enabled: false,
-            batch_max_sections_and_spans: 10,
-            ..settings(100, 1_000)
-        },
-    );
+    let index = IndexConfig {
+        watch_enabled: false,
+        batch_max_sections_and_spans: 10,
+        ..settings(100, 1_000)
+    };
+    let _senders = spawn(&root, &hook, index);
     assert!(wait_until(async || hook.count_spans().await.unwrap() == 41).await);
     assert_eq!(
         *hook.batch_rows.lock().unwrap(),
@@ -594,7 +594,14 @@ async fn burst_touching_more_files_than_a_channel_holds_does_not_walk_the_archiv
     for (sta, path) in &files {
         append(path, &rec(sta, 10));
     }
-    assert!(wait_until(async || covering(&hook, 20).await == 2000).await);
+    // Per-file commits on PostgreSQL/MySQL are far slower than SQLite's batched transaction, so
+    // this waits well past the default deadline; it returns as soon as the burst is indexed.
+    assert!(
+        wait_until_for(Duration::from_secs(150), async || {
+            covering(&hook, 20).await == 2000
+        })
+        .await
+    );
     assert_eq!((get(&hook.lists), get(&hook.sweeps)), (0, 0));
     assert!(
         get(&hook.max_batch_writes) <= 64,
@@ -626,14 +633,11 @@ async fn recreated_archive_root_is_rewatched_without_a_periodic_sweep() {
     let root = tmp.path().join("arch");
     write_day(&root, "SEED");
     let hook = Counting::new().await;
-    let _senders = spawn(
-        &root,
-        &hook,
-        IndexConfig {
-            sweep_interval_secs: 0,
-            ..settings(25, 100)
-        },
-    );
+    let index = IndexConfig {
+        sweep_interval_secs: 0,
+        ..settings(25, 100)
+    };
+    let _senders = spawn(&root, &hook, index);
     assert!(wait_until(async || coverage(hook.as_ref(), "SEED").await == (1, 10)).await);
 
     let moved = tmp.path().join("old-arch");
@@ -654,14 +658,18 @@ async fn local_watcher_append_is_visible_through_the_span_snapshot_before_refres
     let root = tmp.path().join("arch");
     let path = write_day(&root, "CACHE");
     let hook = Counting::new().await;
+    if !hook.backend().is_sqlite() {
+        // The span snapshot is served only for SQLite unless `span_cache_external_backends` is on.
+        return;
+    }
     let cfg = FdsnwsConfig {
         archives: archives(&root),
-        index: IndexConfig {
+        index: hook.db.index_settings(IndexConfig {
             sweep_interval_secs: 0,
             watch_debounce_ms: 25,
             watch_flush_max_ms: 100,
             ..IndexConfig::default()
-        },
+        }),
         ..Default::default()
     };
     let driver: Arc<dyn AvailabilityIndexDriver> = hook.clone();
@@ -728,11 +736,8 @@ async fn repeated_normalized_key_in_one_chunk_does_not_duplicate_gap_spans() {
     fs::create_dir_all(actual.parent().unwrap()).unwrap();
     fs::write(&actual, rec("ALIAS", 0)).unwrap();
     fs::hard_link(&actual, &alias).unwrap();
-    let driver: Arc<dyn AvailabilityIndexDriver> = Arc::new(
-        SqlAvailabilityIndexDriver::connect_in_memory()
-            .await
-            .unwrap(),
-    );
+    let db = TestDatabase::new().await;
+    let driver: Arc<dyn AvailabilityIndexDriver> = Arc::new(db.driver().await);
     let roots = ResolvedArchiveRoot::from_configs(&archives(&root), None);
     reconcile_archive_root(&driver, &roots[0], 3600)
         .await
@@ -1123,7 +1128,7 @@ async fn path_not_found_during_recursive_registration_keeps_root_watched() {
 }
 
 #[tokio::test]
-async fn stale_full_replacement_preserves_the_newer_sqlite_index() {
+async fn stale_full_replacement_preserves_the_newer_index() {
     let tmp = TempDir::new().unwrap();
     let root_path = tmp.path().join("arch");
     let path = write_day(&root_path, "ORIG");
@@ -1213,35 +1218,39 @@ async fn stale_append_is_rejected_without_mutation_and_replans_after_constraint_
     hook.defer_append.store(true, Ordering::SeqCst);
     index_single_file(&driver, root, &path, 3600).await.unwrap();
     let valid = hook.deferred_append.lock().unwrap().take().unwrap();
-    let mut invalid = valid.clone();
-    invalid.extra_spans_for_last_section.push(NewSpan {
-        network: "IU".into(),
-        station: "FAIL".into(),
-        location: "00".into(),
-        channel: "LHZ".into(),
-        quality: "D".into(),
-        sample_rate: f64::NAN,
-        start_ns: 1,
-        end_ns: 2,
-        updated_ns: 1,
-    });
-    assert!(
-        hook.inner.append_file_index(invalid).await.is_err(),
-        "injected SQLite constraint failure was expected"
-    );
-    let after_failure = hook
-        .inner
-        .get_file_state(
-            root.root_id,
-            "2024/IU/APPND/LHZ.D/IU.APPND.00.LHZ.D.2024.001",
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        after_failure, unchanged,
-        "failed append changed file metadata or byte offsets"
-    );
+    if hook.backend().is_sqlite() {
+        // SQLite stores NaN as NULL, violating the section sample_rate constraint; PostgreSQL
+        // accepts NaN in a float8 column, so the injected failure stays a SQLite probe.
+        let mut invalid = valid.clone();
+        invalid.extra_spans_for_last_section.push(NewSpan {
+            network: "IU".into(),
+            station: "FAIL".into(),
+            location: "00".into(),
+            channel: "LHZ".into(),
+            quality: "D".into(),
+            sample_rate: f64::NAN,
+            start_ns: 1,
+            end_ns: 2,
+            updated_ns: 1,
+        });
+        assert!(
+            hook.inner.append_file_index(invalid).await.is_err(),
+            "injected SQLite constraint failure was expected"
+        );
+        let after_failure = hook
+            .inner
+            .get_file_state(
+                root.root_id,
+                "2024/IU/APPND/LHZ.D/IU.APPND.00.LHZ.D.2024.001",
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            after_failure, unchanged,
+            "failed append changed file metadata or byte offsets"
+        );
+    }
     index_single_file(&driver, root, &path, 3600).await.unwrap();
     assert_eq!(
         coverage(driver.as_ref(), "APPND").await,
@@ -1319,10 +1328,10 @@ async fn unreadable_first_root_does_not_block_catchup_in_second_root() {
     let hook = Counting::new().await;
     let cfg = FdsnwsConfig {
         archives: vec![archive("a", &first), archive("b", &second)],
-        index: IndexConfig {
+        index: hook.db.index_settings(IndexConfig {
             sweep_interval_secs: 3600,
             ..settings(20, 100)
-        },
+        }),
         ..Default::default()
     };
     let driver: Arc<dyn AvailabilityIndexDriver> = hook.clone();
@@ -1367,11 +1376,9 @@ async fn batched_and_per_file_writes_index_identically() {
 
     // Per-file: a driver that keeps the trait's default `apply_batch`.
     let per_file: Arc<dyn AvailabilityIndexDriver> = Arc::new(PerFile(Counting::new().await));
-    let batched: Arc<dyn AvailabilityIndexDriver> = Arc::new(
-        SqlAvailabilityIndexDriver::connect_in_memory()
-            .await
-            .unwrap(),
-    );
+    // Batched: the SQL backend's own `apply_batch`, on a second isolated database.
+    let batched_db = TestDatabase::new().await;
+    let batched: Arc<dyn AvailabilityIndexDriver> = Arc::new(batched_db.driver().await);
     let roots = ResolvedArchiveRoot::from_configs(&archives(&root), None);
     let both = [&per_file, &batched];
     for driver in both {
@@ -1475,9 +1482,8 @@ impl AvailabilityIndexDriver for PerFile {
 
 #[tokio::test]
 async fn a_failing_write_does_not_lose_the_rest_of_the_batch() {
-    let driver = SqlAvailabilityIndexDriver::connect_in_memory()
-        .await
-        .unwrap();
+    let db = TestDatabase::new().await;
+    let driver = db.driver().await;
     let file = |rel: &str| {
         IndexWrite::Replace(
             NewArchiveFile {
@@ -1499,10 +1505,10 @@ async fn a_failing_write_does_not_lose_the_rest_of_the_batch() {
         .unwrap()
         .unwrap()
         .file;
-    // SQLite stores NaN as NULL, violating the section sample_rate constraint.
+    // A stale append: its base no longer matches, so it fails after the surrounding writes.
     let invalid = IndexWrite::Append(AppendFileUpdate {
         file_id: base.file_id,
-        previous_size_bytes: base.size_bytes,
+        previous_size_bytes: base.size_bytes + 1,
         previous_mtime_ns: base.mtime_ns,
         previous_inode: base.inode,
         size_bytes: 1024,
@@ -1511,27 +1517,16 @@ async fn a_failing_write_does_not_lose_the_rest_of_the_batch() {
         extend_section: None,
         extend_span: None,
         extra_spans_for_last_section: Vec::new(),
-        new_sections: vec![NewSection {
-            network: "IU".into(),
-            station: "X".into(),
-            location: "00".into(),
-            channel: "LHZ".into(),
-            quality: "D".into(),
-            sample_rate: f64::NAN,
-            format_version: 2,
-            start_ns: 0,
-            end_ns: 1,
-            byte_offset: 0,
-            byte_len: 512,
-            timeindex_blob: None,
-            updated_ns: 1,
-            spans: Vec::new(),
-        }],
+        new_sections: Vec::new(),
     });
-    driver
+    let err = driver
         .apply_batch(vec![file("a"), invalid, file("b")])
         .await
-        .expect_err("invalid section");
+        .expect_err("stale append");
+    assert!(
+        matches!(&err, IndexError::FailedWrites(failed) if failed.len() == 1 && failed[0].0 == 1),
+        "unexpected batch error: {err:?}"
+    );
     assert_eq!(driver.list_files_for_root(1).await.unwrap().len(), 3);
 }
 
@@ -1545,16 +1540,190 @@ async fn an_unreadable_file_does_not_discard_the_chunk_planned_before_it() {
     if fs::File::open(&locked).is_ok() {
         return; // running as root: permissions are ignored
     }
-    let driver: Arc<dyn AvailabilityIndexDriver> = Arc::new(
-        SqlAvailabilityIndexDriver::connect_in_memory()
-            .await
-            .unwrap(),
-    );
+    let db = TestDatabase::new().await;
+    let driver: Arc<dyn AvailabilityIndexDriver> = Arc::new(db.driver().await);
     let roots = ResolvedArchiveRoot::from_configs(&archives(&root), None);
     reconcile_archive_root(&driver, &roots[0], 3600)
         .await
         .expect_err("EACCES");
     assert_eq!(driver.count_spans().await.unwrap(), 1);
+}
+
+fn archive_file(root_id: i64, rel_path: &str) -> NewArchiveFile {
+    NewArchiveFile {
+        root_id,
+        rel_path: rel_path.into(),
+        size_bytes: 1,
+        mtime_ns: 1,
+        inode: 1,
+        scanned_ns: 1,
+        replaces: ExpectedRow::Absent,
+    }
+}
+
+/// Shared `ExpectedRow` contract: a guard that no longer holds rejects the write untouched,
+/// and a guard planned from the committed row accepts it.
+#[tokio::test]
+async fn expected_row_guards_reject_stale_plans_and_accept_current_ones() {
+    let db = TestDatabase::new().await;
+    let driver = db.driver().await;
+    driver
+        .replace_file_index(archive_file(1, "guard/base"), Vec::new())
+        .await
+        .unwrap();
+    let base = driver
+        .get_file_state(1, "guard/base")
+        .await
+        .unwrap()
+        .unwrap()
+        .file;
+
+    // `Absent` against an existing row is rejected by the unique key on every backend.
+    let mut occupied = archive_file(1, "guard/base");
+    occupied.replaces = ExpectedRow::Absent;
+    assert!(
+        matches!(
+            driver.replace_file_index(occupied, Vec::new()).await,
+            Err(IndexError::StaleBase)
+        ),
+        "Absent guard accepted an occupied path"
+    );
+
+    // `Base` with any mismatched field is rejected without deleting the row.
+    for stale in [
+        ExpectedRow::Base {
+            file_id: base.file_id,
+            size_bytes: base.size_bytes + 1,
+            mtime_ns: base.mtime_ns,
+            inode: base.inode,
+        },
+        ExpectedRow::Base {
+            file_id: base.file_id + 1,
+            size_bytes: base.size_bytes,
+            mtime_ns: base.mtime_ns,
+            inode: base.inode,
+        },
+    ] {
+        let mut target = archive_file(1, "guard/base");
+        target.replaces = stale;
+        assert!(
+            matches!(
+                driver.replace_file_index(target, Vec::new()).await,
+                Err(IndexError::StaleBase)
+            ),
+            "stale Base guard was accepted"
+        );
+    }
+    assert_eq!(
+        driver
+            .get_file_state(1, "guard/base")
+            .await
+            .unwrap()
+            .map(|state| state.file),
+        Some(base.clone()),
+        "a rejected guard deleted the row"
+    );
+
+    // The current guard accepts the replacement.
+    let mut current = archive_file(1, "guard/base");
+    current.replaces = ExpectedRow::Base {
+        file_id: base.file_id,
+        size_bytes: base.size_bytes,
+        mtime_ns: base.mtime_ns,
+        inode: base.inode,
+    };
+    driver
+        .replace_file_index(current, Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(driver.list_files_for_root(1).await.unwrap().len(), 1);
+}
+
+/// Shared prefix-delete contract: only descendants of the directory go, in byte order, for
+/// this root only, and the returned count is the number of deleted rows.
+#[tokio::test]
+async fn prefix_delete_removes_only_descendants_of_this_root_and_returns_their_count() {
+    let db = TestDatabase::new().await;
+    let driver = db.driver().await;
+    // SQLite compares these case-sensitively; MySQL and MariaDB default to a
+    // case-insensitive collation, so every path here is distinct beyond case too.
+    let below = ["held/x/f", "held/sub/ff", "held/\u{10FFFF}"];
+    let kept = [
+        "held",        // the directory row itself is not below "held/"
+        "held0/f",     // byte order: '0' sorts after the '/'
+        "held-away/f", // a sibling sharing the "held" prefix
+        "elsewhere/held/f",
+    ];
+    for rel in below.iter().chain(kept.iter()) {
+        driver
+            .replace_file_index(archive_file(1, rel), Vec::new())
+            .await
+            .unwrap();
+    }
+    // Same paths under another root must survive.
+    for rel in below {
+        driver
+            .replace_file_index(archive_file(2, rel), Vec::new())
+            .await
+            .unwrap();
+    }
+
+    assert_eq!(driver.delete_files_under(1, "held").await.unwrap(), 3);
+    let mut left: Vec<String> = driver
+        .list_files_for_root(1)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|file| file.rel_path)
+        .collect();
+    left.sort();
+    let mut expected: Vec<String> = kept.iter().map(|rel| (*rel).to_string()).collect();
+    expected.sort();
+    assert_eq!(left, expected);
+    assert_eq!(
+        driver.list_files_for_root(2).await.unwrap().len(),
+        3,
+        "another root's descendants were deleted"
+    );
+    // Nothing below the directory remains, so a second delete returns zero.
+    assert_eq!(driver.delete_files_under(1, "held").await.unwrap(), 0);
+}
+
+/// Shared root-scoped delete contract: `delete_roots_not_in` removes every file of an
+/// inactive root, and an empty active set removes all rows of the index.
+#[tokio::test]
+async fn root_delete_removes_only_inactive_roots_and_an_empty_set_clears_the_index() {
+    let db = TestDatabase::new().await;
+    let driver = db.driver().await;
+    for rel in ["a/1", "a/2"] {
+        driver
+            .replace_file_index(archive_file(1, rel), Vec::new())
+            .await
+            .unwrap();
+    }
+    for rel in ["b/1", "b/2", "b/3"] {
+        driver
+            .replace_file_index(archive_file(2, rel), Vec::new())
+            .await
+            .unwrap();
+    }
+
+    assert_eq!(
+        driver
+            .delete_roots_not_in(&HashSet::from([1]))
+            .await
+            .unwrap(),
+        3
+    );
+    assert_eq!(driver.list_files_for_root(1).await.unwrap().len(), 2);
+    assert!(driver.list_files_for_root(2).await.unwrap().is_empty());
+
+    assert_eq!(
+        driver.delete_roots_not_in(&HashSet::new()).await.unwrap(),
+        2
+    );
+    assert!(driver.list_files_for_root(1).await.unwrap().is_empty());
+    assert_eq!(driver.count_spans().await.unwrap(), 0);
 }
 
 #[test]
