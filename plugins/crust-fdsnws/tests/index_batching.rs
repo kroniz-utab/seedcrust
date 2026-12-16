@@ -594,14 +594,10 @@ async fn burst_touching_more_files_than_a_channel_holds_does_not_walk_the_archiv
     for (sta, path) in &files {
         append(path, &rec(sta, 10));
     }
-    // Per-file commits on PostgreSQL/MySQL are far slower than SQLite's batched transaction, so
-    // this waits well past the default deadline; it returns as soon as the burst is indexed.
-    assert!(
-        wait_until_for(Duration::from_secs(150), async || {
-            covering(&hook, 20).await == 2000
-        })
-        .await
-    );
+    // This checks batching and recovery without tying the result to disk speed.
+    // External engines commit each file, so allow more time on a shared runner.
+    let timeout = Duration::from_secs(if hook.backend().is_sqlite() { 150 } else { 240 });
+    assert!(wait_until_for(timeout, async || { covering(&hook, 20).await == 2000 }).await);
     assert_eq!((get(&hook.lists), get(&hook.sweeps)), (0, 0));
     assert!(
         get(&hook.max_batch_writes) <= 64,

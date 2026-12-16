@@ -294,11 +294,21 @@ async fn drop_database(backend: Backend, admin_url: &str, name: &str) {
                     .await
                 {
                     Ok(pool) => {
-                        let result = sqlx::query(&format!("DROP DATABASE IF EXISTS `{name}`"))
-                            .execute(&pool)
-                            .await;
+                        let dropped = if let Ok(mut conn) = pool.acquire().await {
+                            // Bound metadata lock waits so a failed drop reaches the retry loop.
+                            sqlx::query("SET SESSION lock_wait_timeout = 1")
+                                .execute(&mut *conn)
+                                .await
+                                .is_ok()
+                                && sqlx::query(&format!("DROP DATABASE IF EXISTS `{name}`"))
+                                    .execute(&mut *conn)
+                                    .await
+                                    .is_ok()
+                        } else {
+                            false
+                        };
                         pool.close().await;
-                        result.is_ok()
+                        dropped
                     }
                     Err(_) => return,
                 }

@@ -239,9 +239,9 @@ pub async fn reconcile_archive_root_with_shutdown(
 
 const ROOT_RETURN_POLL: Duration = Duration::from_millis(100);
 
-/// Delete every row of a root whose directory is missing. The delete is one transaction, so
-/// dropping it rolls it back: `None` means the root returned while the delete waited for the
-/// write lock, and the delete was abandoned.
+/// Delete every row of a root whose directory is missing. `None` means the root returned
+/// before the delete reported completion. An uncommitted transaction rolls back on drop,
+/// but a COMMIT sent just before the root returned may already have taken effect.
 // shortcut: polls the root while the delete waits, until the driver can re-check inside it.
 pub(crate) async fn delete_root_rows(
     driver: &Arc<dyn AvailabilityIndexDriver>,

@@ -1,10 +1,9 @@
-//! A root purge dropped while the server runs its `BEGIN` must not leave a transaction open.
+//! Cancelling a root purge while a database reply is in flight must leave its pool usable.
 //!
-//! `delete_root_rows` drops the empty-set delete when the root directory returns. If that happens
-//! after the server executed `BEGIN` but before sqlx got the acknowledgment, sqlx has no
-//! transaction guard yet and would hand a connection with an open transaction back to the pool.
-//! A TCP proxy holds the server's `BEGIN` acknowledgment so the drop lands in that window every
-//! time. PostgreSQL, MySQL and MariaDB only: SQLite's `BEGIN` has no such window.
+//! The proxy holds the reply to either BEGIN or the root-wide DELETE. Returning the root
+//! drops the purge before the SQL driver sees that reply. Subsequent writes must complete
+//! and be visible from a separate connection.
+//!
 //! See `tests/support/mod.rs` for the backend selection.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -43,24 +42,30 @@ fn write_day(root: &Path, sta: &str) {
     .unwrap();
 }
 
-/// Forwards one database server and, once armed, holds back the acknowledgment of the next
-/// `BEGIN` it sees until released.
-struct BeginLatch {
+/// Holds the next server reply to the selected statement whenever it is armed.
+struct ReplyLatch {
     port: u16,
     armed: Arc<AtomicBool>,
     held: Arc<Notify>,
     release: Arc<Notify>,
+    forwarded: Arc<Notify>,
 }
 
-impl BeginLatch {
-    async fn start(upstream: String) -> Self {
+impl ReplyLatch {
+    async fn start(upstream: String, statement: &'static [u8]) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let armed = Arc::new(AtomicBool::new(false));
         let held = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
+        let forwarded = Arc::new(Notify::new());
         tokio::spawn({
-            let (armed, held, release) = (armed.clone(), held.clone(), release.clone());
+            let (armed, held, release, forwarded) = (
+                armed.clone(),
+                held.clone(),
+                release.clone(),
+                forwarded.clone(),
+            );
             async move {
                 while let Ok((client, _)) = listener.accept().await {
                     let server = TcpStream::connect(&upstream).await.unwrap();
@@ -68,20 +73,19 @@ impl BeginLatch {
                     server.set_nodelay(true).unwrap();
                     let (mut client_rx, mut client_tx) = client.into_split();
                     let (mut server_rx, mut server_tx) = server.into_split();
-                    let begin_sent = Arc::new(AtomicBool::new(false));
+                    let statement_sent = Arc::new(AtomicBool::new(false));
                     tokio::spawn({
-                        let (armed, begin_sent) = (armed.clone(), begin_sent.clone());
+                        let (armed, statement_sent) = (armed.clone(), statement_sent.clone());
                         async move {
                             let mut buf = vec![0u8; 65536];
                             while let Ok(n) = client_rx.read(&mut buf).await {
                                 if n == 0 {
                                     break;
                                 }
-                                // Arm only on the first BEGIN: the successors must go through.
-                                if buf[..n].windows(5).any(|w| w == b"BEGIN")
+                                if buf[..n].windows(statement.len()).any(|w| w == statement)
                                     && armed.swap(false, Ordering::SeqCst)
                                 {
-                                    begin_sent.store(true, Ordering::SeqCst);
+                                    statement_sent.store(true, Ordering::SeqCst);
                                 }
                                 if server_tx.write_all(&buf[..n]).await.is_err() {
                                     break;
@@ -90,20 +94,24 @@ impl BeginLatch {
                         }
                     });
                     tokio::spawn({
-                        let (held, release) = (held.clone(), release.clone());
+                        let (held, release, forwarded) =
+                            (held.clone(), release.clone(), forwarded.clone());
                         async move {
                             let mut buf = vec![0u8; 65536];
                             while let Ok(n) = server_rx.read(&mut buf).await {
                                 if n == 0 {
                                     break;
                                 }
-                                // The server has run BEGIN: this reply is its acknowledgment.
-                                if begin_sent.swap(false, Ordering::SeqCst) {
+                                let was_held = statement_sent.swap(false, Ordering::SeqCst);
+                                if was_held {
                                     held.notify_one();
                                     release.notified().await;
                                 }
                                 if client_tx.write_all(&buf[..n]).await.is_err() {
                                     break;
+                                }
+                                if was_held {
+                                    forwarded.notify_one();
                                 }
                             }
                         }
@@ -116,6 +124,7 @@ impl BeginLatch {
             armed,
             held,
             release,
+            forwarded,
         }
     }
 
@@ -165,6 +174,17 @@ async fn scalar(backend: Backend, url: &str, sql: &str) -> i64 {
 // Multi-threaded: a failing run closes the pool in the background while the fixture drop blocks.
 #[tokio::test(flavor = "multi_thread")]
 async fn root_purge_dropped_during_begin_leaves_no_open_transaction() {
+    assert_root_purge_cancellation(b"BEGIN", 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn repeated_cancellation_during_delete_keeps_pool_connections_available() {
+    // Two cancellations exercise both slots of the fixture's pool. One leaked slot
+    // could otherwise be hidden by a healthy connection.
+    assert_root_purge_cancellation(b"DELETE FROM archive_files WHERE root_id = ", 2).await;
+}
+
+async fn assert_root_purge_cancellation(statement: &'static [u8], rounds: usize) {
     let db = TestDatabase::new().await;
     if db.backend().is_sqlite() {
         return;
@@ -172,7 +192,7 @@ async fn root_purge_dropped_during_begin_leaves_no_open_transaction() {
     let backend = db.backend();
     let mut cfg = db.index_config();
     let direct = cfg.database_url.clone();
-    let latch = BeginLatch::start(upstream_of(&direct)).await;
+    let latch = ReplyLatch::start(upstream_of(&direct), statement).await;
     cfg.database_url = latch.url(&direct);
     let sql = Arc::new(
         SqlAvailabilityIndexDriver::connect(&cfg, None)
@@ -201,25 +221,29 @@ async fn root_purge_dropped_during_begin_leaves_no_open_transaction() {
     reconcile_archive_root(&driver, &rid, 3600).await.unwrap();
     assert_eq!(driver.count_spans().await.unwrap(), 9);
 
-    // The root vanishes, so the reconcile starts the empty-set purge; its BEGIN is held.
-    latch.armed.store(true, Ordering::SeqCst);
-    fs::rename(&root, &away).unwrap();
-    let reconcile = tokio::spawn({
-        let (driver, rid) = (driver.clone(), rid.clone());
-        async move { reconcile_archive_root(&driver, &rid, 3600).await }
-    });
-    tokio::time::timeout(Duration::from_secs(10), latch.held.notified())
-        .await
-        .expect("the purge never reached the server's BEGIN");
-    // The root returns: the purge is dropped before it has received the acknowledgment.
-    fs::rename(&away, &root).unwrap();
-    let report = tokio::time::timeout(Duration::from_secs(10), reconcile)
-        .await
-        .expect("the reconcile kept waiting after the root returned")
-        .unwrap()
-        .unwrap();
-    assert_eq!(report.files_deleted, 0);
-    latch.release.notify_one();
+    for _ in 0..rounds {
+        latch.armed.store(true, Ordering::SeqCst);
+        fs::rename(&root, &away).unwrap();
+        let reconcile = tokio::spawn({
+            let (driver, rid) = (driver.clone(), rid.clone());
+            async move { reconcile_archive_root(&driver, &rid, 3600).await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), latch.held.notified())
+            .await
+            .expect("the purge never reached the selected SQL statement");
+        // The root returns before the driver receives the server's reply.
+        fs::rename(&away, &root).unwrap();
+        let report = tokio::time::timeout(Duration::from_secs(10), reconcile)
+            .await
+            .expect("the reconcile kept waiting after the root returned")
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.files_deleted, 0);
+        latch.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(3), latch.forwarded.notified())
+            .await
+            .expect("the proxy did not forward the server's reply");
+    }
 
     // Observations are collected first and asserted after the pool is dropped, so a failing run
     // does not leave the fixture database locked.

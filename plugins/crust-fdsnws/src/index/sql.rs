@@ -531,7 +531,8 @@ const DELETE_CHUNK_SIZE: usize = 500;
 /// once the server acknowledged `BEGIN`; a drop in between would return a connection with an open
 /// transaction to the pool. The detached task owns a pool handle and finishes the `BEGIN`; if
 /// nobody is waiting any more it drops the transaction, which rolls it back. Only the `BEGIN` is
-/// detached: the caller keeps the transaction, so its statements and commit still cancel with it.
+/// detached. The caller owns the transaction and its rollback guard; a COMMIT already sent
+/// to the server can still complete after the caller stops waiting.
 async fn begin_cancel_safe<DB: sqlx::Database>(
     pool: &sqlx::Pool<DB>,
 ) -> Result<sqlx::Transaction<'static, DB>, IndexError> {
@@ -733,10 +734,10 @@ async fn mysql_delete_files_not_in(
     };
     if present.is_empty() {
         // An empty set means every indexed file of the root: delete them without listing rows.
-        let res = sqlx::query("DELETE FROM archive_files WHERE root_id = ?")
-            .bind(root_id)
-            .execute(&mut *tx)
-            .await?;
+        // Use MySQL's text protocol: cancellation during statement preparation can leave
+        // the connection unusable in sqlx 0.8. root_id is already an i64.
+        let sql = format!("DELETE FROM archive_files WHERE root_id = {root_id}");
+        let res = sqlx::Executor::execute(&mut *tx, sql.as_str()).await?;
         tx.commit().await?;
         return Ok(res.rows_affected());
     }
