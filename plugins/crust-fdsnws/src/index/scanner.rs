@@ -237,6 +237,31 @@ pub async fn reconcile_archive_root_with_shutdown(
     reconcile_root(driver, root, ScanSettings::new(subindex_secs), shutdown_rx).await
 }
 
+const ROOT_RETURN_POLL: Duration = Duration::from_millis(100);
+
+/// Delete every row of a root whose directory is missing. The delete is one transaction, so
+/// dropping it rolls it back: `None` means the root returned while the delete waited for the
+/// write lock, and the delete was abandoned.
+// shortcut: polls the root while the delete waits, until the driver can re-check inside it.
+pub(crate) async fn delete_root_rows(
+    driver: &Arc<dyn AvailabilityIndexDriver>,
+    root_id: i64,
+    root_path: &Path,
+) -> Result<Option<u64>, IndexError> {
+    let delete = driver.delete_files_not_in(root_id, &HashSet::new());
+    tokio::pin!(delete);
+    loop {
+        tokio::select! {
+            deleted = &mut delete => return deleted.map(Some),
+            () = tokio::time::sleep(ROOT_RETURN_POLL) => {
+                if tokio::fs::metadata(root_path).await.is_ok_and(|meta| meta.is_dir()) {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+}
+
 pub(crate) async fn reconcile_root(
     driver: &Arc<dyn AvailabilityIndexDriver>,
     root: &ResolvedArchiveRoot,
@@ -255,10 +280,9 @@ pub(crate) async fn reconcile_root(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
         Err(err) => return Err(err.into()),
     };
-    if !root_is_dir {
-        let deleted = driver
-            .delete_files_not_in(root.root_id, &HashSet::new())
-            .await?;
+    if !root_is_dir
+        && let Some(deleted) = delete_root_rows(driver, root.root_id, &root_path).await?
+    {
         report.files_deleted = deleted;
         return Ok(report);
     }

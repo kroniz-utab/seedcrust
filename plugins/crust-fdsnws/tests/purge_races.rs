@@ -724,6 +724,49 @@ async fn root_returned_while_root_delete_is_held_keeps_its_rows() {
     assert_eq!(stations(&hook).await, HashSet::from(["HELD".to_owned()]));
 }
 
+// The same race through the reconcile that recovery, reload and the periodic sweep run.
+#[tokio::test]
+async fn reconcile_abandons_a_root_delete_when_the_root_returns() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("arch");
+    write_day(&root, "HELD");
+    let hook = HookDriver::new().await;
+    let driver: Arc<dyn AvailabilityIndexDriver> = hook.clone();
+    reconcile_archive_root(
+        &driver,
+        &ResolvedArchiveRoot::from_configs(&archives(&root), None)[0],
+        3600,
+    )
+    .await
+    .unwrap();
+    assert_eq!(hook.count_spans().await.unwrap(), 1);
+
+    let gate = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+    *hook.root_delete_gate.lock().unwrap() = Some(gate.clone());
+    let moved = tmp.path().join("arch-away");
+    fs::rename(&root, &moved).unwrap();
+    let rid = ResolvedArchiveRoot::from_configs(&archives(&root), None)[0].clone();
+    let reconcile = tokio::spawn({
+        let driver = driver.clone();
+        async move { reconcile_archive_root(&driver, &rid, 3600).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), gate.0.notified())
+        .await
+        .expect("reconcile did not reach the root delete");
+    fs::rename(&moved, &root).unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        hook.root_delete_abandoned.notified(),
+    )
+    .await
+    .expect("the root delete kept waiting after the root returned");
+    let report = reconcile.await.unwrap().unwrap();
+
+    assert_eq!(report.files_deleted, 0);
+    assert_eq!(hook.root_deletes.load(Ordering::SeqCst), 0);
+    assert_eq!(stations(&hook).await, HashSet::from(["HELD".to_owned()]));
+}
+
 #[tokio::test]
 async fn failed_recursive_watch_is_retried() {
     let tmp = TempDir::new().unwrap();

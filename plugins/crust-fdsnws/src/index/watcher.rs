@@ -12,14 +12,13 @@ use tokio::time::Instant;
 
 use crate::index::driver::{AvailabilityIndexDriver, IndexError, IndexWrite, SpanExtension};
 use crate::index::scanner::{
-    FileWrite, PlannedWrites, ResolvedArchiveRoot, ScanSettings, commit_file_writes, files_under,
-    has_hidden_segment, has_ignored_extension, normalized_rel_path, plan_single_file,
-    reconcile_all, reconcile_root,
+    FileWrite, PlannedWrites, ResolvedArchiveRoot, ScanSettings, commit_file_writes,
+    delete_root_rows, files_under, has_hidden_segment, has_ignored_extension, normalized_rel_path,
+    plan_single_file, reconcile_all, reconcile_root,
 };
 use crate::index::span_cache::AvailabilitySpanCache;
 use crate::runtime::SharedState;
 
-const ROOT_RETURN_POLL: Duration = Duration::from_millis(100);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const WATCH_RETRY_MIN: Duration = Duration::from_millis(250);
 const WATCH_RETRY_MAX: Duration = Duration::from_secs(5);
@@ -1136,23 +1135,10 @@ async fn delete_missing_path(
     rel_dir: &str,
     path: &Path,
 ) -> Result<Option<u64>, IndexError> {
-    if !rel_dir.is_empty() {
-        return driver.delete_files_under(root_id, rel_dir).await.map(Some);
-    }
-    // The root-wide delete is one transaction, so dropping it rolls it back. A directory's
-    // prefix delete is a single statement and cannot be abandoned this way.
-    // shortcut: polls the filesystem while the delete waits, instead of a stat per row.
-    let delete = driver.delete_files_not_in(root_id, &HashSet::new());
-    tokio::pin!(delete);
-    loop {
-        tokio::select! {
-            deleted = &mut delete => return deleted.map(Some),
-            () = tokio::time::sleep(ROOT_RETURN_POLL) => {
-                if stat_path(path, true).await.is_ok_and(|meta| meta.is_dir()) {
-                    return Ok(None);
-                }
-            }
-        }
+    if rel_dir.is_empty() {
+        delete_root_rows(driver, root_id, path).await
+    } else {
+        driver.delete_files_under(root_id, rel_dir).await.map(Some)
     }
 }
 
