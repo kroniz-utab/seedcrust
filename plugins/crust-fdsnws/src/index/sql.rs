@@ -411,7 +411,7 @@ impl AvailabilityIndexDriver for SqlAvailabilityIndexDriver {
                 SqlBackend::Mysql(pool) => sqlx::query(
                     "DELETE FROM archive_files
                      WHERE root_id = ?
-                       AND rel_path LIKE ?
+                       AND rel_path LIKE ? ESCAPE '|'
                        AND CAST(rel_path AS BINARY) >= CAST(? AS BINARY)
                        AND CAST(rel_path AS BINARY) < CAST(? AS BINARY)",
                 )
@@ -907,12 +907,13 @@ async fn ensure_postgres_schema(pool: &PgPool) -> Result<(), IndexError> {
     Ok(())
 }
 
-/// `prefix%` as a LIKE pattern with `\\`, `%` and `_` taken literally.
+/// `prefix%` as a LIKE pattern with `|`, `%` and `_` taken literally, for `LIKE ? ESCAPE '|'`.
+/// A backslash is not the escape char: its meaning depends on `NO_BACKSLASH_ESCAPES`.
 fn like_prefix(prefix: &str) -> String {
     let mut pattern = String::with_capacity(prefix.len() + 1);
     for c in prefix.chars() {
-        if matches!(c, '\\' | '%' | '_') {
-            pattern.push('\\');
+        if matches!(c, '|' | '%' | '_') {
+            pattern.push('|');
         }
         pattern.push(c);
     }
@@ -2512,6 +2513,16 @@ async fn mysql_query_sections(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn like_prefix_escapes_metacharacters_with_the_declared_escape_char() {
+        // `LIKE ? ESCAPE '|'`: `|`, `%` and `_` are escaped with `|`, not with a backslash
+        // (whose meaning depends on the session's NO_BACKSLASH_ESCAPES).
+        assert_eq!(like_prefix("a_b/"), "a|_b/%");
+        assert_eq!(like_prefix("a%b/"), "a|%b/%");
+        assert_eq!(like_prefix("a|b/"), "a||b/%");
+        assert_eq!(like_prefix("a\\b/"), "a\\b/%");
+    }
 
     #[test]
     fn database_url_parsing_supports_sqlite_postgres_and_mysql_mariadb() {

@@ -1695,9 +1695,9 @@ async fn prefix_delete_removes_only_descendants_of_this_root_and_returns_their_c
 async fn prefix_delete_treats_like_metacharacters_and_case_literally() {
     let db = TestDatabase::new().await;
     let driver = db.driver().await;
-    let below = ["a_b/f", "a%b/f", "a\\b/f", "a_b/Sub/g"];
+    let below = ["a_b/f", "a%b/f", "a\\b/f", "a|b/f", "a_b/Sub/g"];
     let kept = [
-        "axb/f", "aXXb/f", "a_bc/f", "a_b0/f", "a%bc/f", "Z_b/f", "a/b/f",
+        "axb/f", "aXXb/f", "a_bc/f", "a_b0/f", "a%bc/f", "Z_b/f", "a/b/f", "a|bc/f",
     ];
     for rel in below.iter().chain(kept.iter()) {
         driver
@@ -1707,7 +1707,7 @@ async fn prefix_delete_treats_like_metacharacters_and_case_literally() {
     }
     // Each directory name deletes exactly its own descendants, in turn; `z_b` differs from
     // `Z_b` only by case, which a case-insensitive collation would not see.
-    for (dir, count) in [("a_b", 2), ("a%b", 1), ("a\\b", 1), ("z_b", 0)] {
+    for (dir, count) in [("a_b", 2), ("a%b", 1), ("a\\b", 1), ("a|b", 1), ("z_b", 0)] {
         assert_eq!(
             driver.delete_files_under(1, dir).await.unwrap(),
             count,
