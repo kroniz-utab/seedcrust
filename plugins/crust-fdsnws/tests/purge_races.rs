@@ -724,6 +724,46 @@ async fn root_returned_while_root_delete_is_held_keeps_its_rows() {
     assert_eq!(stations(&hook).await, HashSet::from(["HELD".to_owned()]));
 }
 
+// Removals queued while the loop is busy are not flushed by it: stopping must drain them, or the
+// rows of folders that are already gone survive until the next startup.
+#[tokio::test]
+async fn shutdown_drains_removals_queued_behind_a_busy_flush() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("arch");
+    write_day(&root, "GONE");
+    write_day(&root.join("incoming.tmp"), "TMPG");
+    write_day(&root, "KEEP");
+    let hook = HookDriver::new().await;
+    let (_reload_tx, shutdown_tx, handle) = spawn_with_handle(&root, &hook);
+    assert!(wait_until(async || stations(&hook).await.len() == 3).await);
+
+    // Hold the first flush inside its file lookup, so the removals queue behind it.
+    let gate = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+    *hook.restore_gate.lock().unwrap() = Some(("TRIGGER".into(), gate.clone()));
+    fs::write(root.join("TRIGGER"), rec("TRIG")).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), gate.0.notified())
+        .await
+        .expect("watcher did not flush the trigger file");
+    fs::rename(root.join("2024/IU/GONE"), tmp.path().join("gone-away")).unwrap();
+    fs::rename(root.join("incoming.tmp"), tmp.path().join("tmp-away")).unwrap();
+    // Nothing observable says the watcher callback admitted them; they are only inotify events.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let _ = shutdown_tx.send(true);
+    gate.1.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("indexer did not stop")
+        .unwrap();
+
+    let left = stations(&hook).await;
+    assert!(left.contains("KEEP"), "{left:?}");
+    assert!(!left.contains("GONE"), "the removed folder kept its rows");
+    assert!(
+        !left.contains("TMPG"),
+        "the removed .tmp folder kept its rows"
+    );
+}
+
 // The same race through the reconcile that recovery, reload and the periodic sweep run.
 #[tokio::test]
 async fn reconcile_abandons_a_root_delete_when_the_root_returns() {
