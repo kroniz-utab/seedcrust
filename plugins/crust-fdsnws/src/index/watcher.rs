@@ -1076,11 +1076,9 @@ async fn process_changed_paths(
                     .is_ok_and(|meta| meta.is_dir())
                 {
                     if root_wide {
-                        // Honours `stop`; a stopped repair leaves the rest to the next startup.
-                        result.refresh_snapshot = true;
-                        if let Err(err) = reconcile_root(driver, root, scan, stop).await {
-                            result.errors.push((vec![path], err));
-                        }
+                        // Walked below, or marked deferred when `stop` is set: a stopped repair
+                        // leaves the rest to the next startup.
+                        sweep_roots.insert(root_id);
                     } else {
                         result.reindex_dir(driver, root, path, scan).await;
                     }
@@ -1603,8 +1601,9 @@ mod tests {
     }
 
     // The root-scoped delete waits on the writer lock while the root returns with a new file.
+    // A drain runs no sweep, so it defers the walk: the rows stay until the next startup.
     #[tokio::test]
-    async fn a_root_returning_during_its_purge_is_indexed_anew() {
+    async fn a_root_returning_during_its_purge_is_deferred_not_silently_dropped() {
         use sqlx::Connection;
 
         let fixture = DrainFixture::new(&[("arch", "BACK")]).await;
@@ -1639,12 +1638,68 @@ mod tests {
             }
         );
 
-        assert!(!deferred, "the root purge was deferred to a sweep");
+        assert!(
+            deferred,
+            "a drain that cannot walk the returned root must report the deferred sweep"
+        );
         assert_eq!(
             stations(&fixture.driver).await,
-            HashSet::from(["NEXT".to_owned()]),
-            "a root that returned during its purge was not indexed anew"
+            HashSet::from(["BACK".to_owned()]),
+            "the abandoned purge must not have deleted the returned root's rows"
         );
+    }
+
+    // A root that returns after its root-wide delete was abandoned during shutdown is walked by
+    // the drain, or marked deferred: it must never be silently dropped. The inline repair used to
+    // return Ok immediately once `stop` was set, leaving the rows until the next startup.
+    #[tokio::test]
+    async fn a_root_returning_during_shutdown_is_repaired_or_deferred() {
+        use sqlx::Connection;
+
+        let fixture = DrainFixture::new(&[("arch", "BACK")]).await;
+        let root = fixture.roots[0].root_path.clone();
+        let moved = fixture.tmp.path().join("arch-away");
+        std::fs::rename(&root, &moved).unwrap();
+        let (events, mut rx) = WatchEvents::channel(8, Arc::new(AtomicBool::new(false)));
+        let mut pending = PendingPaths::default();
+        pending.insert(admit(&events, &mut rx, rename_event(&root)).await);
+        rx.close();
+
+        // Hold the root-wide delete, then return the root with a new file while it waits.
+        let mut locker = sqlx::SqliteConnection::connect(&fixture.url).await.unwrap();
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut locker)
+            .await
+            .unwrap();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let mut retries = RetryPaths::new();
+        let drain = drain_admitted(
+            &fixture.driver,
+            &fixture.settings,
+            "test",
+            &mut rx,
+            &mut pending,
+            &mut retries,
+            Some(&stop_rx),
+        );
+        tokio::pin!(drain);
+        tokio::select! {
+            _ = &mut drain => panic!("the root delete did not wait on the writer lock"),
+            () = tokio::time::sleep(Duration::from_millis(200)) => {}
+        }
+        write_station(&root, "NEXT");
+        stop_tx.send(true).unwrap();
+        sqlx::query("ROLLBACK").execute(&mut locker).await.unwrap();
+        let deferred = drain.await;
+
+        if !deferred {
+            assert_eq!(
+                stations(&fixture.driver).await,
+                HashSet::from(["NEXT".to_owned()]),
+                "a non-deferred drain must have walked the returned root"
+            );
+        }
+        // Both outcomes are honest; the bug was a third one: neither walked nor deferred.
     }
 
     // watch_root and the scanner follow a configured root symlink, so its root event is a sweep.
