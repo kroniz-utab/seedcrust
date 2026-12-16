@@ -1066,7 +1066,7 @@ async fn process_changed_paths(
         };
         match deleted {
             Ok(Some(0)) => {}
-            // `None`: the root returned and its delete was abandoned; `Some`: rows were deleted.
+            // `None`: the root returned before the delete reported completion.
             Ok(deleted) => {
                 result.refresh_snapshot |= deleted.is_some();
                 // The delete can wait on the write lock while the directory returns, and a
@@ -1125,8 +1125,7 @@ async fn process_changed_paths(
 }
 
 /// Delete the rows of a missing path: every row of a configured root (empty `rel_dir`), or a
-/// directory subtree. `None`: the root returned while its delete waited, and the delete was
-/// abandoned.
+/// directory subtree. `None` means the root returned before the delete reported completion.
 async fn delete_missing_path(
     driver: &Arc<dyn AvailabilityIndexDriver>,
     root_id: i64,
