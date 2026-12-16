@@ -59,6 +59,18 @@ fn append(path: &Path, bytes: &[u8]) {
     f.write_all(bytes).unwrap();
 }
 
+/// One flat archive file of `spans` 10 s records 30 s apart: one section, `spans` disjoint spans.
+fn write_fragmented(root: &Path, sta: &str, spans: u32) -> PathBuf {
+    fs::create_dir_all(root).unwrap();
+    let mut bytes = Vec::new();
+    for i in 0..spans {
+        bytes.extend_from_slice(&rec(sta, i * 30));
+    }
+    let path = root.join(format!("IU.{sta}.00.LHZ.D.2024.001"));
+    fs::write(&path, bytes).unwrap();
+    path
+}
+
 #[derive(Debug)]
 struct Counting {
     checkpoint_gate: Option<Arc<(tokio::sync::Notify, tokio::sync::Notify)>>,
@@ -74,6 +86,8 @@ struct Counting {
     max_batch_writes: AtomicUsize,
     /// Per-file write calls, each its own commit.
     per_file: AtomicUsize,
+    /// Planned section and span rows of each `apply_batch` call, in commit order.
+    batch_rows: Mutex<Vec<usize>>,
     /// `list_files_for_root` calls: a full-root reconcile makes one.
     lists: AtomicUsize,
     /// `delete_files_not_in` calls, one per completed full-root reconcile.
@@ -100,6 +114,7 @@ impl Counting {
             batches: AtomicUsize::new(0),
             max_batch_writes: AtomicUsize::new(0),
             per_file: AtomicUsize::new(0),
+            batch_rows: Mutex::new(Vec::new()),
             lists: AtomicUsize::new(0),
             sweeps: AtomicUsize::new(0),
             sweep_gate: Mutex::new(None),
@@ -110,6 +125,25 @@ impl Counting {
         for c in [&self.batches, &self.per_file, &self.lists, &self.sweeps] {
             c.store(0, Ordering::SeqCst);
         }
+        self.batch_rows.lock().unwrap().clear();
+    }
+}
+
+/// Planned `sections` plus `spans` rows of one write, the rows a commit inserts.
+fn planned_section_and_span_rows(write: &IndexWrite) -> usize {
+    match write {
+        IndexWrite::Replace(_, sections) => sections.iter().map(|s| 1 + s.spans.len()).sum(),
+        IndexWrite::Append(update) => {
+            usize::from(update.extend_section.is_some())
+                + usize::from(update.extend_span.is_some())
+                + update.extra_spans_for_last_section.len()
+                + update
+                    .new_sections
+                    .iter()
+                    .map(|s| 1 + s.spans.len())
+                    .sum::<usize>()
+        }
+        IndexWrite::Delete(_) => 0,
     }
 }
 
@@ -174,6 +208,10 @@ impl AvailabilityIndexDriver for Counting {
         self.batches.fetch_add(1, Ordering::SeqCst);
         self.max_batch_writes
             .fetch_max(writes.len(), Ordering::SeqCst);
+        self.batch_rows
+            .lock()
+            .unwrap()
+            .push(writes.iter().map(planned_section_and_span_rows).sum());
         if self.fail_next_batch.swap(false, Ordering::SeqCst) {
             return Box::pin(async { Err(IndexError::Sql(sqlx::Error::PoolTimedOut)) });
         }
@@ -432,6 +470,95 @@ async fn first_scan_commits_per_chunk_and_pauses_between_them() {
 }
 
 #[tokio::test]
+async fn fragmented_scan_commits_within_the_section_and_span_cap() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("arch");
+    fs::create_dir_all(&root).unwrap();
+    for i in 0..5 {
+        write_fragmented(&root, &format!("F{i:04}"), 12);
+    }
+    let hook = Counting::new().await;
+    let _senders = spawn(
+        &root,
+        &hook,
+        IndexConfig {
+            watch_enabled: false,
+            batch_max_sections_and_spans: 26,
+            ..settings(100, 1_000)
+        },
+    );
+    assert!(wait_until(async || hook.count_spans().await.unwrap() == 60).await);
+    // Each file is one section of 12 spans, so 13 planned rows: two fit in 26, the third flushes.
+    assert_eq!(
+        *hook.batch_rows.lock().unwrap(),
+        vec![26, 26, 13],
+        "a scan commit exceeded batch_max_sections_and_spans"
+    );
+    assert_eq!(get(&hook.max_batch_writes), 2);
+}
+
+#[tokio::test]
+async fn zero_row_cap_keeps_the_file_cap() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("arch");
+    fs::create_dir_all(&root).unwrap();
+    for i in 0..5 {
+        write_fragmented(&root, &format!("Z{i:04}"), 12);
+    }
+    let hook = Counting::new().await;
+    let _senders = spawn(
+        &root,
+        &hook,
+        IndexConfig {
+            watch_enabled: false,
+            batch_max_files: 2,
+            batch_max_sections_and_spans: 0,
+            ..settings(100, 1_000)
+        },
+    );
+    assert!(wait_until(async || hook.count_spans().await.unwrap() == 60).await);
+    assert_eq!(
+        *hook.batch_rows.lock().unwrap(),
+        vec![26, 26, 13],
+        "0 must disable only the row cap"
+    );
+    assert_eq!(get(&hook.max_batch_writes), 2);
+}
+
+#[tokio::test]
+async fn a_file_over_the_row_cap_commits_alone_after_the_pending_batch() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("arch");
+    write_fragmented(&root, "AA", 1);
+    write_fragmented(&root, "ZZ", 40);
+    let hook = Counting::new().await;
+    let _senders = spawn(
+        &root,
+        &hook,
+        IndexConfig {
+            watch_enabled: false,
+            batch_max_sections_and_spans: 10,
+            ..settings(100, 1_000)
+        },
+    );
+    assert!(wait_until(async || hook.count_spans().await.unwrap() == 41).await);
+    assert_eq!(
+        *hook.batch_rows.lock().unwrap(),
+        vec![2, 41],
+        "a file over the row cap did not flush the pending batch first"
+    );
+    assert_eq!(get(&hook.max_batch_writes), 1);
+    // SQLite parity: the oversized singleton committed every planned row and nothing else.
+    assert_eq!(
+        hook.query_sections(&SpanQuery::default())
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[tokio::test]
 async fn watcher_flush_commits_once() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().join("arch");
@@ -635,6 +762,47 @@ async fn watcher_commit_respects_batch_max_files() {
         get(&hook.max_batch_writes) <= 2,
         "watcher commit exceeded batch_max_files"
     );
+}
+
+#[tokio::test]
+async fn watcher_appends_commit_within_the_section_and_span_cap() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("arch");
+    let files = write_days(&root, 5);
+    let hook = Counting::new().await;
+    let mut index = settings(200, 10_000);
+    index.batch_max_sections_and_spans = 5;
+    let _senders = spawn(&root, &hook, index);
+    arm_watcher(&root, &hook).await;
+    // Each append adds one section extension and one disjoint span: two planned rows.
+    for (station, path) in &files {
+        append(path, &rec(station, 100));
+    }
+    assert!(
+        wait_until(async || {
+            for (station, _) in &files {
+                if coverage(hook.as_ref(), station).await.1 < 20 {
+                    return false;
+                }
+            }
+            true
+        })
+        .await
+    );
+    let rows = hook.batch_rows.lock().unwrap().clone();
+    assert!(
+        rows.iter().all(|rows| *rows <= 5),
+        "watcher commit exceeded batch_max_sections_and_spans: {rows:?}"
+    );
+    assert!(
+        rows.len() >= 3,
+        "five two-row appends were not split at the row cap: {rows:?}"
+    );
+    assert!(
+        get(&hook.max_batch_writes) <= 2,
+        "row cap stopped batching within the file cap"
+    );
+    assert_eq!(get(&hook.sweeps), 0, "a sweep masked the flush batching");
 }
 
 #[tokio::test]
@@ -1416,6 +1584,18 @@ fn zero_batching_settings_are_rejected() {
         assert!(cfg.validate().is_err(), "{:?}", cfg.index);
     }
     assert!(FdsnwsConfig::default().validate().is_ok());
+    assert_eq!(
+        FdsnwsConfig::default().index.batch_max_sections_and_spans,
+        16_384
+    );
+    let no_row_cap = FdsnwsConfig {
+        index: IndexConfig {
+            batch_max_sections_and_spans: 0,
+            ..IndexConfig::default()
+        },
+        ..Default::default()
+    };
+    assert!(no_row_cap.validate().is_ok(), "0 disables only the row cap");
 }
 
 #[test]

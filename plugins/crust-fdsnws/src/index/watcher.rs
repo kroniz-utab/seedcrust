@@ -12,7 +12,7 @@ use tokio::time::Instant;
 
 use crate::index::driver::{AvailabilityIndexDriver, IndexError, IndexWrite, SpanExtension};
 use crate::index::scanner::{
-    FileWrite, ResolvedArchiveRoot, ScanSettings, commit_file_writes, files_under,
+    FileWrite, PlannedWrites, ResolvedArchiveRoot, ScanSettings, commit_file_writes, files_under,
     has_hidden_segment, has_ignored_extension, normalized_rel_path, plan_single_file,
     reconcile_all, reconcile_root,
 };
@@ -947,7 +947,7 @@ async fn process_changed_paths(
     sweep_shutdown_rx: Option<&watch::Receiver<bool>>,
 ) -> FlushResult {
     let mut result = FlushResult::default();
-    let mut writes = Vec::new();
+    let mut writes = PlannedWrites::new(scan.budget());
     let mut written_keys = HashSet::new();
     let mut sweep_roots = HashSet::new();
     let mut missing = HashSet::new();
@@ -960,7 +960,9 @@ async fn process_changed_paths(
         };
         let key = (root.root_id, rel_path);
         if written_keys.contains(&key) {
-            result.commit(driver, &mut writes, scan.subindex_secs).await;
+            result
+                .commit(driver, writes.take(), scan.subindex_secs)
+                .await;
             written_keys.clear();
         }
         let write = if key.1.is_empty() {
@@ -1010,10 +1012,19 @@ async fn process_changed_paths(
         };
         match write {
             Ok(Some(write)) => {
-                writes.push(FileWrite { root, path, write });
+                let planned = FileWrite { root, path, write };
+                if !writes.fits(&planned.write) {
+                    result
+                        .commit(driver, writes.take(), scan.subindex_secs)
+                        .await;
+                    written_keys.clear();
+                }
                 written_keys.insert(key);
-                if writes.len() >= scan.batch_max_files {
-                    result.commit(driver, &mut writes, scan.subindex_secs).await;
+                writes.push(planned);
+                if writes.at_file_cap() {
+                    result
+                        .commit(driver, writes.take(), scan.subindex_secs)
+                        .await;
                     written_keys.clear();
                 }
             }
@@ -1021,7 +1032,9 @@ async fn process_changed_paths(
             Err(err) => result.errors.push((vec![path], err)),
         }
     }
-    result.commit(driver, &mut writes, scan.subindex_secs).await;
+    result
+        .commit(driver, writes.take(), scan.subindex_secs)
+        .await;
     // Rows under a vanished directory or root need no disk walk, so shutdown drains delete them too.
     for (root_id, rel_dir) in missing {
         let Some(root) = roots.iter().find(|r| r.root_id == root_id) else {
@@ -1083,12 +1096,12 @@ async fn process_changed_paths(
         }
         match plan_single_file(driver, &root, &path, scan.subindex_secs).await {
             Ok((_, Some(write))) => {
-                let mut writes = vec![FileWrite {
+                let writes = vec![FileWrite {
                     root: &root,
                     path,
                     write,
                 }];
-                result.commit(driver, &mut writes, scan.subindex_secs).await;
+                result.commit(driver, writes, scan.subindex_secs).await;
             }
             Ok((_, None)) => {}
             Err(err) => result.errors.push((vec![path], err)),
@@ -1177,7 +1190,7 @@ impl FlushResult {
     async fn commit(
         &mut self,
         driver: &Arc<dyn AvailabilityIndexDriver>,
-        writes: &mut Vec<FileWrite<'_>>,
+        writes: Vec<FileWrite<'_>>,
         subindex_secs: u64,
     ) {
         let extensions = writes
@@ -1200,7 +1213,7 @@ impl FlushResult {
             .filter(|file| matches!(file.write, IndexWrite::Delete(_)))
             .map(|file| (file.root.clone(), file.path.clone()))
             .collect();
-        let commit = commit_file_writes(driver, std::mem::take(writes), subindex_secs).await;
+        let commit = commit_file_writes(driver, writes, subindex_secs).await;
         self.deleted.extend(deletes.into_iter().filter(|(_, path)| {
             !commit
                 .failures
@@ -1240,21 +1253,28 @@ impl FlushResult {
             Ok(files) => files,
             Err(err) => return self.errors.push((vec![dir], err)),
         };
-        for chunk in files.chunks(scan.batch_max_files) {
-            let mut writes = Vec::new();
-            for path in chunk {
-                match plan_single_file(driver, root, path, scan.subindex_secs).await {
-                    Ok((_, Some(write))) => writes.push(FileWrite {
+        let mut writes = PlannedWrites::new(scan.budget());
+        for path in files {
+            match plan_single_file(driver, root, &path, scan.subindex_secs).await {
+                Ok((_, Some(write))) => {
+                    let planned = FileWrite {
                         root,
                         path: path.clone(),
                         write,
-                    }),
-                    Ok((_, None)) => {}
-                    Err(err) => self.errors.push((vec![path.clone()], err)),
+                    };
+                    if !writes.fits(&planned.write) {
+                        self.commit(driver, writes.take(), scan.subindex_secs).await;
+                    }
+                    writes.push(planned);
+                    if writes.at_file_cap() {
+                        self.commit(driver, writes.take(), scan.subindex_secs).await;
+                    }
                 }
+                Ok((_, None)) => {}
+                Err(err) => self.errors.push((vec![path.clone()], err)),
             }
-            self.commit(driver, &mut writes, scan.subindex_secs).await;
         }
+        self.commit(driver, writes.take(), scan.subindex_secs).await;
     }
 
     async fn publish(
