@@ -342,6 +342,8 @@ async fn wait_until(mut done: impl AsyncFnMut() -> bool) -> bool {
 
 /// Write a new file straight into the root until the watcher indexes it: the watcher is then armed,
 /// and the indexer loop handles one batch at a time, so earlier batches are on their way through.
+/// Startup registers the watcher before reconciling, so the probe may be indexed by the startup
+/// reconcile; tests that sample `sweeps()` first wait for the startup reconcile to finish.
 async fn sync_watcher(root: &Path, hook: &HookDriver, sta: &str) {
     for _ in 0..5 {
         fs::write(root.join(sta), rec(sta)).unwrap();
@@ -363,6 +365,8 @@ async fn removing_an_empty_dir_does_not_sweep_the_root() {
     let hook = HookDriver::new().await;
     let _senders = spawn(&root, &hook);
     sync_watcher(&root, &hook, "ARMED").await;
+    // The startup reconcile may have indexed ARMED itself; wait until its sweep is counted.
+    assert!(wait_until(async || hook.sweeps() >= 1).await);
     let before = hook.sweeps();
 
     fs::remove_dir(&empty).unwrap();
