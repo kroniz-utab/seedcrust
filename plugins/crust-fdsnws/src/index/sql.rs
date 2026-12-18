@@ -9,13 +9,15 @@ use sqlx::error::ErrorKind;
 use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
-use sqlx::{MySqlPool, PgPool, Row, SqliteConnection, SqlitePool};
+use sqlx::{
+    Acquire, MySqlConnection, MySqlPool, PgConnection, PgPool, Row, SqliteConnection, SqlitePool,
+};
 
 use crate::config::IndexConfig;
 use crate::index::driver::{
     AppendFileUpdate, ArchiveFileRecord, AvailabilityIndexDriver, BoxFuture, ExpectedRow,
     FileIndexState, IndexError, IndexWrite, NewArchiveFile, NewSection, SectionRecord,
-    SectionWithFile, SpanQuery, SpanRecord, apply_per_file, batch_result,
+    SectionWithFile, SpanQuery, SpanRecord, batch_result,
 };
 
 /// Parsed SQL backend dialect extracted from `[index].database_url`.
@@ -337,10 +339,8 @@ impl AvailabilityIndexDriver for SqlAvailabilityIndexDriver {
         Box::pin(async move {
             match &self.backend {
                 SqlBackend::Sqlite { writer, .. } => sqlite_apply_batch(writer, &writes).await,
-                // shortcut: one commit per file; override here if these backends need batching.
-                SqlBackend::Postgres(_) | SqlBackend::Mysql(_) => {
-                    apply_per_file(self, writes).await
-                }
+                SqlBackend::Postgres(pool) => pg_apply_batch(pool, &writes).await,
+                SqlBackend::Mysql(pool) => mysql_apply_batch(pool, &writes).await,
             }
         })
     }
@@ -1587,20 +1587,92 @@ async fn pg_get_file_state(
     }))
 }
 
+/// One transaction for the whole batch: one commit per batch instead of one per file.
+///
+/// Each write runs in its own savepoint. A stale plan that collides with a newer row (a unique
+/// violation) aborts only that write's savepoint, so the other writes still commit and only the
+/// stale positions are reported. Any other failure abandons the batch and retries every write in
+/// its own transaction below.
+async fn pg_apply_batch(pool: &PgPool, writes: &[IndexWrite]) -> Result<(), IndexError> {
+    let batched = async {
+        let mut tx = pool.begin().await?;
+        let mut stale = Vec::new();
+        for (position, write) in writes.iter().enumerate() {
+            let mut sp = (&mut *tx).begin().await?;
+            match pg_apply_write(&mut sp, write).await {
+                Ok(()) => sp.commit().await?,
+                Err(err @ IndexError::StaleBase) => {
+                    sp.rollback().await?;
+                    stale.push((position, err));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        tx.commit().await?;
+        Ok(stale)
+    }
+    .await;
+    if let Ok(stale) = batched {
+        return batch_result(stale);
+    }
+
+    // The batch rolled back: a lock timeout, deadlock, connection error or similar fails the
+    // whole batch. Commit each valid write once, in its own transaction, reporting only failures.
+    let mut failures = Vec::new();
+    for (position, write) in writes.iter().enumerate() {
+        let res = async {
+            let mut tx = pool.begin().await?;
+            pg_apply_write(&mut tx, write).await?;
+            tx.commit().await?;
+            Ok(())
+        }
+        .await;
+        if let Err(err) = res {
+            failures.push((position, err));
+        }
+    }
+    batch_result(failures)
+}
+
+async fn pg_apply_write(conn: &mut PgConnection, write: &IndexWrite) -> Result<(), IndexError> {
+    match write {
+        IndexWrite::Replace(file, sections) => {
+            pg_replace_file_index_in(conn, file, sections).await?;
+        }
+        IndexWrite::Append(update) => pg_append_file_index_in(conn, update).await?,
+        IndexWrite::Delete(file_id) => {
+            sqlx::query("DELETE FROM archive_files WHERE file_id = $1")
+                .bind(file_id)
+                .execute(conn)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
 async fn pg_replace_file_index(
     pool: &PgPool,
     file: &NewArchiveFile,
     sections: &[NewSection],
 ) -> Result<i64, IndexError> {
     let mut tx = pool.begin().await?;
+    let file_id = pg_replace_file_index_in(&mut tx, file, sections).await?;
+    tx.commit().await?;
+    Ok(file_id)
+}
 
+async fn pg_replace_file_index_in(
+    conn: &mut PgConnection,
+    file: &NewArchiveFile,
+    sections: &[NewSection],
+) -> Result<i64, IndexError> {
     // Writes before any read: nothing is mutated on a stale plan, and no read-then-upgrade race.
     match file.replaces {
         ExpectedRow::Any => {
             sqlx::query("DELETE FROM archive_files WHERE root_id = $1 AND rel_path = $2")
                 .bind(file.root_id)
                 .bind(&file.rel_path)
-                .execute(&mut *tx)
+                .execute(&mut *conn)
                 .await?;
         }
         ExpectedRow::Base {
@@ -1620,7 +1692,7 @@ async fn pg_replace_file_index(
             .bind(inode)
             .bind(file.root_id)
             .bind(&file.rel_path)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
             if deleted.rows_affected() == 0 {
                 return Err(IndexError::StaleBase);
@@ -1641,7 +1713,7 @@ async fn pg_replace_file_index(
     .bind(file.mtime_ns)
     .bind(file.inode)
     .bind(file.scanned_ns)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut *conn)
     .await
     .map_err(stale_on_conflict)?;
 
@@ -1667,7 +1739,7 @@ async fn pg_replace_file_index(
         .bind(sec.byte_len)
         .bind(&sec.timeindex_blob)
         .bind(sec.updated_ns)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut *conn)
         .await?;
 
         for span in &sec.spans {
@@ -1687,18 +1759,25 @@ async fn pg_replace_file_index(
             .bind(span.start_ns)
             .bind(span.end_ns)
             .bind(span.updated_ns)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
         }
     }
 
-    tx.commit().await?;
     Ok(file_id)
 }
 
 async fn pg_append_file_index(pool: &PgPool, update: &AppendFileUpdate) -> Result<(), IndexError> {
     let mut tx = pool.begin().await?;
+    pg_append_file_index_in(&mut tx, update).await?;
+    tx.commit().await?;
+    Ok(())
+}
 
+async fn pg_append_file_index_in(
+    conn: &mut PgConnection,
+    update: &AppendFileUpdate,
+) -> Result<(), IndexError> {
     let updated = sqlx::query(
         "UPDATE archive_files
          SET size_bytes = $1, mtime_ns = $2, scanned_ns = $3
@@ -1711,7 +1790,7 @@ async fn pg_append_file_index(pool: &PgPool, update: &AppendFileUpdate) -> Resul
     .bind(update.previous_size_bytes)
     .bind(update.previous_mtime_ns)
     .bind(update.previous_inode)
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await?;
     if updated.rows_affected() == 0 {
         return Err(IndexError::StaleBase);
@@ -1729,7 +1808,7 @@ async fn pg_append_file_index(pool: &PgPool, update: &AppendFileUpdate) -> Resul
         .bind(&ext.timeindex_blob)
         .bind(ext.updated_ns)
         .bind(ext.section_id)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
 
         if let Some(span_ext) = &update.extend_span {
@@ -1742,7 +1821,7 @@ async fn pg_append_file_index(pool: &PgPool, update: &AppendFileUpdate) -> Resul
             .bind(span_ext.end_ns)
             .bind(span_ext.updated_ns)
             .bind(span_ext.span_id)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
         }
 
@@ -1763,7 +1842,7 @@ async fn pg_append_file_index(pool: &PgPool, update: &AppendFileUpdate) -> Resul
             .bind(span.start_ns)
             .bind(span.end_ns)
             .bind(span.updated_ns)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
         }
     }
@@ -1790,7 +1869,7 @@ async fn pg_append_file_index(pool: &PgPool, update: &AppendFileUpdate) -> Resul
         .bind(sec.byte_len)
         .bind(&sec.timeindex_blob)
         .bind(sec.updated_ns)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut *conn)
         .await?;
 
         for span in &sec.spans {
@@ -1810,12 +1889,11 @@ async fn pg_append_file_index(pool: &PgPool, update: &AppendFileUpdate) -> Resul
             .bind(span.start_ns)
             .bind(span.end_ns)
             .bind(span.updated_ns)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
         }
     }
 
-    tx.commit().await?;
     Ok(())
 }
 
@@ -1952,20 +2030,90 @@ async fn mysql_get_file_state(
     }))
 }
 
+/// One transaction for the whole batch; see [`pg_apply_batch`] for the savepoint and fallback rules.
+async fn mysql_apply_batch(pool: &MySqlPool, writes: &[IndexWrite]) -> Result<(), IndexError> {
+    let batched = async {
+        let mut tx = pool.begin().await?;
+        let mut stale = Vec::new();
+        for (position, write) in writes.iter().enumerate() {
+            let mut sp = (&mut *tx).begin().await?;
+            match mysql_apply_write(&mut sp, write).await {
+                Ok(()) => sp.commit().await?,
+                Err(err @ IndexError::StaleBase) => {
+                    sp.rollback().await?;
+                    stale.push((position, err));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        tx.commit().await?;
+        Ok(stale)
+    }
+    .await;
+    if let Ok(stale) = batched {
+        return batch_result(stale);
+    }
+
+    // The batch rolled back: a lock timeout, deadlock, connection error or similar fails the
+    // whole batch. Commit each valid write once, in its own transaction, reporting only failures.
+    let mut failures = Vec::new();
+    for (position, write) in writes.iter().enumerate() {
+        let res = async {
+            let mut tx = pool.begin().await?;
+            mysql_apply_write(&mut tx, write).await?;
+            tx.commit().await?;
+            Ok(())
+        }
+        .await;
+        if let Err(err) = res {
+            failures.push((position, err));
+        }
+    }
+    batch_result(failures)
+}
+
+async fn mysql_apply_write(
+    conn: &mut MySqlConnection,
+    write: &IndexWrite,
+) -> Result<(), IndexError> {
+    match write {
+        IndexWrite::Replace(file, sections) => {
+            mysql_replace_file_index_in(conn, file, sections).await?;
+        }
+        IndexWrite::Append(update) => mysql_append_file_index_in(conn, update).await?,
+        IndexWrite::Delete(file_id) => {
+            sqlx::query("DELETE FROM archive_files WHERE file_id = ?")
+                .bind(file_id)
+                .execute(conn)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
 async fn mysql_replace_file_index(
     pool: &MySqlPool,
     file: &NewArchiveFile,
     sections: &[NewSection],
 ) -> Result<i64, IndexError> {
     let mut tx = pool.begin().await?;
+    let file_id = mysql_replace_file_index_in(&mut tx, file, sections).await?;
+    tx.commit().await?;
+    Ok(file_id)
+}
 
+async fn mysql_replace_file_index_in(
+    conn: &mut MySqlConnection,
+    file: &NewArchiveFile,
+    sections: &[NewSection],
+) -> Result<i64, IndexError> {
     // Writes before any read: nothing is mutated on a stale plan, and no read-then-upgrade race.
     match file.replaces {
         ExpectedRow::Any => {
             sqlx::query("DELETE FROM archive_files WHERE root_id = ? AND rel_path = ?")
                 .bind(file.root_id)
                 .bind(&file.rel_path)
-                .execute(&mut *tx)
+                .execute(&mut *conn)
                 .await?;
         }
         ExpectedRow::Base {
@@ -1985,7 +2133,7 @@ async fn mysql_replace_file_index(
             .bind(inode)
             .bind(file.root_id)
             .bind(&file.rel_path)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
             if deleted.rows_affected() == 0 {
                 return Err(IndexError::StaleBase);
@@ -2005,7 +2153,7 @@ async fn mysql_replace_file_index(
     .bind(file.mtime_ns)
     .bind(file.inode)
     .bind(file.scanned_ns)
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await
     .map_err(stale_on_conflict)?;
     let file_id = i64::try_from(file_res.last_insert_id()).unwrap_or(0);
@@ -2031,7 +2179,7 @@ async fn mysql_replace_file_index(
         .bind(sec.byte_len)
         .bind(&sec.timeindex_blob)
         .bind(sec.updated_ns)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
         let section_id = i64::try_from(sec_res.last_insert_id()).unwrap_or(0);
 
@@ -2052,12 +2200,11 @@ async fn mysql_replace_file_index(
             .bind(span.start_ns)
             .bind(span.end_ns)
             .bind(span.updated_ns)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
         }
     }
 
-    tx.commit().await?;
     Ok(file_id)
 }
 
@@ -2066,7 +2213,15 @@ async fn mysql_append_file_index(
     update: &AppendFileUpdate,
 ) -> Result<(), IndexError> {
     let mut tx = pool.begin().await?;
+    mysql_append_file_index_in(&mut tx, update).await?;
+    tx.commit().await?;
+    Ok(())
+}
 
+async fn mysql_append_file_index_in(
+    conn: &mut MySqlConnection,
+    update: &AppendFileUpdate,
+) -> Result<(), IndexError> {
     let updated = sqlx::query(
         "UPDATE archive_files
          SET size_bytes = ?, mtime_ns = ?, scanned_ns = ?
@@ -2079,7 +2234,7 @@ async fn mysql_append_file_index(
     .bind(update.previous_size_bytes)
     .bind(update.previous_mtime_ns)
     .bind(update.previous_inode)
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await?;
     if updated.rows_affected() == 0 {
         return Err(IndexError::StaleBase);
@@ -2097,7 +2252,7 @@ async fn mysql_append_file_index(
         .bind(&ext.timeindex_blob)
         .bind(ext.updated_ns)
         .bind(ext.section_id)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
 
         if let Some(span_ext) = &update.extend_span {
@@ -2110,7 +2265,7 @@ async fn mysql_append_file_index(
             .bind(span_ext.end_ns)
             .bind(span_ext.updated_ns)
             .bind(span_ext.span_id)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
         }
 
@@ -2131,7 +2286,7 @@ async fn mysql_append_file_index(
             .bind(span.start_ns)
             .bind(span.end_ns)
             .bind(span.updated_ns)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
         }
     }
@@ -2157,7 +2312,7 @@ async fn mysql_append_file_index(
         .bind(sec.byte_len)
         .bind(&sec.timeindex_blob)
         .bind(sec.updated_ns)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
         let section_id = i64::try_from(sec_res.last_insert_id()).unwrap_or(0);
 
@@ -2178,12 +2333,11 @@ async fn mysql_append_file_index(
             .bind(span.start_ns)
             .bind(span.end_ns)
             .bind(span.updated_ns)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
         }
     }
 
-    tx.commit().await?;
     Ok(())
 }
 
