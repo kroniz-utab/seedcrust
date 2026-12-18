@@ -303,19 +303,28 @@ async fn append_during_sweep_is_indexed_by_the_next_sweep_deadline() {
         .unwrap();
     let path = write_day(&root, "LATE");
     append(&path, &rec("LATE", 30));
+    // Pause the next sweep at its delete step too: by then it has committed its scan writes.
+    let next = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+    *hook.sweep_gate.lock().unwrap() = Some((3, next.clone()));
     tokio::time::sleep(Duration::from_millis(2500)).await;
     gate.1.notify_one();
 
+    // The sweep that overran its interval is followed at once, not one interval later.
     assert!(
-        wait_until_for(Duration::from_millis(1500), async || coverage(
-            hook.as_ref(),
-            "LATE"
-        )
-        .await
-        .1 >= 20)
-        .await,
-        "append made during a sweep was not visible within one interval plus margin"
+        wait_until_for(Duration::from_millis(1500), async || get(&hook.lists) >= 3).await,
+        "the sweep after an overrun one did not start at once"
     );
+    // Its commit is bounded by the database's fsync latency, not by the indexer (seconds on a
+    // contended disk), so wait for the sweep itself rather than a wall-clock deadline.
+    tokio::time::timeout(Duration::from_secs(60), next.0.notified())
+        .await
+        .expect("the next sweep did not finish its scan");
+    assert_eq!(
+        coverage(hook.as_ref(), "LATE").await,
+        (2, 20),
+        "append made during a sweep was not indexed by the next sweep"
+    );
+    next.1.notify_one();
     let _ = shutdown_tx.send(true);
 }
 
