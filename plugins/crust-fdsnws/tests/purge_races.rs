@@ -562,6 +562,71 @@ async fn returned_directory_reindex_commits_within_the_section_and_span_cap() {
 }
 
 #[tokio::test]
+async fn returned_directory_reindex_batches_repaired_files_within_row_cap() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("arch");
+    let original = root.join("2024/IU/BATCHED");
+    // Four files, each one section of three disjoint spans: four planned rows per file.
+    for i in 0..4 {
+        write_fragmented(&original.join("LHZ.D"), &format!("BAT{i}"), 3);
+    }
+    let hook = HookDriver::new().await;
+    let cfg = FdsnwsConfig {
+        archives: archives(&root),
+        index: hook.db.index_settings(IndexConfig {
+            sweep_interval_secs: 3600,
+            watch_enabled: true,
+            watch_debounce_ms: 1000,
+            watch_flush_max_ms: 1000,
+            batch_max_sections_and_spans: 8,
+            ..IndexConfig::default()
+        }),
+        ..Default::default()
+    };
+    let driver: Arc<dyn AvailabilityIndexDriver> = hook.clone();
+    let state = FdsnwsState::with_availability_index(cfg, driver.clone()).unwrap();
+    let (reload_tx, reload_rx) = watch::channel(0u64);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let handle = spawn_availability_indexer(
+        "batched-return".into(),
+        None,
+        state,
+        driver,
+        reload_rx,
+        shutdown_rx,
+    );
+    assert!(wait_until(async || stations(&hook).await.len() == 4).await);
+    hook.reset_rows();
+
+    let gate = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+    *hook.prefix_delete_gate.lock().unwrap() = Some(("2024/IU/BATCHED".into(), gate.clone()));
+    let moved = tmp.path().join("batched-away");
+    fs::rename(&original, &moved).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), gate.0.notified())
+        .await
+        .expect("watcher did not reach the prefix delete");
+    fs::rename(&moved, &original).unwrap();
+    gate.1.notify_one();
+    assert!(
+        wait_until(async || hook.rows().len() >= 2 && stations(&hook).await.len() == 4).await,
+        "returned directory rows were not reindexed"
+    );
+
+    assert_eq!(
+        hook.rows(),
+        vec![8, 8],
+        "the returned directory reindex did not fill batches within the row cap"
+    );
+    assert_eq!(hook.count_spans().await.unwrap(), 12);
+    let _ = reload_tx;
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(6), handle)
+        .await
+        .expect("indexer did not stop")
+        .unwrap();
+}
+
+#[tokio::test]
 async fn directory_returned_while_prefix_delete_is_held_keeps_its_spans() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().join("arch");
