@@ -165,12 +165,39 @@ fn red_stop_mid_checkpoint_syncs_the_rest_concurrently() {
 
     assert_eq!(set.last_sync_count(), FILES);
     assert_eq!(set.dirty_fd_count(), 0);
+    // Per-file flags cannot see a file synced twice at the serial-to-pool handover.
+    assert_eq!(calls.load(Ordering::SeqCst), FILES);
     assert_eq!(peak_before_stop.load(Ordering::SeqCst), 1);
     let peak = rendezvous.peak();
     assert!(
         peak >= WANT_IN_FLIGHT,
         "only {peak} file(s) synced at a time after the stop, want >= {WANT_IN_FLIGHT}"
     );
+}
+
+/// `shutdown()` is a stop, but must not leave the set believing it is stopping: a set that keeps
+/// running afterwards goes back to one sync at a time and the shared flag stays untouched.
+#[test]
+fn shutdown_does_not_leave_the_set_in_stopping_mode() {
+    let dir = TempDir::new().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut set = dirty_set(&dir).with_stop_flag(Arc::clone(&stop));
+    set.shutdown().unwrap();
+    assert!(!stop.load(Ordering::SeqCst));
+
+    for i in 0..FILES {
+        assert!(set.archive_record(&build_ms2(&format!("S{i:03}"))).unwrap());
+    }
+    let in_flight = AtomicUsize::new(0);
+    let peak = AtomicUsize::new(0);
+    set.flush_all_with_sync_hook(true, |_: &Path| {
+        let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        peak.fetch_max(now, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(2));
+        in_flight.fetch_sub(1, Ordering::SeqCst);
+    })
+    .unwrap();
+    assert_eq!(peak.load(Ordering::SeqCst), 1);
 }
 
 struct KillOnDrop(Child);

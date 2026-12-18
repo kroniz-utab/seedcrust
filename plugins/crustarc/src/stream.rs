@@ -499,15 +499,26 @@ async fn enqueue(tx: &mpsc::Sender<Queued>, item: Queued, queue_records: usize) 
 /// Run the standalone CLI archiver until `END` (dial-up/fetch) or `SIGINT`/`SIGTERM`.
 pub async fn run_standalone(config: ArchiverRunConfig) -> Result<ArchiverSummary, CrustArcError> {
     let shutdown = Arc::new(Notify::new());
-    let shutdown_sig = Arc::clone(&shutdown);
     let stop = Arc::new(AtomicBool::new(false));
-    let stop_sig = Arc::clone(&stop);
-    tokio::spawn(async move {
-        let _ = wait_for_termination_signal().await;
-        stop_sig.store(true, Ordering::SeqCst);
-        shutdown_sig.notify_one();
-    });
+    stop_on(
+        wait_for_termination_signal(),
+        Arc::clone(&stop),
+        Arc::clone(&shutdown),
+    );
     run_archiver_with_stop(config, None, shutdown, stop).await
+}
+
+/// Once `term` completes, sets `stop` and then wakes the archiver through `shutdown`.
+fn stop_on(
+    term: impl std::future::Future<Output = ()> + Send + 'static,
+    stop: Arc<AtomicBool>,
+    shutdown: Arc<Notify>,
+) {
+    tokio::spawn(async move {
+        term.await;
+        stop.store(true, Ordering::SeqCst);
+        shutdown.notify_one();
+    });
 }
 
 /// Core async waveform archiving loop shared by standalone CLI and CrustComP daemon modes.
@@ -1064,5 +1075,17 @@ mod tests {
         assert_eq!(cp.wildcards[0].timestamp, None);
         assert!(cp.progress.is_empty());
         assert_eq!(cp.ring_epoch.as_deref(), Some("e2"));
+    }
+
+    /// A termination signal must set the stop flag before it wakes the archiver (#126).
+    #[tokio::test]
+    async fn termination_signal_sets_the_stop_flag_and_wakes_the_archiver() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(Notify::new());
+        stop_on(async {}, Arc::clone(&stop), Arc::clone(&shutdown));
+        tokio::time::timeout(std::time::Duration::from_secs(5), shutdown.notified())
+            .await
+            .expect("archiver not woken");
+        assert!(stop.load(Ordering::SeqCst));
     }
 }
