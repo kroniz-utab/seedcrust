@@ -500,18 +500,39 @@ async fn enqueue(tx: &mpsc::Sender<Queued>, item: Queued, queue_records: usize) 
 pub async fn run_standalone(config: ArchiverRunConfig) -> Result<ArchiverSummary, CrustArcError> {
     let shutdown = Arc::new(Notify::new());
     let shutdown_sig = Arc::clone(&shutdown);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_sig = Arc::clone(&stop);
     tokio::spawn(async move {
         let _ = wait_for_termination_signal().await;
+        stop_sig.store(true, Ordering::SeqCst);
         shutdown_sig.notify_one();
     });
-    run_archiver(config, None, shutdown).await
+    run_archiver_with_stop(config, None, shutdown, stop).await
 }
 
 /// Core async waveform archiving loop shared by standalone CLI and CrustComP daemon modes.
 pub async fn run_archiver(
+    config: ArchiverRunConfig,
+    control_rx: Option<mpsc::UnboundedReceiver<DaemonControlEvent>>,
+    shutdown: Arc<Notify>,
+) -> Result<ArchiverSummary, CrustArcError> {
+    run_archiver_with_stop(
+        config,
+        control_rx,
+        shutdown,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .await
+}
+
+/// [`run_archiver`] with a `stop` flag the caller sets, before notifying `shutdown`, so a
+/// checkpoint already syncing archive files finishes them concurrently (#126) instead of one at
+/// a time. Between stops checkpoints sync serially.
+pub async fn run_archiver_with_stop(
     mut config: ArchiverRunConfig,
     mut control_rx: Option<mpsc::UnboundedReceiver<DaemonControlEvent>>,
     shutdown: Arc<Notify>,
+    stop: Arc<AtomicBool>,
 ) -> Result<ArchiverSummary, CrustArcError> {
     if config.archives.is_empty() {
         warn!("no archive output targets configured (-SDS/-BUD/-DLOG/-A)");
@@ -523,7 +544,8 @@ pub async fn run_archiver(
         config.idle_timeout_secs,
         config.overlap,
     )
-    .with_max_open_files(config.max_open_files);
+    .with_max_open_files(config.max_open_files)
+    .with_stop_flag(Arc::clone(&stop));
     let mut visibility = StationVisibility::from_config(&config);
 
     // The initial connect retries forever while the server is unreachable; SIGTERM must still exit.
@@ -647,7 +669,8 @@ pub async fn run_archiver(
                                 new_cfg.idle_timeout_secs,
                                 new_cfg.overlap,
                             )
-                            .with_max_open_files(new_cfg.max_open_files);
+                            .with_max_open_files(new_cfg.max_open_files)
+                            .with_stop_flag(Arc::clone(&stop));
                         }
                         config = *new_cfg;
                         if endpoint_changed {

@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use crust_config::{CliOverride, CrustRoot, ResolveRequest, resolve_config};
@@ -11,11 +12,12 @@ use tokio::sync::{Notify, mpsc};
 use crate::config::ArchiverRunConfig;
 use crate::error::CrustArcError;
 use crate::logging::{extract_logging_level, init_daemon_tracing};
-use crate::stream::{DaemonControlEvent, run_archiver};
+use crate::stream::{DaemonControlEvent, run_archiver_with_stop};
 
 struct CrustArcHooks {
     tx: mpsc::UnboundedSender<DaemonControlEvent>,
     shutdown: Arc<Notify>,
+    stop: Arc<AtomicBool>,
 }
 
 impl PluginHooks for CrustArcHooks {
@@ -55,6 +57,7 @@ impl PluginHooks for CrustArcHooks {
         let _ = self.tx.send(DaemonControlEvent::Shutdown);
         // `notify_one` keeps a permit when no one is waiting yet (e.g. while the initial connect
         // retries), unlike `notify_waiters` which drops the signal. Exactly one task waits here.
+        self.stop.store(true, Ordering::SeqCst);
         self.shutdown.notify_one();
     }
 }
@@ -101,9 +104,12 @@ pub fn run_daemon(
 
     let (tx, rx) = mpsc::unbounded_channel();
     let shutdown = Arc::new(Notify::new());
+    // Tells a checkpoint already in progress to finish on the sync pool; set before `notify_one`.
+    let stop = Arc::new(AtomicBool::new(false));
     let hooks = CrustArcHooks {
         tx: tx.clone(),
         shutdown: Arc::clone(&shutdown),
+        stop: Arc::clone(&stop),
     };
 
     let mut runtime = PluginRuntime::with_hooks(ctx, Box::new(hooks))?;
@@ -111,11 +117,13 @@ pub fn run_daemon(
     let shutdown_handle = runtime.shutdown_handle();
 
     let rt_shutdown = Arc::clone(&shutdown);
+    let rt_stop = Arc::clone(&stop);
     let control_handle = thread::Builder::new()
         .name("crustarc-control".to_string())
         .spawn(move || {
             let res = runtime.run().map_err(CrustArcError::from);
             let _ = tx.send(DaemonControlEvent::Shutdown);
+            rt_stop.store(true, Ordering::SeqCst);
             rt_shutdown.notify_one();
             res
         })?;
@@ -124,7 +132,12 @@ pub fn run_daemon(
     };
 
     log_structured("INFO", "crustarc", "starting Tokio archiver runtime");
-    let archiver_res = tokio_rt.block_on(run_archiver(initial_cfg, Some(rx), shutdown));
+    let archiver_res = tokio_rt.block_on(run_archiver_with_stop(
+        initial_cfg,
+        Some(rx),
+        shutdown,
+        stop,
+    ));
     shutdown_handle.request_shutdown();
 
     let control_res = control_handle
