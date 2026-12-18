@@ -302,6 +302,8 @@ struct ShmTransportState {
     /// An `OverrunGap` seen while buffering, replayed once the buffer drains.
     pending_overrun: Option<u64>,
     shm_synced: bool,
+    /// The ring was recreated by a restarted writer; the next frame may carry a reset sequence.
+    writer_replaced: bool,
     last_seen_shm_seq: Option<u64>,
     epoch_probe_due: bool,
     /// Set after a failed probe so an unreachable server is retried once per backoff step, not per poll.
@@ -435,6 +437,7 @@ impl RecordStream {
                         buffer_bytes: 0,
                         pending_overrun: None,
                         shm_synced: false,
+                        writer_replaced: false,
                         last_seen_shm_seq: None,
                         epoch_probe_due: config.check_ring_epoch && backfill.is_some(),
                         epoch_probe_retry_at: None,
@@ -464,6 +467,7 @@ impl RecordStream {
                             buffer_bytes: 0,
                             pending_overrun: None,
                             shm_synced: false,
+                            writer_replaced: false,
                             last_seen_shm_seq: None,
                             epoch_probe_due: config.check_ring_epoch,
                             epoch_probe_retry_at: None,
@@ -995,12 +999,23 @@ impl RecordStream {
                     Some(env)
                 } else if let Some(missed) = pending_overrun {
                     // Replay an overrun seen while buffering, now that the buffer is drained.
-                    handle_shm_overrun(shm, missed, self.last_seq, self.config.check_ring_epoch)?;
+                    handle_shm_overrun(
+                        shm,
+                        missed,
+                        &mut self.last_seq,
+                        &mut self.session,
+                        self.config.check_ring_epoch,
+                    )?;
                     None
                 } else {
                     match shm.reader.try_read()? {
                         ReadOutcome::Frame(frame) => {
                             let env = WaveformEnvelope::from_ipc_frame(&frame)?;
+                            if std::mem::take(&mut shm.writer_replaced)
+                                && is_sequence_reset(self.last_seq, shm, env.sequence)
+                            {
+                                reset_watermark(&mut self.last_seq, shm, &mut self.session);
+                            }
                             // Detect startup StateFile -> SHM gap on the first surviving SHM frame.
                             if !shm.shm_synced {
                                 shm.shm_synced = true;
@@ -1050,7 +1065,8 @@ impl RecordStream {
                             handle_shm_overrun(
                                 shm,
                                 missed,
-                                self.last_seq,
+                                &mut self.last_seq,
+                                &mut self.session,
                                 self.config.check_ring_epoch,
                             )?;
                             None
@@ -2529,6 +2545,27 @@ fn open_shm_reader(
     Ok(reader.with_overrun_headroom(headroom))
 }
 
+/// A restarted writer (ring replaced) that numbers below everything already seen has lost its
+/// persistent state: the old watermark would drop all of its records as duplicates.
+fn is_sequence_reset(last_seq: Option<u64>, shm: &ShmTransportState, seq: u64) -> bool {
+    last_seq
+        .into_iter()
+        .chain(shm.last_seen_shm_seq)
+        .max()
+        .is_some_and(|wm| seq < wm)
+}
+
+fn reset_watermark(
+    last_seq: &mut Option<u64>,
+    shm: &mut ShmTransportState,
+    session: &mut ClientSession,
+) {
+    warn!(last_seq = ?last_seq, "shm:// writer restarted with lower sequence; resetting watermark");
+    *last_seq = None;
+    shm.last_seen_shm_seq = None;
+    session.progress.clear();
+}
+
 /// Normal SHM/backfill overlap drops are small; a drop this far below `last_seq` means the ring was reset.
 const SEQ_REGRESSION_THRESHOLD: u64 = 1_000_000;
 const RING_EPOCH_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -2637,11 +2674,15 @@ fn note_seq_regressed(station_id: &str, seq: u64, last_seq: u64, path: &'static 
 fn handle_shm_overrun(
     shm: &mut ShmTransportState,
     missed: u64,
-    last_seq: Option<u64>,
+    last_seq_ref: &mut Option<u64>,
+    session: &mut ClientSession,
     check_ring_epoch: bool,
 ) -> Result<(), RecordStreamError> {
     // A recreated ring reattaches as an overrun; re-verify its identity.
     shm.epoch_probe_due = check_ring_epoch && shm.backfill_endpoint.is_some();
+    let last_seq = *last_seq_ref;
+    // missed == 0 signals ring replacement; probe reads may overrun before a frame lands.
+    let mut writer_replaced = std::mem::take(&mut shm.writer_replaced) || missed == 0;
     let watermark = last_seq.into_iter().chain(shm.last_seen_shm_seq).max();
     let mut initiate_backfill = false;
     let mut total_missed = missed;
@@ -2652,7 +2693,10 @@ fn handle_shm_overrun(
             ReadOutcome::Frame(frame) => {
                 let env = WaveformEnvelope::from_ipc_frame(&frame)?;
                 shm.shm_synced = true;
-                if let Some(wm) = watermark {
+                if writer_replaced && is_sequence_reset(last_seq, shm, env.sequence) {
+                    reset_watermark(last_seq_ref, shm, session);
+                    shm.push_buffered(env);
+                } else if let Some(wm) = watermark {
                     if env.sequence > wm.saturating_add(1) {
                         warn!(
                             missed = total_missed,
@@ -2684,10 +2728,12 @@ fn handle_shm_overrun(
                 break;
             }
             ReadOutcome::OverrunGap { missed: more } => {
+                writer_replaced |= more == 0;
                 total_missed = total_missed.saturating_add(more);
                 probe_retries += 1;
                 if probe_retries >= MAX_OVERRUN_PROBE_RETRIES {
                     shm.shm_synced = true;
+                    shm.writer_replaced = writer_replaced;
                     warn!(
                         missed = total_missed,
                         last_seq = ?last_seq,
@@ -2696,6 +2742,13 @@ fn handle_shm_overrun(
                     initiate_backfill = true;
                     break;
                 }
+            }
+            ReadOutcome::Empty if writer_replaced => {
+                // New ring still empty: nothing is known missed, so let the next frame run the
+                // startup gap check against `last_seq` instead of backfilling now.
+                shm.shm_synced = false;
+                shm.writer_replaced = true;
+                break;
             }
             ReadOutcome::Empty => {
                 shm.shm_synced = true;
