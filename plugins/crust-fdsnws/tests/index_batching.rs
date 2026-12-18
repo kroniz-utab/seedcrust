@@ -415,7 +415,10 @@ async fn covering(driver: &Counting, secs: i64) -> usize {
 async fn arm_watcher(root: &Path, hook: &Counting) {
     for _ in 0..5 {
         fs::write(root.join("ARMED"), rec("ARMED", 0)).unwrap();
-        if wait_until(async || coverage(hook, "ARMED").await.0 == 1).await {
+        // Startup registers the watcher before reconciling, so the startup reconcile may index
+        // the probe itself. Wait for its sweep before zeroing the counters.
+        if wait_until(async || coverage(hook, "ARMED").await.0 == 1 && get(&hook.sweeps) >= 1).await
+        {
             tokio::time::sleep(Duration::from_millis(500)).await;
             hook.reset();
             return;
@@ -434,14 +437,15 @@ async fn startup_reconciliation_does_not_lose_changes_before_watcher_registratio
     Arc::get_mut(&mut hook).unwrap().checkpoint_gate = Some(gate.clone());
     let _senders = spawn(&root, &hook, settings(20, 100));
 
-    // Startup has indexed START and reached its checkpoint, but has not installed the watcher.
+    // Startup has registered the watcher, indexed START and reached its checkpoint, before the
+    // event loop starts processing events.
     gate.0.notified().await;
     assert_eq!(coverage(hook.as_ref(), "START").await, (1, 10));
     append(&path, &rec("START", 10));
     gate.1.notify_one();
 
-    // A fresh control file proves the watcher is registered and processing events. Rewrites
-    // cover the brief gap between checkpoint release and asynchronous watch setup.
+    // A fresh control file proves the event loop processes events after the checkpoint. Once
+    // READY is visible, the append must be visible too: a flush batch commits as one transaction.
     let ready = root.join("READY");
     assert!(
         wait_until(async || {
@@ -595,7 +599,7 @@ async fn burst_touching_more_files_than_a_channel_holds_does_not_walk_the_archiv
         append(path, &rec(sta, 10));
     }
     // This checks batching and recovery without tying the result to disk speed.
-    // External engines commit each file, so allow more time on a shared runner.
+    // Server backends commit each batch to durable storage, so allow more time on a shared runner.
     let timeout = Duration::from_secs(if hook.backend().is_sqlite() { 150 } else { 240 });
     assert!(wait_until_for(timeout, async || { covering(&hook, 20).await == 2000 }).await);
     assert_eq!((get(&hook.lists), get(&hook.sweeps)), (0, 0));
@@ -640,8 +644,20 @@ async fn recreated_archive_root_is_rewatched_without_a_periodic_sweep() {
     fs::rename(&root, &moved).unwrap();
     fs::create_dir_all(&root).unwrap();
     let restored = write_day(&root, "RESTO");
-    assert!(wait_until(async || coverage(hook.as_ref(), "RESTO").await == (1, 10)).await);
+    // The recovery reconcile has committed RESTO but its sweep counter is taken only when the
+    // sweep starts; wait for it before sampling the baseline.
+    assert!(
+        wait_until(async || {
+            coverage(hook.as_ref(), "RESTO").await == (1, 10) && get(&hook.sweeps) >= 2
+        })
+        .await,
+        "recovery reconcile did not finish after the root was recreated"
+    );
     let recovery_sweeps = get(&hook.sweeps);
+    assert_eq!(
+        recovery_sweeps, 2,
+        "expected the startup sweep and exactly one recovery sweep"
+    );
 
     append(&restored, &rec("RESTO", 10));
     assert!(wait_until(async || coverage(hook.as_ref(), "RESTO").await == (1, 20)).await);
@@ -1404,7 +1420,7 @@ async fn batched_and_per_file_writes_index_identically() {
     );
 }
 
-/// `Counting` without its `apply_batch`, i.e. what PostgreSQL and MySQL run.
+/// `Counting` without its `apply_batch`, i.e. the trait's default per-file `apply_batch`.
 #[derive(Debug)]
 struct PerFile(Arc<Counting>);
 
@@ -1524,6 +1540,59 @@ async fn a_failing_write_does_not_lose_the_rest_of_the_batch() {
         "unexpected batch error: {err:?}"
     );
     assert_eq!(driver.list_files_for_root(1).await.unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn a_stale_absent_replacement_does_not_lose_the_rest_of_the_batch() {
+    let db = TestDatabase::new().await;
+    let driver = db.driver().await;
+    let replace = |rel: &str, replaces: ExpectedRow| {
+        IndexWrite::Replace(
+            NewArchiveFile {
+                root_id: 1,
+                rel_path: rel.into(),
+                size_bytes: 512,
+                mtime_ns: 1,
+                inode: 1,
+                scanned_ns: 1,
+                replaces,
+            },
+            Vec::new(),
+        )
+    };
+    driver
+        .apply_batch(vec![replace("base", ExpectedRow::Any)])
+        .await
+        .unwrap();
+    // `base` is occupied, so its Absent guard fails on the unique key. Whether the savepoint or
+    // the per-write fallback handles it, only position 1 may be reported and nothing else lost.
+    let err = driver
+        .apply_batch(vec![
+            replace("a", ExpectedRow::Absent),
+            replace("base", ExpectedRow::Absent),
+            replace("b", ExpectedRow::Absent),
+        ])
+        .await
+        .expect_err("occupied path");
+    assert!(
+        matches!(
+            &err,
+            IndexError::FailedWrites(failed)
+                if failed.len() == 1
+                    && failed[0].0 == 1
+                    && matches!(failed[0].1, IndexError::StaleBase)
+        ),
+        "unexpected batch error: {err:?}"
+    );
+    let mut paths: Vec<String> = driver
+        .list_files_for_root(1)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|file| file.rel_path)
+        .collect();
+    paths.sort();
+    assert_eq!(paths, ["a", "b", "base"]);
 }
 
 #[tokio::test]
