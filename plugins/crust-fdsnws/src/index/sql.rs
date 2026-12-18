@@ -1612,12 +1612,22 @@ async fn pg_apply_batch(pool: &PgPool, writes: &[IndexWrite]) -> Result<(), Inde
         Ok(stale)
     }
     .await;
-    if let Ok(stale) = batched {
-        return batch_result(stale);
+    match batched {
+        Ok(stale) => return batch_result(stale),
+        // No connection: per-write retries would each wait out acquire_timeout. Fail the batch;
+        // the watcher retries it (is_retryable).
+        Err(
+            err @ IndexError::Sql(
+                sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed | sqlx::Error::Io(_),
+            ),
+        ) => {
+            return Err(err);
+        }
+        Err(_) => {}
     }
 
-    // The batch rolled back: a lock timeout, deadlock, connection error or similar fails the
-    // whole batch. Commit each valid write once, in its own transaction, reporting only failures.
+    // The batch rolled back: a lock timeout, deadlock or similar fails the whole batch. Commit
+    // each valid write once, in its own transaction, reporting only failures.
     let mut failures = Vec::new();
     for (position, write) in writes.iter().enumerate() {
         let res = async {
@@ -2050,12 +2060,22 @@ async fn mysql_apply_batch(pool: &MySqlPool, writes: &[IndexWrite]) -> Result<()
         Ok(stale)
     }
     .await;
-    if let Ok(stale) = batched {
-        return batch_result(stale);
+    match batched {
+        Ok(stale) => return batch_result(stale),
+        // No connection: per-write retries would each wait out acquire_timeout. Fail the batch;
+        // the watcher retries it (is_retryable).
+        Err(
+            err @ IndexError::Sql(
+                sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed | sqlx::Error::Io(_),
+            ),
+        ) => {
+            return Err(err);
+        }
+        Err(_) => {}
     }
 
-    // The batch rolled back: a lock timeout, deadlock, connection error or similar fails the
-    // whole batch. Commit each valid write once, in its own transaction, reporting only failures.
+    // The batch rolled back: a lock timeout, deadlock or similar fails the whole batch. Commit
+    // each valid write once, in its own transaction, reporting only failures.
     let mut failures = Vec::new();
     for (position, write) in writes.iter().enumerate() {
         let res = async {

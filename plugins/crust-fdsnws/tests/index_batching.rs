@@ -1564,8 +1564,8 @@ async fn a_stale_absent_replacement_does_not_lose_the_rest_of_the_batch() {
         .apply_batch(vec![replace("base", ExpectedRow::Any)])
         .await
         .unwrap();
-    // `base` is occupied, so its Absent guard fails on the unique key. On PostgreSQL that error
-    // aborts the transaction unless the write ran in its own savepoint.
+    // `base` is occupied, so its Absent guard fails on the unique key. Whether the savepoint or
+    // the per-write fallback handles it, only position 1 may be reported and nothing else lost.
     let err = driver
         .apply_batch(vec![
             replace("a", ExpectedRow::Absent),
