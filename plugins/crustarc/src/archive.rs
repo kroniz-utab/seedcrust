@@ -4,8 +4,8 @@ use std::io::{Read, Seek, SeekFrom, Write};
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crust_mseed::{Endian, RecordHeader, parse_header};
@@ -30,10 +30,29 @@ pub const DEFAULT_FD_HEADROOM: usize = 256;
 const MAX_HEADER_SCAN_LEN: usize = 128;
 const MAX_RLIMIT_NOFILE_CAP: usize = 1_048_576;
 const MAX_REACTIVE_EMFILE_RETRIES: usize = 3;
-/// Threads used to sync dirty archive files together. A serial `fdatasync` loop waits for one
-/// journal commit per file; concurrent syncs share commits (measured on ~2,900 files: 29-56 s
-/// serial vs 1-7 s with 128 threads, while 16 was still too few).
+/// Threads used to sync dirty archive files together once the daemon is stopping. A serial
+/// `fdatasync` loop waits for one journal commit per file; concurrent syncs share commits
+/// (measured on ~2,900 files: 29-56 s serial vs 1-7 s with 128 threads, while 16 was still too
+/// few). Not used between stops: ~200 concurrent syncs make the drive flush for 60-240 ms and the
+/// journal commit blocks the mmapped seedcrust ring that long.
 const SYNC_THREADS: usize = 128;
+
+/// Runs `work` on one item at a time on the calling thread until `stop` is set (or from the start
+/// with `force_pool`), then on the remaining items via [`run_on_sync_threads`]. Returns `false` if
+/// any pool worker panicked.
+fn run_until_stopped<T: Sync>(
+    items: &[T],
+    stop: &AtomicBool,
+    force_pool: bool,
+    work: &(dyn Fn(&[T]) + Sync),
+) -> bool {
+    let mut done = 0;
+    while done < items.len() && !force_pool && !stop.load(Ordering::Relaxed) {
+        work(&items[done..=done]);
+        done += 1;
+    }
+    run_on_sync_threads(&items[done..], work)
+}
 
 /// Runs `work` over consecutive chunks of `items` on up to [`SYNC_THREADS`] threads and returns
 /// `false` if any worker panicked. A chunk whose worker cannot be spawned runs inline on the
@@ -68,25 +87,16 @@ fn record_sync_error(slot: &Mutex<Option<CrustArcError>>, err: CrustArcError) {
     }
 }
 
-/// Syncs every `(path, file)` pair concurrently, calling `on_sync` right before each `sync_data`.
-/// Returns one success flag per entry plus the first error (a worker panic becomes an error too);
-/// every worker is joined before returning. A single file is synced on the calling thread.
+/// Syncs every `(path, file)` pair, calling `on_sync` right before each `sync_data`: one at a
+/// time until `stop` is set, then concurrently (see [`run_until_stopped`]). Returns one success
+/// flag per entry plus the first error (a worker panic becomes an error too); every worker is
+/// joined before returning.
 fn sync_files_concurrently(
     files: &[(&Path, &File)],
     on_sync: &(dyn Fn(&Path) + Sync),
+    stop: &AtomicBool,
+    force_pool: bool,
 ) -> (Vec<bool>, Option<CrustArcError>) {
-    if files.len() <= 1 {
-        let mut synced = Vec::with_capacity(files.len());
-        for (path, file) in files {
-            on_sync(path);
-            match file.sync_data() {
-                Ok(()) => synced.push(true),
-                Err(err) => return (synced, Some(CrustArcError::Io(err))),
-            }
-        }
-        return (synced, None);
-    }
-
     let indexed: Vec<(usize, &Path, &File)> = files
         .iter()
         .enumerate()
@@ -94,7 +104,7 @@ fn sync_files_concurrently(
         .collect();
     let synced: Vec<AtomicUsize> = files.iter().map(|_| AtomicUsize::new(0)).collect();
     let first_err: Mutex<Option<CrustArcError>> = Mutex::new(None);
-    let clean = run_on_sync_threads(&indexed, &|chunk| {
+    let clean = run_until_stopped(&indexed, stop, force_pool, &|chunk| {
         for (idx, path, file) in chunk {
             on_sync(path);
             match file.sync_data() {
@@ -120,14 +130,11 @@ fn sync_files_concurrently(
     (flags, err)
 }
 
-/// Issues `sync_file_range(SYNC_FILE_RANGE_WRITE)` on every `(path, file)` pair concurrently so
-/// kernel writeback runs across all dirty FDs before the `sync_data` durability barrier.
-fn prefetch_files_concurrently(files: &[(&Path, &File)]) {
-    if files.len() <= 1 {
-        prefetch_files_chunk(files);
-        return;
-    }
-    let _ = run_on_sync_threads(files, &prefetch_files_chunk);
+/// Issues `sync_file_range(SYNC_FILE_RANGE_WRITE)` on every `(path, file)` pair (one at a time
+/// until `stop` is set, then concurrently) so kernel writeback runs across all dirty FDs before
+/// the `sync_data` durability barrier.
+fn prefetch_files_concurrently(files: &[(&Path, &File)], stop: &AtomicBool, force_pool: bool) {
+    let _ = run_until_stopped(files, stop, force_pool, &prefetch_files_chunk);
 }
 
 fn prefetch_files_chunk(files: &[(&Path, &File)]) {
@@ -570,6 +577,8 @@ pub struct ArchiveDataStream {
     simulated_fd_limit: Option<usize>,
     last_sync_count: usize,
     total_sync_calls: u64,
+    /// Set once the daemon is stopping; see [`ArchiveSet::with_stop_flag`].
+    stop: Arc<AtomicBool>,
     pub eviction_events: u64,
     pub rlimit_raises: u64,
     pub skipped_overlap: u64,
@@ -597,6 +606,7 @@ impl ArchiveDataStream {
             simulated_fd_limit: None,
             last_sync_count: 0,
             total_sync_calls: 0,
+            stop: Arc::new(AtomicBool::new(false)),
             eviction_events: 0,
             rlimit_raises: u64::from(raised),
             skipped_overlap: 0,
@@ -854,13 +864,17 @@ impl ArchiveDataStream {
     /// (`sync_file_range(SYNC_FILE_RANGE_WRITE)`) so SSD/kernel queues batch dirty pages in
     /// parallel before the `sync_data()` (`fdatasync`) durability barriers.
     pub fn prefetch_writeback_dirty(&self) {
+        self.prefetch_writeback(false);
+    }
+
+    fn prefetch_writeback(&self, force_pool: bool) {
         let files: Vec<(&Path, &File)> = self
             .groups
             .values()
             .filter(|group| group.dirty)
             .map(|group| (group.path.as_path(), &group.file))
             .collect();
-        prefetch_files_concurrently(&files);
+        prefetch_files_concurrently(&files, &self.stop, force_pool);
     }
 
     /// Phase 3 of 3-phase flush: call `sync_data()` only on dirty FDs, clearing `dirty = false`.
@@ -875,7 +889,14 @@ impl ArchiveDataStream {
     where
         F: Fn(&Path) + Sync,
     {
-        let on_sync: &(dyn Fn(&Path) + Sync) = &on_sync;
+        self.sync_dirty_inner(&on_sync, false)
+    }
+
+    fn sync_dirty_inner(
+        &mut self,
+        on_sync: &(dyn Fn(&Path) + Sync),
+        force_pool: bool,
+    ) -> Result<usize, CrustArcError> {
         let mut dirty_keys: Vec<String> = Vec::new();
         let mut files: Vec<(&Path, &File)> = Vec::new();
         for (key, group) in &self.groups {
@@ -884,7 +905,7 @@ impl ArchiveDataStream {
                 files.push((group.path.as_path(), &group.file));
             }
         }
-        let (synced, err) = sync_files_concurrently(&files, on_sync);
+        let (synced, err) = sync_files_concurrently(&files, on_sync, &self.stop, force_pool);
         let mut count = 0usize;
         for (key, ok) in dirty_keys.iter().zip(synced) {
             if ok && let Some(group) = self.groups.get_mut(key) {
@@ -918,10 +939,20 @@ impl ArchiveDataStream {
     where
         F: Fn(&Path) + Sync,
     {
+        self.flush_all_inner(sync, now, &on_sync, false)
+    }
+
+    fn flush_all_inner(
+        &mut self,
+        sync: bool,
+        now: Instant,
+        on_sync: &(dyn Fn(&Path) + Sync),
+        force_pool: bool,
+    ) -> Result<(), CrustArcError> {
         self.flush_buffers(now)?;
         if sync {
-            self.prefetch_writeback_dirty();
-            self.sync_dirty_with_hook(on_sync)?;
+            self.prefetch_writeback(force_pool);
+            self.sync_dirty_inner(on_sync, force_pool)?;
         } else {
             self.last_sync_count = 0;
         }
@@ -970,7 +1001,7 @@ impl ArchiveDataStream {
             .filter(|group| group.dirty)
             .map(|group| (group.path.as_path(), &group.file))
             .collect();
-        prefetch_files_concurrently(&files);
+        prefetch_files_concurrently(&files, &self.stop, false);
     }
 
     fn sync_group_dirty_for_keys(&mut self, keys: &[String]) -> Result<(), CrustArcError> {
@@ -984,7 +1015,7 @@ impl ArchiveDataStream {
                 files.push((group.path.as_path(), &group.file));
             }
         }
-        let (synced, err) = sync_files_concurrently(&files, &|_| {});
+        let (synced, err) = sync_files_concurrently(&files, &|_| {}, &self.stop, false);
         let mut count = 0u64;
         for (key, ok) in dirty_keys.iter().zip(synced) {
             if ok && let Some(group) = self.groups.get_mut(key) {
@@ -1051,7 +1082,7 @@ impl ArchiveDataStream {
 
     /// Flush, sync, and close all open stream files cleanly.
     pub fn shutdown(&mut self, now: Instant) -> Result<(), CrustArcError> {
-        self.flush_all(true, now)?;
+        self.flush_all_inner(true, now, &|_| {}, true)?;
         self.groups.clear();
         Ok(())
     }
@@ -1235,6 +1266,16 @@ impl ArchiveSet {
     /// (clamped safely below `RLIMIT_NOFILE - headroom`).
     pub fn with_max_open_files(mut self, max_open_files: Option<usize>) -> Self {
         self.max_open_files = compute_fd_budget_with_warn(max_open_files);
+        self
+    }
+
+    /// Shares the daemon's stop flag with every stream. While it is unset, dirty files sync one at
+    /// a time (a burst of concurrent `fdatasync`s stalls the journal, and with it the mmapped
+    /// ring); once it is set, the rest of the checkpoint syncs on [`SYNC_THREADS`] threads.
+    pub fn with_stop_flag(mut self, stop: Arc<AtomicBool>) -> Self {
+        for stream in &mut self.streams {
+            stream.stop = Arc::clone(&stop);
+        }
         self
     }
 
@@ -1437,7 +1478,7 @@ impl ArchiveSet {
     where
         F: Fn(&Path) + Sync,
     {
-        let res = self.flush_all_inner(sync, &on_sync);
+        let res = self.flush_all_inner(sync, &on_sync, false);
         self.note_failure(&res);
         res
     }
@@ -1446,6 +1487,7 @@ impl ArchiveSet {
         &mut self,
         sync: bool,
         on_sync: &(dyn Fn(&Path) + Sync),
+        force_pool: bool,
     ) -> Result<(), CrustArcError> {
         let now = Instant::now();
         // Phase 1: write all non-empty RAM buffers across all archive targets into OS page cache.
@@ -1455,11 +1497,11 @@ impl ArchiveSet {
         if sync {
             // Phase 2: initiate parallel writeback across all dirty FDs across all archive targets.
             for stream in &self.streams {
-                stream.prefetch_writeback_dirty();
+                stream.prefetch_writeback(force_pool);
             }
             // Phase 3: sync_data only dirty FDs across all archive targets.
             for stream in &mut self.streams {
-                stream.sync_dirty_with_hook(on_sync)?;
+                stream.sync_dirty_inner(on_sync, force_pool)?;
             }
         } else {
             for stream in &mut self.streams {
@@ -1471,7 +1513,8 @@ impl ArchiveSet {
 
     /// Flush, sync, and close all open files across every archive stream using two-phase ordering.
     pub fn shutdown(&mut self) -> Result<(), CrustArcError> {
-        let res = self.flush_all_inner(true, &|_| {});
+        // Always on the pool, even if the daemon's stop flag is not set (a reload).
+        let res = self.flush_all_inner(true, &|_| {}, true);
         self.note_failure(&res);
         if res.is_ok() {
             for stream in &mut self.streams {
@@ -1946,13 +1989,14 @@ mod tests {
             10,
             300,
             OverlapFilterConfig::default(),
-        );
+        )
+        .with_stop_flag(Arc::new(AtomicBool::new(true)));
         for i in 0..8u8 {
             let rec = make_record(&format!("PN{i:02}"), i);
             assert!(set.archive_record(&rec).unwrap());
         }
         assert_eq!(set.flush_buffers().unwrap(), 8);
-        // One file per worker, so the hook panics on a worker thread, not the caller.
+        // Stopping and one file per worker, so the hook panics on a worker thread, not the caller.
         let res = set.streams_mut()[0].sync_dirty_with_hook(|_| panic!("boom"));
         assert!(res.is_err(), "a worker panic must become an error");
         assert_eq!(set.dirty_fd_count(), 8, "nothing was synced");

@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use crust_config::{CliOverride, CrustRoot, ResolveRequest, resolve_config};
@@ -11,11 +12,12 @@ use tokio::sync::{Notify, mpsc};
 use crate::config::ArchiverRunConfig;
 use crate::error::CrustArcError;
 use crate::logging::{extract_logging_level, init_daemon_tracing};
-use crate::stream::{DaemonControlEvent, run_archiver};
+use crate::stream::{DaemonControlEvent, run_archiver_with_stop};
 
 struct CrustArcHooks {
     tx: mpsc::UnboundedSender<DaemonControlEvent>,
     shutdown: Arc<Notify>,
+    stop: Arc<AtomicBool>,
 }
 
 impl PluginHooks for CrustArcHooks {
@@ -55,8 +57,23 @@ impl PluginHooks for CrustArcHooks {
         let _ = self.tx.send(DaemonControlEvent::Shutdown);
         // `notify_one` keeps a permit when no one is waiting yet (e.g. while the initial connect
         // retries), unlike `notify_waiters` which drops the signal. Exactly one task waits here.
+        self.stop.store(true, Ordering::SeqCst);
         self.shutdown.notify_one();
     }
+}
+
+/// Runs the control runtime, then stops the archiver, whatever ended it.
+fn run_control_thread(
+    run: impl FnOnce() -> Result<(), CrustArcError>,
+    tx: &mpsc::UnboundedSender<DaemonControlEvent>,
+    stop: &AtomicBool,
+    shutdown: &Notify,
+) -> Result<(), CrustArcError> {
+    let res = run();
+    let _ = tx.send(DaemonControlEvent::Shutdown);
+    stop.store(true, Ordering::SeqCst);
+    shutdown.notify_one();
+    res
 }
 
 struct ShutdownOnDrop {
@@ -101,9 +118,12 @@ pub fn run_daemon(
 
     let (tx, rx) = mpsc::unbounded_channel();
     let shutdown = Arc::new(Notify::new());
+    // Tells a checkpoint already in progress to finish on the sync pool; set before `notify_one`.
+    let stop = Arc::new(AtomicBool::new(false));
     let hooks = CrustArcHooks {
         tx: tx.clone(),
         shutdown: Arc::clone(&shutdown),
+        stop: Arc::clone(&stop),
     };
 
     let mut runtime = PluginRuntime::with_hooks(ctx, Box::new(hooks))?;
@@ -111,20 +131,28 @@ pub fn run_daemon(
     let shutdown_handle = runtime.shutdown_handle();
 
     let rt_shutdown = Arc::clone(&shutdown);
+    let rt_stop = Arc::clone(&stop);
     let control_handle = thread::Builder::new()
         .name("crustarc-control".to_string())
         .spawn(move || {
-            let res = runtime.run().map_err(CrustArcError::from);
-            let _ = tx.send(DaemonControlEvent::Shutdown);
-            rt_shutdown.notify_one();
-            res
+            run_control_thread(
+                || runtime.run().map_err(CrustArcError::from),
+                &tx,
+                &rt_stop,
+                &rt_shutdown,
+            )
         })?;
     let _control_shutdown_guard = ShutdownOnDrop {
         handle: shutdown_handle.clone(),
     };
 
     log_structured("INFO", "crustarc", "starting Tokio archiver runtime");
-    let archiver_res = tokio_rt.block_on(run_archiver(initial_cfg, Some(rx), shutdown));
+    let archiver_res = tokio_rt.block_on(run_archiver_with_stop(
+        initial_cfg,
+        Some(rx),
+        shutdown,
+        stop,
+    ));
     shutdown_handle.request_shutdown();
 
     let control_res = control_handle
@@ -143,5 +171,61 @@ pub fn run_daemon(
         }
         (Ok(_), Err(ctrl_err)) => Err(ctrl_err),
         (Ok(_), Ok(())) => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hooks() -> (
+        CrustArcHooks,
+        mpsc::UnboundedReceiver<DaemonControlEvent>,
+        Arc<Notify>,
+        Arc<AtomicBool>,
+    ) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let shutdown = Arc::new(Notify::new());
+        let stop = Arc::new(AtomicBool::new(false));
+        let h = CrustArcHooks {
+            tx,
+            shutdown: Arc::clone(&shutdown),
+            stop: Arc::clone(&stop),
+        };
+        (h, rx, shutdown, stop)
+    }
+
+    /// A supervisor stop reaches the archiver only through this hook; without the flag a
+    /// checkpoint already running keeps syncing one file at a time (#126).
+    #[tokio::test]
+    async fn on_shutdown_sets_the_stop_flag_and_wakes_the_archiver() {
+        let (mut h, mut rx, shutdown, stop) = hooks();
+        assert!(!stop.load(Ordering::SeqCst));
+        h.on_shutdown();
+        tokio::time::timeout(std::time::Duration::from_secs(5), shutdown.notified())
+            .await
+            .expect("archiver not woken");
+        assert!(stop.load(Ordering::SeqCst));
+        assert!(matches!(rx.try_recv(), Ok(DaemonControlEvent::Shutdown)));
+    }
+
+    /// The control runtime ending for any reason (even an error) must stop the archiver too.
+    #[tokio::test]
+    async fn control_thread_exit_sets_the_stop_flag_and_wakes_the_archiver() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let shutdown = Notify::new();
+        let stop = AtomicBool::new(false);
+        let res = run_control_thread(
+            || Err(CrustArcError::Config("boom".into())),
+            &tx,
+            &stop,
+            &shutdown,
+        );
+        assert!(res.is_err(), "the control error is passed on");
+        tokio::time::timeout(std::time::Duration::from_secs(5), shutdown.notified())
+            .await
+            .expect("archiver not woken");
+        assert!(stop.load(Ordering::SeqCst));
+        assert!(matches!(rx.try_recv(), Ok(DaemonControlEvent::Shutdown)));
     }
 }

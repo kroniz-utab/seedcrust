@@ -499,19 +499,51 @@ async fn enqueue(tx: &mpsc::Sender<Queued>, item: Queued, queue_records: usize) 
 /// Run the standalone CLI archiver until `END` (dial-up/fetch) or `SIGINT`/`SIGTERM`.
 pub async fn run_standalone(config: ArchiverRunConfig) -> Result<ArchiverSummary, CrustArcError> {
     let shutdown = Arc::new(Notify::new());
-    let shutdown_sig = Arc::clone(&shutdown);
+    let stop = Arc::new(AtomicBool::new(false));
+    stop_on(
+        wait_for_termination_signal(),
+        Arc::clone(&stop),
+        Arc::clone(&shutdown),
+    );
+    run_archiver_with_stop(config, None, shutdown, stop).await
+}
+
+/// Once `term` completes, sets `stop` and then wakes the archiver through `shutdown`.
+fn stop_on(
+    term: impl std::future::Future<Output = ()> + Send + 'static,
+    stop: Arc<AtomicBool>,
+    shutdown: Arc<Notify>,
+) {
     tokio::spawn(async move {
-        let _ = wait_for_termination_signal().await;
-        shutdown_sig.notify_one();
+        term.await;
+        stop.store(true, Ordering::SeqCst);
+        shutdown.notify_one();
     });
-    run_archiver(config, None, shutdown).await
 }
 
 /// Core async waveform archiving loop shared by standalone CLI and CrustComP daemon modes.
 pub async fn run_archiver(
+    config: ArchiverRunConfig,
+    control_rx: Option<mpsc::UnboundedReceiver<DaemonControlEvent>>,
+    shutdown: Arc<Notify>,
+) -> Result<ArchiverSummary, CrustArcError> {
+    run_archiver_with_stop(
+        config,
+        control_rx,
+        shutdown,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .await
+}
+
+/// [`run_archiver`] with a `stop` flag the caller sets, before notifying `shutdown`, so a
+/// checkpoint already syncing archive files finishes them concurrently (#126) instead of one at
+/// a time. Between stops checkpoints sync serially.
+pub async fn run_archiver_with_stop(
     mut config: ArchiverRunConfig,
     mut control_rx: Option<mpsc::UnboundedReceiver<DaemonControlEvent>>,
     shutdown: Arc<Notify>,
+    stop: Arc<AtomicBool>,
 ) -> Result<ArchiverSummary, CrustArcError> {
     if config.archives.is_empty() {
         warn!("no archive output targets configured (-SDS/-BUD/-DLOG/-A)");
@@ -523,7 +555,8 @@ pub async fn run_archiver(
         config.idle_timeout_secs,
         config.overlap,
     )
-    .with_max_open_files(config.max_open_files);
+    .with_max_open_files(config.max_open_files)
+    .with_stop_flag(Arc::clone(&stop));
     let mut visibility = StationVisibility::from_config(&config);
 
     // The initial connect retries forever while the server is unreachable; SIGTERM must still exit.
@@ -647,7 +680,8 @@ pub async fn run_archiver(
                                 new_cfg.idle_timeout_secs,
                                 new_cfg.overlap,
                             )
-                            .with_max_open_files(new_cfg.max_open_files);
+                            .with_max_open_files(new_cfg.max_open_files)
+                            .with_stop_flag(Arc::clone(&stop));
                         }
                         config = *new_cfg;
                         if endpoint_changed {
@@ -1041,5 +1075,17 @@ mod tests {
         assert_eq!(cp.wildcards[0].timestamp, None);
         assert!(cp.progress.is_empty());
         assert_eq!(cp.ring_epoch.as_deref(), Some("e2"));
+    }
+
+    /// A termination signal must set the stop flag before it wakes the archiver (#126).
+    #[tokio::test]
+    async fn termination_signal_sets_the_stop_flag_and_wakes_the_archiver() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(Notify::new());
+        stop_on(async {}, Arc::clone(&stop), Arc::clone(&shutdown));
+        tokio::time::timeout(std::time::Duration::from_secs(5), shutdown.notified())
+            .await
+            .expect("archiver not woken");
+        assert!(stop.load(Ordering::SeqCst));
     }
 }
