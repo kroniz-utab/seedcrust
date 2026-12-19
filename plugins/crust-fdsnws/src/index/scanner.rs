@@ -121,6 +121,8 @@ pub(crate) struct ScanSettings {
     pub subindex_secs: u64,
     /// Writes per commit.
     pub batch_max_files: usize,
+    /// Planned `sections` plus `spans` per commit; `0` disables the row cap.
+    pub batch_max_sections_and_spans: usize,
     /// Sleep after each full commit, to throttle a first scan.
     pub chunk_pause: Duration,
 }
@@ -130,6 +132,7 @@ impl ScanSettings {
         Self {
             subindex_secs: config.subindex_secs.max(1),
             batch_max_files: config.batch_max_files,
+            batch_max_sections_and_spans: config.batch_max_sections_and_spans,
             chunk_pause: Duration::from_millis(config.scan_pause_ms),
         }
     }
@@ -138,8 +141,13 @@ impl ScanSettings {
         Self {
             subindex_secs,
             batch_max_files: IndexConfig::default().batch_max_files,
+            batch_max_sections_and_spans: IndexConfig::default().batch_max_sections_and_spans,
             chunk_pause: Duration::ZERO,
         }
+    }
+
+    pub(crate) fn budget(&self) -> BatchBudget {
+        BatchBudget::new(self.batch_max_files, self.batch_max_sections_and_spans)
     }
 }
 
@@ -229,6 +237,31 @@ pub async fn reconcile_archive_root_with_shutdown(
     reconcile_root(driver, root, ScanSettings::new(subindex_secs), shutdown_rx).await
 }
 
+const ROOT_RETURN_POLL: Duration = Duration::from_millis(100);
+
+/// Delete every row of a root whose directory is missing. `None` means the root returned
+/// before the delete reported completion. An uncommitted transaction rolls back on drop,
+/// but a COMMIT sent just before the root returned may already have taken effect.
+// shortcut: polls the root while the delete waits, until the driver can re-check inside it.
+pub(crate) async fn delete_root_rows(
+    driver: &Arc<dyn AvailabilityIndexDriver>,
+    root_id: i64,
+    root_path: &Path,
+) -> Result<Option<u64>, IndexError> {
+    let delete = driver.delete_files_not_in(root_id, &HashSet::new());
+    tokio::pin!(delete);
+    loop {
+        tokio::select! {
+            deleted = &mut delete => return deleted.map(Some),
+            () = tokio::time::sleep(ROOT_RETURN_POLL) => {
+                if tokio::fs::metadata(root_path).await.is_ok_and(|meta| meta.is_dir()) {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+}
+
 pub(crate) async fn reconcile_root(
     driver: &Arc<dyn AvailabilityIndexDriver>,
     root: &ResolvedArchiveRoot,
@@ -247,10 +280,9 @@ pub(crate) async fn reconcile_root(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
         Err(err) => return Err(err.into()),
     };
-    if !root_is_dir {
-        let deleted = driver
-            .delete_files_not_in(root.root_id, &HashSet::new())
-            .await?;
+    if !root_is_dir
+        && let Some(deleted) = delete_root_rows(driver, root.root_id, &root_path).await?
+    {
         report.files_deleted = deleted;
         return Ok(report);
     }
@@ -270,18 +302,18 @@ pub(crate) async fn reconcile_root(
 
     let mut present_rel_paths = HashSet::with_capacity(discovered.len());
 
-    let mut writes = Vec::new();
+    let mut writes = PlannedWrites::new(settings.budget());
     let mut written_keys = HashSet::new();
     for entry in discovered {
         if shutdown_rx.is_some_and(|rx| *rx.borrow()) {
             // Return before delete_files_not_in so unvisited files are not falsely pruned.
-            commit_scan_writes(driver, writes, settings.subindex_secs).await?;
+            commit_scan_writes(driver, writes.take(), settings.subindex_secs).await?;
             return Ok(report);
         }
         report.files_seen += 1;
 
         if written_keys.contains(&entry.rel_path) {
-            commit_scan_writes(driver, std::mem::take(&mut writes), settings.subindex_secs).await?;
+            commit_scan_writes(driver, writes.take(), settings.subindex_secs).await?;
             written_keys.clear();
             pause(settings.chunk_pause, shutdown_rx).await;
         }
@@ -301,22 +333,28 @@ pub(crate) async fn reconcile_root(
             Ok(planned) => planned,
             Err(err) => {
                 // Keep what was planned: one bad file must not hold back the rest of its chunk.
-                commit_scan_writes(driver, writes, settings.subindex_secs).await?;
+                commit_scan_writes(driver, writes.take(), settings.subindex_secs).await?;
                 return Err(err);
             }
         };
         if let Some(write) = write {
-            written_keys.insert(entry.rel_path.clone());
-            writes.push(FileWrite {
+            let planned = FileWrite {
                 root,
                 path: entry.abs_path,
                 write,
-            });
-        }
-        if writes.len() >= settings.batch_max_files {
-            commit_scan_writes(driver, std::mem::take(&mut writes), settings.subindex_secs).await?;
-            written_keys.clear();
-            pause(settings.chunk_pause, shutdown_rx).await;
+            };
+            if !writes.fits(&planned.write) {
+                commit_scan_writes(driver, writes.take(), settings.subindex_secs).await?;
+                written_keys.clear();
+                pause(settings.chunk_pause, shutdown_rx).await;
+            }
+            written_keys.insert(entry.rel_path.clone());
+            writes.push(planned);
+            if writes.at_file_cap() {
+                commit_scan_writes(driver, writes.take(), settings.subindex_secs).await?;
+                written_keys.clear();
+                pause(settings.chunk_pause, shutdown_rx).await;
+            }
         }
         match outcome {
             SingleFileOutcome::IndexedFull => {
@@ -335,7 +373,7 @@ pub(crate) async fn reconcile_root(
         }
     }
 
-    commit_scan_writes(driver, writes, settings.subindex_secs).await?;
+    commit_scan_writes(driver, writes.take(), settings.subindex_secs).await?;
     if shutdown_rx.is_some_and(|rx| *rx.borrow()) {
         return Ok(report);
     }
@@ -360,6 +398,86 @@ pub(crate) struct FileWrite<'a> {
     pub root: &'a ResolvedArchiveRoot,
     pub path: PathBuf,
     pub write: IndexWrite,
+}
+
+/// Planned `sections` plus `spans` rows one write inserts, including append extensions and the
+/// extra spans an append adds to its last section. A delete plans no rows.
+pub(crate) fn planned_rows(write: &IndexWrite) -> usize {
+    match write {
+        IndexWrite::Replace(_, sections) => sections.iter().map(|s| 1 + s.spans.len()).sum(),
+        IndexWrite::Append(update) => {
+            usize::from(update.extend_section.is_some())
+                + usize::from(update.extend_span.is_some())
+                + update.extra_spans_for_last_section.len()
+                + update
+                    .new_sections
+                    .iter()
+                    .map(|s| 1 + s.spans.len())
+                    .sum::<usize>()
+        }
+        IndexWrite::Delete(_) => 0,
+    }
+}
+
+/// Commit limits for planned archive index writes: `max_files` slots and `max_rows` planned
+/// `sections` plus `spans` rows, where `0` rows disables only the row cap.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BatchBudget {
+    max_files: usize,
+    max_rows: usize,
+}
+
+impl BatchBudget {
+    pub(crate) fn new(max_files: usize, max_rows: usize) -> Self {
+        Self {
+            max_files: max_files.max(1),
+            max_rows,
+        }
+    }
+
+    /// Whether one more write of `next_rows` planned rows fits within both limits.
+    fn fits(&self, files: usize, rows: usize, next_rows: usize) -> bool {
+        files < self.max_files
+            && (self.max_rows == 0 || rows.saturating_add(next_rows) <= self.max_rows)
+    }
+}
+
+/// Writes planned for one commit, tracking the rows they will insert.
+pub(crate) struct PlannedWrites<'a> {
+    budget: BatchBudget,
+    writes: Vec<FileWrite<'a>>,
+    rows: usize,
+}
+
+impl<'a> PlannedWrites<'a> {
+    pub(crate) fn new(budget: BatchBudget) -> Self {
+        Self {
+            budget,
+            writes: Vec::new(),
+            rows: 0,
+        }
+    }
+
+    /// Whether `write` still fits, so a file over either cap is committed by itself.
+    pub(crate) fn fits(&self, write: &IndexWrite) -> bool {
+        self.budget
+            .fits(self.writes.len(), self.rows, planned_rows(write))
+    }
+
+    pub(crate) fn push(&mut self, write: FileWrite<'a>) {
+        self.rows = self.rows.saturating_add(planned_rows(&write.write));
+        self.writes.push(write);
+    }
+
+    pub(crate) fn at_file_cap(&self) -> bool {
+        self.writes.len() >= self.budget.max_files
+    }
+
+    /// Take the planned writes for a commit and reset the row count.
+    pub(crate) fn take(&mut self) -> Vec<FileWrite<'a>> {
+        self.rows = 0;
+        std::mem::take(&mut self.writes)
+    }
 }
 
 #[derive(Default)]
