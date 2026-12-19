@@ -37,6 +37,10 @@ pub enum CrustArcError {
     #[error("SeedLink protocol error: {0}")]
     Proto(#[from] crust_slink_proto::ProtoError),
 
+    /// A stop ran out of [`crate::archive::STOP_SYNC_BUDGET`] before every archive file was synced.
+    #[error("stop sync budget exceeded: {unsynced} archive files left unsynced")]
+    StopBudgetExceeded { unsynced: usize },
+
     /// Filesystem or OS I/O error.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),

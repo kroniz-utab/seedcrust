@@ -5,8 +5,8 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use crust_mseed::{Endian, RecordHeader, parse_header};
 use crust_slink_proto::glob_match;
@@ -37,21 +37,68 @@ const MAX_REACTIVE_EMFILE_RETRIES: usize = 3;
 /// journal commit blocks the mmapped seedcrust ring that long.
 const SYNC_THREADS: usize = 128;
 
+/// Time from the first sight of the stop flag until the archive sync gives up, below the
+/// Supervisor's 15 s stop grace (#126) with room for in-flight calls and the exit (#147).
+pub const STOP_SYNC_BUDGET: Duration = Duration::from_secs(8);
+
+/// The daemon's stop flag plus when this archive set first saw it, shared by every stream so a
+/// checkpoint and the final `shutdown()` count against one budget.
+#[derive(Clone)]
+struct StopSignal {
+    flag: Arc<AtomicBool>,
+    seen: Arc<OnceLock<Instant>>,
+    budget: Duration,
+}
+
+impl Default for StopSignal {
+    fn default() -> Self {
+        Self {
+            flag: Arc::default(),
+            seen: Arc::default(),
+            budget: STOP_SYNC_BUDGET,
+        }
+    }
+}
+
+impl StopSignal {
+    fn is_set(&self) -> bool {
+        self.flag.load(Ordering::Relaxed)
+    }
+
+    /// `None` while the flag is unset (steady state, reload): no deadline.
+    fn deadline(&self) -> Option<Instant> {
+        self.is_set()
+            .then(|| *self.seen.get_or_init(Instant::now) + self.budget)
+    }
+}
+
 /// Runs `work` on one item at a time on the calling thread until `stop` is set (or from the start
-/// with `force_pool`), then on the remaining items via [`run_on_sync_threads`]. Returns `false` if
-/// any pool worker panicked.
+/// with `force_pool`), then on the remaining items via [`run_on_sync_threads`]. Once stopping,
+/// pool workers skip every item not started by the stop deadline. Returns `false` if any pool
+/// worker panicked, and the number of skipped items.
 fn run_until_stopped<T: Sync>(
     items: &[T],
-    stop: &AtomicBool,
+    stop: &StopSignal,
     force_pool: bool,
     work: &(dyn Fn(&[T]) + Sync),
-) -> bool {
+) -> (bool, usize) {
     let mut done = 0;
-    while done < items.len() && !force_pool && !stop.load(Ordering::Relaxed) {
+    while done < items.len() && !force_pool && !stop.is_set() {
         work(&items[done..=done]);
         done += 1;
     }
-    run_on_sync_threads(&items[done..], work)
+    let deadline = stop.deadline();
+    let skipped = AtomicUsize::new(0);
+    let clean = run_on_sync_threads(&items[done..], &|chunk| {
+        for item in chunk {
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                skipped.fetch_add(1, Ordering::Relaxed);
+            } else {
+                work(std::slice::from_ref(item));
+            }
+        }
+    });
+    (clean, skipped.into_inner())
 }
 
 /// Runs `work` over consecutive chunks of `items` on up to [`SYNC_THREADS`] threads and returns
@@ -94,7 +141,7 @@ fn record_sync_error(slot: &Mutex<Option<CrustArcError>>, err: CrustArcError) {
 fn sync_files_concurrently(
     files: &[(&Path, &File)],
     on_sync: &(dyn Fn(&Path) + Sync),
-    stop: &AtomicBool,
+    stop: &StopSignal,
     force_pool: bool,
 ) -> (Vec<bool>, Option<CrustArcError>) {
     let indexed: Vec<(usize, &Path, &File)> = files
@@ -104,7 +151,7 @@ fn sync_files_concurrently(
         .collect();
     let synced: Vec<AtomicUsize> = files.iter().map(|_| AtomicUsize::new(0)).collect();
     let first_err: Mutex<Option<CrustArcError>> = Mutex::new(None);
-    let clean = run_until_stopped(&indexed, stop, force_pool, &|chunk| {
+    let (clean, skipped) = run_until_stopped(&indexed, stop, force_pool, &|chunk| {
         for (idx, path, file) in chunk {
             on_sync(path);
             match file.sync_data() {
@@ -117,6 +164,13 @@ fn sync_files_concurrently(
         record_sync_error(
             &first_err,
             CrustArcError::Io(std::io::Error::other("archive sync worker panicked")),
+        );
+    }
+    // Recorded last: a real sync error takes precedence. Skipped files stay dirty.
+    if skipped > 0 {
+        record_sync_error(
+            &first_err,
+            CrustArcError::StopBudgetExceeded { unsynced: skipped },
         );
     }
     let flags = synced
@@ -133,7 +187,7 @@ fn sync_files_concurrently(
 /// Issues `sync_file_range(SYNC_FILE_RANGE_WRITE)` on every `(path, file)` pair (one at a time
 /// until `stop` is set, then concurrently) so kernel writeback runs across all dirty FDs before
 /// the `sync_data` durability barrier.
-fn prefetch_files_concurrently(files: &[(&Path, &File)], stop: &AtomicBool, force_pool: bool) {
+fn prefetch_files_concurrently(files: &[(&Path, &File)], stop: &StopSignal, force_pool: bool) {
     let _ = run_until_stopped(files, stop, force_pool, &prefetch_files_chunk);
 }
 
@@ -578,7 +632,7 @@ pub struct ArchiveDataStream {
     last_sync_count: usize,
     total_sync_calls: u64,
     /// Set once the daemon is stopping; see [`ArchiveSet::with_stop_flag`].
-    stop: Arc<AtomicBool>,
+    stop: StopSignal,
     pub eviction_events: u64,
     pub rlimit_raises: u64,
     pub skipped_overlap: u64,
@@ -606,7 +660,7 @@ impl ArchiveDataStream {
             simulated_fd_limit: None,
             last_sync_count: 0,
             total_sync_calls: 0,
-            stop: Arc::new(AtomicBool::new(false)),
+            stop: StopSignal::default(),
             eviction_events: 0,
             rlimit_raises: u64::from(raised),
             skipped_overlap: 0,
@@ -1273,8 +1327,21 @@ impl ArchiveSet {
     /// a time (a burst of concurrent `fdatasync`s stalls the journal, and with it the mmapped
     /// ring); once it is set, the rest of the checkpoint syncs on [`SYNC_THREADS`] threads.
     pub fn with_stop_flag(mut self, stop: Arc<AtomicBool>) -> Self {
+        let stop = StopSignal {
+            flag: stop,
+            ..StopSignal::default()
+        };
         for stream in &mut self.streams {
-            stream.stop = Arc::clone(&stop);
+            stream.stop = stop.clone();
+        }
+        self
+    }
+
+    /// Test hook: overrides [`STOP_SYNC_BUDGET`]. Call after [`Self::with_stop_flag`].
+    #[doc(hidden)]
+    pub fn with_stop_budget(mut self, budget: Duration) -> Self {
+        for stream in &mut self.streams {
+            stream.stop.budget = budget;
         }
         self
     }
