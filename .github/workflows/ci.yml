@@ -1,0 +1,61 @@
+# Build and test only: no services, no secrets, no sibling checkouts. The
+# CrustComP SDK crates come from crates.io. Tests use their default SQLite
+# backend (SEEDCRUST_TEST_DATABASE_BACKEND unset).
+
+name: ci
+
+on:
+  push:
+    branches: [development, nightly, stable, "phase*/**"]
+  pull_request:
+    branches: [development, nightly, stable, "phase*/**"]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  build:
+    name: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out SeedCrust
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Build the workspace
+        run: cargo build --workspace --locked
+
+  test:
+    name: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out SeedCrust
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Test the workspace except seedcrust-e2e
+        run: cargo test --workspace --locked --exclude seedcrust-e2e
+      # seedcrust-e2e minus issue74_marketplace_packaging, which panics without a
+      # crustcomp CLI binary on PATH (not installable here). The two supervisor
+      # suites skip themselves when that binary or the compiled plugins are absent.
+      - name: Test seedcrust-e2e (without the crustcomp-binary suite)
+        run: cargo test -p seedcrust-e2e --locked --lib --test supervisor_e2e --test fdsnws_supervisor_e2e

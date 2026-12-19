@@ -340,6 +340,15 @@ impl ClientSession {
     }
 }
 
+/// True when `raw_line` is a `STATION` command line, parsed or not.
+fn line_is_station(raw_line: &str) -> bool {
+    let trimmed = raw_line.trim_end_matches(['\r', '\n']).trim();
+    let verb = trimmed
+        .split_once(char::is_whitespace)
+        .map_or(trimmed, |(v, _)| v);
+    verb.eq_ignore_ascii_case("STATION")
+}
+
 /// Phase of a server-side SeedLink session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServerPhase {
@@ -416,6 +425,9 @@ pub struct ServerSession {
     /// Max v4 `AUTH` line length in bytes.
     max_auth_line_bytes: usize,
     has_station_cmd: bool,
+    /// Set while the latest `STATION` was rejected (auth, visibility, limit or parse error): stream
+    /// commands change no slot until the next accepted `STATION`.
+    station_rejected: bool,
 }
 
 impl ServerSession {
@@ -436,6 +448,7 @@ impl ServerSession {
             max_slots: 0,
             max_auth_line_bytes: crate::command::DEFAULT_MAX_AUTH_LINE_BYTES,
             has_station_cmd: false,
+            station_rejected: false,
         }
     }
 
@@ -503,6 +516,9 @@ impl ServerSession {
             match Command::parse_with_auth_limit(raw_line, parse_proto, self.max_auth_line_bytes) {
                 Ok(c) => c,
                 Err(e) => {
+                    if self.phase == ServerPhase::Handshaking && line_is_station(raw_line) {
+                        self.station_rejected = true;
+                    }
                     return vec![ServerAction::SendReply(ServerReply::Error {
                         code: Some(V4ErrorCode::Arguments),
                         message: Some(e.to_string()),
@@ -574,6 +590,7 @@ impl ServerSession {
             }
             Command::Station(arg) => {
                 if !self.authenticated {
+                    self.station_rejected = true;
                     return vec![ServerAction::SendReply(ServerReply::Error {
                         code: Some(V4ErrorCode::Unauthorized),
                         message: Some("authentication required".into()),
@@ -584,12 +601,14 @@ impl ServerSession {
                 if self.max_slots != 0
                     && self.slots.len() + usize::from(self.current_slot.is_some()) >= self.max_slots
                 {
+                    self.station_rejected = true;
                     return self.maybe_batch_err(
                         V4ErrorCode::Limit,
                         format!("too many STATION slots (max {})", self.max_slots),
                     );
                 }
                 self.has_station_cmd = true;
+                self.station_rejected = false;
                 self.flush_current_slot();
                 let pat = arg.to_station_id();
                 self.current_slot = Some(ServerStationSlot {
@@ -609,6 +628,9 @@ impl ServerSession {
                         message: Some("authentication required".into()),
                         extended: None,
                     })];
+                }
+                if let Some(err) = self.station_rejected_error() {
+                    return err;
                 }
                 let slot = self.ensure_current_slot();
                 match opt_pat {
@@ -644,6 +666,9 @@ impl ServerSession {
                         extended: None,
                     })];
                 }
+                if let Some(err) = self.station_rejected_error() {
+                    return err;
+                }
                 let single_station = !self.has_station_cmd && self.slots.is_empty();
                 let slot = self.ensure_current_slot();
                 slot.start_seq = seq.map(|s| match s {
@@ -672,6 +697,9 @@ impl ServerSession {
                         extended: None,
                     })];
                 }
+                if let Some(err) = self.station_rejected_error() {
+                    return err;
+                }
                 let single_station = !self.has_station_cmd && self.slots.is_empty();
                 let slot = self.ensure_current_slot();
                 slot.start_seq = None;
@@ -693,6 +721,9 @@ impl ServerSession {
                         message: Some("authentication required".into()),
                         extended: None,
                     })];
+                }
+                if let Some(err) = self.station_rejected_error() {
+                    return err;
                 }
                 let single_station = !self.has_station_cmd && self.slots.is_empty();
                 let slot = self.ensure_current_slot();
@@ -717,7 +748,11 @@ impl ServerSession {
                     })];
                 }
                 self.flush_current_slot();
-                let fetch_only = !self.slots.is_empty() && self.slots.iter().all(|s| s.fetch_mode);
+                // Every STATION was rejected: finish at once as an empty fetch, or the
+                // Streaming phase would idle on zero slots until the client times out.
+                let empty_after_rejection = self.station_rejected && self.slots.is_empty();
+                let fetch_only = empty_after_rejection
+                    || (!self.slots.is_empty() && self.slots.iter().all(|s| s.fetch_mode));
                 self.phase = if fetch_only {
                     ServerPhase::Fetching
                 } else {
@@ -749,6 +784,22 @@ impl ServerSession {
             .iter()
             .find(|slot| glob_match(station_id, &slot.station_pattern))
             .is_some_and(|slot| slot.matches(station_id, sid, data_type))
+    }
+
+    /// Record that the server rejected the latest `STATION` (e.g. out-of-scope station):
+    /// `SELECT`/`DATA`/`TIME`/`FETCH` change no slot until the next accepted `STATION`.
+    pub fn note_station_rejected(&mut self) {
+        self.station_rejected = true;
+    }
+
+    /// Error for stream commands arriving after a rejected `STATION`, or `None` when none was.
+    fn station_rejected_error(&self) -> Option<Vec<ServerAction>> {
+        self.station_rejected.then(|| {
+            self.maybe_batch_err(
+                V4ErrorCode::Unexpected,
+                "ignored: previous STATION was rejected".to_string(),
+            )
+        })
     }
 
     fn ensure_current_slot(&mut self) -> &mut ServerStationSlot {

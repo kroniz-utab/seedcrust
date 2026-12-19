@@ -50,7 +50,7 @@ seedcrust/
 
 - **CrustComP Core stays sync & zero-`tokio`**: Each Plugin is an isolated out-of-process static binary supervised by `crustcompd` (CrustComP ADR-0001). The `seedcrust` workspace standardizes on `tokio` (`rt-multi-thread`, `net`, `io-util`, `sync`, `time`, `signal`), `rustls` / `tokio-rustls`, and `axum` (`crust-watcher`).
 - **Control Socket Bridge**: Each Plugin runs `crust_plugin_sdk::PluginRuntime::run()` on a single dedicated OS thread, forwarding `on_reload`, `on_assign_stations`, `on_unassign_stations`, `on_scope_filter`, and `on_shutdown` hooks into Tokio via channels.
-- **SDK Dependencies**: Wired via relative path dependencies (`../crustcomp/crates/{crust-config,crust-inventory,crust-ipc,crust-plugin-sdk}`) on `development`, switching to pinned git/tag refs before `nightly`/`stable` promotion.
+- **SDK Dependencies**: Pinned crates.io releases (`crust-config`, `crust-inventory`, `crust-ipc`, `crust-plugin-sdk`, `crust-marketplace` at `0.1.1`, published from `kroniz-utab/crustcomp-sdk`).
 
 ### 3.3 Manifest Compatibility & Capabilities
 

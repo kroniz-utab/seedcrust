@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use crust_plugin_sdk::{ScopeFilter, ScopeRule, ScopedStation, log_structured};
 use crust_recordstream::{
-    RecordStream, RecordStreamError, StateEntry, StateFile, StateFileFormat, StreamRecord,
+    RecordStream, RecordStreamConfig, RecordStreamError, StateEntry, StateFile, StateFileFormat,
+    StreamRecord,
 };
 use tokio::sync::{Notify, mpsc};
 use tokio::time::{Instant as TokioInstant, MissedTickBehavior};
@@ -498,19 +499,51 @@ async fn enqueue(tx: &mpsc::Sender<Queued>, item: Queued, queue_records: usize) 
 /// Run the standalone CLI archiver until `END` (dial-up/fetch) or `SIGINT`/`SIGTERM`.
 pub async fn run_standalone(config: ArchiverRunConfig) -> Result<ArchiverSummary, CrustArcError> {
     let shutdown = Arc::new(Notify::new());
-    let shutdown_sig = Arc::clone(&shutdown);
+    let stop = Arc::new(AtomicBool::new(false));
+    stop_on(
+        wait_for_termination_signal(),
+        Arc::clone(&stop),
+        Arc::clone(&shutdown),
+    );
+    run_archiver_with_stop(config, None, shutdown, stop).await
+}
+
+/// Once `term` completes, sets `stop` and then wakes the archiver through `shutdown`.
+fn stop_on(
+    term: impl std::future::Future<Output = ()> + Send + 'static,
+    stop: Arc<AtomicBool>,
+    shutdown: Arc<Notify>,
+) {
     tokio::spawn(async move {
-        let _ = wait_for_termination_signal().await;
-        shutdown_sig.notify_one();
+        term.await;
+        stop.store(true, Ordering::SeqCst);
+        shutdown.notify_one();
     });
-    run_archiver(config, None, shutdown).await
 }
 
 /// Core async waveform archiving loop shared by standalone CLI and CrustComP daemon modes.
 pub async fn run_archiver(
+    config: ArchiverRunConfig,
+    control_rx: Option<mpsc::UnboundedReceiver<DaemonControlEvent>>,
+    shutdown: Arc<Notify>,
+) -> Result<ArchiverSummary, CrustArcError> {
+    run_archiver_with_stop(
+        config,
+        control_rx,
+        shutdown,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .await
+}
+
+/// [`run_archiver`] with a `stop` flag the caller sets, before notifying `shutdown`, so a
+/// checkpoint already syncing archive files finishes them concurrently (#126) instead of one at
+/// a time. Between stops checkpoints sync serially.
+pub async fn run_archiver_with_stop(
     mut config: ArchiverRunConfig,
     mut control_rx: Option<mpsc::UnboundedReceiver<DaemonControlEvent>>,
     shutdown: Arc<Notify>,
+    stop: Arc<AtomicBool>,
 ) -> Result<ArchiverSummary, CrustArcError> {
     if config.archives.is_empty() {
         warn!("no archive output targets configured (-SDS/-BUD/-DLOG/-A)");
@@ -522,11 +555,20 @@ pub async fn run_archiver(
         config.idle_timeout_secs,
         config.overlap,
     )
-    .with_max_open_files(config.max_open_files);
+    .with_max_open_files(config.max_open_files)
+    .with_stop_flag(Arc::clone(&stop));
     let mut visibility = StationVisibility::from_config(&config);
 
-    let (mut checkpoint, mut reader) =
-        spawn_reader(connect_with_state(&config).await?, config.queue_records);
+    // The initial connect retries forever while the server is unreachable; SIGTERM must still exit.
+    let stream = tokio::select! {
+        biased;
+        _ = shutdown.notified() => {
+            info!("crustarc shutdown requested during startup");
+            return Ok(ArchiverSummary::default());
+        }
+        res = connect_with_state(&config) => res?,
+    };
+    let (mut checkpoint, mut reader) = spawn_reader(stream, config.queue_records);
     let mut summary = ArchiverSummary::default();
     let mut interval_packets: u64 = 0;
     let start_now = TokioInstant::now();
@@ -638,7 +680,8 @@ pub async fn run_archiver(
                                 new_cfg.idle_timeout_secs,
                                 new_cfg.overlap,
                             )
-                            .with_max_open_files(new_cfg.max_open_files);
+                            .with_max_open_files(new_cfg.max_open_files)
+                            .with_stop_flag(Arc::clone(&stop));
                         }
                         config = *new_cfg;
                         if endpoint_changed {
@@ -723,12 +766,24 @@ pub async fn run_archiver(
                             loop_err = Some(err);
                             break;
                         }
-                        summary.backfill_events += reader.stats.backfill_events.load(Ordering::Relaxed);
-                        match connect_with_state(&config).await {
-                            Ok(new_stream) => {
+                        // Reconnect can block forever on an unreachable endpoint; shutdown must win.
+                        let reconnect = tokio::select! {
+                            biased;
+                            _ = shutdown.notified() => None,
+                            res = connect_with_state(&config) => Some(res),
+                        };
+                        match reconnect {
+                            None => {
+                                info!("crustarc shutdown requested during reconnect");
+                                break;
+                            }
+                            Some(Ok(new_stream)) => {
+                                // The exit path counts the reader that is current when the loop ends.
+                                summary.backfill_events +=
+                                    reader.stats.backfill_events.load(Ordering::Relaxed);
                                 (checkpoint, reader) = spawn_reader(new_stream, config.queue_records);
                             }
-                            Err(err) => {
+                            Some(Err(err)) => {
                                 loop_err = Some(err);
                                 break;
                             }
@@ -857,15 +912,18 @@ pub async fn run_archiver(
     // Strict durability ordering on shutdown (including error exit):
     // flush + sync all open archive buffers -> close -> atomic State File save.
     let shutdown_res = archives.shutdown();
-    let state_res: Result<(), CrustArcError> = if shutdown_res.is_ok() && save_state_on_exit {
-        if let Some(state_path) = config.state_file.as_deref() {
-            checkpoint.save(state_path, config.state_format)
+    // A sync that failed earlier may succeed on retry (Linux reports a writeback error only once
+    // per fd), so the State File must not advance past records that may be lost.
+    let state_res: Result<(), CrustArcError> =
+        if shutdown_res.is_ok() && archives.may_save_state_on_exit(save_state_on_exit) {
+            if let Some(state_path) = config.state_file.as_deref() {
+                checkpoint.save(state_path, config.state_format)
+            } else {
+                Ok(())
+            }
         } else {
             Ok(())
-        }
-    } else {
-        Ok(())
-    };
+        };
 
     if let Some(err) = loop_err {
         if let Err(ref shutdown_err) = shutdown_res {
@@ -882,6 +940,18 @@ pub async fn run_archiver(
     summary.backfill_events += reader.stats.backfill_events.load(Ordering::Relaxed);
 
     Ok(summary)
+}
+
+/// Cap on SHM payload buffered while a backfill runs, on top of the archive queue.
+const MAX_BACKFILL_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+
+/// The recordstream config for this run: the archive queue depth bounds the backfill SHM
+/// buffer by records, plus a fixed payload cap. Shared by the daemon, the CLI and reload.
+pub fn reader_config(config: &ArchiverRunConfig) -> RecordStreamConfig {
+    let mut stream_cfg = config.stream_config.clone();
+    stream_cfg.max_backfill_buffer_records = config.queue_records;
+    stream_cfg.max_backfill_buffer_bytes = MAX_BACKFILL_BUFFER_BYTES;
+    stream_cfg
 }
 
 async fn connect_with_state(config: &ArchiverRunConfig) -> Result<RecordStream, CrustArcError> {
@@ -903,7 +973,7 @@ async fn connect_with_state(config: &ArchiverRunConfig) -> Result<RecordStream, 
         None => None,
     };
 
-    let mut stream_cfg = config.stream_config.clone();
+    let mut stream_cfg = reader_config(config);
     if let Some(state) = loaded_state.as_ref() {
         state.apply_to_streams(&mut stream_cfg.streams);
     }
@@ -1005,5 +1075,17 @@ mod tests {
         assert_eq!(cp.wildcards[0].timestamp, None);
         assert!(cp.progress.is_empty());
         assert_eq!(cp.ring_epoch.as_deref(), Some("e2"));
+    }
+
+    /// A termination signal must set the stop flag before it wakes the archiver (#126).
+    #[tokio::test]
+    async fn termination_signal_sets_the_stop_flag_and_wakes_the_archiver() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(Notify::new());
+        stop_on(async {}, Arc::clone(&stop), Arc::clone(&shutdown));
+        tokio::time::timeout(std::time::Duration::from_secs(5), shutdown.notified())
+            .await
+            .expect("archiver not woken");
+        assert!(stop.load(Ordering::SeqCst));
     }
 }

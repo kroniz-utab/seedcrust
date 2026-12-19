@@ -629,21 +629,39 @@ pub async fn fetch_seedlink_time_tail(
             {
                 bytes = bytes.saturating_add(entry.raw_record.len() as u64);
                 if bytes > max_bytes {
-                    return Ok(None);
+                    return Ok(Ok(None));
                 }
                 raw_records.push(entry);
             }
         }
-        Ok::<Option<Vec<HotWaveformRecord>>, crust_recordstream::RecordStreamError>(Some(
-            raw_records,
-        ))
+        // The handler contract is that a 200 never silently omits hot data, and a refused station
+        // is not visible in the records received. Checked last: a reconnect can refuse one too.
+        let rejected = stream.rejected_stations().to_vec();
+        if !rejected.is_empty() {
+            return Ok(Err(rejected));
+        }
+        Ok::<
+            Result<Option<Vec<HotWaveformRecord>>, Vec<String>>,
+            crust_recordstream::RecordStreamError,
+        >(Ok(Some(raw_records)))
     })
     .await
     {
-        Ok(Ok(Some(recs))) => recs,
-        Ok(Ok(None)) => {
+        Ok(Ok(Ok(Some(recs)))) => recs,
+        Ok(Ok(Ok(None))) => {
             return HotQueryResult {
                 incomplete: Some(HotTailError::TooLarge),
+                ..Default::default()
+            };
+        }
+        Ok(Ok(Err(rejected))) => {
+            tracing::warn!(
+                endpoint = %addr,
+                stations = %rejected.join(", "),
+                "SeedLink hot-tail server rejected stations; refusing a partial result"
+            );
+            return HotQueryResult {
+                incomplete: Some(HotTailError::Unavailable),
                 ..Default::default()
             };
         }

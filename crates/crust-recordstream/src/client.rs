@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,6 +17,8 @@ use crust_slink_proto::{
 const MAX_CRLF_LINE_BYTES: usize = 4 * 1024;
 const MAX_RECV_BUF_BYTES: usize = SL_HEAD_SIZE_V4 + 255 + SL_MAX_PAYLOAD_LEN_V4;
 const MAX_OVERRUN_PROBE_RETRIES: usize = 8;
+/// SHM frames read per `fill_buffer` call while a backfill runs.
+const MAX_FILL_PER_CALL: usize = 256;
 const V3_SEQ_MODULUS: u64 = 1 << 24;
 const V3_SEQ_MASK: u64 = V3_SEQ_MODULUS - 1;
 const V3_SEQ_HALF: u64 = V3_SEQ_MODULUS / 2;
@@ -57,6 +59,10 @@ pub struct StreamRecord {
 pub const DEFAULT_MAX_INFO_PENDING_RECORDS: usize = 1024;
 /// Default maximum cumulative waveform payload bytes buffered while waiting for an `INFO` reply.
 pub const DEFAULT_MAX_INFO_PENDING_BYTES: usize = 16 * 1024 * 1024;
+/// Default maximum SHM records buffered while a backfill runs (matches the default ring size).
+pub const DEFAULT_MAX_BACKFILL_BUFFER_RECORDS: usize = 4096;
+/// Default maximum SHM payload bytes buffered while a backfill runs.
+pub const DEFAULT_MAX_BACKFILL_BUFFER_BYTES: usize = 16 * 1024 * 1024;
 
 /// Configuration for opening a [`RecordStream`].
 #[derive(Debug, Clone)]
@@ -80,6 +86,11 @@ pub struct RecordStreamConfig {
     pub max_info_pending_records: usize,
     /// Maximum interleaved waveform payload bytes buffered during `request_info()`.
     pub max_info_pending_bytes: usize,
+    /// Maximum SHM records buffered while a backfill runs. Past it SHM reading pauses until the
+    /// buffer drains; nothing is dropped.
+    pub max_backfill_buffer_records: usize,
+    /// Maximum SHM payload bytes buffered while a backfill runs (may overshoot by one record).
+    pub max_backfill_buffer_bytes: usize,
     /// `shm://` with a backfill endpoint: ask the server for its ring identity (`INFO ID`
     /// `ring_epoch`) at start and after every SHM overrun. A changed epoch means the ring was
     /// recreated, so checkpoints are discarded and the stream resumes from the oldest packet.
@@ -104,6 +115,8 @@ impl RecordStreamConfig {
             shm_overrun_headroom: None,
             max_info_pending_records: DEFAULT_MAX_INFO_PENDING_RECORDS,
             max_info_pending_bytes: DEFAULT_MAX_INFO_PENDING_BYTES,
+            max_backfill_buffer_records: DEFAULT_MAX_BACKFILL_BUFFER_RECORDS,
+            max_backfill_buffer_bytes: DEFAULT_MAX_BACKFILL_BUFFER_BYTES,
             check_ring_epoch: false,
         }
     }
@@ -128,6 +141,8 @@ struct ActiveSeedLinkConn {
     recv_buf: Vec<u8>,
     read_deadline: Option<tokio::time::Instant>,
     pending_write: Option<PendingWrite>,
+    /// `(station id, server message)` of every `STATION` the server refused.
+    rejected: Vec<(String, String)>,
 }
 
 struct ShmStreamFilterEntry {
@@ -207,6 +222,11 @@ impl ShmStreamFilter {
 struct ShmBackfillState {
     pending: bool,
     episode_counted: bool,
+    /// Stations refused by any connection of this episode: one accepted later resumes past the
+    /// records the other stations already advanced over.
+    rejected: BTreeSet<String>,
+    /// The buffer-full WARN was already logged this episode.
+    buffer_full_warned: bool,
     conn: Option<ActiveSeedLinkConn>,
     connecting: Option<ConnectFuture>,
     backoff: BackoffState,
@@ -222,6 +242,8 @@ impl ShmBackfillState {
         Self {
             pending: false,
             episode_counted: false,
+            rejected: BTreeSet::new(),
+            buffer_full_warned: false,
             conn: None,
             connecting: None,
             backoff: BackoffState::new(policy),
@@ -236,6 +258,8 @@ impl ShmBackfillState {
     fn start_episode(&mut self, start_seq: Option<u64>) {
         self.pending = true;
         self.episode_counted = false;
+        self.rejected.clear();
+        self.buffer_full_warned = false;
         self.conn = None;
         self.connecting = None;
         self.backoff.reset();
@@ -255,6 +279,7 @@ impl ShmBackfillState {
             .unwrap_or(0);
         self.pending = false;
         self.episode_counted = false;
+        self.buffer_full_warned = false;
         self.conn = None;
         self.connecting = None;
         self.backoff.reset();
@@ -270,12 +295,83 @@ struct ShmTransportState {
     backfill_endpoint: Option<SeedLinkEndpoint>,
     backfill: ShmBackfillState,
     filter: ShmStreamFilter,
-    lookahead: Option<WaveformEnvelope>,
+    /// SHM records read in order while a backfill runs, delivered after it.
+    buffer: VecDeque<WaveformEnvelope>,
+    /// Payload bytes held in `buffer`.
+    buffer_bytes: usize,
+    /// An `OverrunGap` seen while buffering, replayed once the buffer drains.
+    pending_overrun: Option<u64>,
     shm_synced: bool,
+    /// The ring was recreated by a restarted writer; the next frame may carry a reset sequence.
+    writer_replaced: bool,
     last_seen_shm_seq: Option<u64>,
     epoch_probe_due: bool,
     /// Set after a failed probe so an unreachable server is retried once per backoff step, not per poll.
     epoch_probe_retry_at: Option<tokio::time::Instant>,
+}
+
+impl ShmTransportState {
+    fn push_buffered(&mut self, env: WaveformEnvelope) {
+        self.buffer_bytes = self.buffer_bytes.saturating_add(env.record.len());
+        self.buffer.push_back(env);
+    }
+
+    fn pop_buffered(&mut self) -> Option<WaveformEnvelope> {
+        let env = self.buffer.pop_front()?;
+        self.buffer_bytes = self.buffer_bytes.saturating_sub(env.record.len());
+        if self.buffer.is_empty() {
+            // Release the deque's capacity once drained.
+            self.buffer = VecDeque::new();
+            self.buffer_bytes = 0;
+        }
+        Some(env)
+    }
+
+    /// Read SHM into the buffer while a backfill runs, so the ring keeps draining and the
+    /// backfill only fetches what the ring no longer holds.
+    ///
+    /// Stops on `Empty`, on an overrun (stored in `pending_overrun` and replayed once the buffer
+    /// drains), and on a full buffer. Never appends after `pending_overrun` is set, so the buffer
+    /// stays contiguous from one SHM file. Overflow keeps the oldest records and drops nothing:
+    /// SHM reading just pauses until the buffer drains.
+    fn fill_buffer(
+        &mut self,
+        max_records: usize,
+        max_bytes: usize,
+    ) -> Result<(), RecordStreamError> {
+        if self.pending_overrun.is_some() {
+            return Ok(());
+        }
+        for _ in 0..MAX_FILL_PER_CALL {
+            if self.buffer.len() >= max_records || self.buffer_bytes >= max_bytes {
+                if !self.backfill.buffer_full_warned {
+                    self.backfill.buffer_full_warned = true;
+                    warn!(
+                        kind = "backfill_buffer_full",
+                        records = self.buffer.len(),
+                        bytes = self.buffer_bytes,
+                        max_records,
+                        max_bytes,
+                        "shm:// backfill buffer full; pausing SHM reads until it drains"
+                    );
+                }
+                break;
+            }
+            match self.reader.try_read()? {
+                ReadOutcome::Frame(frame) => {
+                    let env = WaveformEnvelope::from_ipc_frame(&frame)?;
+                    self.shm_synced = true;
+                    self.push_buffered(env);
+                }
+                ReadOutcome::Empty => break,
+                ReadOutcome::OverrunGap { missed } => {
+                    self.pending_overrun = Some(missed);
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 struct SeedLinkTransportState {
@@ -304,6 +400,8 @@ pub struct RecordStream {
     backfill_events: u64,
     /// Last known server ring identity (opaque string); persisted in the state file.
     ring_epoch: Option<String>,
+    /// Stations refused by the latest connection, so reconnects only log changes.
+    rejected_stations: Vec<String>,
 }
 
 impl RecordStream {
@@ -335,8 +433,11 @@ impl RecordStream {
                         backfill_endpoint: backfill.as_deref().cloned(),
                         backfill: ShmBackfillState::new(backoff_policy),
                         filter,
-                        lookahead: None,
+                        buffer: VecDeque::new(),
+                        buffer_bytes: 0,
+                        pending_overrun: None,
                         shm_synced: false,
+                        writer_replaced: false,
                         last_seen_shm_seq: None,
                         epoch_probe_due: config.check_ring_epoch && backfill.is_some(),
                         epoch_probe_retry_at: None,
@@ -346,6 +447,7 @@ impl RecordStream {
                     last_seq: initial_last_seq,
                     backfill_events: 0,
                     ring_epoch: None,
+                    rejected_stations: Vec::new(),
                 })
             }
             StreamEndpoint::Auto { shm_path, remote } => {
@@ -361,8 +463,11 @@ impl RecordStream {
                             backfill_endpoint: Some(remote.clone()),
                             backfill: ShmBackfillState::new(backoff_policy),
                             filter,
-                            lookahead: None,
+                            buffer: VecDeque::new(),
+                            buffer_bytes: 0,
+                            pending_overrun: None,
                             shm_synced: false,
+                            writer_replaced: false,
                             last_seen_shm_seq: None,
                             epoch_probe_due: config.check_ring_epoch,
                             epoch_probe_retry_at: None,
@@ -372,6 +477,7 @@ impl RecordStream {
                         last_seq: initial_last_seq,
                         backfill_events: 0,
                         ring_epoch: None,
+                        rejected_stations: Vec::new(),
                     });
                 }
 
@@ -398,6 +504,7 @@ impl RecordStream {
                     last_seq: initial_last_seq,
                     backfill_events: 0,
                     ring_epoch: None,
+                    rejected_stations: Vec::new(),
                 };
                 stream.ensure_seedlink_connected(None).await?;
                 Ok(stream)
@@ -420,6 +527,7 @@ impl RecordStream {
                     last_seq: initial_last_seq,
                     backfill_events: 0,
                     ring_epoch: None,
+                    rejected_stations: Vec::new(),
                 };
                 stream.ensure_seedlink_connected(None).await?;
                 Ok(stream)
@@ -471,6 +579,7 @@ impl RecordStream {
             last_seq: None,
             backfill_events: 0,
             ring_epoch: None,
+            rejected_stations: Vec::new(),
         })
     }
 
@@ -557,6 +666,11 @@ impl RecordStream {
     /// Last known server ring identity, if any.
     pub fn ring_epoch(&self) -> Option<&str> {
         self.ring_epoch.as_deref()
+    }
+
+    /// Stations the upstream refused during the latest connection.
+    pub fn rejected_stations(&self) -> &[String] {
+        &self.rejected_stations
     }
 
     /// Export current per-stream progress as a [`StateFile`] and write it atomically to `path`.
@@ -852,13 +966,22 @@ impl RecordStream {
             };
 
             if backfill_pending {
-                if let Some(rec) = self.step_shm_backfill(io_timeout).await? {
+                if let TransportState::Shm(shm) = &mut self.transport {
+                    shm.fill_buffer(
+                        self.config.max_backfill_buffer_records,
+                        self.config.max_backfill_buffer_bytes,
+                    )?;
+                }
+                // Cancel-safe: connect, retry deadline and recv state live in the backfill state.
+                if let Ok(res) = timeout(poll_interval, self.step_shm_backfill(io_timeout)).await
+                    && let Some(rec) = res?
+                {
                     return Ok(Some(rec));
                 }
                 continue;
             }
 
-            // 2. Read from lookahead or local SHM ringbuffer.
+            // 2. Read from the backfill buffer or the local SHM ringbuffer.
             let should_sleep = {
                 let TransportState::Shm(shm) = &mut self.transport else {
                     return Err(RecordStreamError::InvalidConfig(
@@ -867,12 +990,32 @@ impl RecordStream {
                 };
 
                 let mut sleep = false;
-                let maybe_env = if let Some(env) = shm.lookahead.take() {
+                let pending_overrun = if shm.buffer.is_empty() {
+                    shm.pending_overrun.take()
+                } else {
+                    None
+                };
+                let maybe_env = if let Some(env) = shm.pop_buffered() {
                     Some(env)
+                } else if let Some(missed) = pending_overrun {
+                    // Replay an overrun seen while buffering, now that the buffer is drained.
+                    handle_shm_overrun(
+                        shm,
+                        missed,
+                        &mut self.last_seq,
+                        &mut self.session,
+                        self.config.check_ring_epoch,
+                    )?;
+                    None
                 } else {
                     match shm.reader.try_read()? {
                         ReadOutcome::Frame(frame) => {
                             let env = WaveformEnvelope::from_ipc_frame(&frame)?;
+                            if std::mem::take(&mut shm.writer_replaced)
+                                && is_sequence_reset(self.last_seq, shm, env.sequence)
+                            {
+                                reset_watermark(&mut self.last_seq, shm, &mut self.session);
+                            }
                             // Detect startup StateFile -> SHM gap on the first surviving SHM frame.
                             if !shm.shm_synced {
                                 shm.shm_synced = true;
@@ -888,12 +1031,13 @@ impl RecordStream {
                                         "shm:// startup gap detected relative to checkpointed last_seq"
                                     );
                                     if let Some(ep) = shm.backfill_endpoint.as_ref() {
-                                        shm.lookahead = Some(env);
+                                        let (host, port, tls) = (ep.host.clone(), ep.port, ep.tls);
+                                        shm.push_buffered(env);
                                         shm.backfill.start_episode(self.last_seq);
                                         info!(
-                                            host = %ep.host,
-                                            port = ep.port,
-                                            tls = ep.tls,
+                                            host = %host,
+                                            port,
+                                            tls,
                                             last_seq = ?self.last_seq,
                                             "starting shm:// SeedLink backfill"
                                         );
@@ -918,96 +1062,13 @@ impl RecordStream {
                             None
                         }
                         ReadOutcome::OverrunGap { missed } => {
-                            // A recreated ring reattaches as an overrun; re-verify its identity.
-                            shm.epoch_probe_due =
-                                self.config.check_ring_epoch && shm.backfill_endpoint.is_some();
-                            let watermark =
-                                self.last_seq.into_iter().chain(shm.last_seen_shm_seq).max();
-                            let mut initiate_backfill = false;
-                            let mut total_missed = missed;
-                            let mut probe_retries = 0usize;
-
-                            loop {
-                                match shm.reader.try_read()? {
-                                    ReadOutcome::Frame(frame) => {
-                                        let env = WaveformEnvelope::from_ipc_frame(&frame)?;
-                                        shm.shm_synced = true;
-                                        if let Some(wm) = watermark {
-                                            if env.sequence > wm.saturating_add(1) {
-                                                warn!(
-                                                    missed = total_missed,
-                                                    last_seq = ?self.last_seq,
-                                                    shm_seq = env.sequence,
-                                                    "shm:// OverrunGap detected"
-                                                );
-                                                shm.lookahead = Some(env);
-                                                initiate_backfill = true;
-                                            } else {
-                                                info!(
-                                                    missed = total_missed,
-                                                    last_seq = ?self.last_seq,
-                                                    shm_seq = env.sequence,
-                                                    "shm:// OverrunGap already covered by last_seq; draining SHM without backfill"
-                                                );
-                                                shm.lookahead = Some(env);
-                                            }
-                                        } else {
-                                            warn!(
-                                                missed = total_missed,
-                                                last_seq = ?self.last_seq,
-                                                shm_seq = env.sequence,
-                                                "shm:// OverrunGap detected"
-                                            );
-                                            shm.lookahead = Some(env);
-                                            initiate_backfill = true;
-                                        }
-                                        break;
-                                    }
-                                    ReadOutcome::OverrunGap { missed: more } => {
-                                        total_missed = total_missed.saturating_add(more);
-                                        probe_retries += 1;
-                                        if probe_retries >= MAX_OVERRUN_PROBE_RETRIES {
-                                            shm.shm_synced = true;
-                                            warn!(
-                                                missed = total_missed,
-                                                last_seq = ?self.last_seq,
-                                                "shm:// OverrunGap detected under sustained write pressure"
-                                            );
-                                            initiate_backfill = true;
-                                            break;
-                                        }
-                                    }
-                                    ReadOutcome::Empty => {
-                                        shm.shm_synced = true;
-                                        warn!(
-                                            missed = total_missed,
-                                            last_seq = ?self.last_seq,
-                                            "shm:// OverrunGap detected"
-                                        );
-                                        initiate_backfill = true;
-                                        break;
-                                    }
-                                }
-                            }
-
-                            if initiate_backfill {
-                                if let Some(ep) = shm.backfill_endpoint.as_ref() {
-                                    shm.backfill.start_episode(self.last_seq);
-                                    info!(
-                                        host = %ep.host,
-                                        port = ep.port,
-                                        tls = ep.tls,
-                                        last_seq = ?self.last_seq,
-                                        "starting shm:// SeedLink backfill"
-                                    );
-                                } else {
-                                    warn!(
-                                        missed = total_missed,
-                                        last_seq = ?self.last_seq,
-                                        "shm:// OverrunGap cannot be backfilled: no backfill endpoint configured"
-                                    );
-                                }
-                            }
+                            handle_shm_overrun(
+                                shm,
+                                missed,
+                                &mut self.last_seq,
+                                &mut self.session,
+                                self.config.check_ring_epoch,
+                            )?;
                             None
                         }
                     }
@@ -1071,11 +1132,16 @@ impl RecordStream {
         if old == new {
             return;
         }
+        let buffered_dropped = match &self.transport {
+            TransportState::Shm(shm) => shm.buffer.len(),
+            _ => 0,
+        };
         warn!(
             kind = "ring_reset",
             old_epoch = %old,
             new_epoch = %new,
             last_seq = ?self.last_seq,
+            buffered_dropped,
             "ring_loss"
         );
         self.last_seq = None;
@@ -1089,8 +1155,29 @@ impl RecordStream {
             st.last_seq = Some(SL_ALL_DATA_SEQUENCE);
             st.last_timestamp = None;
         }
-        if let TransportState::Shm(shm) = &mut self.transport {
+        let shm_path = match &self.config.endpoint {
+            StreamEndpoint::Shm { path, .. } => Some(path),
+            StreamEndpoint::Auto { shm_path, .. } => Some(shm_path),
+            StreamEndpoint::SeedLink(_) => None,
+        };
+        if let (TransportState::Shm(shm), Some(path)) = (&mut self.transport, shm_path) {
             shm.last_seen_shm_seq = None;
+            // Frames buffered from the old ring carry its Sequences: keep none of them.
+            shm.buffer = VecDeque::new();
+            shm.buffer_bytes = 0;
+            shm.pending_overrun = None;
+            // The server recreates its SHM file before it listens, so the path already names the
+            // new ring. Read it from its oldest frame: the server's ring may hold less.
+            match open_shm_reader(path, self.config.shm_overrun_headroom) {
+                Ok(reader) => shm.reader = reader,
+                Err(err) => {
+                    warn!(error = %err, "shm:// could not reopen the recreated ring");
+                    // Never deliver what is left of the old ring under the new epoch.
+                    if let Err(err) = shm.reader.seek_to_head() {
+                        warn!(error = %err, "shm:// could not skip the old ring");
+                    }
+                }
+            }
             shm.backfill.start_episode(None);
         }
     }
@@ -1208,7 +1295,11 @@ impl RecordStream {
 
             match connect_res {
                 Ok(new_conn) => {
+                    note_rejected_stations(&mut self.rejected_stations, &new_conn.rejected);
                     let should_count = if let TransportState::Shm(shm) = &mut self.transport {
+                        shm.backfill
+                            .rejected
+                            .extend(new_conn.rejected.iter().map(|(id, _)| id.clone()));
                         shm.backfill.conn = Some(new_conn);
                         if !shm.backfill.episode_counted {
                             shm.backfill.episode_counted = true;
@@ -1266,16 +1357,8 @@ impl RecordStream {
 
         match pkt_res {
             Ok(RawPacket::End) => {
-                let last_seq = self.last_seq;
                 if let TransportState::Shm(shm) = &mut self.transport {
-                    let (recovered, duration_ms) = shm.backfill.finish_episode();
-                    clear_stale_lookahead(shm, last_seq);
-                    info!(
-                        recovered,
-                        duration_ms,
-                        last_seq = ?self.last_seq,
-                        "completed shm:// SeedLink backfill"
-                    );
+                    complete_shm_backfill(shm, self.last_seq);
                 }
                 Ok(None)
             }
@@ -1314,6 +1397,19 @@ impl RecordStream {
                                 "skipping corrupt miniSEED record during shm:// SeedLink backfill"
                             );
                             if let Some(seq) = resolved_seq {
+                                let hand_over = match &self.transport {
+                                    TransportState::Shm(shm) => shm
+                                        .buffer
+                                        .front()
+                                        .is_some_and(|front| seq >= front.sequence),
+                                    _ => false,
+                                };
+                                if hand_over {
+                                    if let TransportState::Shm(shm) = &mut self.transport {
+                                        complete_shm_backfill(shm, self.last_seq);
+                                    }
+                                    return Ok(None);
+                                }
                                 self.advance_skipped_sequence(seq, meta.station_id.as_deref());
                             }
                         }
@@ -1370,10 +1466,15 @@ impl RecordStream {
                     && !shm.backfill.gap_checked
                 {
                     shm.backfill.gap_checked = true;
+                    // Only count the gap up to the buffer's front: the buffer covers the rest.
+                    let gap_seq = shm
+                        .buffer
+                        .front()
+                        .map_or(resolved_seq, |front| resolved_seq.min(front.sequence));
                     if conn_proto == ProtocolVersion::V4_0
                         && is_plain_wildcard(&self.config.streams)
                         && let Some(resume) = shm.backfill.start_seq
-                        && let Some(skipped) = backfill_gap_skipped(resume, resolved_seq)
+                        && let Some(skipped) = backfill_gap_skipped(resume, gap_seq)
                     {
                         let total = record_ring_loss("backfill_gap", skipped);
                         warn!(
@@ -1381,12 +1482,23 @@ impl RecordStream {
                             skipped,
                             total,
                             resume_seq = resume,
-                            first_seq = resolved_seq,
+                            first_seq = gap_seq,
                             station_id = %rec.station_id,
                             protocol = "v4",
                             "ring_loss"
                         );
                     }
+                }
+
+                // The buffer already holds this Sequence and everything after it: hand over.
+                if let TransportState::Shm(shm) = &mut self.transport
+                    && shm
+                        .buffer
+                        .front()
+                        .is_some_and(|front| resolved_seq >= front.sequence)
+                {
+                    complete_shm_backfill(shm, self.last_seq);
+                    return Ok(None);
                 }
 
                 if !matches {
@@ -1502,6 +1614,7 @@ impl RecordStream {
 
             match connect_res {
                 Ok(new_conn) => {
+                    note_rejected_stations(&mut self.rejected_stations, &new_conn.rejected);
                     self.session.protocol = Some(new_conn.protocol);
                     sl.next_retry_at = None;
                     sl.awaiting_keepalive = false;
@@ -1511,6 +1624,12 @@ impl RecordStream {
                 Err(e @ RecordStreamError::AuthFailed(_))
                 | Err(e @ RecordStreamError::InvalidConfig(_))
                 | Err(e @ RecordStreamError::TlsConfig(_)) => {
+                    return Err(e);
+                }
+                // At startup this is a configuration mistake; later it may be an upstream hiccup.
+                Err(e @ RecordStreamError::NoStationsAccepted(_))
+                    if self.session.protocol.is_none() =>
+                {
                     return Err(e);
                 }
                 Err(e) => {
@@ -1810,15 +1929,28 @@ fn finish_shm_backfill_if_trailing_end(shm: &mut ShmTransportState, last_seq: Op
         && &conn.recv_buf[..3] == b"END"
     {
         conn.recv_buf.drain(..3);
-        let (recovered, duration_ms) = shm.backfill.finish_episode();
-        clear_stale_lookahead(shm, last_seq);
-        info!(
-            recovered,
-            duration_ms,
-            last_seq = ?last_seq,
-            "completed shm:// SeedLink backfill"
+        complete_shm_backfill(shm, last_seq);
+    }
+}
+
+/// End the current backfill episode. The buffer stays: its records are still delivered next.
+fn complete_shm_backfill(shm: &mut ShmTransportState, last_seq: Option<u64>) {
+    // Waiting for a refused station would stall every other one, so report its hole every time.
+    if !shm.backfill.rejected.is_empty() {
+        warn!(
+            kind = "backfill_station_rejected",
+            stations = ?shm.backfill.rejected,
+            resume_seq = ?shm.backfill.start_seq,
+            "shm:// backfill finished, but the server rejected stations during it; their missed records may not be recovered"
         );
     }
+    let (recovered, duration_ms) = shm.backfill.finish_episode();
+    info!(
+        recovered,
+        duration_ms,
+        last_seq = ?last_seq,
+        "completed shm:// SeedLink backfill"
+    );
 }
 
 fn parse_header_meta(record: &[u8]) -> (char, Option<String>) {
@@ -1927,10 +2059,58 @@ async fn flush_pending_write(conn: &mut ActiveSeedLinkConn) -> Result<(), Record
 
 async fn connect_and_negotiate_owned(
     endpoint: SeedLinkEndpoint,
-    hs: ClientHandshake,
+    mut hs: ClientHandshake,
     io_timeout: Duration,
 ) -> Result<ActiveSeedLinkConn, RecordStreamError> {
-    connect_and_negotiate(&endpoint, &hs, io_timeout).await
+    let mut rejected = Vec::new();
+    loop {
+        let mut conn = connect_and_negotiate(&endpoint, &hs, io_timeout).await?;
+        // v3 skips a refused station in place; only v4 has to start over.
+        if conn.protocol == ProtocolVersion::V3_1 || conn.rejected.is_empty() {
+            conn.rejected.append(&mut rejected);
+            return Ok(conn);
+        }
+        // The pipelined SELECT/DATA of a refused v4 station may have changed the previous
+        // station's subscription, so negotiate the accepted ones on a clean connection.
+        hs.streams
+            .retain(|st| !conn.rejected.iter().any(|(id, _)| *id == st.station_id));
+        rejected.append(&mut conn.rejected);
+        if hs.streams.is_empty() {
+            return Err(no_stations_accepted(&rejected));
+        }
+    }
+}
+
+fn no_stations_accepted(rejected: &[(String, String)]) -> RecordStreamError {
+    let list: Vec<String> = rejected
+        .iter()
+        .map(|(id, reason)| format!("{id} ({reason})"))
+        .collect();
+    RecordStreamError::NoStationsAccepted(list.join(", "))
+}
+
+/// Log stations that became refused or accepted since the previous connection.
+fn note_rejected_stations(known: &mut Vec<String>, rejected: &[(String, String)]) {
+    for (station_id, reason) in rejected {
+        if !known.contains(station_id) {
+            warn!(%station_id, %reason, "SeedLink server rejected station; continuing without it");
+        }
+    }
+    for station_id in known.iter() {
+        if !rejected.iter().any(|(id, _)| id == station_id) {
+            info!(%station_id, "SeedLink server accepts station again");
+        }
+    }
+    *known = rejected.iter().map(|(id, _)| id.clone()).collect();
+}
+
+fn reject_reason(reply: ServerReply) -> Option<String> {
+    match reply {
+        ServerReply::Error {
+            message, extended, ..
+        } => Some(message.or(extended).unwrap_or_else(|| "ERROR".into())),
+        _ => None,
+    }
 }
 
 enum RawPacket {
@@ -2049,6 +2229,7 @@ async fn connect_and_negotiate(
     })?;
 
     // 2. SLPROTO / CAPABILITIES / USERAGENT / AUTH / BATCH
+    let mut batch_active = false;
     if proto == ProtocolVersion::V4_0 {
         let cmd = Command::SlProto { major: 4, minor: 0 }.to_wire(proto)?;
         write_all_timed(&mut stream, cmd.as_bytes(), io_timeout).await?;
@@ -2086,10 +2267,15 @@ async fn connect_and_negotiate(
         if hs.batch_mode && !hs.info_only {
             let batch_cmd = Command::Batch.to_wire(proto)?;
             write_all_timed(&mut stream, batch_cmd.as_bytes(), io_timeout).await?;
-            let _ =
+            let reply =
                 ServerReply::parse(&read_crlf_line(&mut stream, &mut recv_buf, io_timeout).await?)?;
+            // A rejected BATCH is not an error: the server stays in acknowledged mode and
+            // replies to every command, so keep reading acks (mirrors libslink).
+            batch_active = reply.is_ok();
         }
     }
+
+    let mut rejected: Vec<(String, String)> = Vec::new();
 
     // 3. Stream negotiation (STATION / SELECT / DATA / FETCH / TIME / END / ENDFETCH)
     if !hs.info_only {
@@ -2105,6 +2291,7 @@ async fn connect_and_negotiate(
                 (&commands[..], None)
             };
 
+            let mut skipping = false;
             for chunk in pipeline.chunks(100) {
                 let mut batch_wire = String::new();
                 for c in chunk {
@@ -2115,7 +2302,13 @@ async fn connect_and_negotiate(
                     let reply = ServerReply::parse(
                         &read_crlf_line(&mut stream, &mut recv_buf, io_timeout).await?,
                     )?;
-                    if let ServerReply::Error { code, message, .. } = reply {
+                    if let Command::Station(arg) = c {
+                        let reason = reject_reason(reply);
+                        skipping = reason.is_some();
+                        rejected.extend(reason.map(|r| (arg.to_station_id(), r)));
+                        continue;
+                    }
+                    if !skipping && let ServerReply::Error { code, message, .. } = reply {
                         return Err(RecordStreamError::Protocol(ProtoError::InvalidCommand(
                             format!("{c:?} rejected ({code:?}): {}", message.unwrap_or_default()),
                         )));
@@ -2123,7 +2316,9 @@ async fn connect_and_negotiate(
                 }
             }
 
-            if let Some(end_cmd) = terminator {
+            if rejected.is_empty()
+                && let Some(end_cmd) = terminator
+            {
                 let wire = end_cmd.to_wire(proto)?;
                 write_all_timed(&mut stream, wire.as_bytes(), io_timeout).await?;
             }
@@ -2132,14 +2327,26 @@ async fn connect_and_negotiate(
                 && !commands
                     .iter()
                     .any(|c| matches!(c, Command::Station(_) | Command::End));
+            let mut skipping = false;
+            let mut accepted = 0usize;
             for cmd in &commands {
+                match cmd {
+                    Command::Station(_) => skipping = false,
+                    Command::End if accepted == 0 && !rejected.is_empty() => {
+                        return Err(no_stations_accepted(&rejected));
+                    }
+                    Command::End => {}
+                    // Some servers would apply this to the previously accepted station.
+                    _ if skipping => continue,
+                    _ => {}
+                }
                 let wire = cmd.to_wire(proto)?;
                 write_all_timed(&mut stream, wire.as_bytes(), io_timeout).await?;
                 let expects_ack = match cmd {
-                    Command::Select(_) => !hs.batch_mode || is_uni,
-                    Command::Station(_) => !hs.batch_mode,
+                    Command::Select(_) => !batch_active || is_uni,
+                    Command::Station(_) => !batch_active,
                     Command::Data { .. } | Command::Fetch { .. } | Command::Time { .. } => {
-                        !is_uni && !hs.batch_mode
+                        !is_uni && !batch_active
                     }
                     Command::End => false,
                     _ => false,
@@ -2148,7 +2355,15 @@ async fn connect_and_negotiate(
                     let reply = ServerReply::parse(
                         &read_crlf_line(&mut stream, &mut recv_buf, io_timeout).await?,
                     )?;
-                    if !reply.is_ok()
+                    if let Command::Station(arg) = cmd {
+                        match reject_reason(reply) {
+                            Some(reason) => {
+                                skipping = true;
+                                rejected.push((arg.to_station_id(), reason));
+                            }
+                            None => accepted += 1,
+                        }
+                    } else if !reply.is_ok()
                         && matches!(
                             cmd,
                             Command::Select(_)
@@ -2172,6 +2387,7 @@ async fn connect_and_negotiate(
         recv_buf,
         read_deadline: None,
         pending_write: None,
+        rejected,
     })
 }
 
@@ -2329,6 +2545,27 @@ fn open_shm_reader(
     Ok(reader.with_overrun_headroom(headroom))
 }
 
+/// A restarted writer (ring replaced) that numbers below everything already seen has lost its
+/// persistent state: the old watermark would drop all of its records as duplicates.
+fn is_sequence_reset(last_seq: Option<u64>, shm: &ShmTransportState, seq: u64) -> bool {
+    last_seq
+        .into_iter()
+        .chain(shm.last_seen_shm_seq)
+        .max()
+        .is_some_and(|wm| seq < wm)
+}
+
+fn reset_watermark(
+    last_seq: &mut Option<u64>,
+    shm: &mut ShmTransportState,
+    session: &mut ClientSession,
+) {
+    warn!(last_seq = ?last_seq, "shm:// writer restarted with lower sequence; resetting watermark");
+    *last_seq = None;
+    shm.last_seen_shm_seq = None;
+    session.progress.clear();
+}
+
 /// Normal SHM/backfill overlap drops are small; a drop this far below `last_seq` means the ring was reset.
 const SEQ_REGRESSION_THRESHOLD: u64 = 1_000_000;
 const RING_EPOCH_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -2432,12 +2669,120 @@ fn note_seq_regressed(station_id: &str, seq: u64, last_seq: u64, path: &'static 
     }
 }
 
-fn clear_stale_lookahead(shm: &mut ShmTransportState, last_seq: Option<u64>) {
-    if let (Some(last), Some(env)) = (last_seq, shm.lookahead.as_ref())
-        && env.sequence <= last
-    {
-        shm.lookahead = None;
+/// An `OverrunGap` was seen: re-verify the ring identity, probe for the first surviving frame,
+/// and start a backfill when the gap is real.
+fn handle_shm_overrun(
+    shm: &mut ShmTransportState,
+    missed: u64,
+    last_seq_ref: &mut Option<u64>,
+    session: &mut ClientSession,
+    check_ring_epoch: bool,
+) -> Result<(), RecordStreamError> {
+    // A recreated ring reattaches as an overrun; re-verify its identity.
+    shm.epoch_probe_due = check_ring_epoch && shm.backfill_endpoint.is_some();
+    let last_seq = *last_seq_ref;
+    // missed == 0 signals ring replacement; probe reads may overrun before a frame lands.
+    let mut writer_replaced = std::mem::take(&mut shm.writer_replaced) || missed == 0;
+    let watermark = last_seq.into_iter().chain(shm.last_seen_shm_seq).max();
+    let mut initiate_backfill = false;
+    let mut total_missed = missed;
+    let mut probe_retries = 0usize;
+
+    loop {
+        match shm.reader.try_read()? {
+            ReadOutcome::Frame(frame) => {
+                let env = WaveformEnvelope::from_ipc_frame(&frame)?;
+                shm.shm_synced = true;
+                if writer_replaced && is_sequence_reset(last_seq, shm, env.sequence) {
+                    reset_watermark(last_seq_ref, shm, session);
+                    shm.push_buffered(env);
+                } else if let Some(wm) = watermark {
+                    if env.sequence > wm.saturating_add(1) {
+                        warn!(
+                            missed = total_missed,
+                            last_seq = ?last_seq,
+                            shm_seq = env.sequence,
+                            "shm:// OverrunGap detected"
+                        );
+                        shm.push_buffered(env);
+                        initiate_backfill = true;
+                    } else {
+                        info!(
+                            missed = total_missed,
+                            last_seq = ?last_seq,
+                            shm_seq = env.sequence,
+                            "shm:// OverrunGap already covered by last_seq; draining SHM without backfill"
+                        );
+                        shm.push_buffered(env);
+                    }
+                } else {
+                    warn!(
+                        missed = total_missed,
+                        last_seq = ?last_seq,
+                        shm_seq = env.sequence,
+                        "shm:// OverrunGap detected"
+                    );
+                    shm.push_buffered(env);
+                    initiate_backfill = true;
+                }
+                break;
+            }
+            ReadOutcome::OverrunGap { missed: more } => {
+                writer_replaced |= more == 0;
+                total_missed = total_missed.saturating_add(more);
+                probe_retries += 1;
+                if probe_retries >= MAX_OVERRUN_PROBE_RETRIES {
+                    shm.shm_synced = true;
+                    shm.writer_replaced = writer_replaced;
+                    warn!(
+                        missed = total_missed,
+                        last_seq = ?last_seq,
+                        "shm:// OverrunGap detected under sustained write pressure"
+                    );
+                    initiate_backfill = true;
+                    break;
+                }
+            }
+            ReadOutcome::Empty if writer_replaced => {
+                // New ring still empty: nothing is known missed, so let the next frame run the
+                // startup gap check against `last_seq` instead of backfilling now.
+                shm.shm_synced = false;
+                shm.writer_replaced = true;
+                break;
+            }
+            ReadOutcome::Empty => {
+                shm.shm_synced = true;
+                warn!(
+                    missed = total_missed,
+                    last_seq = ?last_seq,
+                    "shm:// OverrunGap detected"
+                );
+                initiate_backfill = true;
+                break;
+            }
+        }
     }
+
+    if initiate_backfill {
+        if let Some(ep) = shm.backfill_endpoint.as_ref() {
+            let (host, port, tls) = (ep.host.clone(), ep.port, ep.tls);
+            shm.backfill.start_episode(last_seq);
+            info!(
+                host = %host,
+                port,
+                tls,
+                last_seq = ?last_seq,
+                "starting shm:// SeedLink backfill"
+            );
+        } else {
+            warn!(
+                missed = total_missed,
+                last_seq = ?last_seq,
+                "shm:// OverrunGap cannot be backfilled: no backfill endpoint configured"
+            );
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2503,6 +2848,7 @@ mod tests {
             recv_buf: Vec::new(),
             read_deadline: None,
             pending_write: None,
+            rejected: Vec::new(),
         };
         tokio::spawn(async move {
             let mut hdr = Vec::with_capacity(17);
@@ -2533,6 +2879,7 @@ mod tests {
             recv_buf: Vec::new(),
             read_deadline: None,
             pending_write: None,
+            rejected: Vec::new(),
         };
         let writer = tokio::spawn(async move {
             let mut hdr = Vec::with_capacity(17 + 255);

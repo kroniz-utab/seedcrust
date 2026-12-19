@@ -535,6 +535,8 @@ pub struct IndexConfig {
     pub watch_queue_capacity: usize,
     /// Files per commit in watcher flushes and scans.
     pub batch_max_files: usize,
+    /// Planned `sections` plus `spans` rows per commit; `0` disables the row cap.
+    pub batch_max_sections_and_spans: usize,
     /// Pause between commits of the startup and reload scans; `0` disables it.
     pub scan_pause_ms: u64,
     /// SQLite `wal_autocheckpoint`, in pages.
@@ -563,6 +565,7 @@ impl Default for IndexConfig {
             watch_flush_max_ms: 30_000,
             watch_queue_capacity: 8192,
             batch_max_files: 512,
+            batch_max_sections_and_spans: 16_384,
             scan_pause_ms: 50,
             wal_autocheckpoint_pages: 10_000,
         }

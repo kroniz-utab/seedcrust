@@ -46,6 +46,7 @@ idle_timeout_secs = 300
 
 # Records the stream reader may queue ahead of the archive writer (>= 1). When full the reader
 # blocks; the ring still holds the data. Worst case ~700 B per record (131072 ~= 90 MiB).
+# Also bounds the SHM records buffered during a SeedLink backfill, on top of a 64 MiB payload cap.
 queue_records = 131072
 
 # Network reconnect & I/O timeouts in seconds (-nt / -nd / -k)

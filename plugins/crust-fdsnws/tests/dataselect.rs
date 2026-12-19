@@ -251,16 +251,30 @@ async fn setup_indexed_state(
 async fn spawn_mock_seedlink_server(
     packets: Vec<(String, u64, Vec<u8>)>,
 ) -> (String, tokio::task::JoinHandle<()>) {
+    spawn_mock_seedlink_server_rejecting(packets, Vec::new(), false).await
+}
+
+/// Like [`spawn_mock_seedlink_server`], but answers `ERROR` to the `STATION` of each id in
+/// `rejected`. With `drop_first`, nothing is refused until the first transfer was cut before
+/// `END`, so the stations are only refused on the reconnect.
+async fn spawn_mock_seedlink_server_rejecting(
+    packets: Vec<(String, u64, Vec<u8>)>,
+    rejected: Vec<String>,
+    drop_first: bool,
+) -> (String, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let url = format!("slink://{addr}");
 
     let handle = tokio::spawn(async move {
+        let cut_next = Arc::new(std::sync::atomic::AtomicBool::new(drop_first));
         loop {
             let Ok((mut socket, _)) = listener.accept().await else {
                 break;
             };
             let pkts = packets.clone();
+            let rejected = rejected.clone();
+            let cut_next = Arc::clone(&cut_next);
             tokio::spawn(async move {
                 let mut session = ServerSession::new(false);
                 let mut buf = Vec::with_capacity(4096);
@@ -289,7 +303,25 @@ async fn spawn_mock_seedlink_server(
                     while let Some((line_bytes, _, consumed)) = try_read_command_line(&buf) {
                         let line = String::from_utf8_lossy(line_bytes).into_owned();
                         buf.drain(..consumed);
-                        let actions = session.handle_command(&line);
+                        // A refused STATION never creates a server slot, as on a real server.
+                        let refused = line
+                            .split_ascii_whitespace()
+                            .nth(1)
+                            .is_some_and(|id| rejected.iter().any(|r| r == id));
+                        let actions = if refused
+                            && line.starts_with("STATION")
+                            && !cut_next.load(std::sync::atomic::Ordering::SeqCst)
+                        {
+                            vec![ServerAction::SendReply(
+                                crust_slink_proto::ServerReply::Error {
+                                    code: Some(crust_slink_proto::V4ErrorCode::Arguments),
+                                    message: Some("unknown station".to_string()),
+                                    extended: None,
+                                },
+                            )]
+                        } else {
+                            session.handle_command(&line)
+                        };
                         for action in actions {
                             match action {
                                 ServerAction::SendHello => {
@@ -321,6 +353,9 @@ async fn spawn_mock_seedlink_server(
                                                 let _ = socket.write_all(&frame.bytes).await;
                                             }
                                         }
+                                    }
+                                    if cut_next.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                                        return;
                                     }
                                     if fetch_only {
                                         let end_bytes = match session.protocol {
@@ -2433,6 +2468,81 @@ async fn hot_collection_stops_at_dataselect_max_bytes() {
         result.records.len() <= 2,
         "collected {}",
         result.records.len()
+    );
+}
+
+#[tokio::test]
+async fn hot_tail_rejected_station_is_never_a_complete_result() {
+    assert_rejected_station_is_unavailable(false).await;
+}
+
+#[tokio::test]
+async fn hot_tail_station_rejected_on_reconnect_is_never_a_complete_result() {
+    assert_rejected_station_is_unavailable(true).await;
+}
+
+async fn assert_rejected_station_is_unavailable(drop_first: bool) {
+    let dir = TempDir::new().unwrap();
+    let now = current_utc_nstime();
+    let sec_align = (now.as_nanos() / 1_000_000_000) * 1_000_000_000;
+    let pkt = make_v2_records_with_offset(
+        "IU",
+        "ANMO",
+        "00",
+        "BHZ",
+        'D',
+        NsTime(sec_align - 10 * 1_000_000_000),
+        1.0,
+        10,
+        777,
+    );
+    let (seedlink_url, _server) = spawn_mock_seedlink_server_rejecting(
+        vec![("IU_ANMO".to_string(), 1, pkt)],
+        vec!["IU_BAD".to_string()],
+        drop_first,
+    )
+    .await;
+
+    let mut cfg = FdsnwsConfig::default();
+    cfg.realtime.enabled = true;
+    cfg.realtime.seedlink_url = seedlink_url;
+    cfg.realtime.io_timeout_secs = 5;
+    let (state, _) = setup_indexed_state(&dir, cfg).await;
+    let snap = state.snapshot();
+
+    let channel = |sta: &str| ChannelFilter {
+        net: Some(vec!["IU".to_string()]),
+        sta: Some(vec![sta.to_string()]),
+        loc: Some(vec!["00".to_string()]),
+        cha: Some(vec!["BHZ".to_string()]),
+    };
+    let selections = [
+        DataselectSelection {
+            channel: Some(channel("ANMO")),
+            start_ns: Some(sec_align - 200_000_000_000),
+            end_ns: Some(sec_align),
+            eff_end_ns: Some(sec_align),
+        },
+        DataselectSelection {
+            channel: Some(channel("BAD")),
+            start_ns: Some(sec_align - 200_000_000_000),
+            end_ns: Some(sec_align),
+            eff_end_ns: Some(sec_align),
+        },
+    ];
+    let result = crust_fdsnws::dataselect::hot::fetch_seedlink_time_tail(
+        &snap,
+        None,
+        &selections,
+        &["*".to_string()],
+        sec_align - 200_000_000_000,
+        sec_align,
+    )
+    .await;
+    assert_eq!(
+        result.incomplete,
+        Some(crust_fdsnws::dataselect::hot::HotTailError::Unavailable),
+        "a rejected station must not yield a complete hot tail"
     );
 }
 
