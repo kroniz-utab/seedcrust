@@ -246,12 +246,25 @@ impl HotWaveformCache {
     }
 }
 
+/// Why a hot-tail query could not deliver everything the request asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotTailError {
+    /// The SeedLink hot-tail query did not finish within `realtime.io_timeout_secs`.
+    TimedOut,
+    /// The SeedLink stream failed (protocol/TLS/config error); records collected so far are discarded.
+    Unavailable,
+    /// Collected hot data exceeded `dataselect_max_bytes`; collection stopped early.
+    TooLarge,
+}
+
 /// Filtered hot-tail records along with restricted-channel denial signals.
 #[derive(Debug, Default)]
 pub struct HotQueryResult {
     pub records: Vec<HotWaveformRecord>,
     pub denied_spans: Vec<DeniedHotSpan>,
     pub saw_denied_restricted: bool,
+    /// Set when `records` is known to be incomplete; the caller must not serve a 200.
+    pub incomplete: Option<HotTailError>,
 }
 
 fn classify_hot_record(
@@ -577,9 +590,12 @@ pub async fn fetch_seedlink_time_tail(
             tracing::warn!(
                 endpoint = %addr,
                 timeout_secs = io_timeout.as_secs(),
-                "SeedLink hot-tail TCP probe timed out; serving available cold archive data"
+                "SeedLink hot-tail TCP probe timed out"
             );
-            return HotQueryResult::default();
+            return HotQueryResult {
+                incomplete: Some(HotTailError::TimedOut),
+                ..Default::default()
+            };
         }
     }
 
@@ -600,37 +616,76 @@ pub async fn fetch_seedlink_time_tail(
         multiplier: 2.0,
     };
 
+    // Bound memory: a response over this could never be served (413) anyway.
+    let max_bytes = snap.config.limits.dataselect_max_bytes;
     let collected = match tokio::time::timeout(io_timeout, async {
         let mut stream = RecordStream::connect(rs_cfg).await?;
         let mut raw_records = Vec::new();
+        let mut bytes = 0u64;
         while let Some(rec) = stream.next_record().await? {
             let received_ns = current_utc_nstime().as_nanos();
             if let Some(entry) =
                 HotWaveformRecord::from_raw(Arc::from(rec.envelope.record), received_ns)
             {
+                bytes = bytes.saturating_add(entry.raw_record.len() as u64);
+                if bytes > max_bytes {
+                    return Ok(Ok(None));
+                }
                 raw_records.push(entry);
             }
         }
-        Ok::<Vec<HotWaveformRecord>, crust_recordstream::RecordStreamError>(raw_records)
+        // The handler contract is that a 200 never silently omits hot data, and a refused station
+        // is not visible in the records received. Checked last: a reconnect can refuse one too.
+        let rejected = stream.rejected_stations().to_vec();
+        if !rejected.is_empty() {
+            return Ok(Err(rejected));
+        }
+        Ok::<
+            Result<Option<Vec<HotWaveformRecord>>, Vec<String>>,
+            crust_recordstream::RecordStreamError,
+        >(Ok(Some(raw_records)))
     })
     .await
     {
-        Ok(Ok(recs)) => recs,
+        Ok(Ok(Ok(Some(recs)))) => recs,
+        Ok(Ok(Ok(None))) => {
+            return HotQueryResult {
+                incomplete: Some(HotTailError::TooLarge),
+                ..Default::default()
+            };
+        }
+        Ok(Ok(Err(rejected))) => {
+            tracing::warn!(
+                endpoint = %addr,
+                stations = %rejected.join(", "),
+                "SeedLink hot-tail server rejected stations; refusing a partial result"
+            );
+            return HotQueryResult {
+                incomplete: Some(HotTailError::Unavailable),
+                ..Default::default()
+            };
+        }
         Ok(Err(err)) => {
             tracing::warn!(
                 endpoint = %addr,
                 error = %err,
-                "SeedLink hot-tail TIME query failed; serving available cold archive data"
+                "SeedLink hot-tail TIME query failed"
             );
-            Vec::new()
+            return HotQueryResult {
+                incomplete: Some(HotTailError::Unavailable),
+                ..Default::default()
+            };
         }
         Err(_) => {
             tracing::warn!(
                 endpoint = %addr,
                 timeout_secs = io_timeout.as_secs(),
-                "SeedLink hot-tail TIME query timed out; serving available cold archive data"
+                "SeedLink hot-tail TIME query timed out"
             );
-            Vec::new()
+            return HotQueryResult {
+                incomplete: Some(HotTailError::TimedOut),
+                ..Default::default()
+            };
         }
     };
 

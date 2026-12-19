@@ -4,10 +4,10 @@ description = "SeedCrust multi-plugin Marketplace for seismic waveform acquisiti
 
 [[plugins]]
 name = "seedcrust"
-version = "0.1.0-nightly"
+version = "0.1.3-nightly"
 description = "Unified persistent mmap Ringbuffer, shm:// waveform egress, and dual-version SeedLink v3.1/v4.0 TCP/TLS server"
-archive = "dist/seedcrust-0.1.0-nightly.tar.zst"
-sha256 = "8fa35f3ccb885c941bde7f5c706be7c7d31b08f020516c0536b9deb2769abea6"
+archive = "dist/seedcrust-0.1.3-nightly.tar.zst"
+sha256 = "7e67ba76af60ca03f2ec26670f7bf1270d98659e42277cf388e3631cf76117de"
 crustcomp_api = "^0.1.0"
 ipc_proto = "1.0"
 os = "linux"
@@ -16,10 +16,10 @@ dependencies = []
 
 [[plugins]]
 name = "crustarc"
-version = "0.1.0-nightly"
+version = "0.1.3-nightly"
 description = "SeedLink & shared-memory miniSEED waveform archiver replacing slarchive"
-archive = "dist/crustarc-0.1.0-nightly.tar.zst"
-sha256 = "f25e1f034e19643e228d6877b43440d67edc6c2b3fb0581d749bf398f01627e7"
+archive = "dist/crustarc-0.1.3-nightly.tar.zst"
+sha256 = "bb9374afc29a4963796dbe8507c5d02cb615ca941e3e03296530e4e28546bc60"
 crustcomp_api = "^0.1.0"
 ipc_proto = "1.0"
 os = "linux"
@@ -28,10 +28,10 @@ dependencies = []
 
 [[plugins]]
 name = "crust-watcher"
-version = "0.1.0-nightly"
+version = "0.1.3-nightly"
 description = "Real-time seismic stream latency monitor with JSON API and opt-in Prometheus metrics"
-archive = "dist/crust-watcher-0.1.0-nightly.tar.zst"
-sha256 = "979b0761453e4cbf23cd8a1257676c9975b71e361e4a4de9270549caa67d5914"
+archive = "dist/crust-watcher-0.1.3-nightly.tar.zst"
+sha256 = "170410940ec35fc5e1f8562f3a92c49fa338ce8763d5fd208fddc1d140f6ecfc"
 crustcomp_api = "^0.1.0"
 ipc_proto = "1.0"
 os = "linux"
@@ -40,10 +40,10 @@ dependencies = []
 
 [[plugins]]
 name = "crust-fdsnws"
-version = "0.1.0-nightly"
+version = "0.1.3-nightly"
 description = "FDSN Web Services v1.x (dataselect, station, event, availability) server with HTTP/2 TLS, ObsPy-hardened WADL, and hot-cold SeedLink stitching"
-archive = "dist/crust-fdsnws-0.1.0-nightly.tar.zst"
-sha256 = "a61f345de03ad9a7635c1467a2dba79f429d297343662126d3cde867dcd1b5ff"
+archive = "dist/crust-fdsnws-0.1.3-nightly.tar.zst"
+sha256 = "0b4a438cc16fbde1c45952b808b2d814d20a17ec2a6c605dff60d5f1bcc62c8a"
 crustcomp_api = "^0.1.0"
 ipc_proto = "1.0"
 os = "linux"

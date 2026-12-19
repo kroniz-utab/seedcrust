@@ -5,15 +5,19 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 
+use sqlx::error::ErrorKind;
 use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
-use sqlx::{MySqlPool, PgPool, Row, SqlitePool};
+use sqlx::{
+    Acquire, MySqlConnection, MySqlPool, PgConnection, PgPool, Row, SqliteConnection, SqlitePool,
+};
 
 use crate::config::IndexConfig;
 use crate::index::driver::{
-    AppendFileUpdate, ArchiveFileRecord, AvailabilityIndexDriver, BoxFuture, FileIndexState,
-    IndexError, NewArchiveFile, NewSection, SectionRecord, SectionWithFile, SpanQuery, SpanRecord,
+    AppendFileUpdate, ArchiveFileRecord, AvailabilityIndexDriver, BoxFuture, ExpectedRow,
+    FileIndexState, IndexError, IndexWrite, NewArchiveFile, NewSection, SectionRecord,
+    SectionWithFile, SpanQuery, SpanRecord, batch_result,
 };
 
 /// Parsed SQL backend dialect extracted from `[index].database_url`.
@@ -112,7 +116,7 @@ enum SqlBackend {
 }
 
 /// Pluggable SQL [`AvailabilityIndexDriver`] backed by pure-Rust `sqlx` across SQLite WAL,
-/// PostgreSQL, and MySQL/MariaDB.
+/// PostgreSQL, and MySQL.
 pub struct SqlAvailabilityIndexDriver {
     backend: SqlBackend,
 }
@@ -156,6 +160,9 @@ impl SqlAvailabilityIndexDriver {
                 }
             }
             DatabaseTarget::SqliteFile(path) => {
+                let checkpoint_pages = cfg
+                    .sqlite_wal_autocheckpoint()
+                    .ok_or(IndexError::InvalidWalAutocheckpoint)?;
                 if let Some(parent) = path.parent()
                     && !parent.as_os_str().is_empty()
                 {
@@ -170,7 +177,8 @@ impl SqlAvailabilityIndexDriver {
                     .busy_timeout(Duration::from_millis(5000))
                     .pragma("case_sensitive_like", "ON")
                     .pragma("temp_store", "MEMORY")
-                    .pragma("cache_size", "-64000");
+                    .pragma("cache_size", "-64000")
+                    .pragma("wal_autocheckpoint", checkpoint_pages.to_string());
                 let writer = SqlitePoolOptions::new()
                     .max_connections(1)
                     .connect_with(writer_opts)
@@ -327,6 +335,16 @@ impl AvailabilityIndexDriver for SqlAvailabilityIndexDriver {
         })
     }
 
+    fn apply_batch(&self, writes: Vec<IndexWrite>) -> BoxFuture<'_, Result<(), IndexError>> {
+        Box::pin(async move {
+            match &self.backend {
+                SqlBackend::Sqlite { writer, .. } => sqlite_apply_batch(writer, &writes).await,
+                SqlBackend::Postgres(pool) => pg_apply_batch(pool, &writes).await,
+                SqlBackend::Mysql(pool) => mysql_apply_batch(pool, &writes).await,
+            }
+        })
+    }
+
     fn delete_file(&self, file_id: i64) -> BoxFuture<'_, Result<(), IndexError>> {
         Box::pin(async move {
             match &self.backend {
@@ -352,6 +370,60 @@ impl AvailabilityIndexDriver for SqlAvailabilityIndexDriver {
                     Ok(())
                 }
             }
+        })
+    }
+
+    fn delete_files_under(
+        &self,
+        root_id: i64,
+        rel_dir: &str,
+    ) -> BoxFuture<'_, Result<u64, IndexError>> {
+        // In byte order every path below `dir` lies in ["dir/", "dir0"), since '0' follows '/'.
+        // Unlike LIKE, a range needs no wildcard escaping; each backend must compare bytes.
+        let from = format!("{rel_dir}/");
+        let to = format!("{rel_dir}0");
+        Box::pin(async move {
+            let deleted = match &self.backend {
+                SqlBackend::Sqlite { writer, .. } => sqlx::query(
+                    "DELETE FROM archive_files
+                     WHERE root_id = ? AND rel_path >= ? AND rel_path < ?",
+                )
+                .bind(root_id)
+                .bind(from)
+                .bind(to)
+                .execute(writer)
+                .await?
+                .rows_affected(),
+                SqlBackend::Postgres(pool) => sqlx::query(
+                    "DELETE FROM archive_files
+                     WHERE root_id = $1
+                       AND rel_path COLLATE \"C\" >= $2 AND rel_path COLLATE \"C\" < $3",
+                )
+                .bind(root_id)
+                .bind(from)
+                .bind(to)
+                .execute(pool)
+                .await?
+                .rows_affected(),
+                // The BINARY casts keep the comparison byte-exact but hide the column from the
+                // (root_id, rel_path) index; the collation-insensitive LIKE prefilter is a
+                // superset of the range and restores the index range scan.
+                SqlBackend::Mysql(pool) => sqlx::query(
+                    "DELETE FROM archive_files
+                     WHERE root_id = ?
+                       AND rel_path LIKE ? ESCAPE '|'
+                       AND CAST(rel_path AS BINARY) >= CAST(? AS BINARY)
+                       AND CAST(rel_path AS BINARY) < CAST(? AS BINARY)",
+                )
+                .bind(root_id)
+                .bind(like_prefix(&from))
+                .bind(from)
+                .bind(to)
+                .execute(pool)
+                .await?
+                .rows_affected(),
+            };
+            Ok(deleted)
         })
     }
 
@@ -385,6 +457,29 @@ impl AvailabilityIndexDriver for SqlAvailabilityIndexDriver {
                 SqlBackend::Postgres(pool) => pg_delete_roots_not_in(pool, &active).await,
                 SqlBackend::Mysql(pool) => mysql_delete_roots_not_in(pool, &active).await,
             }
+        })
+    }
+
+    fn count_spans(&self) -> BoxFuture<'_, Result<u64, IndexError>> {
+        Box::pin(async move {
+            let count: i64 = match &self.backend {
+                SqlBackend::Sqlite { reader, .. } => {
+                    sqlx::query_scalar("SELECT COUNT(*) FROM spans")
+                        .fetch_one(reader)
+                        .await?
+                }
+                SqlBackend::Postgres(pool) => {
+                    sqlx::query_scalar("SELECT COUNT(*) FROM spans")
+                        .fetch_one(pool)
+                        .await?
+                }
+                SqlBackend::Mysql(pool) => {
+                    sqlx::query_scalar("SELECT COUNT(*) FROM spans")
+                        .fetch_one(pool)
+                        .await?
+                }
+            };
+            Ok(u64::try_from(count).unwrap_or(0))
         })
     }
 
@@ -432,6 +527,22 @@ impl AvailabilityIndexDriver for SqlAvailabilityIndexDriver {
 
 const DELETE_CHUNK_SIZE: usize = 500;
 
+/// `pool.begin()` that survives its caller being dropped. sqlx installs the rollback guard only
+/// once the server acknowledged `BEGIN`; a drop in between would return a connection with an open
+/// transaction to the pool. The detached task owns a pool handle and finishes the `BEGIN`; if
+/// nobody is waiting any more it drops the transaction, which rolls it back. Only the `BEGIN` is
+/// detached. The caller owns the transaction and its rollback guard; a COMMIT already sent
+/// to the server can still complete after the caller stops waiting.
+async fn begin_cancel_safe<DB: sqlx::Database>(
+    pool: &sqlx::Pool<DB>,
+) -> Result<sqlx::Transaction<'static, DB>, IndexError> {
+    let pool = pool.clone();
+    tokio::spawn(async move { pool.begin().await })
+        .await
+        .map_err(|err| IndexError::Io(std::io::Error::other(err)))?
+        .map_err(IndexError::from)
+}
+
 fn build_qmark_placeholders(count: usize) -> String {
     let mut out = String::with_capacity(count.saturating_mul(3));
     for i in 0..count {
@@ -449,6 +560,15 @@ async fn sqlite_delete_files_not_in(
     present: &HashSet<String>,
 ) -> Result<u64, IndexError> {
     let mut tx = pool.begin().await?;
+    if present.is_empty() {
+        // An empty set means every indexed file of the root: delete them without listing rows.
+        let res = sqlx::query("DELETE FROM archive_files WHERE root_id = ?")
+            .bind(root_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        return Ok(res.rows_affected());
+    }
     let rows = sqlx::query("SELECT file_id, rel_path FROM archive_files WHERE root_id = ?")
         .bind(root_id)
         .fetch_all(&mut *tx)
@@ -522,7 +642,21 @@ async fn pg_delete_files_not_in(
     root_id: i64,
     present: &HashSet<String>,
 ) -> Result<u64, IndexError> {
-    let mut tx = pool.begin().await?;
+    // Only the empty-set root purge is dropped when its root returns (`delete_root_rows`).
+    let mut tx = if present.is_empty() {
+        begin_cancel_safe(pool).await?
+    } else {
+        pool.begin().await?
+    };
+    if present.is_empty() {
+        // An empty set means every indexed file of the root: delete them without listing rows.
+        let res = sqlx::query("DELETE FROM archive_files WHERE root_id = $1")
+            .bind(root_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        return Ok(res.rows_affected());
+    }
     let rows = sqlx::query("SELECT file_id, rel_path FROM archive_files WHERE root_id = $1")
         .bind(root_id)
         .fetch_all(&mut *tx)
@@ -592,7 +726,21 @@ async fn mysql_delete_files_not_in(
     root_id: i64,
     present: &HashSet<String>,
 ) -> Result<u64, IndexError> {
-    let mut tx = pool.begin().await?;
+    // Only the empty-set root purge is dropped when its root returns (`delete_root_rows`).
+    let mut tx = if present.is_empty() {
+        begin_cancel_safe(pool).await?
+    } else {
+        pool.begin().await?
+    };
+    if present.is_empty() {
+        // An empty set means every indexed file of the root: delete them without listing rows.
+        // Use MySQL's text protocol: cancellation during statement preparation can leave
+        // the connection unusable in sqlx 0.8. root_id is already an i64.
+        let sql = format!("DELETE FROM archive_files WHERE root_id = {root_id}");
+        let res = sqlx::Executor::execute(&mut *tx, sql.as_str()).await?;
+        tx.commit().await?;
+        return Ok(res.rows_affected());
+    }
     let rows = sqlx::query("SELECT file_id, rel_path FROM archive_files WHERE root_id = ?")
         .bind(root_id)
         .fetch_all(&mut *tx)
@@ -785,6 +933,20 @@ async fn ensure_postgres_schema(pool: &PgPool) -> Result<(), IndexError> {
     Ok(())
 }
 
+/// `prefix%` as a LIKE pattern with `|`, `%` and `_` taken literally, for `LIKE ? ESCAPE '|'`.
+/// A backslash is not the escape char: its meaning depends on `NO_BACKSLASH_ESCAPES`.
+fn like_prefix(prefix: &str) -> String {
+    let mut pattern = String::with_capacity(prefix.len() + 1);
+    for c in prefix.chars() {
+        if matches!(c, '|' | '%' | '_') {
+            pattern.push('|');
+        }
+        pattern.push(c);
+    }
+    pattern.push('%');
+    pattern
+}
+
 async fn ensure_mysql_schema(pool: &MySqlPool) -> Result<(), IndexError> {
     const TABLE_STATEMENTS: &[&str] = &[
         "CREATE TABLE IF NOT EXISTS archive_files (
@@ -975,18 +1137,127 @@ async fn sqlite_get_file_state(
     }))
 }
 
+/// One transaction for the whole batch: a page rewritten by many files reaches the WAL once.
+async fn sqlite_apply_batch(pool: &SqlitePool, writes: &[IndexWrite]) -> Result<(), IndexError> {
+    let batched = async {
+        let mut tx = pool.begin().await?;
+        let mut stale = Vec::new();
+        for (position, write) in writes.iter().enumerate() {
+            match sqlite_apply_write(&mut tx, write).await {
+                Ok(()) => {}
+                Err(err @ IndexError::StaleBase) => stale.push((position, err)),
+                Err(err) => return Err(err),
+            }
+        }
+        tx.commit().await?;
+        Ok(stale)
+    }
+    .await;
+    match batched {
+        Ok(stale) => return batch_result(stale),
+        // A lock or full database fails the whole chunk. Individual attempts would wait
+        // out busy_timeout once per file.
+        Err(IndexError::Sql(sqlx::Error::Database(e))) if !matches!(e.kind(), ErrorKind::Other) => {
+        }
+        Err(err) => return Err(err),
+    }
+
+    // The first transaction rolled back. Commit each valid write once, including the suffix.
+    let mut failures = Vec::new();
+    for (position, write) in writes.iter().enumerate() {
+        let res = async {
+            let mut tx = pool.begin().await?;
+            sqlite_apply_write(&mut tx, write).await?;
+            tx.commit().await?;
+            Ok(())
+        }
+        .await;
+        if let Err(err) = res {
+            failures.push((position, err));
+        }
+    }
+    batch_result(failures)
+}
+
+async fn sqlite_apply_write(
+    conn: &mut SqliteConnection,
+    write: &IndexWrite,
+) -> Result<(), IndexError> {
+    match write {
+        IndexWrite::Replace(file, sections) => {
+            sqlite_replace_file_index_in(conn, file, sections).await?;
+        }
+        IndexWrite::Append(update) => sqlite_append_file_index_in(conn, update).await?,
+        IndexWrite::Delete(file_id) => {
+            sqlx::query("DELETE FROM archive_files WHERE file_id = ?")
+                .bind(file_id)
+                .execute(conn)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
 async fn sqlite_replace_file_index(
     pool: &SqlitePool,
     file: &NewArchiveFile,
     sections: &[NewSection],
 ) -> Result<i64, IndexError> {
     let mut tx = pool.begin().await?;
+    let file_id = sqlite_replace_file_index_in(&mut tx, file, sections).await?;
+    tx.commit().await?;
+    Ok(file_id)
+}
 
-    sqlx::query("DELETE FROM archive_files WHERE root_id = ? AND rel_path = ?")
-        .bind(file.root_id)
-        .bind(&file.rel_path)
-        .execute(&mut *tx)
-        .await?;
+fn stale_on_conflict(err: sqlx::Error) -> IndexError {
+    match &err {
+        sqlx::Error::Database(e) if matches!(e.kind(), ErrorKind::UniqueViolation) => {
+            IndexError::StaleBase
+        }
+        _ => err.into(),
+    }
+}
+
+async fn sqlite_replace_file_index_in(
+    conn: &mut SqliteConnection,
+    file: &NewArchiveFile,
+    sections: &[NewSection],
+) -> Result<i64, IndexError> {
+    // Writes before any read: nothing is mutated on a stale plan, and no read-then-upgrade race.
+    match file.replaces {
+        ExpectedRow::Any => {
+            sqlx::query("DELETE FROM archive_files WHERE root_id = ? AND rel_path = ?")
+                .bind(file.root_id)
+                .bind(&file.rel_path)
+                .execute(&mut *conn)
+                .await?;
+        }
+        ExpectedRow::Base {
+            file_id,
+            size_bytes,
+            mtime_ns,
+            inode,
+        } => {
+            let deleted = sqlx::query(
+                "DELETE FROM archive_files
+                 WHERE file_id = ? AND size_bytes = ? AND mtime_ns = ? AND inode = ?
+                   AND root_id = ? AND rel_path = ?",
+            )
+            .bind(file_id)
+            .bind(size_bytes)
+            .bind(mtime_ns)
+            .bind(inode)
+            .bind(file.root_id)
+            .bind(&file.rel_path)
+            .execute(&mut *conn)
+            .await?;
+            if deleted.rows_affected() == 0 {
+                return Err(IndexError::StaleBase);
+            }
+        }
+        // UNIQUE(root_id, rel_path) rejects the insert if a row appeared.
+        ExpectedRow::Absent => {}
+    }
 
     let file_res = sqlx::query(
         "INSERT INTO archive_files (root_id, rel_path, size_bytes, mtime_ns, inode, scanned_ns)
@@ -998,8 +1269,9 @@ async fn sqlite_replace_file_index(
     .bind(file.mtime_ns)
     .bind(file.inode)
     .bind(file.scanned_ns)
-    .execute(&mut *tx)
-    .await?;
+    .execute(&mut *conn)
+    .await
+    .map_err(stale_on_conflict)?;
     let file_id = file_res.last_insert_rowid();
 
     for sec in sections {
@@ -1023,7 +1295,7 @@ async fn sqlite_replace_file_index(
         .bind(sec.byte_len)
         .bind(&sec.timeindex_blob)
         .bind(sec.updated_ns)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
         let section_id = sec_res.last_insert_rowid();
 
@@ -1044,12 +1316,11 @@ async fn sqlite_replace_file_index(
             .bind(span.start_ns)
             .bind(span.end_ns)
             .bind(span.updated_ns)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
         }
     }
 
-    tx.commit().await?;
     Ok(file_id)
 }
 
@@ -1058,18 +1329,32 @@ async fn sqlite_append_file_index(
     update: &AppendFileUpdate,
 ) -> Result<(), IndexError> {
     let mut tx = pool.begin().await?;
+    sqlite_append_file_index_in(&mut tx, update).await?;
+    tx.commit().await?;
+    Ok(())
+}
 
-    sqlx::query(
+async fn sqlite_append_file_index_in(
+    conn: &mut SqliteConnection,
+    update: &AppendFileUpdate,
+) -> Result<(), IndexError> {
+    let updated = sqlx::query(
         "UPDATE archive_files
          SET size_bytes = ?, mtime_ns = ?, scanned_ns = ?
-         WHERE file_id = ?",
+         WHERE file_id = ? AND size_bytes = ? AND mtime_ns = ? AND inode = ?",
     )
     .bind(update.size_bytes)
     .bind(update.mtime_ns)
     .bind(update.scanned_ns)
     .bind(update.file_id)
-    .execute(&mut *tx)
+    .bind(update.previous_size_bytes)
+    .bind(update.previous_mtime_ns)
+    .bind(update.previous_inode)
+    .execute(&mut *conn)
     .await?;
+    if updated.rows_affected() == 0 {
+        return Err(IndexError::StaleBase);
+    }
 
     if let Some(ext) = &update.extend_section {
         sqlx::query(
@@ -1083,7 +1368,7 @@ async fn sqlite_append_file_index(
         .bind(&ext.timeindex_blob)
         .bind(ext.updated_ns)
         .bind(ext.section_id)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
 
         if let Some(span_ext) = &update.extend_span {
@@ -1096,7 +1381,7 @@ async fn sqlite_append_file_index(
             .bind(span_ext.end_ns)
             .bind(span_ext.updated_ns)
             .bind(span_ext.span_id)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
         }
 
@@ -1117,7 +1402,7 @@ async fn sqlite_append_file_index(
             .bind(span.start_ns)
             .bind(span.end_ns)
             .bind(span.updated_ns)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
         }
     }
@@ -1143,7 +1428,7 @@ async fn sqlite_append_file_index(
         .bind(sec.byte_len)
         .bind(&sec.timeindex_blob)
         .bind(sec.updated_ns)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
         let section_id = sec_res.last_insert_rowid();
 
@@ -1164,12 +1449,11 @@ async fn sqlite_append_file_index(
             .bind(span.start_ns)
             .bind(span.end_ns)
             .bind(span.updated_ns)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
         }
     }
 
-    tx.commit().await?;
     Ok(())
 }
 
@@ -1303,18 +1587,130 @@ async fn pg_get_file_state(
     }))
 }
 
+/// One transaction for the whole batch: one commit per batch instead of one per file.
+///
+/// Each write runs in its own savepoint. A stale plan that collides with a newer row (a unique
+/// violation) aborts only that write's savepoint, so the other writes still commit and only the
+/// stale positions are reported. Any other failure abandons the batch and retries every write in
+/// its own transaction below.
+async fn pg_apply_batch(pool: &PgPool, writes: &[IndexWrite]) -> Result<(), IndexError> {
+    let batched = async {
+        let mut tx = pool.begin().await?;
+        let mut stale = Vec::new();
+        for (position, write) in writes.iter().enumerate() {
+            let mut sp = (&mut *tx).begin().await?;
+            match pg_apply_write(&mut sp, write).await {
+                Ok(()) => sp.commit().await?,
+                Err(err @ IndexError::StaleBase) => {
+                    sp.rollback().await?;
+                    stale.push((position, err));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        tx.commit().await?;
+        Ok(stale)
+    }
+    .await;
+    match batched {
+        Ok(stale) => return batch_result(stale),
+        // No connection: per-write retries would each wait out acquire_timeout. Fail the batch;
+        // the watcher retries it (is_retryable).
+        Err(
+            err @ IndexError::Sql(
+                sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed | sqlx::Error::Io(_),
+            ),
+        ) => {
+            return Err(err);
+        }
+        Err(_) => {}
+    }
+
+    // The batch rolled back: a lock timeout, deadlock or similar fails the whole batch. Commit
+    // each valid write once, in its own transaction, reporting only failures.
+    let mut failures = Vec::new();
+    for (position, write) in writes.iter().enumerate() {
+        let res = async {
+            let mut tx = pool.begin().await?;
+            pg_apply_write(&mut tx, write).await?;
+            tx.commit().await?;
+            Ok(())
+        }
+        .await;
+        if let Err(err) = res {
+            failures.push((position, err));
+        }
+    }
+    batch_result(failures)
+}
+
+async fn pg_apply_write(conn: &mut PgConnection, write: &IndexWrite) -> Result<(), IndexError> {
+    match write {
+        IndexWrite::Replace(file, sections) => {
+            pg_replace_file_index_in(conn, file, sections).await?;
+        }
+        IndexWrite::Append(update) => pg_append_file_index_in(conn, update).await?,
+        IndexWrite::Delete(file_id) => {
+            sqlx::query("DELETE FROM archive_files WHERE file_id = $1")
+                .bind(file_id)
+                .execute(conn)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
 async fn pg_replace_file_index(
     pool: &PgPool,
     file: &NewArchiveFile,
     sections: &[NewSection],
 ) -> Result<i64, IndexError> {
     let mut tx = pool.begin().await?;
+    let file_id = pg_replace_file_index_in(&mut tx, file, sections).await?;
+    tx.commit().await?;
+    Ok(file_id)
+}
 
-    sqlx::query("DELETE FROM archive_files WHERE root_id = $1 AND rel_path = $2")
-        .bind(file.root_id)
-        .bind(&file.rel_path)
-        .execute(&mut *tx)
-        .await?;
+async fn pg_replace_file_index_in(
+    conn: &mut PgConnection,
+    file: &NewArchiveFile,
+    sections: &[NewSection],
+) -> Result<i64, IndexError> {
+    // Writes before any read: nothing is mutated on a stale plan, and no read-then-upgrade race.
+    match file.replaces {
+        ExpectedRow::Any => {
+            sqlx::query("DELETE FROM archive_files WHERE root_id = $1 AND rel_path = $2")
+                .bind(file.root_id)
+                .bind(&file.rel_path)
+                .execute(&mut *conn)
+                .await?;
+        }
+        ExpectedRow::Base {
+            file_id,
+            size_bytes,
+            mtime_ns,
+            inode,
+        } => {
+            let deleted = sqlx::query(
+                "DELETE FROM archive_files
+                 WHERE file_id = $1 AND size_bytes = $2 AND mtime_ns = $3 AND inode = $4
+                   AND root_id = $5 AND rel_path = $6",
+            )
+            .bind(file_id)
+            .bind(size_bytes)
+            .bind(mtime_ns)
+            .bind(inode)
+            .bind(file.root_id)
+            .bind(&file.rel_path)
+            .execute(&mut *conn)
+            .await?;
+            if deleted.rows_affected() == 0 {
+                return Err(IndexError::StaleBase);
+            }
+        }
+        // UNIQUE(root_id, rel_path) rejects the insert if a row appeared.
+        ExpectedRow::Absent => {}
+    }
 
     let file_id: i64 = sqlx::query_scalar(
         "INSERT INTO archive_files (root_id, rel_path, size_bytes, mtime_ns, inode, scanned_ns)
@@ -1327,8 +1723,9 @@ async fn pg_replace_file_index(
     .bind(file.mtime_ns)
     .bind(file.inode)
     .bind(file.scanned_ns)
-    .fetch_one(&mut *tx)
-    .await?;
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(stale_on_conflict)?;
 
     for sec in sections {
         let section_id: i64 = sqlx::query_scalar(
@@ -1352,7 +1749,7 @@ async fn pg_replace_file_index(
         .bind(sec.byte_len)
         .bind(&sec.timeindex_blob)
         .bind(sec.updated_ns)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut *conn)
         .await?;
 
         for span in &sec.spans {
@@ -1372,29 +1769,42 @@ async fn pg_replace_file_index(
             .bind(span.start_ns)
             .bind(span.end_ns)
             .bind(span.updated_ns)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
         }
     }
 
-    tx.commit().await?;
     Ok(file_id)
 }
 
 async fn pg_append_file_index(pool: &PgPool, update: &AppendFileUpdate) -> Result<(), IndexError> {
     let mut tx = pool.begin().await?;
+    pg_append_file_index_in(&mut tx, update).await?;
+    tx.commit().await?;
+    Ok(())
+}
 
-    sqlx::query(
+async fn pg_append_file_index_in(
+    conn: &mut PgConnection,
+    update: &AppendFileUpdate,
+) -> Result<(), IndexError> {
+    let updated = sqlx::query(
         "UPDATE archive_files
          SET size_bytes = $1, mtime_ns = $2, scanned_ns = $3
-         WHERE file_id = $4",
+         WHERE file_id = $4 AND size_bytes = $5 AND mtime_ns = $6 AND inode = $7",
     )
     .bind(update.size_bytes)
     .bind(update.mtime_ns)
     .bind(update.scanned_ns)
     .bind(update.file_id)
-    .execute(&mut *tx)
+    .bind(update.previous_size_bytes)
+    .bind(update.previous_mtime_ns)
+    .bind(update.previous_inode)
+    .execute(&mut *conn)
     .await?;
+    if updated.rows_affected() == 0 {
+        return Err(IndexError::StaleBase);
+    }
 
     if let Some(ext) = &update.extend_section {
         sqlx::query(
@@ -1408,7 +1818,7 @@ async fn pg_append_file_index(pool: &PgPool, update: &AppendFileUpdate) -> Resul
         .bind(&ext.timeindex_blob)
         .bind(ext.updated_ns)
         .bind(ext.section_id)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
 
         if let Some(span_ext) = &update.extend_span {
@@ -1421,7 +1831,7 @@ async fn pg_append_file_index(pool: &PgPool, update: &AppendFileUpdate) -> Resul
             .bind(span_ext.end_ns)
             .bind(span_ext.updated_ns)
             .bind(span_ext.span_id)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
         }
 
@@ -1442,7 +1852,7 @@ async fn pg_append_file_index(pool: &PgPool, update: &AppendFileUpdate) -> Resul
             .bind(span.start_ns)
             .bind(span.end_ns)
             .bind(span.updated_ns)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
         }
     }
@@ -1469,7 +1879,7 @@ async fn pg_append_file_index(pool: &PgPool, update: &AppendFileUpdate) -> Resul
         .bind(sec.byte_len)
         .bind(&sec.timeindex_blob)
         .bind(sec.updated_ns)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut *conn)
         .await?;
 
         for span in &sec.spans {
@@ -1489,12 +1899,11 @@ async fn pg_append_file_index(pool: &PgPool, update: &AppendFileUpdate) -> Resul
             .bind(span.start_ns)
             .bind(span.end_ns)
             .bind(span.updated_ns)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
         }
     }
 
-    tx.commit().await?;
     Ok(())
 }
 
@@ -1631,18 +2040,128 @@ async fn mysql_get_file_state(
     }))
 }
 
+/// One transaction for the whole batch; see [`pg_apply_batch`] for the savepoint and fallback rules.
+async fn mysql_apply_batch(pool: &MySqlPool, writes: &[IndexWrite]) -> Result<(), IndexError> {
+    let batched = async {
+        let mut tx = pool.begin().await?;
+        let mut stale = Vec::new();
+        for (position, write) in writes.iter().enumerate() {
+            let mut sp = (&mut *tx).begin().await?;
+            match mysql_apply_write(&mut sp, write).await {
+                Ok(()) => sp.commit().await?,
+                Err(err @ IndexError::StaleBase) => {
+                    sp.rollback().await?;
+                    stale.push((position, err));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        tx.commit().await?;
+        Ok(stale)
+    }
+    .await;
+    match batched {
+        Ok(stale) => return batch_result(stale),
+        // No connection: per-write retries would each wait out acquire_timeout. Fail the batch;
+        // the watcher retries it (is_retryable).
+        Err(
+            err @ IndexError::Sql(
+                sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed | sqlx::Error::Io(_),
+            ),
+        ) => {
+            return Err(err);
+        }
+        Err(_) => {}
+    }
+
+    // The batch rolled back: a lock timeout, deadlock or similar fails the whole batch. Commit
+    // each valid write once, in its own transaction, reporting only failures.
+    let mut failures = Vec::new();
+    for (position, write) in writes.iter().enumerate() {
+        let res = async {
+            let mut tx = pool.begin().await?;
+            mysql_apply_write(&mut tx, write).await?;
+            tx.commit().await?;
+            Ok(())
+        }
+        .await;
+        if let Err(err) = res {
+            failures.push((position, err));
+        }
+    }
+    batch_result(failures)
+}
+
+async fn mysql_apply_write(
+    conn: &mut MySqlConnection,
+    write: &IndexWrite,
+) -> Result<(), IndexError> {
+    match write {
+        IndexWrite::Replace(file, sections) => {
+            mysql_replace_file_index_in(conn, file, sections).await?;
+        }
+        IndexWrite::Append(update) => mysql_append_file_index_in(conn, update).await?,
+        IndexWrite::Delete(file_id) => {
+            sqlx::query("DELETE FROM archive_files WHERE file_id = ?")
+                .bind(file_id)
+                .execute(conn)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
 async fn mysql_replace_file_index(
     pool: &MySqlPool,
     file: &NewArchiveFile,
     sections: &[NewSection],
 ) -> Result<i64, IndexError> {
     let mut tx = pool.begin().await?;
+    let file_id = mysql_replace_file_index_in(&mut tx, file, sections).await?;
+    tx.commit().await?;
+    Ok(file_id)
+}
 
-    sqlx::query("DELETE FROM archive_files WHERE root_id = ? AND rel_path = ?")
-        .bind(file.root_id)
-        .bind(&file.rel_path)
-        .execute(&mut *tx)
-        .await?;
+async fn mysql_replace_file_index_in(
+    conn: &mut MySqlConnection,
+    file: &NewArchiveFile,
+    sections: &[NewSection],
+) -> Result<i64, IndexError> {
+    // Writes before any read: nothing is mutated on a stale plan, and no read-then-upgrade race.
+    match file.replaces {
+        ExpectedRow::Any => {
+            sqlx::query("DELETE FROM archive_files WHERE root_id = ? AND rel_path = ?")
+                .bind(file.root_id)
+                .bind(&file.rel_path)
+                .execute(&mut *conn)
+                .await?;
+        }
+        ExpectedRow::Base {
+            file_id,
+            size_bytes,
+            mtime_ns,
+            inode,
+        } => {
+            let deleted = sqlx::query(
+                "DELETE FROM archive_files
+                 WHERE file_id = ? AND size_bytes = ? AND mtime_ns = ? AND inode = ?
+                   AND root_id = ? AND rel_path = ?",
+            )
+            .bind(file_id)
+            .bind(size_bytes)
+            .bind(mtime_ns)
+            .bind(inode)
+            .bind(file.root_id)
+            .bind(&file.rel_path)
+            .execute(&mut *conn)
+            .await?;
+            if deleted.rows_affected() == 0 {
+                return Err(IndexError::StaleBase);
+            }
+        }
+        // UNIQUE(root_id, rel_path) rejects the insert if a row appeared.
+        ExpectedRow::Absent => {}
+    }
 
     let file_res = sqlx::query(
         "INSERT INTO archive_files (root_id, rel_path, size_bytes, mtime_ns, inode, scanned_ns)
@@ -1654,8 +2173,9 @@ async fn mysql_replace_file_index(
     .bind(file.mtime_ns)
     .bind(file.inode)
     .bind(file.scanned_ns)
-    .execute(&mut *tx)
-    .await?;
+    .execute(&mut *conn)
+    .await
+    .map_err(stale_on_conflict)?;
     let file_id = i64::try_from(file_res.last_insert_id()).unwrap_or(0);
 
     for sec in sections {
@@ -1679,7 +2199,7 @@ async fn mysql_replace_file_index(
         .bind(sec.byte_len)
         .bind(&sec.timeindex_blob)
         .bind(sec.updated_ns)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
         let section_id = i64::try_from(sec_res.last_insert_id()).unwrap_or(0);
 
@@ -1700,12 +2220,11 @@ async fn mysql_replace_file_index(
             .bind(span.start_ns)
             .bind(span.end_ns)
             .bind(span.updated_ns)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
         }
     }
 
-    tx.commit().await?;
     Ok(file_id)
 }
 
@@ -1714,18 +2233,32 @@ async fn mysql_append_file_index(
     update: &AppendFileUpdate,
 ) -> Result<(), IndexError> {
     let mut tx = pool.begin().await?;
+    mysql_append_file_index_in(&mut tx, update).await?;
+    tx.commit().await?;
+    Ok(())
+}
 
-    sqlx::query(
+async fn mysql_append_file_index_in(
+    conn: &mut MySqlConnection,
+    update: &AppendFileUpdate,
+) -> Result<(), IndexError> {
+    let updated = sqlx::query(
         "UPDATE archive_files
          SET size_bytes = ?, mtime_ns = ?, scanned_ns = ?
-         WHERE file_id = ?",
+         WHERE file_id = ? AND size_bytes = ? AND mtime_ns = ? AND inode = ?",
     )
     .bind(update.size_bytes)
     .bind(update.mtime_ns)
     .bind(update.scanned_ns)
     .bind(update.file_id)
-    .execute(&mut *tx)
+    .bind(update.previous_size_bytes)
+    .bind(update.previous_mtime_ns)
+    .bind(update.previous_inode)
+    .execute(&mut *conn)
     .await?;
+    if updated.rows_affected() == 0 {
+        return Err(IndexError::StaleBase);
+    }
 
     if let Some(ext) = &update.extend_section {
         sqlx::query(
@@ -1739,7 +2272,7 @@ async fn mysql_append_file_index(
         .bind(&ext.timeindex_blob)
         .bind(ext.updated_ns)
         .bind(ext.section_id)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
 
         if let Some(span_ext) = &update.extend_span {
@@ -1752,7 +2285,7 @@ async fn mysql_append_file_index(
             .bind(span_ext.end_ns)
             .bind(span_ext.updated_ns)
             .bind(span_ext.span_id)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
         }
 
@@ -1773,7 +2306,7 @@ async fn mysql_append_file_index(
             .bind(span.start_ns)
             .bind(span.end_ns)
             .bind(span.updated_ns)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
         }
     }
@@ -1799,7 +2332,7 @@ async fn mysql_append_file_index(
         .bind(sec.byte_len)
         .bind(&sec.timeindex_blob)
         .bind(sec.updated_ns)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
         let section_id = i64::try_from(sec_res.last_insert_id()).unwrap_or(0);
 
@@ -1820,12 +2353,11 @@ async fn mysql_append_file_index(
             .bind(span.start_ns)
             .bind(span.end_ns)
             .bind(span.updated_ns)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
         }
     }
 
-    tx.commit().await?;
     Ok(())
 }
 
@@ -2183,6 +2715,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn like_prefix_escapes_metacharacters_with_the_declared_escape_char() {
+        // `LIKE ? ESCAPE '|'`: `|`, `%` and `_` are escaped with `|`, not with a backslash
+        // (whose meaning depends on the session's NO_BACKSLASH_ESCAPES).
+        assert_eq!(like_prefix("a_b/"), "a|_b/%");
+        assert_eq!(like_prefix("a%b/"), "a|%b/%");
+        assert_eq!(like_prefix("a|b/"), "a||b/%");
+        assert_eq!(like_prefix("a\\b/"), "a\\b/%");
+    }
+
+    #[test]
     fn database_url_parsing_supports_sqlite_postgres_and_mysql_mariadb() {
         assert_eq!(
             DatabaseTarget::parse("sqlite::memory:", None).unwrap(),
@@ -2220,5 +2762,76 @@ mod tests {
         );
         assert!(DatabaseTarget::parse("oracle://db.local/fdsn", None).is_err());
         assert!(DatabaseTarget::parse("", None).is_err());
+    }
+
+    async fn driver_with_rows(rel_paths: &[&str]) -> SqlAvailabilityIndexDriver {
+        let driver = SqlAvailabilityIndexDriver::connect_in_memory()
+            .await
+            .unwrap();
+        for rel_path in rel_paths {
+            let file = NewArchiveFile {
+                root_id: 1,
+                rel_path: (*rel_path).into(),
+                size_bytes: 1,
+                mtime_ns: 1,
+                inode: 1,
+                scanned_ns: 1,
+                replaces: ExpectedRow::Absent,
+            };
+            driver.replace_file_index(file, Vec::new()).await.unwrap();
+        }
+        driver
+    }
+
+    #[tokio::test]
+    async fn delete_files_under_removes_only_descendants_of_the_directory() {
+        let kept = [
+            "a_%", "a_%.x/f", "a_%0", "A_%/f", "ab/f", "a_b/f", "z/a_%/f",
+        ];
+        let mut all = vec!["a_%/f", "a_%/sub/f", "a_%/\u{10FFFF}"];
+        all.extend(kept);
+        let driver = driver_with_rows(&all).await;
+
+        assert_eq!(driver.delete_files_under(2, "a_%").await.unwrap(), 0);
+        assert_eq!(driver.delete_files_under(1, "a_%").await.unwrap(), 3);
+
+        let mut left: Vec<String> = driver
+            .list_files_for_root(1)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|file| file.rel_path)
+            .collect();
+        left.sort();
+        let mut expected = kept.map(String::from);
+        expected.sort();
+        assert_eq!(left, expected);
+    }
+
+    #[tokio::test]
+    async fn delete_files_not_in_an_empty_set_removes_only_that_root() {
+        let driver = driver_with_rows(&["a", "b/c", "d"]).await;
+        for rel_path in ["keep", "keep/dir"] {
+            let file = NewArchiveFile {
+                root_id: 2,
+                rel_path: (*rel_path).into(),
+                size_bytes: 1,
+                mtime_ns: 1,
+                inode: 1,
+                scanned_ns: 1,
+                replaces: ExpectedRow::Absent,
+            };
+            driver.replace_file_index(file, Vec::new()).await.unwrap();
+        }
+
+        assert_eq!(
+            driver
+                .delete_files_not_in(1, &HashSet::new())
+                .await
+                .unwrap(),
+            3
+        );
+        assert!(driver.list_files_for_root(1).await.unwrap().is_empty());
+        assert_eq!(driver.list_files_for_root(2).await.unwrap().len(), 2);
     }
 }

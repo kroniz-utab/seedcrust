@@ -756,3 +756,145 @@ fn wrapped_ringbuffer_graceful_shutdown_persists_clean_header_and_fast_recovers(
     let seqs: Vec<u64> = pkts.iter().map(|p| p.seq).collect();
     assert_eq!(seqs, (oldest..=total as u64).collect::<Vec<u64>>());
 }
+
+#[test]
+fn evicted_since_reports_only_real_station_loss() {
+    let dir = TempDir::new().unwrap();
+    let mut rb = RingBuffer::open_or_create(dir.path().join("ring.bin"), 16 * 1024).unwrap();
+    for i in 1..=45i32 {
+        rb.append(&build_ms2("XX", "TEST", "BHZ", i)).unwrap();
+    }
+    let oldest = rb.oldest_seq().unwrap();
+    assert!(oldest > 1, "expected wraparound eviction");
+    // A station that never had packets evicted is not loss, however old its resume seq.
+    assert_eq!(rb.evicted_since("ZZ_QUIET", 1), None);
+    // Resuming at or after the ring's oldest packet loses nothing.
+    assert_eq!(rb.evicted_since("XX_TEST", oldest), None);
+    // Resuming from seq 1 lost every evicted packet: oldest - 1 of them.
+    assert_eq!(rb.evicted_since("XX_TEST", 1), Some(oldest - 1));
+    assert_eq!(rb.evicted_since("XX_TEST", oldest - 1), Some(1));
+}
+
+#[test]
+fn second_open_of_locked_ring_fails_fast() {
+    let dir = TempDir::new().unwrap();
+    let ring_path = dir.path().join("ring.bin");
+    let a = RingBuffer::open_or_create(&ring_path, 64 * 1024).unwrap();
+    let err = RingBuffer::open_or_create(&ring_path, 64 * 1024)
+        .err()
+        .expect("second open must fail")
+        .to_string();
+    assert!(err.contains("already locked"), "{err}");
+    assert!(err.contains("ring.bin"), "{err}");
+    drop(a);
+    RingBuffer::open_or_create(&ring_path, 64 * 1024).unwrap();
+}
+
+#[test]
+fn second_shm_egress_on_same_path_fails_without_replacing_file() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = TempDir::new().unwrap();
+    let shm_path = dir.path().join("w.shm");
+    let a = seedcrust::shm::ShmEgress::create(&shm_path, 4, 4352).unwrap();
+    let ino = std::fs::metadata(&shm_path).unwrap().ino();
+    let err = seedcrust::shm::ShmEgress::create(&shm_path, 4, 4352)
+        .err()
+        .expect("second create must fail")
+        .to_string();
+    assert!(err.contains("already locked"), "{err}");
+    assert_eq!(std::fs::metadata(&shm_path).unwrap().ino(), ino);
+    drop(a);
+    seedcrust::shm::ShmEgress::create(&shm_path, 4, 4352).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// R2 characterization tests: on-disk format and station stats must not change
+// when the in-memory ring index is compacted.
+// ---------------------------------------------------------------------------
+
+/// Deterministic mixed v2/v3 append sequence (2 stations, 3 streams, two qualities).
+fn r2_fixed_sequence() -> Vec<Vec<u8>> {
+    let mut recs = Vec::new();
+    for i in 1..=30i32 {
+        recs.push(match i % 4 {
+            0 => build_ms3("FDSN:IU_ANMO_00_B_H_Z", i),
+            1 => build_ms2("XX", "FIX", "BHZ", i),
+            2 => build_ms2("XX", "FIX", "HHN", i),
+            _ => build_ms2("GE", "APE", "BHZ", i),
+        });
+    }
+    recs
+}
+
+#[test]
+fn ring_file_bytes_unchanged_by_r2() {
+    let dir = TempDir::new().unwrap();
+    let ring_path = dir.path().join("golden.bin");
+    {
+        let mut rb = RingBuffer::open_or_create(&ring_path, 64 * 1024).unwrap();
+        for rec in r2_fixed_sequence() {
+            rb.append(&rec).unwrap();
+        }
+        rb.graceful_shutdown().unwrap();
+    }
+    let mut bytes = std::fs::read(&ring_path).unwrap();
+    // Epoch (64..72) and its CRC (72..76) are random per ring instance; everything else is
+    // deterministic for a fixed operation sequence.
+    bytes[64..76].fill(0);
+    assert_eq!(
+        crust_mseed::crc32c(&bytes, 0),
+        R2_GOLDEN_RING_CRC,
+        "ring.bin layout changed: the on-disk format must be byte-identical across R2"
+    );
+}
+
+#[test]
+fn station_and_stream_stats_unchanged() {
+    let dir = TempDir::new().unwrap();
+    let ring_path = dir.path().join("stats_golden.bin");
+    // 16 KiB ring: a 30-record sequence wraps and evicts the oldest station.
+    let mut rb = RingBuffer::open_or_create(&ring_path, 16 * 1024).unwrap();
+    for rec in r2_fixed_sequence() {
+        rb.append(&rec).unwrap();
+    }
+    let mut summary = String::new();
+    for (sta, st) in rb.station_stats() {
+        summary.push_str(&format!(
+            "{} net={} sta={} seq={}..{}\n",
+            sta, st.network, st.station, st.begin_seq, st.end_seq
+        ));
+        for ((loc, cha, dt), s) in &st.streams {
+            summary.push_str(&format!(
+                "  {loc} {cha} {dt} v{} seq={}..{} n={} t={}..{}\n",
+                s.mseed_version,
+                s.begin_seq,
+                s.end_seq,
+                s.packet_count,
+                s.begin_time.0,
+                s.end_time.0
+            ));
+        }
+    }
+    for sta in ["XX_FIX", "GE_APE", "IU_ANMO"] {
+        summary.push_str(&format!(
+            "evicted[{sta}] from 1 = {:?}\n",
+            rb.evicted_since(sta, 1)
+        ));
+    }
+    assert_eq!(summary, R2_GOLDEN_STATS);
+}
+
+/// Golden values captured on phase4/heap-ring @ a487da1, before R2 compaction.
+const R2_GOLDEN_RING_CRC: u32 = 207036927;
+const R2_GOLDEN_STATS: &str = concat!(
+    "GE_APE net=GE sta=APE seq=7..27\n",
+    "  00 BHZ D v2 seq=7..27 n=6 t=1717200007000000000..1717200027020000000\n",
+    "IU_ANMO net=IU sta=ANMO seq=8..28\n",
+    "  00 BHZ D v3 seq=8..28 n=6 t=1717200008000000000..1717200028010000000\n",
+    "XX_FIX net=XX sta=FIX seq=5..30\n",
+    "  00 BHZ D v2 seq=5..29 n=7 t=1717200005000000000..1717200029020000000\n",
+    "  00 HHN D v2 seq=6..30 n=7 t=1717200006000000000..1717200030020000000\n",
+    "evicted[XX_FIX] from 1 = Some(2)\n",
+    "evicted[GE_APE] from 1 = Some(1)\n",
+    "evicted[IU_ANMO] from 1 = Some(1)\n",
+);

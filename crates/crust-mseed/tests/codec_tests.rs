@@ -477,3 +477,25 @@ fn repack_to_v2_rejects_header_offsets_exceeding_u16() {
         "expected InvalidHeader on >64 KiB v2 data_offset, got {err:?}"
     );
 }
+
+#[test]
+fn btime_fsec_range_is_validated() {
+    let btime = |fsec: u16| {
+        let mut b = [0u8; 10];
+        b[0..2].copy_from_slice(&2025u16.to_be_bytes());
+        b[2..4].copy_from_slice(&1u16.to_be_bytes());
+        b[8..10].copy_from_slice(&fsec.to_be_bytes());
+        b
+    };
+    assert!(NsTime::from_btime(&btime(9999), true).unwrap().is_some());
+    // 10_000..=42_949 failed only by luck (nsec >= 1e9); above that u32 overflowed (panic in debug).
+    for fsec in [10_000, 42_949, 42_950, 65_535] {
+        assert!(
+            matches!(
+                NsTime::from_btime(&btime(fsec), true),
+                Err(MseedError::InvalidTime(_))
+            ),
+            "fsec {fsec}"
+        );
+    }
+}

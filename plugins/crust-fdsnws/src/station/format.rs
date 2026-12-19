@@ -5,7 +5,7 @@ use axum::body::Bytes;
 use quick_xml::escape::resolve_predefined_entity;
 use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::{Reader, Writer};
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 use crate::config::ServicesConfig;
 use crate::server::STATION_VERSION;
@@ -19,6 +19,9 @@ use crate::station::parser::{
 
 /// Fixed 64 KiB streaming chunk size for O(1)-RAM `fdsnws-station` responses.
 pub const STATION_STREAM_CHUNK_BYTES: usize = 65_536;
+
+/// Bounded streaming channel depth (`4 × 64 KiB = 256 KiB` max buffered per response).
+pub const STATION_STREAM_CHANNEL_CAPACITY: usize = 4;
 
 /// Canonical FDSN `fdsnws-station` v1.1 `format=text` header at `level=network`.
 pub const STATION_TEXT_NETWORK_HEADER: &str =
@@ -183,21 +186,104 @@ impl Write for ChunkChannelWriter {
     }
 }
 
+const FAST_PATH_INITIAL_CAPACITY: usize = 8 * 1024;
+const FAST_PATH_OVERFLOW_MSG: &str = "station fast-path buffer exceeded";
+
+/// Output of `render_or_stream_station`: buffered bytes below 64 KiB, an O(1)-memory stream,
+/// or `Saturated` when concurrent streaming permits are exhausted.
+pub enum StationRenderOutput {
+    Buffered(Bytes),
+    Streaming(mpsc::Receiver<Result<Bytes, std::io::Error>>),
+    Saturated,
+}
+
+struct BoundedFastBuffer {
+    buf: Vec<u8>,
+    limit: usize,
+    overflowed: bool,
+}
+
+impl BoundedFastBuffer {
+    fn new(limit: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(FAST_PATH_INITIAL_CAPACITY.min(limit)),
+            limit,
+            overflowed: false,
+        }
+    }
+}
+
+impl Write for BoundedFastBuffer {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.overflowed || self.buf.len().saturating_add(data.len()) >= self.limit {
+            self.overflowed = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                FAST_PATH_OVERFLOW_MSG,
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn render_station<W: Write>(
+    w: &mut W,
+    cache: &StationCacheData,
+    matched: &[MatchedNetwork],
+    opts: &StationRenderOptions,
+) -> std::io::Result<()> {
+    if opts.format == "text" {
+        stream_station_text(w, cache, matched, opts)
+    } else {
+        stream_station_xml(w, cache, matched, opts)
+    }
+}
+
+/// Render small `station/1` payloads (`< STATION_STREAM_CHUNK_BYTES`) synchronously, falling back
+/// to [`spawn_station_stream`] once output reaches `STATION_STREAM_CHUNK_BYTES` if a permit from
+/// `station_semaphore` is available.
+pub fn render_or_stream_station(
+    cache: Arc<StationCacheData>,
+    matched: Vec<MatchedNetwork>,
+    opts: StationRenderOptions,
+    station_semaphore: &Arc<Semaphore>,
+) -> Result<StationRenderOutput, std::io::Error> {
+    let mut fast = BoundedFastBuffer::new(STATION_STREAM_CHUNK_BYTES);
+    match render_station(&mut fast, &cache, &matched, &opts) {
+        Ok(()) => Ok(StationRenderOutput::Buffered(Bytes::from(fast.buf))),
+        Err(_) if fast.overflowed => {
+            drop(fast);
+            match Arc::clone(station_semaphore).try_acquire_owned() {
+                Ok(permit) => Ok(StationRenderOutput::Streaming(spawn_station_stream(
+                    cache, matched, opts, permit,
+                ))),
+                Err(_) => Ok(StationRenderOutput::Saturated),
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// Spawn a bounded O(1)-RAM streaming serialization task returning the `mpsc::Receiver` for
-/// `crate::server::streaming_body`.
+/// `crate::server::streaming_body`. Moves `permit` into the blocking task so it is released when
+/// serialization finishes or the client disconnects (`BrokenPipe`).
 pub fn spawn_station_stream(
     cache: Arc<StationCacheData>,
     matched: Vec<MatchedNetwork>,
     opts: StationRenderOptions,
+    permit: OwnedSemaphorePermit,
 ) -> mpsc::Receiver<Result<Bytes, std::io::Error>> {
-    let (tx, rx) = mpsc::channel(16);
+    let (tx, rx) = mpsc::channel(STATION_STREAM_CHANNEL_CAPACITY);
     tokio::task::spawn_blocking(move || {
+        // Declared before `writer` so `_permit` drops before the closure releases captured `tx`.
+        let _permit = permit;
         let mut writer = ChunkChannelWriter::new(tx.clone());
-        let res = if opts.format == "text" {
-            stream_station_text(&mut writer, &cache, &matched, &opts)
-        } else {
-            stream_station_xml(&mut writer, &cache, &matched, &opts)
-        };
+        let res = render_station(&mut writer, &cache, &matched, &opts);
         match res {
             Ok(()) => {
                 let _ = writer.flush();
@@ -832,4 +918,301 @@ fn write_xml_text_elem<W: Write>(w: &mut Writer<W>, name: &str, text: &str) -> s
     w.write_event(Event::Text(BytesText::new(text)))?;
     w.write_event(Event::End(BytesEnd::new(name)))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::station::cache::RestrictedStatus;
+
+    async fn collect_stream(mut rx: mpsc::Receiver<Result<Bytes, std::io::Error>>) -> Vec<u8> {
+        let mut out = Vec::new();
+        while let Some(chunk) = rx.recv().await {
+            out.extend_from_slice(&chunk.unwrap());
+        }
+        out
+    }
+
+    fn base_opts(level: StationLevel, format: &str, formatted: bool) -> StationRenderOptions {
+        StationRenderOptions {
+            level,
+            format: format.to_string(),
+            formatted,
+            include_availability: false,
+            coordinate_precision: 6,
+            agency_id: "TEST".to_string(),
+            source: "SeedCrust".to_string(),
+            module_uri: "http://localhost/fdsnws/station/1".to_string(),
+            created_ns: 1_700_000_000_000_000_000,
+        }
+    }
+
+    fn build_network_text_fixture(desc_len: usize) -> (Arc<StationCacheData>, Vec<MatchedNetwork>) {
+        let net = NetworkEntry {
+            code: "IU".to_string(),
+            description: Some("A".repeat(desc_len)),
+            start_ns: Some(1_000_000_000_000_000_000),
+            end_ns: None,
+            updated_ns: 1_700_000_000_000_000_000,
+            restricted_status: RestrictedStatus::Open,
+            source_id: Some("FDSN:IU".to_string()),
+            ..NetworkEntry::default()
+        };
+        let mut data = StationCacheData::empty();
+        data.networks.push(net);
+        let matched = vec![MatchedNetwork {
+            net_idx: 0,
+            visible_total_stations: 1,
+            availability_extent: None,
+            stations: Vec::new(),
+        }];
+        (Arc::new(data), matched)
+    }
+
+    fn build_response_xml_fixture(
+        channel_count: usize,
+    ) -> (Arc<StationCacheData>, Vec<MatchedNetwork>) {
+        let resp_xml = "<Response><InstrumentSensitivity><Value>1000</Value><Frequency>1</Frequency><InputUnits><Name>M/S</Name></InputUnits><OutputUnits><Name>COUNTS</Name></OutputUnits></InstrumentSensitivity></Response>".to_string();
+        let mut data = StationCacheData::empty();
+        data.response_blobs.push(resp_xml);
+
+        let mut channels = Vec::with_capacity(channel_count);
+        let mut matched_channels = Vec::with_capacity(channel_count);
+        for i in 0..channel_count {
+            let code = format!("BH{}", (b'A' + (i % 26) as u8) as char);
+            let loc = format!("{:02}", i / 26);
+            channels.push(ChannelEntry {
+                network: "IU".to_string(),
+                station: "ANMO".to_string(),
+                location: loc.clone(),
+                code: code.clone(),
+                latitude: 34.94591,
+                longitude: -106.4572,
+                elevation: 1820.0,
+                depth: 100.0,
+                azimuth: 0.0,
+                dip: -90.0,
+                sample_rate: 20.0,
+                sensor_description: "STS-1".to_string(),
+                source_id: format!("FDSN:IU_ANMO_{loc}_{code}"),
+                response_blob_id: Some(0),
+                ..ChannelEntry::default()
+            });
+            matched_channels.push(MatchedChannel {
+                chan_idx: i,
+                availability: None,
+            });
+        }
+
+        let sta = StationEntry {
+            network: "IU".to_string(),
+            code: "ANMO".to_string(),
+            latitude: 34.94591,
+            longitude: -106.4572,
+            elevation: 1820.0,
+            has_coordinates: true,
+            site_name: "Albuquerque".to_string(),
+            channels,
+            ..StationEntry::default()
+        };
+        let net = NetworkEntry {
+            code: "IU".to_string(),
+            description: Some("GSN".to_string()),
+            stations: vec![sta],
+            ..NetworkEntry::default()
+        };
+        data.networks.push(net);
+        let matched = vec![MatchedNetwork {
+            net_idx: 0,
+            visible_total_stations: 1,
+            availability_extent: None,
+            stations: vec![MatchedStation {
+                sta_idx: 0,
+                visible_total_channels: channel_count as u32,
+                availability_extent: None,
+                channels: matched_channels,
+            }],
+        }];
+        (Arc::new(data), matched)
+    }
+
+    #[tokio::test]
+    async fn render_or_stream_station_enforces_exact_64kib_boundary_and_text_parity() {
+        let sem = Arc::new(Semaphore::new(4));
+        let opts = base_opts(StationLevel::Network, "text", false);
+        let (probe_cache, probe_matched) = build_network_text_fixture(0);
+        let base_len = collect_stream(spawn_station_stream(
+            probe_cache,
+            probe_matched,
+            opts.clone(),
+            Arc::clone(&sem).try_acquire_owned().unwrap(),
+        ))
+        .await
+        .len();
+
+        let exact_under_desc = STATION_STREAM_CHUNK_BYTES - 1 - base_len;
+        let (under_cache, under_matched) = build_network_text_fixture(exact_under_desc);
+        let expected_under = collect_stream(spawn_station_stream(
+            Arc::clone(&under_cache),
+            under_matched.clone(),
+            opts.clone(),
+            Arc::clone(&sem).try_acquire_owned().unwrap(),
+        ))
+        .await;
+        assert_eq!(expected_under.len(), STATION_STREAM_CHUNK_BYTES - 1);
+
+        match render_or_stream_station(under_cache, under_matched, opts.clone(), &sem).unwrap() {
+            StationRenderOutput::Buffered(bytes) => {
+                assert_eq!(bytes.as_ref(), expected_under.as_slice());
+            }
+            StationRenderOutput::Streaming(_) | StationRenderOutput::Saturated => {
+                panic!("expected Buffered for 65535-byte payload");
+            }
+        }
+
+        let exact_at_desc = STATION_STREAM_CHUNK_BYTES - base_len;
+        let (at_cache, at_matched) = build_network_text_fixture(exact_at_desc);
+        let expected_at = collect_stream(spawn_station_stream(
+            Arc::clone(&at_cache),
+            at_matched.clone(),
+            opts.clone(),
+            Arc::clone(&sem).try_acquire_owned().unwrap(),
+        ))
+        .await;
+        assert_eq!(expected_at.len(), STATION_STREAM_CHUNK_BYTES);
+
+        match render_or_stream_station(at_cache, at_matched, opts, &sem).unwrap() {
+            StationRenderOutput::Streaming(rx) => {
+                let actual = collect_stream(rx).await;
+                assert_eq!(actual, expected_at);
+            }
+            StationRenderOutput::Buffered(_) | StationRenderOutput::Saturated => {
+                panic!("expected Streaming for 65536-byte payload");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn render_or_stream_station_matches_xml_stream_byte_for_byte() {
+        let sem = Arc::new(Semaphore::new(4));
+        for formatted in [false, true] {
+            let opts = base_opts(StationLevel::Response, "xml", formatted);
+            let (small_cache, small_matched) = build_response_xml_fixture(2);
+            let expected_small = collect_stream(spawn_station_stream(
+                Arc::clone(&small_cache),
+                small_matched.clone(),
+                opts.clone(),
+                Arc::clone(&sem).try_acquire_owned().unwrap(),
+            ))
+            .await;
+            assert!(expected_small.len() < STATION_STREAM_CHUNK_BYTES);
+
+            match render_or_stream_station(small_cache, small_matched, opts.clone(), &sem).unwrap()
+            {
+                StationRenderOutput::Buffered(bytes) => {
+                    assert_eq!(bytes.as_ref(), expected_small.as_slice());
+                }
+                StationRenderOutput::Streaming(_) | StationRenderOutput::Saturated => {
+                    panic!("expected Buffered for small XML response (formatted={formatted})");
+                }
+            }
+
+            let (large_cache, large_matched) = build_response_xml_fixture(200);
+            let expected_large = collect_stream(spawn_station_stream(
+                Arc::clone(&large_cache),
+                large_matched.clone(),
+                opts.clone(),
+                Arc::clone(&sem).try_acquire_owned().unwrap(),
+            ))
+            .await;
+            assert!(expected_large.len() >= STATION_STREAM_CHUNK_BYTES);
+
+            match render_or_stream_station(large_cache, large_matched, opts, &sem).unwrap() {
+                StationRenderOutput::Streaming(rx) => {
+                    let actual = collect_stream(rx).await;
+                    assert_eq!(actual, expected_large);
+                }
+                StationRenderOutput::Buffered(_) | StationRenderOutput::Saturated => {
+                    panic!("expected Streaming for large XML response (formatted={formatted})");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn render_or_stream_station_gates_only_overflow_and_releases_permit_on_finish_or_drop() {
+        assert_eq!(STATION_STREAM_CHANNEL_CAPACITY, 4);
+
+        let sem = Arc::new(tokio::sync::Semaphore::new(1));
+        let held = Arc::clone(&sem).try_acquire_owned().unwrap();
+        assert_eq!(sem.available_permits(), 0);
+
+        // 1. Small (< 64 KiB) response never contends for a permit even when saturated.
+        let opts_small = base_opts(StationLevel::Network, "text", false);
+        let (small_cache, small_matched) = build_network_text_fixture(16);
+        assert!(matches!(
+            render_or_stream_station(small_cache, small_matched, opts_small, &sem).unwrap(),
+            StationRenderOutput::Buffered(_)
+        ));
+
+        // 2. Overflowing response returns Saturated while permit is held (both xml and text).
+        let opts_xml = base_opts(StationLevel::Response, "xml", false);
+        let (large_cache, large_matched) = build_response_xml_fixture(200);
+        assert!(matches!(
+            render_or_stream_station(
+                Arc::clone(&large_cache),
+                large_matched.clone(),
+                opts_xml.clone(),
+                &sem
+            )
+            .unwrap(),
+            StationRenderOutput::Saturated
+        ));
+
+        let opts_txt = base_opts(StationLevel::Network, "text", false);
+        let (large_txt_cache, large_txt_matched) =
+            build_network_text_fixture(STATION_STREAM_CHUNK_BYTES);
+        assert!(matches!(
+            render_or_stream_station(large_txt_cache, large_txt_matched, opts_txt, &sem).unwrap(),
+            StationRenderOutput::Saturated
+        ));
+
+        // 3. Once permit is released, overflowing render acquires it and releases after stream completion.
+        drop(held);
+        assert_eq!(sem.available_permits(), 1);
+        let rx = match render_or_stream_station(
+            Arc::clone(&large_cache),
+            large_matched.clone(),
+            opts_xml.clone(),
+            &sem,
+        )
+        .unwrap()
+        {
+            StationRenderOutput::Streaming(rx) => rx,
+            _ => panic!("expected Streaming once permit is available"),
+        };
+        assert_eq!(sem.available_permits(), 0);
+        let body = collect_stream(rx).await;
+        assert!(body.len() >= STATION_STREAM_CHUNK_BYTES);
+        tokio::task::yield_now().await;
+        assert_eq!(sem.available_permits(), 1);
+
+        // 4. Dropping the receiver early (client disconnect / BrokenPipe) releases the permit.
+        let (huge_cache, huge_matched) = build_response_xml_fixture(1500);
+        let rx_drop =
+            match render_or_stream_station(huge_cache, huge_matched, opts_xml, &sem).unwrap() {
+                StationRenderOutput::Streaming(rx) => rx,
+                _ => panic!("expected Streaming for huge response"),
+            };
+        assert_eq!(sem.available_permits(), 0);
+        drop(rx_drop);
+
+        for _ in 0..100 {
+            if sem.available_permits() == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(sem.available_permits(), 1);
+    }
 }

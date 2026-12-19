@@ -11,7 +11,8 @@ use serde_json::{Map, Value, json};
 use crate::auth::is_station_accessible;
 use crate::error::{ErrorContext, current_utc_nstime, fdsn_error_response, fdsn_nodata_response};
 use crate::index::{
-    AvailabilityIndexDriver, SpanQuery, SpanRecord, jitter_ns_for_sample_rate, sample_rates_equal,
+    AvailabilityIndexDriver, SpanQuery, SpanRecord, jitter_ns_for_sample_rate, query_spans_cached,
+    sample_rates_equal,
 };
 use crate::request::{ChannelFilter, RequestOptions, ServiceKind, extract_exact_channel_literals};
 use crate::runtime::FdsnwsRuntimeSnapshot;
@@ -36,7 +37,7 @@ pub async fn execute_availability_request(
     };
 
     let sql_query = build_span_query(ro, &selections);
-    let raw_spans = match driver.query_spans(&sql_query).await {
+    let raw_spans = match query_spans_cached(snap, driver, &sql_query).await {
         Ok(rows) => rows,
         Err(err) => {
             return fdsn_error_response(

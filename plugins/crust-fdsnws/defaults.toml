@@ -44,6 +44,15 @@ subindex_secs = 3600
 sweep_interval_secs = 60
 watch_enabled = true
 read_pool_size = 8
+span_cache_max_rows = 250000
+span_cache_external_backends = false
+watch_debounce_ms = 2000
+watch_flush_max_ms = 30000
+watch_queue_capacity = 8192
+batch_max_files = 512
+batch_max_sections_and_spans = 16384
+scan_pause_ms = 50
+wal_autocheckpoint_pages = 10000
 
 [realtime]
 enabled = true
@@ -104,6 +113,7 @@ dataselect_max_post_lines = 10000
 dataselect_max_bytes = 536870912
 dataselect_stream_chunk_bytes = 65536
 max_concurrent_dataselect = 32
+max_concurrent_station = 8
 retry_after_secs = 5
 station_max_objects = 1000000
 event_max_results = 100000

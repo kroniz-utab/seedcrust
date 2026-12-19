@@ -100,7 +100,17 @@ pub struct ServerConfig {
     pub require_auth: bool,
     pub single_station: String,
     pub max_connections: usize,
+    /// Max concurrent connections per remote IP across all listeners (`0` = off; loopback exempt).
+    pub connections_per_ip: usize,
     pub io_timeout_secs: u64,
+    /// Max `STATION` slots per client session (`0` = unlimited).
+    pub max_station_slots: usize,
+    /// Disconnect after this many consecutive failed `AUTH` attempts (`0` = never).
+    pub max_auth_failures: u32,
+    /// Delay before each failed `AUTH` reply, in milliseconds (`0` = none).
+    pub auth_failure_delay_ms: u64,
+    /// Max `AUTH` line length in bytes for v4 sessions (255..=65536).
+    pub max_auth_line_bytes: usize,
 }
 
 impl Default for ServerConfig {
@@ -118,7 +128,12 @@ impl Default for ServerConfig {
             require_auth: false,
             single_station: String::new(),
             max_connections: 1024,
+            connections_per_ip: 20,
             io_timeout_secs: 30,
+            max_station_slots: 10_000,
+            max_auth_failures: 3,
+            auth_failure_delay_ms: 1000,
+            max_auth_line_bytes: 8192,
         }
     }
 }
@@ -163,7 +178,7 @@ impl Default for ShmConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DriversConfig {
     pub channel_capacity: usize,
@@ -185,7 +200,7 @@ impl Default for DriversConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ChainDriverConfig {
     pub name: String,
@@ -227,7 +242,7 @@ impl Default for ChainDriverConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MseedScanDriverConfig {
     pub name: String,
@@ -265,7 +280,7 @@ impl Default for MseedScanDriverConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MseedFifoDriverConfig {
     pub name: String,
@@ -287,7 +302,7 @@ impl Default for MseedFifoDriverConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LegacyPipeDriverConfig {
     pub name: String,

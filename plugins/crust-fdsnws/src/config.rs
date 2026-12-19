@@ -185,6 +185,12 @@ impl FdsnwsConfig {
                 reason: "must be >= 1".to_string(),
             });
         }
+        if self.limits.max_concurrent_station == 0 {
+            return Err(ConfigValidationError::InvalidLimit {
+                field: "max_concurrent_station",
+                reason: "must be >= 1".to_string(),
+            });
+        }
 
         if self.index.subindex_secs == 0 {
             return Err(ConfigValidationError::InvalidIndex {
@@ -196,6 +202,41 @@ impl FdsnwsConfig {
             return Err(ConfigValidationError::InvalidIndex {
                 field: "read_pool_size",
                 reason: "must be >= 1".to_string(),
+            });
+        }
+
+        for (field, value) in [
+            ("watch_debounce_ms", self.index.watch_debounce_ms),
+            ("watch_flush_max_ms", self.index.watch_flush_max_ms),
+            ("batch_max_files", self.index.batch_max_files as u64),
+        ] {
+            if value == 0 {
+                return Err(ConfigValidationError::InvalidIndex {
+                    field,
+                    reason: "must be >= 1".to_string(),
+                });
+            }
+        }
+
+        // Half the 60 s query-visible lag budget: a flush dispatched at the cap still has to commit
+        // and publish, possibly behind another writer.
+        if self.index.watch_flush_max_ms > 30_000 {
+            return Err(ConfigValidationError::InvalidIndex {
+                field: "watch_flush_max_ms",
+                reason: "must be <= 30000".to_string(),
+            });
+        }
+
+        if self.index.sqlite_wal_autocheckpoint().is_none() {
+            return Err(ConfigValidationError::InvalidIndex {
+                field: "wal_autocheckpoint_pages",
+                reason: "must be in 1..=2147483647".to_string(),
+            });
+        }
+        if !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&self.index.watch_queue_capacity) {
+            return Err(ConfigValidationError::InvalidIndex {
+                field: "watch_queue_capacity",
+                reason: format!("must be in 1..={}", tokio::sync::Semaphore::MAX_PERMITS),
             });
         }
 
@@ -484,6 +525,30 @@ pub struct IndexConfig {
     pub sweep_interval_secs: u64,
     pub watch_enabled: bool,
     pub read_pool_size: u32,
+    pub span_cache_max_rows: usize,
+    pub span_cache_external_backends: bool,
+    /// Watcher quiet period before a flush.
+    pub watch_debounce_ms: u64,
+    /// Dispatch cap for a pending watcher flush.
+    pub watch_flush_max_ms: u64,
+    /// Maximum paths in the watcher queue and in the pending flush.
+    pub watch_queue_capacity: usize,
+    /// Files per commit in watcher flushes and scans.
+    pub batch_max_files: usize,
+    /// Planned `sections` plus `spans` rows per commit; `0` disables the row cap.
+    pub batch_max_sections_and_spans: usize,
+    /// Pause between commits of the startup and reload scans; `0` disables it.
+    pub scan_pause_ms: u64,
+    /// SQLite `wal_autocheckpoint`, in pages.
+    pub wal_autocheckpoint_pages: u32,
+}
+
+impl IndexConfig {
+    pub(crate) fn sqlite_wal_autocheckpoint(&self) -> Option<i32> {
+        i32::try_from(self.wal_autocheckpoint_pages)
+            .ok()
+            .filter(|&pages| pages > 0)
+    }
 }
 
 impl Default for IndexConfig {
@@ -494,6 +559,15 @@ impl Default for IndexConfig {
             sweep_interval_secs: 60,
             watch_enabled: true,
             read_pool_size: 8,
+            span_cache_max_rows: 250_000,
+            span_cache_external_backends: false,
+            watch_debounce_ms: 2_000,
+            watch_flush_max_ms: 30_000,
+            watch_queue_capacity: 8192,
+            batch_max_files: 512,
+            batch_max_sections_and_spans: 16_384,
+            scan_pause_ms: 50,
+            wal_autocheckpoint_pages: 10_000,
         }
     }
 }
@@ -591,6 +665,7 @@ pub struct LimitsConfig {
     pub dataselect_max_bytes: u64,
     pub dataselect_stream_chunk_bytes: usize,
     pub max_concurrent_dataselect: usize,
+    pub max_concurrent_station: usize,
     pub retry_after_secs: u64,
     pub station_max_objects: usize,
     pub event_max_results: usize,
@@ -605,6 +680,7 @@ impl Default for LimitsConfig {
             dataselect_max_bytes: 512 * 1024 * 1024,
             dataselect_stream_chunk_bytes: 65_536,
             max_concurrent_dataselect: 32,
+            max_concurrent_station: 8,
             retry_after_secs: 5,
             station_max_objects: 1_000_000,
             event_max_results: 100_000,
@@ -741,7 +817,20 @@ mod tests {
             "sqlite://var/data/crust-fdsnws/events.db"
         );
         assert!(!cfg.metrics.prometheus_enabled);
+        // The first scan is throttled out of the box, in the shipped file and in code.
+        assert_eq!(cfg.index.scan_pause_ms, 50);
+        assert_eq!(IndexConfig::default().scan_pause_ms, 50);
         cfg.validate().expect("defaults.toml validates");
+    }
+
+    #[test]
+    fn watch_flush_max_ms_is_capped_at_the_index_lag_budget() {
+        let mut cfg = FdsnwsConfig::default();
+        cfg.index.watch_flush_max_ms = 30_000;
+        cfg.validate().expect("30 s is allowed");
+        cfg.index.watch_flush_max_ms = 30_001;
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("watch_flush_max_ms"), "{err}");
     }
 
     #[test]
@@ -790,10 +879,22 @@ prometheus_enabled = true
         assert_eq!(cfg.logging.level, "debug");
         assert_eq!(cfg.http.public_base_url, "https://fdsn.example.org/");
         assert!(cfg.metrics.prometheus_enabled);
+        assert_eq!(cfg.limits.max_concurrent_station, 8);
     }
 
     #[test]
     fn validation_catches_invalid_bounds_and_tls_requirements() {
+        let mut cfg = FdsnwsConfig::default();
+        assert_eq!(cfg.limits.max_concurrent_station, 8);
+        cfg.limits.max_concurrent_station = 0;
+        assert!(matches!(
+            cfg.validate(),
+            Err(ConfigValidationError::InvalidLimit {
+                field: "max_concurrent_station",
+                ..
+            })
+        ));
+
         let mut cfg = FdsnwsConfig::default();
         cfg.http.enabled = false;
         cfg.tls.enabled = false;

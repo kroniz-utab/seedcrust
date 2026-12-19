@@ -230,6 +230,7 @@ async fn setup_indexed_state(
         sweep_interval_secs: 60,
         watch_enabled: false,
         read_pool_size: 4,
+        ..IndexConfig::default()
     };
 
     let driver_impl = SqlAvailabilityIndexDriver::connect(&cfg.index, Some(dir.path()))
@@ -250,16 +251,30 @@ async fn setup_indexed_state(
 async fn spawn_mock_seedlink_server(
     packets: Vec<(String, u64, Vec<u8>)>,
 ) -> (String, tokio::task::JoinHandle<()>) {
+    spawn_mock_seedlink_server_rejecting(packets, Vec::new(), false).await
+}
+
+/// Like [`spawn_mock_seedlink_server`], but answers `ERROR` to the `STATION` of each id in
+/// `rejected`. With `drop_first`, nothing is refused until the first transfer was cut before
+/// `END`, so the stations are only refused on the reconnect.
+async fn spawn_mock_seedlink_server_rejecting(
+    packets: Vec<(String, u64, Vec<u8>)>,
+    rejected: Vec<String>,
+    drop_first: bool,
+) -> (String, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let url = format!("slink://{addr}");
 
     let handle = tokio::spawn(async move {
+        let cut_next = Arc::new(std::sync::atomic::AtomicBool::new(drop_first));
         loop {
             let Ok((mut socket, _)) = listener.accept().await else {
                 break;
             };
             let pkts = packets.clone();
+            let rejected = rejected.clone();
+            let cut_next = Arc::clone(&cut_next);
             tokio::spawn(async move {
                 let mut session = ServerSession::new(false);
                 let mut buf = Vec::with_capacity(4096);
@@ -288,7 +303,25 @@ async fn spawn_mock_seedlink_server(
                     while let Some((line_bytes, _, consumed)) = try_read_command_line(&buf) {
                         let line = String::from_utf8_lossy(line_bytes).into_owned();
                         buf.drain(..consumed);
-                        let actions = session.handle_command(&line);
+                        // A refused STATION never creates a server slot, as on a real server.
+                        let refused = line
+                            .split_ascii_whitespace()
+                            .nth(1)
+                            .is_some_and(|id| rejected.iter().any(|r| r == id));
+                        let actions = if refused
+                            && line.starts_with("STATION")
+                            && !cut_next.load(std::sync::atomic::Ordering::SeqCst)
+                        {
+                            vec![ServerAction::SendReply(
+                                crust_slink_proto::ServerReply::Error {
+                                    code: Some(crust_slink_proto::V4ErrorCode::Arguments),
+                                    message: Some("unknown station".to_string()),
+                                    extended: None,
+                                },
+                            )]
+                        } else {
+                            session.handle_command(&line)
+                        };
                         for action in actions {
                             match action {
                                 ServerAction::SendHello => {
@@ -320,6 +353,9 @@ async fn spawn_mock_seedlink_server(
                                                 let _ = socket.write_all(&frame.bytes).await;
                                             }
                                         }
+                                    }
+                                    if cut_next.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                                        return;
                                     }
                                     if fetch_only {
                                         let end_bytes = match session.protocol {
@@ -2322,4 +2358,319 @@ async fn dataselect_spawn_hot_cache_consumer_and_live_reload() {
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(2), consumer_handle).await;
     server_handle.abort();
+}
+
+fn wildcard_selection(start_ns: i64, end_ns: i64) -> DataselectSelection {
+    DataselectSelection {
+        channel: None,
+        start_ns: Some(start_ns),
+        end_ns: Some(end_ns),
+        eff_end_ns: Some(end_ns),
+    }
+}
+
+#[test]
+fn wildcard_hot_window_starts_no_earlier_than_lookback() {
+    let mut cfg = FdsnwsConfig::default();
+    cfg.realtime.enabled = true;
+    let now_ns = 1_750_000_000_000_000_000i64;
+    let hour = 3600 * 1_000_000_000i64;
+    let day_ago = now_ns - 24 * hour;
+
+    // Yesterday through now: only the last hour may come from the hot tail.
+    let plan = compute_hot_window(
+        &cfg,
+        &[wildcard_selection(day_ago, now_ns)],
+        &[],
+        now_ns,
+        None,
+    )
+    .expect("wildcard reaching now needs hot data");
+    assert_eq!(plan.window, (now_ns - hour, now_ns));
+
+    // Entirely older than the lookback: no hot window at all.
+    assert!(
+        compute_hot_window(
+            &cfg,
+            &[wildcard_selection(day_ago, day_ago + hour)],
+            &[],
+            now_ns,
+            None
+        )
+        .is_none()
+    );
+}
+
+/// SeedLink stand-in that accepts connections and never answers.
+async fn spawn_stalled_seedlink_server() -> (String, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("slink://{}", listener.local_addr().unwrap());
+    let handle = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            held.push(socket);
+        }
+    });
+    (url, handle)
+}
+
+fn hot_dataselect_uri(start: NsTime, end: NsTime) -> String {
+    let fmt = |t: NsTime| {
+        t.format(TimeFormat::IsoMonthDayZ, Subseconds::None)
+            .unwrap()
+    };
+    format!(
+        "/fdsnws/dataselect/1/query?net=IU&sta=ANMO&loc=00&cha=BHZ&starttime={}&endtime={}",
+        fmt(start),
+        fmt(end)
+    )
+}
+
+#[tokio::test]
+async fn hot_collection_stops_at_dataselect_max_bytes() {
+    let dir = TempDir::new().unwrap();
+    let now = current_utc_nstime();
+    let sec_align = (now.as_nanos() / 1_000_000_000) * 1_000_000_000;
+    let mut pkts = Vec::new();
+    for i in 0..10u64 {
+        let t = NsTime(sec_align - (100 - 5 * i as i64) * 1_000_000_000);
+        pkts.push((
+            "IU_ANMO".to_string(),
+            i + 1,
+            make_v2_records_with_offset("IU", "ANMO", "00", "BHZ", 'D', t, 1.0, 5, 10),
+        ));
+    }
+    let (seedlink_url, _server) = spawn_mock_seedlink_server(pkts).await;
+
+    let mut cfg = FdsnwsConfig::default();
+    cfg.realtime.enabled = true;
+    cfg.realtime.seedlink_url = seedlink_url;
+    cfg.realtime.io_timeout_secs = 5;
+    cfg.limits.dataselect_max_bytes = 1100; // two 512-byte records fit, ten do not
+    let (state, _) = setup_indexed_state(&dir, cfg).await;
+    let snap = state.snapshot();
+
+    let sel = wildcard_selection(sec_align - 200_000_000_000, sec_align);
+    let result = crust_fdsnws::dataselect::hot::fetch_seedlink_time_tail(
+        &snap,
+        None,
+        &[sel],
+        &["*".to_string()],
+        sec_align - 200_000_000_000,
+        sec_align,
+    )
+    .await;
+    assert_eq!(
+        result.incomplete,
+        Some(crust_fdsnws::dataselect::hot::HotTailError::TooLarge)
+    );
+    assert!(
+        result.records.len() <= 2,
+        "collected {}",
+        result.records.len()
+    );
+}
+
+#[tokio::test]
+async fn hot_tail_rejected_station_is_never_a_complete_result() {
+    assert_rejected_station_is_unavailable(false).await;
+}
+
+#[tokio::test]
+async fn hot_tail_station_rejected_on_reconnect_is_never_a_complete_result() {
+    assert_rejected_station_is_unavailable(true).await;
+}
+
+async fn assert_rejected_station_is_unavailable(drop_first: bool) {
+    let dir = TempDir::new().unwrap();
+    let now = current_utc_nstime();
+    let sec_align = (now.as_nanos() / 1_000_000_000) * 1_000_000_000;
+    let pkt = make_v2_records_with_offset(
+        "IU",
+        "ANMO",
+        "00",
+        "BHZ",
+        'D',
+        NsTime(sec_align - 10 * 1_000_000_000),
+        1.0,
+        10,
+        777,
+    );
+    let (seedlink_url, _server) = spawn_mock_seedlink_server_rejecting(
+        vec![("IU_ANMO".to_string(), 1, pkt)],
+        vec!["IU_BAD".to_string()],
+        drop_first,
+    )
+    .await;
+
+    let mut cfg = FdsnwsConfig::default();
+    cfg.realtime.enabled = true;
+    cfg.realtime.seedlink_url = seedlink_url;
+    cfg.realtime.io_timeout_secs = 5;
+    let (state, _) = setup_indexed_state(&dir, cfg).await;
+    let snap = state.snapshot();
+
+    let channel = |sta: &str| ChannelFilter {
+        net: Some(vec!["IU".to_string()]),
+        sta: Some(vec![sta.to_string()]),
+        loc: Some(vec!["00".to_string()]),
+        cha: Some(vec!["BHZ".to_string()]),
+    };
+    let selections = [
+        DataselectSelection {
+            channel: Some(channel("ANMO")),
+            start_ns: Some(sec_align - 200_000_000_000),
+            end_ns: Some(sec_align),
+            eff_end_ns: Some(sec_align),
+        },
+        DataselectSelection {
+            channel: Some(channel("BAD")),
+            start_ns: Some(sec_align - 200_000_000_000),
+            end_ns: Some(sec_align),
+            eff_end_ns: Some(sec_align),
+        },
+    ];
+    let result = crust_fdsnws::dataselect::hot::fetch_seedlink_time_tail(
+        &snap,
+        None,
+        &selections,
+        &["*".to_string()],
+        sec_align - 200_000_000_000,
+        sec_align,
+    )
+    .await;
+    assert_eq!(
+        result.incomplete,
+        Some(crust_fdsnws::dataselect::hot::HotTailError::Unavailable),
+        "a rejected station must not yield a complete hot tail"
+    );
+}
+
+#[tokio::test]
+async fn hot_tail_timeout_returns_503_retry_after_before_headers() {
+    let dir = TempDir::new().unwrap();
+    let (seedlink_url, _server) = spawn_stalled_seedlink_server().await;
+    let mut cfg = FdsnwsConfig::default();
+    cfg.realtime.enabled = true;
+    cfg.realtime.seedlink_url = seedlink_url;
+    cfg.realtime.io_timeout_secs = 1;
+    cfg.limits.retry_after_secs = 9;
+    let (state, _) = setup_indexed_state(&dir, cfg).await;
+    let app = build_router(Arc::clone(&state), ListenerContext::default());
+
+    let now = current_utc_nstime();
+    let sec_align = (now.as_nanos() / 1_000_000_000) * 1_000_000_000;
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri(hot_dataselect_uri(
+                    NsTime(sec_align - 60_000_000_000),
+                    NsTime(sec_align),
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(resp.headers().get("retry-after").unwrap(), "9");
+    assert!(resp.headers().get(CONTENT_DISPOSITION).is_none());
+}
+
+/// A SeedLink error (here a TLS setup failure after the TCP probe passed) must not degrade to a
+/// 200 with cold data only.
+#[tokio::test]
+async fn hot_tail_stream_error_returns_503_retry_after_not_cold_only_200() {
+    let dir = TempDir::new().unwrap();
+    let (seedlink_url, _server) = spawn_stalled_seedlink_server().await;
+    let mut cfg = FdsnwsConfig::default();
+    cfg.realtime.enabled = true;
+    cfg.realtime.seedlink_url = seedlink_url.replace("slink://", "slinks://");
+    cfg.realtime.tls_ca_file = dir.path().join("missing-ca.pem").display().to_string();
+    cfg.realtime.io_timeout_secs = 5;
+    cfg.limits.retry_after_secs = 9;
+    let (state, _) = setup_indexed_state(&dir, cfg).await;
+    let app = build_router(Arc::clone(&state), ListenerContext::default());
+
+    let now = current_utc_nstime();
+    let sec_align = (now.as_nanos() / 1_000_000_000) * 1_000_000_000;
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri(hot_dataselect_uri(
+                    NsTime(sec_align - 60_000_000_000),
+                    NsTime(sec_align),
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(resp.headers().get("retry-after").unwrap(), "9");
+}
+
+/// Cold archive and an identical hot copy: the pre-send estimate counts the hot copy as 0 (it is
+/// deduplicated), so the stream must agree and not abort for counting it again.
+#[tokio::test]
+async fn cold_plus_overlapping_hot_under_limit_streams_fully_over_limit_rejected_before_200() {
+    let dir = TempDir::new().unwrap();
+    let archive_dir = dir.path().join("archive");
+    let now = current_utc_nstime();
+    let sec_align = (now.as_nanos() / 1_000_000_000) * 1_000_000_000;
+    let t0 = NsTime(sec_align - 120 * 1_000_000_000);
+    let t1 = NsTime(sec_align - 100 * 1_000_000_000);
+    let r0 = make_v2_records_with_offset("IU", "ANMO", "00", "BHZ", 'D', t0, 1.0, 5, 10);
+    let r1 = make_v2_records_with_offset("IU", "ANMO", "00", "BHZ", 'D', t1, 1.0, 5, 20);
+    let cold: Vec<u8> = [r0.clone(), r1.clone()].concat();
+    let (y, yday, _, _, _, _) = t0.to_yday_hms_ns().unwrap();
+    write_sds_file(
+        &archive_dir,
+        "IU",
+        "ANMO",
+        "00",
+        "BHZ",
+        &format!("{y:04}"),
+        &format!("{yday:03}"),
+        &cold,
+    );
+    let (seedlink_url, _server) = spawn_mock_seedlink_server(vec![
+        ("IU_ANMO".to_string(), 1, r0),
+        ("IU_ANMO".to_string(), 2, r1),
+    ])
+    .await;
+
+    let mut cfg = FdsnwsConfig::default();
+    cfg.realtime.enabled = true;
+    cfg.realtime.seedlink_url = seedlink_url;
+    cfg.realtime.io_timeout_secs = 5;
+    cfg.limits.dataselect_stream_chunk_bytes = 512;
+    let (state, _) = setup_indexed_state(&dir, cfg).await;
+    let base_cfg = state.snapshot().config.clone();
+    let app = build_router(Arc::clone(&state), ListenerContext::default());
+    let uri = hot_dataselect_uri(
+        NsTime(t0.as_nanos() - 5_000_000_000),
+        NsTime(sec_align + 5_000_000_000),
+    );
+
+    let mut under = base_cfg.clone();
+    under.limits.dataselect_max_bytes = 1100;
+    state.update_config(under).unwrap();
+    let resp = app
+        .clone()
+        .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = read_body_bytes(resp.into_body()).await;
+    assert_eq!(parse_all_mseed_records(&body).len(), 2);
+
+    let mut over = base_cfg;
+    over.limits.dataselect_max_bytes = 900;
+    state.update_config(over).unwrap();
+    let resp = app
+        .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
 }

@@ -36,13 +36,6 @@ check_req "rust-anything" rust-anything --version
 check_req "curl" curl --version
 check_req "python3" python3 --version
 
-if [[ -d "../crustcomp/crates/crust-plugin-sdk" ]]; then
-  printf '[ok]   %-18s %s\n' "crustcomp-sdk" "../crustcomp/crates/crust-plugin-sdk"
-else
-  printf '[FAIL] %-18s missing ../crustcomp/crates/crust-plugin-sdk\n' "crustcomp-sdk"
-  missing_required=1
-fi
-
 if [[ -d "reference/seiscomp-main/apps/fdsnws" ]]; then
   printf '[ok]   %-18s %s\n' "seiscomp-ref" "reference/seiscomp-main@v7 ($(git -C reference/seiscomp-main rev-parse --short HEAD 2>/dev/null || echo unknown))"
 else

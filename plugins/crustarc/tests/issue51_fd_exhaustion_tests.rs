@@ -234,6 +234,7 @@ fn archive_set_enforces_explicit_max_open_files_and_syncs_evicted_dirty_fds() {
         vec![ArchiveTarget {
             layout: ArchiveLayout::Sds,
             path: sds_dir.to_string_lossy().into_owned(),
+            retention_days: None,
         }],
         4,
         300,
@@ -297,6 +298,7 @@ fn archive_set_evicts_prior_day_handles_before_newer_day_and_handles_future_time
             vec![ArchiveTarget {
                 layout: ArchiveLayout::Sds,
                 path: sds_dir.to_string_lossy().into_owned(),
+                retention_days: None,
             }],
             4,
             300,
@@ -382,6 +384,7 @@ fn archive_set_evicts_prior_day_handles_before_newer_day_and_handles_future_time
             vec![ArchiveTarget {
                 layout: ArchiveLayout::Sds,
                 path: sds_dir.to_string_lossy().into_owned(),
+                retention_days: None,
             }],
             4,
             300,
@@ -472,6 +475,7 @@ fn child_utc_day_rollover_under_rlimit_nofile() {
         vec![ArchiveTarget {
             layout: ArchiveLayout::Sds,
             path: sds_dir.to_string_lossy().into_owned(),
+            retention_days: None,
         }],
         4,
         300,
@@ -545,6 +549,7 @@ fn archive_set_reactive_emfile_evicts_idle_then_oldest_lru_at_zero_second_age() 
             vec![ArchiveTarget {
                 layout: ArchiveLayout::Sds,
                 path: sds_dir.to_string_lossy().into_owned(),
+                retention_days: None,
             }],
             4,
             1,
@@ -577,6 +582,7 @@ fn archive_set_reactive_emfile_evicts_idle_then_oldest_lru_at_zero_second_age() 
             vec![ArchiveTarget {
                 layout: ArchiveLayout::Sds,
                 path: sds_dir.to_string_lossy().into_owned(),
+                retention_days: None,
             }],
             4,
             300,
@@ -608,6 +614,7 @@ fn archive_set_reactive_emfile_evicts_idle_then_oldest_lru_at_zero_second_age() 
             vec![ArchiveTarget {
                 layout: ArchiveLayout::Sds,
                 path: sds_dir.to_string_lossy().into_owned(),
+                retention_days: None,
             }],
             4,
             0,
@@ -641,10 +648,12 @@ fn archive_set_reactive_emfile_evicts_across_sibling_targets() {
             ArchiveTarget {
                 layout: ArchiveLayout::Bud,
                 path: bud_dir.to_string_lossy().into_owned(),
+                retention_days: None,
             },
             ArchiveTarget {
                 layout: ArchiveLayout::Sds,
                 path: sds_dir.to_string_lossy().into_owned(),
+                retention_days: None,
             },
         ],
         4,
@@ -712,10 +721,12 @@ fn child_real_os_emfile_cross_sibling_and_dir_creation() {
             ArchiveTarget {
                 layout: ArchiveLayout::Bud,
                 path: bud_dir.to_string_lossy().into_owned(),
+                retention_days: None,
             },
             ArchiveTarget {
                 layout: ArchiveLayout::Sds,
                 path: sds_dir.to_string_lossy().into_owned(),
+                retention_days: None,
             },
         ],
         4,
@@ -791,6 +802,7 @@ fn child_overlap_filter_reuses_fd_under_rlimit_nofile() {
         vec![ArchiveTarget {
             layout: ArchiveLayout::Sds,
             path: sds_dir.to_string_lossy().into_owned(),
+            retention_days: None,
         }],
         4,
         1,

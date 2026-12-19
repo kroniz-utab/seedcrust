@@ -2,7 +2,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::http::StatusCode;
-use axum::http::header::{CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_TYPE, HeaderValue};
+use axum::http::header::{
+    CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_TYPE, HeaderValue, RETRY_AFTER,
+};
 use axum::response::{IntoResponse, Response};
 use crust_mseed::{NsTime, Subseconds, TimeFormat};
 
@@ -140,6 +142,20 @@ pub fn fdsn_error_response(status: StatusCode, detail: &str, ctx: &ErrorContext)
     resp
 }
 
+/// Build an HTTP `503 Service Unavailable` FDSN error [`Response`] with `Retry-After` clamped to `>= 1`.
+pub fn fdsn_service_unavailable_response(
+    retry_after_secs: u64,
+    detail: &str,
+    ctx: &ErrorContext,
+) -> Response {
+    let retry_after = retry_after_secs.max(1);
+    let mut resp = fdsn_error_response(StatusCode::SERVICE_UNAVAILABLE, detail, ctx);
+    if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
+        resp.headers_mut().insert(RETRY_AFTER, val);
+    }
+    resp
+}
+
 /// Build an HTTP `nodata` response honoring `nodata=204` or `nodata=404`.
 ///
 /// For `204 No Content`, the response MUST carry an empty body with zero `Content-Type`
@@ -222,5 +238,29 @@ Service version:
             resp.headers().get(CONTENT_TYPE).unwrap(),
             "text/plain; charset=utf-8"
         );
+    }
+
+    #[test]
+    fn service_unavailable_sets_503_and_clamped_retry_after_header() {
+        let ctx = ErrorContext::now("http://127.0.0.1:8080", "/fdsnws/station/1/query", "1.1.0");
+        let resp_zero = fdsn_service_unavailable_response(
+            0,
+            "maximum concurrent station streams (1) reached",
+            &ctx,
+        );
+        assert_eq!(resp_zero.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp_zero.headers().get(RETRY_AFTER).unwrap(), "1");
+        assert_eq!(
+            resp_zero.headers().get(CONTENT_TYPE).unwrap(),
+            "text/plain; charset=utf-8"
+        );
+
+        let resp_seven = fdsn_service_unavailable_response(
+            7,
+            "maximum concurrent dataselect requests (1) reached; retry after 7s",
+            &ctx,
+        );
+        assert_eq!(resp_seven.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp_seven.headers().get(RETRY_AFTER).unwrap(), "7");
     }
 }

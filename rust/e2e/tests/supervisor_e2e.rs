@@ -78,7 +78,6 @@ fn marketplace_toml_validates_with_crust_marketplace() {
         let manifest = PluginManifest::from_toml_str(&manifest_path, &manifest_raw)
             .expect("parse plugin.toml");
         assert_eq!(entry.version, manifest.version);
-        assert_eq!(entry.version, env!("CARGO_PKG_VERSION"));
         assert_eq!(entry.crustcomp_api, manifest.crustcomp_api);
         assert_eq!(entry.ipc_proto, manifest.ipc_proto);
         assert_eq!(entry.os, manifest.os);

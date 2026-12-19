@@ -124,6 +124,19 @@ async fn spawn_mock_seedlink_server(
     v3_only: bool,
     tls_acceptor: Option<TlsAcceptor>,
 ) -> (u16, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    spawn_mock_seedlink_server_with_epoch(stored, require_auth, v3_only, tls_acceptor, None, 0)
+        .await
+}
+
+async fn spawn_mock_seedlink_server_with_epoch(
+    stored: Vec<(u64, String, Vec<u8>)>,
+    require_auth: Option<&'static str>,
+    v3_only: bool,
+    tls_acceptor: Option<TlsAcceptor>,
+    ring_epoch: Option<&'static str>,
+    // The first N connections are dropped right after accept (an unreachable server).
+    fail_first_conns: usize,
+) -> (u16, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let conn_count = Arc::new(AtomicUsize::new(0));
@@ -134,6 +147,9 @@ async fn spawn_mock_seedlink_server(
             let idx = conn_count_bg.fetch_add(1, Ordering::SeqCst) + 1;
             let stored = stored.clone();
             let tls_acc = tls_acceptor.clone();
+            if idx <= fail_first_conns {
+                continue;
+            }
             tokio::spawn(async move {
                 enum Io {
                     Plain(tokio::net::TcpStream),
@@ -226,8 +242,11 @@ async fn spawn_mock_seedlink_server(
                                         }
                                     }
                                     ProtocolVersion::V4_0 => {
+                                        let epoch_field = ring_epoch
+                                            .map(|e| format!(",\"ring_epoch\":\"{e}\""))
+                                            .unwrap_or_default();
                                         let json = format!(
-                                            "{{\"software\":\"mock/1.0\",\"organization\":\"Test\",\"item\":\"{level}\"}}"
+                                            "{{\"software\":\"mock/1.0\",\"organization\":\"Test\",\"item\":\"{level}\"{epoch_field}}}"
                                         );
                                         let frame = V4Frame::json_info(1, json.into_bytes());
                                         let _ = io.write_all(&frame.encode().unwrap()).await;
@@ -985,14 +1004,20 @@ async fn diag_2a_shm_backfill_defers_state_checkpoint_until_yield() {
         "saved StateFile must record seq 3, never unyielded backfill seq 20"
     );
 
-    // Verify every subsequent yielded backfill record advances checkpoint by exactly 1.
+    // Verify every subsequent record advances checkpoint by exactly 1. Sequences the SHM ring
+    // still holds (17..=20 here) now come from the buffer as `Shm`; the rest from the backfill.
     for expected in 4..=20u64 {
         let rec = tokio::time::timeout(Duration::from_secs(2), rs.next_record())
             .await
             .expect("backfill record must arrive")
             .unwrap()
             .unwrap();
-        assert_eq!(rec.origin, StreamOrigin::Backfill);
+        let origin = if expected >= 17 {
+            StreamOrigin::Shm
+        } else {
+            StreamOrigin::Backfill
+        };
+        assert_eq!(rec.origin, origin, "seq {expected}");
         assert_eq!(rec.envelope.sequence, expected);
         assert_eq!(rs.last_sequence(), Some(expected));
         assert_eq!(rs.stream_progress()[0].last_seq, expected);
@@ -1175,14 +1200,20 @@ async fn diag_2c_shm_overrun_backfill_is_cancel_safe_under_tokio_select() {
     );
 
     // Resuming next_record() must keep the same backfill connection and deliver 5..=10 cleanly.
+    // 7..=10 are still in the ring, so they arrive from the buffer as `Shm`.
     let mut seqs = vec![1, 2, 3, 4];
-    for _ in 5..=10 {
+    for expected in 5..=10u64 {
         let rec = tokio::time::timeout(Duration::from_secs(2), rs.next_record())
             .await
             .expect("backfill seq must arrive after mid-stream cancel")
             .unwrap()
             .unwrap();
-        assert_eq!(rec.origin, StreamOrigin::Backfill);
+        let origin = if expected >= 7 {
+            StreamOrigin::Shm
+        } else {
+            StreamOrigin::Backfill
+        };
+        assert_eq!(rec.origin, origin, "seq {expected}");
         seqs.push(rec.envelope.sequence);
     }
     assert_eq!(seqs, (1..=10).collect::<Vec<u64>>());
@@ -1351,7 +1382,12 @@ async fn diag_2d_shm_backfill_retries_after_unexpected_eof_from_last_yielded_seq
             .expect("backfill must recover after UnexpectedEof retry")
             .unwrap()
             .unwrap();
-        assert_eq!(rec.origin, StreamOrigin::Backfill);
+        let origin = if expected >= 7 {
+            StreamOrigin::Shm
+        } else {
+            StreamOrigin::Backfill
+        };
+        assert_eq!(rec.origin, origin, "seq {expected}");
         assert_eq!(rec.envelope.sequence, expected);
         got.push(rec.envelope.sequence);
     }
@@ -1451,7 +1487,12 @@ async fn diag_2e_shm_post_backfill_does_not_thrash_spurious_overrun_gaps() {
             .expect("backfill record must arrive")
             .unwrap()
             .unwrap();
-        assert_eq!(rec.origin, StreamOrigin::Backfill);
+        let origin = if expected >= 7 {
+            StreamOrigin::Shm
+        } else {
+            StreamOrigin::Backfill
+        };
+        assert_eq!(rec.origin, origin, "seq {expected}");
         assert_eq!(rec.envelope.sequence, expected);
     }
     assert_eq!(rs.backfill_events(), 1);
@@ -1620,7 +1661,13 @@ async fn diag_2f_shm_startup_statefile_gap_triggers_backfill() {
             .expect("startup backfill record must arrive")
             .unwrap()
             .unwrap();
-        assert_eq!(rec.origin, StreamOrigin::Backfill);
+        // The ring still holds 7..=10; those arrive from the buffer as `Shm`.
+        let origin = if expected >= 7 {
+            StreamOrigin::Shm
+        } else {
+            StreamOrigin::Backfill
+        };
+        assert_eq!(rec.origin, origin, "seq {expected}");
         assert_eq!(rec.envelope.sequence, expected);
         got.push(rec.envelope.sequence);
     }
@@ -1936,6 +1983,7 @@ async fn shm_v3_backfill_handles_24bit_sequence_wraparound_above_16m() {
     }
 
     // All 7 records must yield from v3 backfill with reconstructed 64-bit sequences (no wraparound drop).
+    // The ring still holds the last four; those arrive from the buffer as `Shm`.
     let mut got = Vec::new();
     for expected in 0x00FF_FFFF..=0x0100_0005u64 {
         let rec = tokio::time::timeout(Duration::from_secs(2), rs.next_record())
@@ -1943,7 +1991,12 @@ async fn shm_v3_backfill_handles_24bit_sequence_wraparound_above_16m() {
             .expect("v3 wrapped backfill record must not be dropped")
             .unwrap()
             .unwrap();
-        assert_eq!(rec.origin, StreamOrigin::Backfill);
+        let origin = if expected >= 0x0100_0002 {
+            StreamOrigin::Shm
+        } else {
+            StreamOrigin::Backfill
+        };
+        assert_eq!(rec.origin, origin, "seq {expected:#x}");
         assert_eq!(rec.envelope.sequence, expected);
         got.push(rec.envelope.sequence);
     }
@@ -2043,33 +2096,23 @@ async fn review_mf1_wildcard_with_statefile_backfills_newly_seen_station() {
                                 }
                                 ServerAction::StartTransfer { .. } => {
                                     for (seq, sta, raw) in &recs {
-                                        for slot in &session.slots {
-                                            let excluded = slot
-                                                .excluded_patterns
-                                                .iter()
-                                                .any(|p| crust_slink_proto::glob_match(sta, p));
-                                            if !excluded
-                                                && crust_slink_proto::glob_match(
-                                                    sta,
-                                                    &slot.station_pattern,
-                                                )
+                                        // First slot whose pattern matches claims the station.
+                                        if let Some(slot) = session.slots.iter().find(|slot| {
+                                            crust_slink_proto::glob_match(
+                                                sta,
+                                                &slot.station_pattern,
+                                            )
+                                        }) {
+                                            // Mirror seedcrust: bare DATA (start_seq == None) starts at head -> 0 records.
+                                            if let Some(start) = slot.start_seq
+                                                && *seq >= start
                                             {
-                                                // Mirror seedcrust: bare DATA (start_seq == None) starts at head -> 0 records.
-                                                if let Some(start) = slot.start_seq
-                                                    && *seq >= start
-                                                {
-                                                    let bytes = V4Frame::mseed_data(
-                                                        3,
-                                                        *seq,
-                                                        sta,
-                                                        raw.clone(),
-                                                    )
-                                                    .unwrap()
-                                                    .encode()
-                                                    .unwrap();
-                                                    let _ = stream.write_all(&bytes).await;
-                                                }
-                                                break;
+                                                let bytes =
+                                                    V4Frame::mseed_data(3, *seq, sta, raw.clone())
+                                                        .unwrap()
+                                                        .encode()
+                                                        .unwrap();
+                                                let _ = stream.write_all(&bytes).await;
                                             }
                                         }
                                     }
@@ -4458,4 +4501,618 @@ async fn issue69_request_info_enforces_overall_io_timeout_deadline() {
     );
     assert!(elapsed < Duration::from_millis(800), "elapsed {elapsed:?}");
     srv.abort();
+}
+
+/// `tracing` WARN/INFO lines captured for the lifetime of the returned guard.
+#[derive(Clone, Default)]
+struct LogBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuf {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+    type Writer = LogBuf;
+    fn make_writer(&'a self) -> LogBuf {
+        self.clone()
+    }
+}
+
+/// New-ring SHM holding seq 1..=5 plus a mock server (seq 1..=5) advertising `server_epoch`;
+/// the checkpoint says `state_epoch` / `last_seq`. Returns the stream before any record is read.
+async fn epoch_fixture(
+    dir: &TempDir,
+    state_epoch: Option<&str>,
+    server_epoch: Option<&'static str>,
+    last_seq: u64,
+) -> (RecordStream, tokio::task::JoinHandle<()>, Arc<AtomicUsize>) {
+    epoch_fixture_with(dir, "XX_TEST", 0, state_epoch, server_epoch, last_seq).await
+}
+
+/// As [`epoch_fixture`], with a chosen stream `station_id` and a server that drops its first
+/// `fail_first_conns` connections.
+async fn epoch_fixture_with(
+    dir: &TempDir,
+    station_id: &str,
+    fail_first_conns: usize,
+    state_epoch: Option<&str>,
+    server_epoch: Option<&'static str>,
+    last_seq: u64,
+) -> (RecordStream, tokio::task::JoinHandle<()>, Arc<AtomicUsize>) {
+    let shm_path = dir.path().join("epoch.shm");
+    let mut writer = ShmRingWriter::create(&shm_path, 16, 4352).unwrap();
+    let mut records = Vec::new();
+    for seq in 1..=5u64 {
+        let raw = build_ms3("FDSN:XX_TEST_00_B_H_Z", seq as i32);
+        writer
+            .write_frame(
+                &WaveformEnvelope::from_mseed_record(seq, raw.clone())
+                    .unwrap()
+                    .to_ipc_frame()
+                    .unwrap(),
+            )
+            .unwrap();
+        records.push((seq, "XX_TEST".to_string(), raw));
+    }
+    let (port, conns, srv) = spawn_mock_seedlink_server_with_epoch(
+        records,
+        None,
+        false,
+        None,
+        server_epoch,
+        fail_first_conns,
+    )
+    .await;
+    let mut cfg = RecordStreamConfig::new(
+        StreamEndpoint::Shm {
+            path: shm_path,
+            backfill: Some(Box::new(SeedLinkEndpoint::plaintext("127.0.0.1", port))),
+        },
+        vec![StreamConfig {
+            station_id: station_id.into(),
+            selectors: vec!["00_B_H_Z".into()],
+            last_seq: None,
+            last_timestamp: None,
+        }],
+    );
+    cfg.check_ring_epoch = true;
+    // A failed probe is retried after one backoff step; keep that short for the tests.
+    cfg.backoff.initial = Duration::from_millis(50);
+    let mut rs = RecordStream::connect(cfg).await.unwrap();
+    let mut state = StateFile::new(vec![StateEntry {
+        station_id: "XX_TEST".into(),
+        sequence: Some(last_seq),
+        timestamp: None,
+    }]);
+    state.ring_epoch = state_epoch.map(str::to_string);
+    rs.apply_state_file(&state);
+    (rs, srv, conns)
+}
+
+#[tokio::test]
+async fn ring_reset_epoch_change_resumes_from_oldest_and_warns() {
+    let logs = LogBuf::default();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+    let dir = TempDir::new().unwrap();
+    let (mut rs, srv, _conns) = epoch_fixture(
+        &dir,
+        Some("e1e1e1e1e1e1e1e1"),
+        Some("e2e2e2e2e2e2e2e2"),
+        5_000_000,
+    )
+    .await;
+
+    // Without the epoch check every new-ring frame (seq <= 5_000_000) would be dropped as already seen.
+    for expected in 1..=5u64 {
+        let rec = tokio::time::timeout(Duration::from_secs(2), rs.next_record())
+            .await
+            .expect("records of the recreated ring must not be dropped")
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec.envelope.sequence, expected);
+    }
+    assert_eq!(rs.last_sequence(), Some(5));
+
+    let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    let line = text
+        .lines()
+        .find(|l| l.contains("ring_reset"))
+        .expect("WARN ring_loss kind=ring_reset");
+    assert!(
+        line.contains("WARN")
+            && line.contains("e1e1e1e1e1e1e1e1")
+            && line.contains("e2e2e2e2e2e2e2e2")
+    );
+
+    // The new epoch is checkpointed with the new watermark.
+    let state_path = dir.path().join("out.state");
+    rs.save_state(&state_path, StateFileFormat::V2).unwrap();
+    let (saved, _) = StateFile::load(&state_path).unwrap().unwrap();
+    assert_eq!(saved.ring_epoch.as_deref(), Some("e2e2e2e2e2e2e2e2"));
+    assert_eq!(saved.entries[0].sequence, Some(5));
+    srv.abort();
+}
+
+#[tokio::test]
+async fn ring_reset_keeps_wildcard_checkpoint_at_zero_so_a_restart_backfills() {
+    let dir = TempDir::new().unwrap();
+    let (mut rs, srv, _conns) = epoch_fixture_with(
+        &dir,
+        "*",
+        0,
+        Some("e1e1e1e1e1e1e1e1"),
+        Some("e2e2e2e2e2e2e2e2"),
+        5_000_000,
+    )
+    .await;
+    let rec = tokio::time::timeout(Duration::from_secs(2), rs.next_record())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec.envelope.sequence, 1);
+
+    // `None` here would restart with no backfill and lose what the new ring still holds.
+    let wild = rs.wildcard_state_entries();
+    assert_eq!(wild.len(), 1);
+    assert_eq!(wild[0].sequence, Some(0));
+    srv.abort();
+}
+
+#[tokio::test]
+async fn failed_epoch_probe_is_retried_instead_of_forgotten() {
+    let dir = TempDir::new().unwrap();
+    // The first connection (the probe) is dropped; the second one answers with a new epoch.
+    let (mut rs, srv, _conns) = epoch_fixture_with(
+        &dir,
+        "XX_TEST",
+        1,
+        Some("e1e1e1e1e1e1e1e1"),
+        Some("e2e2e2e2e2e2e2e2"),
+        5_000_000,
+    )
+    .await;
+    // Without a retry the new ring's frames (seq <= 5_000_000) are dropped as already seen.
+    for expected in 1..=5u64 {
+        let rec = tokio::time::timeout(Duration::from_secs(2), rs.next_record())
+            .await
+            .expect("the epoch probe must be retried after a failure")
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec.envelope.sequence, expected);
+    }
+    srv.abort();
+}
+
+#[tokio::test]
+async fn unchanged_epoch_resumes_normally() {
+    let dir = TempDir::new().unwrap();
+    let (mut rs, srv, conns) =
+        epoch_fixture(&dir, Some("e1e1e1e1e1e1e1e1"), Some("e1e1e1e1e1e1e1e1"), 3).await;
+    let rec = tokio::time::timeout(Duration::from_secs(2), rs.next_record())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!((rec.origin, rec.envelope.sequence), (StreamOrigin::Shm, 4));
+    assert_eq!(rs.backfill_events(), 0);
+    assert_eq!(
+        conns.load(Ordering::SeqCst),
+        1,
+        "only the INFO probe connects"
+    );
+    srv.abort();
+}
+
+#[tokio::test]
+async fn missing_epochs_fall_back_without_reset_and_are_learned() {
+    // Old state file (no epoch) and old server (no ring_epoch): behave exactly as before.
+    let dir = TempDir::new().unwrap();
+    let (mut rs, srv, _) = epoch_fixture(&dir, None, None, 3).await;
+    let rec = tokio::time::timeout(Duration::from_secs(2), rs.next_record())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec.envelope.sequence, 4);
+    srv.abort();
+
+    // Old state file, new server: the epoch is adopted without a reset.
+    let dir = TempDir::new().unwrap();
+    let (mut rs, srv, _) = epoch_fixture(&dir, None, Some("e2e2e2e2e2e2e2e2"), 3).await;
+    let rec = tokio::time::timeout(Duration::from_secs(2), rs.next_record())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec.envelope.sequence, 4);
+    let state_path = dir.path().join("out.state");
+    rs.save_state(&state_path, StateFileFormat::V2).unwrap();
+    let (saved, _) = StateFile::load(&state_path).unwrap().unwrap();
+    assert_eq!(saved.ring_epoch.as_deref(), Some("e2e2e2e2e2e2e2e2"));
+    srv.abort();
+}
+
+/// The seedcrust waveform writer restarts and recreates the `shm://` ring at the same path.
+/// The reader reattaches and reports `OverrunGap { missed: 0 }` (missed = unknown), so the client
+/// must reconcile by payload sequence.
+mod writer_restart {
+    use super::*;
+    use crust_recordstream::StreamRecord;
+
+    const SID: &str = "FDSN:XX_TEST_00_B_H_Z";
+
+    fn publish(writer: &mut ShmRingWriter, seq: u64) {
+        let raw = build_ms3(SID, seq as i32);
+        let env = WaveformEnvelope::from_mseed_record(seq, raw).unwrap();
+        writer.write_frame(&env.to_ipc_frame().unwrap()).unwrap();
+    }
+
+    fn stored(seqs: std::ops::RangeInclusive<u64>) -> Vec<(u64, String, Vec<u8>)> {
+        seqs.map(|s| (s, "XX_TEST".to_string(), build_ms3(SID, s as i32)))
+            .collect()
+    }
+
+    async fn connect(path: &std::path::Path, backfill_port: Option<u16>) -> RecordStream {
+        let cfg = RecordStreamConfig::new(
+            StreamEndpoint::Shm {
+                path: path.to_path_buf(),
+                backfill: backfill_port
+                    .map(|p| Box::new(SeedLinkEndpoint::plaintext("127.0.0.1", p))),
+            },
+            vec![StreamConfig {
+                station_id: "XX_TEST".into(),
+                selectors: vec!["00_B_H_Z".into()],
+                last_seq: None,
+                last_timestamp: None,
+            }],
+        );
+        RecordStream::connect(cfg).await.unwrap()
+    }
+
+    async fn next(rs: &mut RecordStream) -> StreamRecord {
+        tokio::time::timeout(Duration::from_secs(3), rs.next_record())
+            .await
+            .expect("client stalled: no record within 3s")
+            .unwrap()
+            .unwrap()
+    }
+
+    /// Slice 1: restarted writer continues payload numbering.
+    #[tokio::test]
+    async fn restart_with_continuous_sequence_delivers_in_order_without_backfill() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("restart.shm");
+        let (port, conns, srv) = spawn_mock_seedlink_server(stored(1..=6), None, false, None).await;
+
+        let mut w1 = ShmRingWriter::create(&path, 8, 4352).unwrap();
+        publish(&mut w1, 1);
+        publish(&mut w1, 2);
+        let mut rs = connect(&path, Some(port)).await;
+        assert_eq!(next(&mut rs).await.envelope.sequence, 1);
+        assert_eq!(next(&mut rs).await.envelope.sequence, 2);
+
+        // Writer restarts; new ring already holds the next records when the reader notices.
+        let mut w2 = ShmRingWriter::create(&path, 8, 4352).unwrap();
+        for seq in 3..=5 {
+            publish(&mut w2, seq);
+        }
+        for expected in 3..=5 {
+            let rec = next(&mut rs).await;
+            assert_eq!(rec.envelope.sequence, expected);
+            assert_eq!(rec.origin, StreamOrigin::Shm);
+        }
+        assert_eq!(rs.backfill_events(), 0);
+        assert_eq!(conns.load(Ordering::SeqCst), 0);
+        srv.abort();
+    }
+
+    /// Slice 1b: the reader notices the new ring before the new writer has published anything.
+    #[tokio::test]
+    async fn restart_with_empty_new_ring_and_continuous_sequence_does_not_backfill() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("restart_empty.shm");
+        let (port, conns, srv) = spawn_mock_seedlink_server(stored(1..=6), None, false, None).await;
+
+        let mut w1 = ShmRingWriter::create(&path, 8, 4352).unwrap();
+        publish(&mut w1, 1);
+        publish(&mut w1, 2);
+        let mut rs = connect(&path, Some(port)).await;
+        assert_eq!(next(&mut rs).await.envelope.sequence, 1);
+        assert_eq!(next(&mut rs).await.envelope.sequence, 2);
+
+        let mut w2 = ShmRingWriter::create(&path, 8, 4352).unwrap();
+        // Reader polls the (empty) new ring first: nothing to deliver yet.
+        let idle = tokio::time::timeout(Duration::from_millis(100), rs.next_record()).await;
+        assert!(idle.is_err(), "no record expected from an empty new ring");
+        for seq in 3..=4 {
+            publish(&mut w2, seq);
+        }
+        for expected in 3..=4 {
+            let rec = next(&mut rs).await;
+            assert_eq!(rec.envelope.sequence, expected);
+            assert_eq!(rec.origin, StreamOrigin::Shm);
+        }
+        assert_eq!(
+            rs.backfill_events(),
+            0,
+            "continuous numbering needs no backfill"
+        );
+        assert_eq!(conns.load(Ordering::SeqCst), 0);
+        srv.abort();
+    }
+
+    /// Slice 2a: records were lost during the restart; the client backfills them from SeedLink.
+    #[tokio::test]
+    async fn restart_with_sequence_jump_backfills_missing_records() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("jump.shm");
+        let (port, conns, srv) = spawn_mock_seedlink_server(stored(1..=4), None, false, None).await;
+
+        let mut w1 = ShmRingWriter::create(&path, 8, 4352).unwrap();
+        publish(&mut w1, 1);
+        publish(&mut w1, 2);
+        let mut rs = connect(&path, Some(port)).await;
+        assert_eq!(next(&mut rs).await.envelope.sequence, 1);
+        assert_eq!(next(&mut rs).await.envelope.sequence, 2);
+
+        // 3 and 4 were never published to the new ring.
+        let mut w2 = ShmRingWriter::create(&path, 8, 4352).unwrap();
+        publish(&mut w2, 5);
+        publish(&mut w2, 6);
+        let mut got = Vec::new();
+        for _ in 3..=6 {
+            let rec = next(&mut rs).await;
+            got.push((rec.envelope.sequence, rec.origin));
+        }
+        assert_eq!(
+            got,
+            vec![
+                (3, StreamOrigin::Backfill),
+                (4, StreamOrigin::Backfill),
+                (5, StreamOrigin::Shm),
+                (6, StreamOrigin::Shm)
+            ]
+        );
+        assert_eq!(rs.backfill_events(), 1);
+        assert_eq!(conns.load(Ordering::SeqCst), 1);
+        srv.abort();
+    }
+
+    /// Slice 2b: same gap with an empty new ring at reattach time (gap seen on the first frame).
+    #[tokio::test]
+    async fn restart_with_empty_new_ring_then_sequence_jump_backfills() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("jump_empty.shm");
+        let (port, _conns, srv) =
+            spawn_mock_seedlink_server(stored(1..=6), None, false, None).await;
+
+        let mut w1 = ShmRingWriter::create(&path, 8, 4352).unwrap();
+        publish(&mut w1, 1);
+        publish(&mut w1, 2);
+        let mut rs = connect(&path, Some(port)).await;
+        assert_eq!(next(&mut rs).await.envelope.sequence, 1);
+        assert_eq!(next(&mut rs).await.envelope.sequence, 2);
+
+        let mut w2 = ShmRingWriter::create(&path, 8, 4352).unwrap();
+        let idle = tokio::time::timeout(Duration::from_millis(100), rs.next_record()).await;
+        assert!(idle.is_err(), "no record expected from an empty new ring");
+        publish(&mut w2, 5);
+        let mut seqs = Vec::new();
+        for _ in 3..=5 {
+            seqs.push(next(&mut rs).await.envelope.sequence);
+        }
+        assert_eq!(seqs, vec![3, 4, 5]);
+        assert_eq!(rs.backfill_events(), 1);
+        srv.abort();
+    }
+
+    /// Slice 2c: gap but no backfill endpoint: log-and-continue, never stall.
+    #[tokio::test]
+    async fn restart_with_sequence_jump_without_backfill_endpoint_keeps_streaming() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("jump_nobackfill.shm");
+
+        let mut w1 = ShmRingWriter::create(&path, 8, 4352).unwrap();
+        publish(&mut w1, 1);
+        let mut rs = connect(&path, None).await;
+        assert_eq!(next(&mut rs).await.envelope.sequence, 1);
+
+        let mut w2 = ShmRingWriter::create(&path, 8, 4352).unwrap();
+        publish(&mut w2, 5);
+        publish(&mut w2, 6);
+        assert_eq!(next(&mut rs).await.envelope.sequence, 5);
+        assert_eq!(next(&mut rs).await.envelope.sequence, 6);
+        assert_eq!(rs.backfill_events(), 0);
+    }
+
+    /// Slice 3: a fresh writer process restarts payload numbering from a LOWER number (its
+    /// persistent ringbuffer was lost). Sequence went backwards, so the old watermark is void:
+    /// every new record must be delivered, not silently dropped as "already seen".
+    #[tokio::test]
+    async fn restart_with_lower_sequence_resets_watermark_and_delivers() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("lower.shm");
+        let (port, conns, srv) = spawn_mock_seedlink_server(stored(1..=3), None, false, None).await;
+
+        let mut w1 = ShmRingWriter::create(&path, 8, 4352).unwrap();
+        publish(&mut w1, 100);
+        publish(&mut w1, 101);
+        let mut rs = connect(&path, Some(port)).await;
+        assert_eq!(next(&mut rs).await.envelope.sequence, 100);
+        assert_eq!(next(&mut rs).await.envelope.sequence, 101);
+
+        let mut w2 = ShmRingWriter::create(&path, 8, 4352).unwrap();
+        for seq in 1..=3 {
+            publish(&mut w2, seq);
+        }
+        for expected in 1..=3 {
+            let rec = next(&mut rs).await;
+            assert_eq!(rec.envelope.sequence, expected);
+            assert_eq!(rec.origin, StreamOrigin::Shm);
+        }
+        publish(&mut w2, 4);
+        assert_eq!(next(&mut rs).await.envelope.sequence, 4);
+        assert_eq!(rs.last_sequence(), Some(4));
+        assert_eq!(rs.backfill_events(), 0);
+        assert_eq!(conns.load(Ordering::SeqCst), 0);
+        srv.abort();
+    }
+
+    /// Slice 3b: lower numbering, discovered while the new ring is still empty.
+    #[tokio::test]
+    async fn restart_with_empty_new_ring_then_lower_sequence_delivers() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("lower_empty.shm");
+
+        let mut w1 = ShmRingWriter::create(&path, 8, 4352).unwrap();
+        publish(&mut w1, 100);
+        let mut rs = connect(&path, None).await;
+        assert_eq!(next(&mut rs).await.envelope.sequence, 100);
+
+        let mut w2 = ShmRingWriter::create(&path, 8, 4352).unwrap();
+        let idle = tokio::time::timeout(Duration::from_millis(100), rs.next_record()).await;
+        assert!(idle.is_err());
+        publish(&mut w2, 1);
+        publish(&mut w2, 2);
+        assert_eq!(next(&mut rs).await.envelope.sequence, 1);
+        assert_eq!(next(&mut rs).await.envelope.sequence, 2);
+    }
+
+    /// Slice 4: ring file removed while the writer is down; the client idles (no error, no
+    /// spinning backfill) and resumes once the new ring appears.
+    #[tokio::test]
+    async fn ring_missing_for_a_while_then_returns_resumes() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("gone.shm");
+        let (port, conns, srv) = spawn_mock_seedlink_server(stored(1..=6), None, false, None).await;
+
+        let mut w1 = ShmRingWriter::create(&path, 8, 4352).unwrap();
+        publish(&mut w1, 1);
+        publish(&mut w1, 2);
+        let mut rs = connect(&path, Some(port)).await;
+        assert_eq!(next(&mut rs).await.envelope.sequence, 1);
+        assert_eq!(next(&mut rs).await.envelope.sequence, 2);
+
+        std::fs::remove_file(&path).unwrap();
+        for _ in 0..3 {
+            let idle = tokio::time::timeout(Duration::from_millis(100), rs.next_record()).await;
+            assert!(idle.is_err(), "missing ring must idle, got {idle:?}");
+        }
+        assert_eq!(rs.backfill_events(), 0);
+        assert_eq!(conns.load(Ordering::SeqCst), 0);
+
+        let mut w2 = ShmRingWriter::create(&path, 8, 4352).unwrap();
+        publish(&mut w2, 3);
+        publish(&mut w2, 4);
+        assert_eq!(next(&mut rs).await.envelope.sequence, 3);
+        assert_eq!(next(&mut rs).await.envelope.sequence, 4);
+        assert_eq!(rs.backfill_events(), 0);
+        srv.abort();
+    }
+
+    /// Slice 5: repeated restarts, each with a different ring geometry and an empty window.
+    #[tokio::test]
+    async fn repeated_restarts_with_changing_geometry_keep_streaming() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("multi.shm");
+
+        let mut w = ShmRingWriter::create(&path, 4, 4352).unwrap();
+        publish(&mut w, 1);
+        let mut rs = connect(&path, None).await;
+        assert_eq!(next(&mut rs).await.envelope.sequence, 1);
+
+        let mut seq = 1;
+        for slots in [8u32, 3, 16] {
+            w = ShmRingWriter::create(&path, slots, 4352).unwrap();
+            let idle = tokio::time::timeout(Duration::from_millis(60), rs.next_record()).await;
+            assert!(idle.is_err());
+            for _ in 0..2 {
+                seq += 1;
+                publish(&mut w, seq);
+                assert_eq!(next(&mut rs).await.envelope.sequence, seq);
+            }
+        }
+        assert_eq!(rs.last_sequence(), Some(seq));
+    }
+
+    /// Bug B2: writer A is replaced by writer B with a small ring and lower sequence numbers,
+    /// and B overwrites the oldest slot right after reattach so the probe loop sees an
+    /// `OverrunGap { missed >= 1 }` after the initial `OverrunGap { missed: 0 }`.
+    /// The watermark must still reset and deliver B's lower-numbered records.
+    #[tokio::test]
+    async fn restart_with_lower_sequence_and_reattach_overrun_resets_watermark() {
+        use std::sync::atomic::AtomicBool;
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("lower_overrun.shm");
+
+        // Use 16 slots on writer A so the reader configures overrun headroom (4 slots) and
+        // retains it across reattach; writer B uses a smaller 8-slot ring.
+        let mut w1 = ShmRingWriter::create(&path, 16, 4352).unwrap();
+        publish(&mut w1, 10_000_000);
+        publish(&mut w1, 10_000_001);
+        let mut rs = connect(&path, None).await;
+        assert_eq!(next(&mut rs).await.envelope.sequence, 10_000_000);
+        assert_eq!(next(&mut rs).await.envelope.sequence, 10_000_001);
+
+        let mut w2 = ShmRingWriter::create(&path, 8, 4352).unwrap();
+        for seq in 1..=12u64 {
+            publish(&mut w2, seq);
+        }
+
+        let base_ms3 = build_ms3(SID, 1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(AtomicBool::new(false));
+        let stop_w = Arc::clone(&stop);
+        let started_w = Arc::clone(&started);
+        let writer_handle = std::thread::spawn(move || {
+            let mut seq = 13u64;
+            while !stop_w.load(Ordering::Relaxed) {
+                let env = WaveformEnvelope::from_mseed_record(seq, base_ms3.clone()).unwrap();
+                w2.write_frame(&env.to_ipc_frame().unwrap()).unwrap();
+                seq += 1;
+                if seq == 20 {
+                    started_w.store(true, Ordering::Release);
+                }
+            }
+            w2
+        });
+
+        while !started.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+
+        let rec = tokio::time::timeout(Duration::from_millis(500), rs.next_record()).await;
+        stop.store(true, Ordering::Release);
+        let mut w2 = writer_handle.join().unwrap();
+
+        let rec = rec
+            .expect("client stalled dropping lower-sequence records after reattach overrun")
+            .unwrap()
+            .unwrap();
+        assert!(
+            rec.envelope.sequence < 10_000_000,
+            "expected lower-sequence record from writer B, got {}",
+            rec.envelope.sequence
+        );
+        assert_eq!(rec.origin, StreamOrigin::Shm);
+
+        let next_seq = w2.write_seq() + 1;
+        publish(&mut w2, next_seq);
+        let tail = next(&mut rs).await;
+        assert!(tail.envelope.sequence < 10_000_000);
+        assert!(rs.last_sequence().is_some_and(|s| s < 10_000_000));
+    }
 }
