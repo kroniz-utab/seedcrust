@@ -26,7 +26,9 @@ use tokio::sync::{Notify, mpsc};
 use tokio_rustls::TlsAcceptor;
 
 use crustarc::archive::{ArchiveLayout, ArchiveTarget, OverlapFilterConfig};
-use crustarc::config::{ArchiverRunConfig, SyncMode};
+use crustarc::config::{
+    ArchiverRunConfig, DEFAULT_PURGE_INTERVAL_SECS, DEFAULT_RETENTION_DAYS, SyncMode,
+};
 use crustarc::stream::{DaemonControlEvent, run_archiver};
 
 fn build_ms2(net: &str, sta: &str, seq_tag: i32, hour: u8, min: u8, sec: u8) -> Vec<u8> {
@@ -218,10 +220,14 @@ async fn legacy_statefile_migration_and_flush_before_rename_durability() {
         archives: vec![ArchiveTarget {
             layout: ArchiveLayout::Sds,
             path: sds_dir.to_string_lossy().into_owned(),
+            retention_days: None,
         }],
+        retention_days: DEFAULT_RETENTION_DAYS,
+        purge_interval_secs: DEFAULT_PURGE_INTERVAL_SECS,
         buffer_blocks: 100,
         idle_timeout_secs: 300,
         max_open_files: None,
+        queue_records: crustarc::config::DEFAULT_QUEUE_RECORDS,
         overlap: OverlapFilterConfig::default(),
         state_file: Some(state_path.clone()),
         state_format: StateFileFormat::V2,
@@ -310,10 +316,14 @@ async fn shm_overrun_gap_triggers_seedlink_backfill_into_sds_archive() {
         archives: vec![ArchiveTarget {
             layout: ArchiveLayout::Sds,
             path: sds_dir.to_string_lossy().into_owned(),
+            retention_days: None,
         }],
+        retention_days: DEFAULT_RETENTION_DAYS,
+        purge_interval_secs: DEFAULT_PURGE_INTERVAL_SECS,
         buffer_blocks: 16,
         idle_timeout_secs: 300,
         max_open_files: None,
+        queue_records: crustarc::config::DEFAULT_QUEUE_RECORDS,
         overlap: OverlapFilterConfig::default(),
         state_file: Some(state_path.clone()),
         state_format: StateFileFormat::V2,
@@ -620,9 +630,10 @@ async fn crustcomp_daemon_hooks_filter_stations_reload_and_shutdown() {
 
     let keep_rec = build_ms2("XX", "KEEP", 1, 3, 0, 0);
     let drop_rec = build_ms2("YY", "DROP", 2, 3, 0, 1);
+    // DROP goes first: the ring is ordered, so once KEEP's file exists both records were received.
     writer
         .write_frame(
-            &WaveformEnvelope::from_mseed_record(0, keep_rec)
+            &WaveformEnvelope::from_mseed_record(0, drop_rec)
                 .unwrap()
                 .to_ipc_frame()
                 .unwrap(),
@@ -630,7 +641,7 @@ async fn crustcomp_daemon_hooks_filter_stations_reload_and_shutdown() {
         .unwrap();
     writer
         .write_frame(
-            &WaveformEnvelope::from_mseed_record(1, drop_rec)
+            &WaveformEnvelope::from_mseed_record(1, keep_rec)
                 .unwrap()
                 .to_ipc_frame()
                 .unwrap(),
@@ -639,6 +650,17 @@ async fn crustcomp_daemon_hooks_filter_stations_reload_and_shutdown() {
 
     let keep_path = sds_dir.join("2024/XX/KEEP/BHZ.D/XX.KEEP.00.BHZ.D.2024.167");
     let drop_path = sds_dir.join("2024/YY/DROP/BHZ.D/YY.DROP.00.BHZ.D.2024.167");
+
+    // Not a fixed sleep: under disk contention the archiver can take longer than any guess, and a
+    // Shutdown sent before it read the records ends the run with none received.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !keep_path.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "records not archived in time"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 
     let reload_resp = send_control_request(&sock_path, "test", &ControlRequest::Reload).unwrap();
     assert!(reload_resp.ok);

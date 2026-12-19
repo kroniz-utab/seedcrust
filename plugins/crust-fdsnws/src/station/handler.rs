@@ -16,9 +16,11 @@ use sha2::{Digest, Sha256};
 use crate::auth::{authenticate_optional, is_station_accessible};
 use crate::error::{
     ErrorContext, current_utc_nstime, fdsn_error_response, fdsn_nodata_response,
-    sanitize_empty_status_headers,
+    fdsn_service_unavailable_response, sanitize_empty_status_headers,
 };
-use crate::index::{AvailabilityIndexDriver, SpanQuery, SpanRecord, jitter_ns_for_sample_rate};
+use crate::index::{
+    AvailabilityIndexDriver, SpanQuery, SpanRecord, jitter_ns_for_sample_rate, query_spans_cached,
+};
 use crate::request::{ChannelFilter, RequestOptions, ServiceKind, TimeFilter};
 use crate::runtime::{FdsnwsRuntimeSnapshot, SharedState};
 use crate::server::{
@@ -27,7 +29,7 @@ use crate::server::{
 use crate::station::cache::{ChannelEntry, NetworkEntry, StationCacheData, StationEntry};
 use crate::station::format::{
     AvailabilitySpanItem, ChannelAvailability, MatchedChannel, MatchedNetwork, MatchedStation,
-    StationLevel, StationRenderOptions, spawn_station_stream,
+    StationLevel, StationRenderOptions, StationRenderOutput, render_or_stream_station,
 };
 
 const STATION_FORMATS: &[&str] = &["xml", "text"];
@@ -200,16 +202,18 @@ async fn execute_station_query(
     // Pre-stream SQL availability join when includeavailability=true or matchtimeseries=true.
     let spans_map: Option<SpansByChannel> = if include_availability || match_timeseries {
         match snap.availability_index.as_ref() {
-            Some(driver) => match fetch_availability_spans(driver.as_ref(), &selections).await {
-                Ok(map) => Some(map),
-                Err(err) => {
-                    return fdsn_error_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        &format!("availability index query failed: {err}"),
-                        ctx,
-                    );
+            Some(driver) => {
+                match fetch_availability_spans(snap, driver.as_ref(), &selections).await {
+                    Ok(map) => Some(map),
+                    Err(err) => {
+                        return fdsn_error_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            &format!("availability index query failed: {err}"),
+                            ctx,
+                        );
+                    }
                 }
-            },
+            }
             None => Some(BTreeMap::new()),
         }
     } else {
@@ -288,8 +292,34 @@ async fn execute_station_query(
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string());
     let disposition = format!("inline; filename=fdsnws-station_{created_str}.{ext}");
 
-    let rx = spawn_station_stream(Arc::clone(&cache), matched, opts);
-    let mut resp = Response::new(streaming_body(rx));
+    let body = match render_or_stream_station(
+        Arc::clone(&cache),
+        matched,
+        opts,
+        &snap.station_semaphore,
+    ) {
+        Ok(StationRenderOutput::Buffered(bytes)) => Body::from(bytes),
+        Ok(StationRenderOutput::Streaming(rx)) => streaming_body(rx),
+        Ok(StationRenderOutput::Saturated) => {
+            let retry_after = snap.config.limits.retry_after_secs.max(1);
+            return fdsn_service_unavailable_response(
+                retry_after,
+                &format!(
+                    "maximum concurrent station streams ({}) reached; retry after {retry_after}s",
+                    snap.config.limits.max_concurrent_station
+                ),
+                ctx,
+            );
+        }
+        Err(err) => {
+            return fdsn_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("failed to serialize station output: {err}"),
+                ctx,
+            );
+        }
+    };
+    let mut resp = Response::new(body);
     *resp.status_mut() = StatusCode::OK;
     resp.headers_mut()
         .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
@@ -327,6 +357,7 @@ fn build_selections(ro: &RequestOptions) -> Vec<StationSelection<'_>> {
 }
 
 async fn fetch_availability_spans(
+    snap: &FdsnwsRuntimeSnapshot,
     driver: &dyn AvailabilityIndexDriver,
     selections: &[StationSelection<'_>],
 ) -> Result<SpansByChannel, crate::index::IndexError> {
@@ -363,7 +394,7 @@ async fn fetch_availability_spans(
         exact_networks,
         exact_stations,
     };
-    let rows = driver.query_spans(&query).await?;
+    let rows = query_spans_cached(snap, driver, &query).await?;
     let mut map: SpansByChannel = BTreeMap::new();
     for row in rows {
         let loc = if row.location == "--" {

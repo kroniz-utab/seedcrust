@@ -2,9 +2,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use axum::body::{Body, Bytes};
-use axum::http::header::{
-    ACCEPT, CONTENT_DISPOSITION, CONTENT_TYPE, HeaderMap, HeaderValue, RETRY_AFTER,
-};
+use axum::http::header::{ACCEPT, CONTENT_DISPOSITION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use axum::http::{Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use crust_auth::AuthIdentity;
@@ -15,15 +13,20 @@ use crate::auth::{authenticate_optional, authenticate_required};
 use crate::config::FdsnwsConfig;
 use crate::dataselect::archive::{
     ArchivePlanInputs, ArchiveReadPlan, HotWindowPlan, SectionReadTask, SectionStreamReader,
-    build_archive_read_plan, compute_hot_window, estimate_hot_record_bytes,
-    estimate_non_overlapping_hot_bytes, query_archive_spans,
+    build_archive_read_plan, compute_hot_window, estimate_non_overlapping_hot_record_bytes,
+    query_archive_spans,
 };
-use crate::dataselect::hot::{HotQueryResult, HotWaveformRecord, fetch_seedlink_time_tail};
+use crate::dataselect::hot::{
+    HotQueryResult, HotTailError, HotWaveformRecord, fetch_seedlink_time_tail,
+};
 use crate::dataselect::{
     DataselectFormat, RecordDeduplicator, append_formatted_record, build_dataselect_selections,
     record_time_bounds, resolve_dataselect_qualities,
 };
-use crate::error::{ErrorContext, current_utc_nstime, fdsn_error_response, fdsn_nodata_response};
+use crate::error::{
+    ErrorContext, current_utc_nstime, fdsn_error_response, fdsn_nodata_response,
+    fdsn_service_unavailable_response,
+};
 use crate::request::{RequestOptions, ServiceKind};
 use crate::runtime::{FdsnwsRuntimeSnapshot, SharedState};
 use crate::server::{
@@ -268,9 +271,9 @@ async fn load_hot_tail_for_plan(
     identity: Option<&AuthIdentity>,
     hot_plan: &HotWindowPlan,
     qualities: &[String],
-) -> HotQueryResult {
+) -> Result<HotQueryResult, HotTailError> {
     let (hot_start_ns, hot_end_ns) = hot_plan.window;
-    if snap.config.realtime.hot_cache_secs > 0
+    let result = if snap.config.realtime.hot_cache_secs > 0
         && let Some(cache) = snap.hot_cache.as_ref()
     {
         cache.query(snap, identity, &hot_plan.selections, qualities)
@@ -284,6 +287,41 @@ async fn load_hot_tail_for_plan(
             hot_end_ns,
         )
         .await
+    };
+    match result.incomplete {
+        None => Ok(result),
+        Some(err) => Err(err),
+    }
+}
+
+/// Fail before headers: a 200 must never silently omit hot data.
+fn hot_tail_error_response(
+    snap: &FdsnwsRuntimeSnapshot,
+    err: HotTailError,
+    ctx: &ErrorContext,
+) -> Response {
+    match err {
+        HotTailError::TimedOut | HotTailError::Unavailable => {
+            let retry_after = snap.config.limits.retry_after_secs.max(1);
+            let what = if err == HotTailError::TimedOut {
+                "timed out"
+            } else {
+                "failed"
+            };
+            fdsn_service_unavailable_response(
+                retry_after,
+                &format!("real-time data source {what}; retry after {retry_after}s"),
+                ctx,
+            )
+        }
+        HotTailError::TooLarge => fdsn_error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            &format!(
+                "real-time waveform data exceeds dataselect_max_bytes limit ({} bytes)",
+                snap.config.limits.dataselect_max_bytes
+            ),
+            ctx,
+        ),
     }
 }
 
@@ -315,18 +353,14 @@ async fn execute_dataselect(
         Ok(p) => p,
         Err(_) => {
             let retry_after = snap.config.limits.retry_after_secs.max(1);
-            let mut resp = fdsn_error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
+            return fdsn_service_unavailable_response(
+                retry_after,
                 &format!(
                     "maximum concurrent dataselect requests ({}) reached; retry after {retry_after}s",
                     snap.config.limits.max_concurrent_dataselect
                 ),
                 ctx,
             );
-            if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
-                resp.headers_mut().insert(RETRY_AFTER, val);
-            }
-            return resp;
         }
     };
 
@@ -357,18 +391,56 @@ async fn execute_dataselect(
     let apply_segment_filters = ro.minimum_length.is_some() || longest_only;
     let max_bytes = snap.config.limits.dataselect_max_bytes;
 
-    let (archive_plan, hot_records, saw_denied_restricted) =
-        if apply_segment_filters && let Some(ref hp) = hot_plan {
-            let hot_result = load_hot_tail_for_plan(snap, identity, hp, &qualities).await;
-            let plan = match build_archive_read_plan(&ArchivePlanInputs {
+    let (archive_plan, hot_records, saw_denied_restricted) = if apply_segment_filters
+        && let Some(ref hp) = hot_plan
+    {
+        let hot_result = match load_hot_tail_for_plan(snap, identity, hp, &qualities).await {
+            Ok(r) => r,
+            Err(e) => return hot_tail_error_response(snap, e, ctx),
+        };
+        let plan = match build_archive_read_plan(&ArchivePlanInputs {
+            snap,
+            driver: snap.availability_index.as_deref(),
+            identity,
+            selections: &selections,
+            qualities: &qualities,
+            cold_spans: &cold_spans,
+            hot_records: &hot_result.records,
+            denied_hot_spans: &hot_result.denied_spans,
+            output_format,
+            minimum_length: ro.minimum_length,
+            longest_only,
+        })
+        .await
+        {
+            Ok(p) => p,
+            Err(err) => {
+                drop(permit);
+                return fdsn_error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("availability index query failed: {err}"),
+                    ctx,
+                );
+            }
+        };
+        let surviving_hot: Vec<HotWaveformRecord> = plan
+            .surviving_hot_indices
+            .iter()
+            .filter_map(|&idx| hot_result.records.get(idx).cloned())
+            .collect();
+        let denied = plan.saw_denied_restricted;
+        (plan, surviving_hot, denied)
+    } else {
+        let plan = if snap.availability_index.is_some() {
+            match build_archive_read_plan(&ArchivePlanInputs {
                 snap,
                 driver: snap.availability_index.as_deref(),
                 identity,
                 selections: &selections,
                 qualities: &qualities,
                 cold_spans: &cold_spans,
-                hot_records: &hot_result.records,
-                denied_hot_spans: &hot_result.denied_spans,
+                hot_records: &[],
+                denied_hot_spans: &[],
                 output_format,
                 minimum_length: ro.minimum_length,
                 longest_only,
@@ -384,68 +456,38 @@ async fn execute_dataselect(
                         ctx,
                     );
                 }
-            };
-            let surviving_hot: Vec<HotWaveformRecord> = plan
-                .surviving_hot_indices
-                .iter()
-                .filter_map(|&idx| hot_result.records.get(idx).cloned())
-                .collect();
-            let denied = plan.saw_denied_restricted;
-            (plan, surviving_hot, denied)
-        } else {
-            let plan = if snap.availability_index.is_some() {
-                match build_archive_read_plan(&ArchivePlanInputs {
-                    snap,
-                    driver: snap.availability_index.as_deref(),
-                    identity,
-                    selections: &selections,
-                    qualities: &qualities,
-                    cold_spans: &cold_spans,
-                    hot_records: &[],
-                    denied_hot_spans: &[],
-                    output_format,
-                    minimum_length: ro.minimum_length,
-                    longest_only,
-                })
-                .await
-                {
-                    Ok(p) => p,
-                    Err(err) => {
-                        drop(permit);
-                        return fdsn_error_response(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            &format!("availability index query failed: {err}"),
-                            ctx,
-                        );
-                    }
-                }
-            } else {
-                ArchiveReadPlan::default()
-            };
-
-            if plan.estimated_bytes > max_bytes {
-                drop(permit);
-                return payload_too_large_response(plan.estimated_bytes, max_bytes, ctx);
             }
-
-            let mut denied = plan.saw_denied_restricted;
-            let hot_records = if let Some(ref hp) = hot_plan {
-                let hot_result = load_hot_tail_for_plan(snap, identity, hp, &qualities).await;
-                denied |= hot_result.saw_denied_restricted;
-                hot_result.records
-            } else {
-                Vec::new()
-            };
-            (plan, hot_records, denied)
+        } else {
+            ArchiveReadPlan::default()
         };
 
-    let hot_est_bytes = estimate_non_overlapping_hot_bytes(
+        if plan.estimated_bytes > max_bytes {
+            drop(permit);
+            return payload_too_large_response(plan.estimated_bytes, max_bytes, ctx);
+        }
+
+        let mut denied = plan.saw_denied_restricted;
+        let hot_records = if let Some(ref hp) = hot_plan {
+            let hot_result = match load_hot_tail_for_plan(snap, identity, hp, &qualities).await {
+                Ok(r) => r,
+                Err(e) => return hot_tail_error_response(snap, e, ctx),
+            };
+            denied |= hot_result.saw_denied_restricted;
+            hot_result.records
+        } else {
+            Vec::new()
+        };
+        (plan, hot_records, denied)
+    };
+
+    let hot_ests = estimate_non_overlapping_hot_record_bytes(
         &hot_records,
         &cold_spans,
         snap,
         identity,
         output_format,
     );
+    let hot_est_bytes = hot_ests.iter().fold(0u64, |a, &b| a.saturating_add(b));
     let total_est = archive_plan.estimated_bytes.saturating_add(hot_est_bytes);
     if total_est > max_bytes {
         drop(permit);
@@ -456,7 +498,8 @@ async fn execute_dataselect(
         qualities,
         output_format,
         cold_tasks: archive_plan.tasks,
-        hot_records,
+        hot_records: hot_records.into_iter().zip(hot_ests).collect(),
+        remaining_hot_est: hot_est_bytes,
         saw_denied_restricted,
         max_bytes,
         chunk_size: snap.config.limits.dataselect_stream_chunk_bytes.max(512),
@@ -571,7 +614,9 @@ struct DataselectStreamParams {
     qualities: Vec<String>,
     output_format: DataselectFormat,
     cold_tasks: Vec<SectionReadTask>,
-    hot_records: Vec<HotWaveformRecord>,
+    /// Each record with its pre-send output estimate (`0` when covered by cold data).
+    hot_records: Vec<(HotWaveformRecord, u64)>,
+    remaining_hot_est: u64,
     saw_denied_restricted: bool,
     max_bytes: u64,
     chunk_size: usize,
@@ -582,7 +627,9 @@ struct DataselectStreamProducer {
     output_format: DataselectFormat,
     cold_tasks: VecDeque<SectionReadTask>,
     active_reader: Option<SectionStreamReader>,
-    hot_records: VecDeque<HotWaveformRecord>,
+    hot_records: VecDeque<(HotWaveformRecord, u64)>,
+    /// Estimated bytes of hot records not yet emitted; same numbers as the pre-send check.
+    remaining_hot_est: u64,
     dedup: RecordDeduplicator,
     pending_out: Vec<u8>,
     emitted_bytes: u64,
@@ -599,6 +646,7 @@ impl DataselectStreamProducer {
             cold_tasks: VecDeque::from(params.cold_tasks),
             active_reader: None,
             hot_records: VecDeque::from(params.hot_records),
+            remaining_hot_est: params.remaining_hot_est,
             dedup: RecordDeduplicator::new(),
             pending_out: Vec::with_capacity(params.chunk_size),
             emitted_bytes: 0,
@@ -606,13 +654,6 @@ impl DataselectStreamProducer {
             chunk_size: params.chunk_size,
             saw_denied_restricted: params.saw_denied_restricted,
         }
-    }
-
-    fn remaining_hot_bytes(&self) -> u64 {
-        self.hot_records
-            .iter()
-            .map(|r| estimate_hot_record_bytes(r, self.output_format))
-            .fold(0u64, u64::saturating_add)
     }
 
     async fn next_chunk(&mut self) -> Result<Option<Bytes>, ProducerError> {
@@ -654,7 +695,8 @@ impl DataselectStreamProducer {
                 }
             }
 
-            if let Some(hot_rec) = self.hot_records.pop_front() {
+            if let Some((hot_rec, est)) = self.hot_records.pop_front() {
+                self.remaining_hot_est = self.remaining_hot_est.saturating_sub(est);
                 self.append_hot_record(&hot_rec);
                 continue;
             }
@@ -669,7 +711,7 @@ impl DataselectStreamProducer {
         let projected_total = self
             .emitted_bytes
             .saturating_add(self.pending_out.len() as u64)
-            .saturating_add(self.remaining_hot_bytes());
+            .saturating_add(self.remaining_hot_est);
         if projected_total > self.max_bytes {
             return Err(ProducerError::PayloadTooLarge(format!(
                 "waveform payload exceeds dataselect_max_bytes limit ({} bytes)",

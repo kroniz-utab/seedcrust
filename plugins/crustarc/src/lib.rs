@@ -8,4 +8,5 @@ pub mod config;
 pub mod daemon;
 pub mod error;
 pub mod logging;
+pub mod retention;
 pub mod stream;

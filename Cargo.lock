@@ -409,13 +409,15 @@ checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
 name = "crust-auth"
-version = "0.1.0-nightly"
+version = "0.1.3-nightly"
 dependencies = [
  "arc-swap",
  "axum",
  "base64 0.22.1",
+ "crust-slink-proto",
  "hex",
  "md-5",
+ "rcgen",
  "reqwest",
  "ring",
  "rustls",
@@ -426,13 +428,16 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "toml",
  "tracing",
 ]
 
 [[package]]
 name = "crust-config"
-version = "0.1.0"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e03374e2b62140dbc51300b43b67b6c9816491eabeb687c5d5fff36fda596702"
 dependencies = [
  "libc",
  "serde",
@@ -444,7 +449,7 @@ dependencies = [
 
 [[package]]
 name = "crust-fdsnws"
-version = "0.1.0-nightly"
+version = "0.1.3-nightly"
 dependencies = [
  "arc-swap",
  "axum",
@@ -486,7 +491,9 @@ dependencies = [
 
 [[package]]
 name = "crust-inventory"
-version = "0.1.0"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7d892395690e537e1c000537c154ae3927e897418530ab4beb81de65a67834c8"
 dependencies = [
  "crust-config",
  "memmap2",
@@ -500,13 +507,13 @@ dependencies = [
 
 [[package]]
 name = "crust-ipc"
-version = "0.1.0"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d9d2188eca75e8849f095f8fdd0270d61ae26e251322ac376c164fa87d8d0c65"
 dependencies = [
  "libc",
  "memmap2",
  "rustls",
- "rustls-pemfile",
- "rustls-pki-types",
  "serde",
  "serde_json",
  "tempfile",
@@ -515,7 +522,7 @@ dependencies = [
 
 [[package]]
 name = "crust-logging"
-version = "0.1.0-nightly"
+version = "0.1.3-nightly"
 dependencies = [
  "crust-config",
  "serde",
@@ -527,7 +534,9 @@ dependencies = [
 
 [[package]]
 name = "crust-marketplace"
-version = "0.1.0"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "119c8057f69e7782ac06dc983956d98a52cb18e3c31b020c1f8833ec865b38fa"
 dependencies = [
  "crust-config",
  "ed25519-dalek",
@@ -545,7 +554,7 @@ dependencies = [
 
 [[package]]
 name = "crust-mseed"
-version = "0.1.0-nightly"
+version = "0.1.3-nightly"
 dependencies = [
  "serde",
  "serde_json",
@@ -554,7 +563,9 @@ dependencies = [
 
 [[package]]
 name = "crust-plugin-sdk"
-version = "0.1.0"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "61981e036859504d6d107e5c89ec6a6e31b5ed1e3e29fd7b1e4bacf569458624"
 dependencies = [
  "crust-config",
  "crust-inventory",
@@ -563,11 +574,12 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "toml",
 ]
 
 [[package]]
 name = "crust-recordstream"
-version = "0.1.0-nightly"
+version = "0.1.3-nightly"
 dependencies = [
  "crust-ipc",
  "crust-mseed",
@@ -581,11 +593,12 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
 name = "crust-slink-proto"
-version = "0.1.0-nightly"
+version = "0.1.3-nightly"
 dependencies = [
  "crust-mseed",
  "serde",
@@ -595,7 +608,7 @@ dependencies = [
 
 [[package]]
 name = "crust-watcher"
-version = "0.1.0-nightly"
+version = "0.1.3-nightly"
 dependencies = [
  "axum",
  "crust-config",
@@ -620,7 +633,7 @@ dependencies = [
 
 [[package]]
 name = "crustarc"
-version = "0.1.0-nightly"
+version = "0.1.3-nightly"
 dependencies = [
  "crust-config",
  "crust-inventory",
@@ -1505,7 +1518,7 @@ dependencies = [
 
 [[package]]
 name = "mseed-oracle"
-version = "0.1.0-nightly"
+version = "0.1.3-nightly"
 dependencies = [
  "cc",
  "crust-mseed",
@@ -1746,7 +1759,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "plugin-oracle"
-version = "0.1.0-nightly"
+version = "0.1.3-nightly"
 dependencies = [
  "cc",
  "crust-mseed",
@@ -2213,7 +2226,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "seedcrust"
-version = "0.1.0-nightly"
+version = "0.1.3-nightly"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -2245,7 +2258,7 @@ dependencies = [
 
 [[package]]
 name = "seedcrust-e2e"
-version = "0.1.0-nightly"
+version = "0.1.3-nightly"
 dependencies = [
  "axum",
  "crust-auth",
@@ -2424,7 +2437,7 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "slink-oracle"
-version = "0.1.0-nightly"
+version = "0.1.3-nightly"
 dependencies = [
  "cc",
  "crust-mseed",

@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use crust_plugin_sdk::log_structured;
 use crust_recordstream::{
-    BackoffPolicy, ProtocolPreference, RecordStream, RecordStreamConfig, StateFile,
+    BackoffPolicy, BackoffState, ProtocolPreference, RecordStream, RecordStreamConfig, StateFile,
     StateFileFormat, StreamEndpoint, TlsClientOptions, parse_stream_uri,
 };
 use crust_slink_proto::{AuthCredentials, StreamConfig};
@@ -61,6 +61,7 @@ impl Driver for ChainDriver {
                     sf.apply_to_streams(&mut rs_cfg.streams);
                 }
 
+                let mut connect_backoff = BackoffState::new(rs_cfg.backoff);
                 let mut stream = loop {
                     if *stop_rx.borrow() {
                         return;
@@ -71,13 +72,17 @@ impl Driver for ChainDriver {
                     } {
                         Some(Ok(rs)) => break rs,
                         Some(Err(err)) => {
+                            let delay = connect_backoff.next_delay();
                             log_structured(
                                 "WARN",
                                 "seedcrust",
-                                &format!("chain driver '{driver_name}' connect error: {err}"),
+                                &format!(
+                                    "chain driver '{driver_name}' connect error: {err}; retrying in {} ms",
+                                    delay.as_millis()
+                                ),
                             );
                             tokio::select! {
-                                _ = tokio::time::sleep(Duration::from_millis(cfg.backoff_initial_ms.max(100))) => {}
+                                _ = tokio::time::sleep(delay) => {}
                                 _ = stop_rx.changed() => return,
                             }
                         }
@@ -138,6 +143,10 @@ impl Driver for ChainDriver {
             self.task = Some(task);
             Ok(())
         })
+    }
+
+    fn is_running(&self) -> bool {
+        self.task.as_ref().is_some_and(|t| !t.is_finished())
     }
 
     fn stop(&mut self) -> DriverFuture<'_, Result<(), DriverError>> {

@@ -40,11 +40,17 @@ pub struct StateEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StateFile {
     pub entries: Vec<StateEntry>,
+    /// Opaque server ring identity (`#RINGEPOCH <hex>` comment line, `#V2` format only so legacy
+    /// `libslink` parsers never see it). `None` for files written before epochs existed.
+    pub ring_epoch: Option<String>,
 }
 
 impl StateFile {
     pub fn new(entries: Vec<StateEntry>) -> Self {
-        Self { entries }
+        Self {
+            entries,
+            ring_epoch: None,
+        }
     }
 
     /// Load a state file from disk. Returns `Ok(None)` if the file does not exist.
@@ -66,6 +72,7 @@ impl StateFile {
         let mut entries = Vec::new();
         let mut warnings = Vec::new();
         let mut is_v2 = false;
+        let mut ring_epoch = None;
 
         for (idx, raw_line) in content.lines().enumerate() {
             let line_number = idx + 1;
@@ -77,6 +84,10 @@ impl StateFile {
 
             if fields[0].len() >= 3 && fields[0][..3].eq_ignore_ascii_case("#V2") {
                 is_v2 = true;
+                continue;
+            }
+            if fields[0].eq_ignore_ascii_case("#RINGEPOCH") {
+                ring_epoch = fields.get(1).map(|e| e.to_string());
                 continue;
             }
             if fields[0].starts_with('#') {
@@ -167,7 +178,13 @@ impl StateFile {
             });
         }
 
-        (Self { entries }, warnings)
+        (
+            Self {
+                entries,
+                ring_epoch,
+            },
+            warnings,
+        )
     }
 
     /// Format this state file in either `#V2` or legacy format.
@@ -177,6 +194,9 @@ impl StateFile {
             StateFileFormat::V2 => {
                 out.push_str(HEADER_V2);
                 out.push('\n');
+                if let Some(epoch) = &self.ring_epoch {
+                    out.push_str(&format!("#RINGEPOCH {epoch}\n"));
+                }
                 for entry in &self.entries {
                     let is_pattern = entry.station_id != "*"
                         && (entry.station_id.contains('*') || entry.station_id.contains('?'));
@@ -297,6 +317,28 @@ impl StateFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn state_file_roundtrips_ring_epoch_comment() {
+        let mut sf = StateFile::new(vec![StateEntry {
+            station_id: "XX_TEST".into(),
+            sequence: Some(7),
+            timestamp: None,
+        }]);
+        sf.ring_epoch = Some("00ab12cd34ef5678".into());
+        let text = sf.format(StateFileFormat::V2);
+        assert!(text.contains("#RINGEPOCH 00ab12cd34ef5678\n"));
+        let (back, warnings) = StateFile::parse(&text);
+        assert!(warnings.is_empty());
+        assert_eq!(back.ring_epoch.as_deref(), Some("00ab12cd34ef5678"));
+        assert_eq!(back.entries, sf.entries);
+
+        // Legacy format never carries the comment; files without it load with no epoch.
+        assert!(!sf.format(StateFileFormat::Legacy).contains("RINGEPOCH"));
+        let (old, warnings) = StateFile::parse("#V2 StationID  Sequence  [Timestamp]\nXX_TEST 7\n");
+        assert!(warnings.is_empty());
+        assert_eq!(old.ring_epoch, None);
+    }
 
     #[test]
     fn apply_to_streams_updates_concrete_and_materializes_wildcard_entries() {

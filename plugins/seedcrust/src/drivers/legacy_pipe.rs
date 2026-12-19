@@ -267,6 +267,10 @@ impl Driver for LegacyPipeDriver {
         })
     }
 
+    fn is_running(&self) -> bool {
+        self.task.as_ref().is_some_and(|t| !t.is_finished())
+    }
+
     fn stop(&mut self) -> DriverFuture<'_, Result<(), DriverError>> {
         Box::pin(async move {
             if let Some(flag) = self.stop_flag.take() {

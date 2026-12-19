@@ -623,6 +623,21 @@ impl StationCache {
         }
     }
 
+    /// Construct a [`StationCache`] from pre-built [`StationCacheData`] while binding
+    /// `inventory_dir` and `cache_path` for future watcher/fallback rebuilds (without writing to disk).
+    pub fn from_data_with_paths(
+        mut data: StationCacheData,
+        inventory_dir: PathBuf,
+        cache_path: PathBuf,
+    ) -> Self {
+        data.normalize();
+        Self {
+            data: ArcSwap::from_pointee(data),
+            inventory_dir: Some(inventory_dir),
+            cache_path: Some(cache_path),
+        }
+    }
+
     /// Load a persisted `rkyv` cache from `cache_path`, or build from `inventory_dir` and save
     /// atomically if missing, stale (via `source_manifest` comparison), or corrupted.
     pub fn load_or_build(inventory_dir: &Path, cache_path: &Path) -> Result<Self, StationError> {

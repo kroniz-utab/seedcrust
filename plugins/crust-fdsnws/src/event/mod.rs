@@ -1,5 +1,5 @@
 //! `fdsnws-event` v1.2 catalog backend, pluggable [`EventDriver`] trait, [`SqlEventDriver`]
-//! (SQLite WAL, PostgreSQL, MySQL/MariaDB), QuakeML 1.2 ingestion/watching, and HTTP handlers.
+//! (SQLite WAL, PostgreSQL, MySQL), QuakeML 1.2 ingestion/watching, and HTTP handlers.
 
 pub mod driver;
 pub mod format;

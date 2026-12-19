@@ -9,6 +9,8 @@ All fields below are verified directly from `plugins/crust-fdsnws/src/config.rs`
 > - **Misspelled or unknown keys are silently ignored** and inherit defaults. Always inspect resolved config with `crustcomp config show crust-fdsnws` after edits.
 > - Defining `[[archives]]` or `[[auth.users]]` in `crust-fdsnws.toml` **replaces** the corresponding array from `defaults.toml`.
 
+> **Supported SQL backends:** SQLite, PostgreSQL, MySQL. Other databases (MariaDB included) are not recommended and are not verified.
+
 ---
 
 ## 1. `[logging]`
@@ -86,9 +88,18 @@ All fields below are verified directly from `plugins/crust-fdsnws/src/config.rs`
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
 | `index.database_url` | `string` | `sqlite://...`, `sqlite::memory:`, `postgres://...`, `postgresql://...`, `mysql://...`, `mariadb://...` | `"sqlite://var/data/crust-fdsnws/availability.db"` | `"sqlite://var/data/crust-fdsnws/availability.db"` | **Optional** | No (Restart) | Relative SQLite file paths resolve under `$CRUSTCOMP_ROOT`; parent directories auto-created. Connected once at startup (zero C DB libs). |
 | `index.subindex_secs` | `integer` (`u64`) | `>= 1` | `3600` | `3600` | **Optional** | Yes | Sparse `timeindex_blob` checkpoint interval in seconds per file section (`0` fails validation). |
-| `index.sweep_interval_secs` | `integer` (`u64`) | `>= 0` (`0` disables periodic sweep) | `60` | `60` | **Optional** | Yes | Fallback reconciliation sweep + SQLite `PASSIVE` WAL checkpoint interval in seconds. |
+| `index.sweep_interval_secs` | `integer` (`u64`) | `>= 0` (`0` disables periodic sweep) | `60` | `60` | **Optional** | Yes | Interval, measured from the previous start, for fallback reconciliation, SQLite `PASSIVE` WAL checkpoints, and periodic **Span Snapshot** refresh. With `0`, only the periodic snapshot refresh is scheduled, at `60s`. |
 | `index.watch_enabled` | `bool` | `true` \| `false` | `true` | `true` | **Optional** | Yes | Enables debounced recursive `notify` filesystem watching over `[[archives]]`. |
 | `index.read_pool_size` | `integer` (`u32`) | `>= 1` | `8` | `8` | **Optional** | No (Restart) | Max SQL connections in read pool (`0` fails validation). Applied once at SQL pool creation. |
+| `index.span_cache_max_rows` | `integer` (`usize`) | `>= 0` (`0` disables) | `250000` | `250000` | **Optional** | Yes | Maximum `spans` rows held in the in-memory **Span Snapshot** (`ArcSwap`). If `spans` exceeds this cap (or a SEED code exceeds inline capacity), the snapshot is cleared (`WARN`) and reads fall back to SQL. Reloading `0` clears immediately. |
+| `index.span_cache_external_backends` | `bool` | `true` \| `false` | `false` | `false` | **Optional** | Yes | Opt-in **Span Snapshot** caching for PostgreSQL and MySQL/MariaDB (`sqlite` is cached whenever `span_cache_max_rows > 0`). The periodic refresh picks up external writes. Leave `false` to preserve ADR-0008 live multi-writer reads. |
+| `index.watch_debounce_ms` | `integer` (`u64`) | `>= 1` | `2000` | `2000` | **Optional** | Yes | Quiet period after a filesystem event before the watcher flushes the changed paths. Removals and renames have their flush dispatched within 200 ms (or this value, if smaller) of the first one, or as soon as an in-progress scan, checkpoint and Span Snapshot refresh finish. |
+| `index.watch_flush_max_ms` | `integer` (`u64`) | `1`..=`30000` | `30000` | `30000` | **Optional** | Yes | Debounce dispatch cap measured from the first pending event, including during continuous ingest. Query-visible lag also includes ongoing indexer work, commits, and Span Snapshot publication; the maximum leaves 30 s of the 60 s lag budget for them. Keep it at or below half the ring's retention (roadmap rule 5). |
+| `index.watch_queue_capacity` | `integer` (`usize`) | `1..=tokio::sync::Semaphore::MAX_PERMITS` | `8192` | `8192` | **Optional** | Yes | Capacity of the watcher queue and the pending-path set. Queue overflow triggers fresh watch registration and reconciliation. |
+| `index.batch_max_files` | `integer` (`usize`) | `>= 1` | `512` | `512` | **Optional** | Yes | Maximum planned file writes per SQLite commit in watcher flushes and archive scans, including offline `index sync`. Prune and directory-prefix deletes each run as one statement and are not split. |
+| `index.batch_max_sections_and_spans` | `integer` (`usize`) | `>= 0` (`0` disables the row cap) | `16384` | `16384` | **Optional** | Yes | Maximum planned `sections` plus `spans` rows per SQLite commit in watcher flushes and archive scans, including offline `index sync`. Counts every nested span, append tail-gap spans, and in-place section or span extensions; a delete plans no rows and uses only a `batch_max_files` slot. Pending writes commit before a new plan would exceed either cap, and a file over the row cap is committed by itself. |
+| `index.scan_pause_ms` | `integer` (`u64`) | `>= 0` (`0` disables) | `50` | `50` | **Optional** | Yes | Pause between commits of startup, reload, and offline `index sync` scans. |
+| `index.wal_autocheckpoint_pages` | `integer` (`u32`) | `1..=2147483647` | `10000` | `10000` | **Optional** | No (Restart) | SQLite `wal_autocheckpoint`. Ignored by PostgreSQL and MySQL. |
 
 ---
 
@@ -102,7 +113,7 @@ All fields below are verified directly from `plugins/crust-fdsnws/src/config.rs`
 | `realtime.seedlink_url` | `string` | `"slink://host[:port]"`, `"slinks://host[:port]"`, or `[host][:port]` | `"slink://127.0.0.1:18000"` | `"slink://127.0.0.1:18000"` | **Optional** | Yes | SeedLink v3.1/v4.0 upstream URI for on-demand `TIME`, `"slink"` mode, and SHM `OverrunGap` backfill. Rejects `shm://`. |
 | `realtime.realtime_gap_secs` | `integer` (`u64`) | `>= 0` (`0` = no embargo) | `0` | `0` | **Optional** | Yes | Suppresses waveform data newer than `now - realtime_gap_secs` across `dataselect` selections. |
 | `realtime.hot_cache_secs` | `integer` (`u64`) | `>= 0` (`0` = on-demand SeedLink `TIME`) | `0` | `0` | **Optional** | Yes | `> 0` starts background `RecordStream` consumer holding up to `hot_cache_secs` (and max `256 MiB`) in RAM; `0` clears/stops cache. |
-| `realtime.io_timeout_secs` | `integer` (`u64`) | `>= 1` (`0` clamped to `1`) | `15` | `15` | **Optional** | Yes | Connect, probe, and read timeout in seconds for upstream SeedLink `RecordStream` calls. |
+| `realtime.io_timeout_secs` | `integer` (`u64`) | `>= 1` (`0` clamped to `1`) | `15` | `15` | **Optional** | Yes | Connect, probe, and read timeout in seconds for upstream SeedLink `RecordStream` calls. A hot-tail query that times out makes dataselect answer `503` with `Retry-After` (`[limits].retry_after_secs`) instead of a partial `200`; hot data above `dataselect_max_bytes` answers `413`. |
 | `realtime.tls_ca_file` | `string` | `""` or PEM root CA file path | `""` | `""` | **Optional** | Yes | Custom CA bundle for `slinks://` connections (relative to CWD; falls back to `LIBSLINK_CA_CERT_*` or system CAs when empty). |
 | `realtime.tls_server_name` | `string` | `""` or DNS hostname / IP string | `""` | `""` | **Optional** | Yes | Overrides SNI / certificate hostname verification on `slinks://` connections when non-empty. |
 
@@ -160,8 +171,8 @@ All fields below are verified directly from `plugins/crust-fdsnws/src/config.rs`
 | `auth.jwt_rs256_public_key_path` | `string` | Path to RSA PEM public key file | `""` | `""` | **Optional** | Yes | Read from CWD/absolute path when inline PEM is empty; errors if missing or invalid. |
 | `auth.jwt_issuer` | `string` | `""` or exact expected JWT `iss` claim | `""` | `""` | **Optional** | Yes | Enforces exact `iss` match when non-empty after trim. |
 | `auth.jwt_audience` | `string` | `""` or exact expected JWT `aud` claim | `""` | `""` | **Optional** | Yes | Requires JWT `aud` string or array to include this value when non-empty after trim. |
-| `auth.jwt_jwks_urls` | `array<string>` | Direct HTTPS JWKS URLs | `[]` | `[]` | **Optional** | Yes | Polled asynchronously by the background JWKS refresher (`10s` HTTP timeout, preserving prior keys on transient errors). |
-| `auth.jwt_oidc_issuers` | `array<string>` | OIDC issuer base URLs (`https://...`) | `[]` | `[]` | **Optional** | Yes | Queries `<issuer>/.well-known/openid-configuration` to discover `jwks_uri`. |
+| `auth.jwt_jwks_urls` | `array<string>` | Direct JWKS URLs (`https://` only; anything else fails startup and reload) | `[]` | `[]` | **Optional** | Yes | Polled asynchronously by the background JWKS refresher (`10s` HTTP timeout, preserving prior keys on transient errors; symmetric `oct` keys are ignored and non-`https` redirects are refused). |
+| `auth.jwt_oidc_issuers` | `array<string>` | OIDC issuer base URLs (`https://` only; anything else fails startup and reload) | `[]` | `[]` | **Optional** | Yes | Queries `<issuer>/.well-known/openid-configuration` to discover `jwks_uri`. |
 | `auth.jwt_jwks_update_min_secs` | `integer` (`u64`) | `<= jwt_jwks_update_max_secs` (refresher sleeps `.max(10)`) | `300` | `300` | **Optional** | Yes | Minimum interval between JWKS refresh attempts (`> jwt_jwks_update_max_secs` fails validation). |
 | `auth.jwt_jwks_update_max_secs` | `integer` (`u64`) | `>= jwt_jwks_update_min_secs` | `86400` | `86400` | **Optional** | Yes | Maximum age in seconds before cached JWKS keys are considered stale. |
 | `auth.eida_auth_enabled` | `bool` | `true` \| `false` | `false` | `false` | **Optional** | Yes | Enables stateless HMAC **EIDA Auth Bridge** (`POST /fdsnws/dataselect/1/auth`). Requires `eida_hmac_secret` or `eida_hmac_secret_env`. |
@@ -181,7 +192,8 @@ All fields below are verified directly from `plugins/crust-fdsnws/src/config.rs`
 | `limits.dataselect_max_bytes` | `integer` (`u64`) | `>= 1` | `536870912` (`512 MiB`) | `536870912` | **Optional** | Yes | Maximum estimated/emitted waveform bytes per `dataselect` response (`413`). |
 | `limits.dataselect_stream_chunk_bytes` | `integer` (`usize`) | `>= 512` | `65536` (`64 KiB`) | `65536` | **Optional** | Yes | Stream buffer flush chunk size in bytes for `dataselect` (`< 512` fails validation). |
 | `limits.max_concurrent_dataselect` | `integer` (`usize`) | `>= 1` | `32` | `32` | **Optional** | Yes | Concurrent `dataselect` stream semaphore permits (`503` + `Retry-After` when saturated). Changing value allocates a new semaphore. |
-| `limits.retry_after_secs` | `integer` (`u64`) | `>= 0` (emits `.max(1)` in HTTP header) | `5` | `5` | **Optional** | Yes | `Retry-After` seconds header returned alongside HTTP `503` on dataselect concurrency saturation. |
+| `limits.max_concurrent_station` | `integer` (`usize`) | `>= 1` | `8` | `8` | **Optional** | Yes | Concurrent `station` streaming (`>= 64 KiB`) semaphore permits (`503` + `Retry-After` when saturated; `< 64 KiB` buffered responses bypass it). Changing value allocates a new semaphore. |
+| `limits.retry_after_secs` | `integer` (`u64`) | `>= 0` (emits `.max(1)` in HTTP header) | `5` | `5` | **Optional** | Yes | `Retry-After` seconds header returned alongside HTTP `503` on dataselect or station concurrency saturation. |
 | `limits.station_max_objects` | `integer` (`usize`) | `>= 0` (`0` = unlimited) | `1000000` | `1000000` | **Optional** | Yes | Max matched station/channel objects in `fdsnws-station` before `413 Payload Too Large`. |
 | `limits.event_max_results` | `integer` (`usize`) | `>= 0` (`0` = unlimited) | `100000` | `100000` | **Optional** | Yes | Max events returned (or requested via `limit`) on `fdsnws-event` before `413 Payload Too Large`. |
 
@@ -231,7 +243,7 @@ All fields below are verified directly from `plugins/crust-fdsnws/src/config.rs`
 | :--- | :--- |
 | `listenAddress` / `port` | `[http].bind` (`"IP:port"`, e.g. `"0.0.0.0:8080"`) |
 | `useSSL` / `listenAddressSSL` / `portSSL` / `sslCertificate` / `sslPrivateKey` | `[tls].enabled`, `tls.bind`, `tls.cert_path`, `tls.key_path` (`http2 = true`) |
-| `connections` | `[limits].max_concurrent_dataselect` (active concurrency semaphore + `503 Retry-After`) |
+| `connections` | `[limits].max_concurrent_dataselect` / `max_concurrent_station` (active concurrency semaphores + `503 Retry-After`) |
 | `agencyID` | `[services].agency_id` |
 | `serveDataSelect` / `serveStation` / `serveEvent` / `serveAvailability` | `[services].{dataselect,station,event,availability}` |
 | `allowRestricted` | `[services].{station,availability}_includerestricted_default` + `[auth].restricted_stations` |
@@ -359,6 +371,7 @@ dataselect_max_post_lines = 10000
 dataselect_max_bytes = 536870912
 dataselect_stream_chunk_bytes = 65536
 max_concurrent_dataselect = 32
+max_concurrent_station = 8
 retry_after_secs = 5
 station_max_objects = 1000000
 event_max_results = 100000

@@ -636,6 +636,9 @@ impl NsTime {
         let min = bytes[5];
         let sec = bytes[6];
         let fsec = read_u16([bytes[8], bytes[9]], big_endian);
+        if fsec > 9_999 {
+            return Err(MseedError::InvalidTime(format!("BTIME fsec {fsec} > 9999")));
+        }
         let nsec = u32::from(fsec) * 100_000;
         Self::from_yday_hms_ns(i32::from(year), i32::from(yday), hour, min, sec, nsec).map(Some)
     }

@@ -17,10 +17,6 @@ impl Authenticator {
             .map_err(|e| e.to_string())
     }
 
-    pub fn inner(&self) -> &crust_auth::Authenticator {
-        &self.0
-    }
-
     pub fn verify(&self, creds: &AuthCredentials) -> Result<AuthIdentity, String> {
         match creds {
             AuthCredentials::UserPass { username, password } => {

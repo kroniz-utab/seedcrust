@@ -180,11 +180,15 @@ impl SqlEventDriver {
         let built = build_select_sql(dialect, query, sql_pagination);
 
         let mut rows = match &self.backend {
-            SqlBackend::Sqlite(pool) => fetch_sqlite_events(pool, &built.sql, &built.binds).await?,
-            SqlBackend::Postgres(pool) => {
-                fetch_postgres_events(pool, &built.sql, &built.binds).await?
+            SqlBackend::Sqlite(pool) => {
+                fetch_sqlite_events(pool, &built.sql, &built.binds, query.include_xml).await?
             }
-            SqlBackend::MySql(pool) => fetch_mysql_events(pool, &built.sql, &built.binds).await?,
+            SqlBackend::Postgres(pool) => {
+                fetch_postgres_events(pool, &built.sql, &built.binds, query.include_xml).await?
+            }
+            SqlBackend::MySql(pool) => {
+                fetch_mysql_events(pool, &built.sql, &built.binds, query.include_xml).await?
+            }
         };
 
         if let Some(circle) = radial_circle {
@@ -362,16 +366,27 @@ fn effective_fetch_cap(query: &EventQuery) -> Option<i64> {
     }
 }
 
+const SELECT_EVENTS_WITH_XML: &str = "SELECT e.public_id, e.preferred_origin_id, e.preferred_magnitude_id, \
+     e.preferred_focal_mechanism_id, e.catalog, e.contributor, e.event_type, \
+     e.origin_time_ns, e.latitude, e.longitude, e.depth_km, e.magnitude, e.mag_type, \
+     e.mag_author, e.author, e.region_name, e.updated_ns, e.origin_count, \
+     e.magnitude_count, e.arrival_count, e.quakeml_event_xml \
+     FROM events AS e";
+
+const SELECT_EVENTS_WITHOUT_XML: &str = "SELECT e.public_id, e.preferred_origin_id, e.preferred_magnitude_id, \
+     e.preferred_focal_mechanism_id, e.catalog, e.contributor, e.event_type, \
+     e.origin_time_ns, e.latitude, e.longitude, e.depth_km, e.magnitude, e.mag_type, \
+     e.mag_author, e.author, e.region_name, e.updated_ns, e.origin_count, \
+     e.magnitude_count, e.arrival_count \
+     FROM events AS e";
+
 fn build_select_sql(dialect: Dialect, query: &EventQuery, apply_pagination: bool) -> SqlBuilder {
-    let mut b = SqlBuilder::new(
-        dialect,
-        "SELECT e.public_id, e.preferred_origin_id, e.preferred_magnitude_id, \
-         e.preferred_focal_mechanism_id, e.catalog, e.contributor, e.event_type, \
-         e.origin_time_ns, e.latitude, e.longitude, e.depth_km, e.magnitude, e.mag_type, \
-         e.mag_author, e.author, e.region_name, e.updated_ns, e.origin_count, \
-         e.magnitude_count, e.arrival_count, e.quakeml_event_xml \
-         FROM events AS e",
-    );
+    let select_clause = if query.include_xml {
+        SELECT_EVENTS_WITH_XML
+    } else {
+        SELECT_EVENTS_WITHOUT_XML
+    };
+    let mut b = SqlBuilder::new(dialect, select_clause);
 
     if !query.event_ids.is_empty() {
         b.push_sql(" WHERE e.public_id IN ");
@@ -542,6 +557,9 @@ fn build_select_sql(dialect: Dialect, query: &EventQuery, apply_pagination: bool
     } else {
         "e.magnitude"
     };
+    let non_null_direct_mag = !use_mag_join
+        && query.magnitude_type.is_none()
+        && (query.min_magnitude.is_some() || query.max_magnitude.is_some());
     match query.order_by {
         EventOrderBy::TimeDesc => {
             b.push_sql(" ORDER BY e.origin_time_ns DESC, e.public_id ASC");
@@ -549,17 +567,21 @@ fn build_select_sql(dialect: Dialect, query: &EventQuery, apply_pagination: bool
         EventOrderBy::TimeAsc => {
             b.push_sql(" ORDER BY e.origin_time_ns ASC, e.public_id ASC");
         }
-        EventOrderBy::MagnitudeDesc => {
-            b.push_sql(&format!(
-                " ORDER BY CASE WHEN {sort_mag_col} IS NULL THEN 1 ELSE 0 END ASC, \
-                 {sort_mag_col} DESC, e.origin_time_ns DESC, e.public_id ASC"
-            ));
-        }
-        EventOrderBy::MagnitudeAsc => {
-            b.push_sql(&format!(
-                " ORDER BY CASE WHEN {sort_mag_col} IS NULL THEN 1 ELSE 0 END ASC, \
-                 {sort_mag_col} ASC, e.origin_time_ns DESC, e.public_id ASC"
-            ));
+        EventOrderBy::MagnitudeDesc | EventOrderBy::MagnitudeAsc => {
+            let dir = match query.order_by {
+                EventOrderBy::MagnitudeAsc => "ASC",
+                _ => "DESC",
+            };
+            if non_null_direct_mag {
+                b.push_sql(&format!(
+                    " ORDER BY e.magnitude {dir}, e.origin_time_ns DESC, e.public_id ASC"
+                ));
+            } else {
+                b.push_sql(&format!(
+                    " ORDER BY CASE WHEN {sort_mag_col} IS NULL THEN 1 ELSE 0 END ASC, \
+                     {sort_mag_col} {dir}, e.origin_time_ns DESC, e.public_id ASC"
+                ));
+            }
         }
     }
 
@@ -597,6 +619,7 @@ async fn fetch_sqlite_events(
     pool: &SqlitePool,
     sql: &str,
     binds: &[SqlBind],
+    include_xml: bool,
 ) -> Result<Vec<EventRecord>, EventError> {
     let mut q = sqlx::query(sql);
     for bind in binds {
@@ -610,13 +633,16 @@ async fn fetch_sqlite_events(
         .fetch_all(pool)
         .await
         .map_err(|e| EventError::Database(e.to_string()))?;
-    rows.into_iter().map(row_to_event_sqlite).collect()
+    rows.into_iter()
+        .map(|r| row_to_event_sqlite(r, include_xml))
+        .collect()
 }
 
 async fn fetch_postgres_events(
     pool: &PgPool,
     sql: &str,
     binds: &[SqlBind],
+    include_xml: bool,
 ) -> Result<Vec<EventRecord>, EventError> {
     let mut q = sqlx::query(sql);
     for bind in binds {
@@ -630,13 +656,16 @@ async fn fetch_postgres_events(
         .fetch_all(pool)
         .await
         .map_err(|e| EventError::Database(e.to_string()))?;
-    rows.into_iter().map(row_to_event_postgres).collect()
+    rows.into_iter()
+        .map(|r| row_to_event_postgres(r, include_xml))
+        .collect()
 }
 
 async fn fetch_mysql_events(
     pool: &MySqlPool,
     sql: &str,
     binds: &[SqlBind],
+    include_xml: bool,
 ) -> Result<Vec<EventRecord>, EventError> {
     let mut q = sqlx::query(sql);
     for bind in binds {
@@ -650,10 +679,15 @@ async fn fetch_mysql_events(
         .fetch_all(pool)
         .await
         .map_err(|e| EventError::Database(e.to_string()))?;
-    rows.into_iter().map(row_to_event_mysql).collect()
+    rows.into_iter()
+        .map(|r| row_to_event_mysql(r, include_xml))
+        .collect()
 }
 
-fn row_to_event_sqlite(r: sqlx::sqlite::SqliteRow) -> Result<EventRecord, EventError> {
+fn row_to_event_sqlite(
+    r: sqlx::sqlite::SqliteRow,
+    include_xml: bool,
+) -> Result<EventRecord, EventError> {
     let map_err = |e: sqlx::Error| EventError::Database(e.to_string());
     Ok(EventRecord {
         public_id: r.try_get(0).map_err(map_err)?,
@@ -676,12 +710,19 @@ fn row_to_event_sqlite(r: sqlx::sqlite::SqliteRow) -> Result<EventRecord, EventE
         origin_count: r.try_get(17).map_err(map_err)?,
         magnitude_count: r.try_get(18).map_err(map_err)?,
         arrival_count: r.try_get(19).map_err(map_err)?,
-        quakeml_event_xml: r.try_get(20).map_err(map_err)?,
+        quakeml_event_xml: if include_xml {
+            r.try_get(20).map_err(map_err)?
+        } else {
+            String::new()
+        },
         magnitudes: Vec::new(),
     })
 }
 
-fn row_to_event_postgres(r: sqlx::postgres::PgRow) -> Result<EventRecord, EventError> {
+fn row_to_event_postgres(
+    r: sqlx::postgres::PgRow,
+    include_xml: bool,
+) -> Result<EventRecord, EventError> {
     let map_err = |e: sqlx::Error| EventError::Database(e.to_string());
     Ok(EventRecord {
         public_id: r.try_get(0).map_err(map_err)?,
@@ -704,12 +745,19 @@ fn row_to_event_postgres(r: sqlx::postgres::PgRow) -> Result<EventRecord, EventE
         origin_count: r.try_get(17).map_err(map_err)?,
         magnitude_count: r.try_get(18).map_err(map_err)?,
         arrival_count: r.try_get(19).map_err(map_err)?,
-        quakeml_event_xml: r.try_get(20).map_err(map_err)?,
+        quakeml_event_xml: if include_xml {
+            r.try_get(20).map_err(map_err)?
+        } else {
+            String::new()
+        },
         magnitudes: Vec::new(),
     })
 }
 
-fn row_to_event_mysql(r: sqlx::mysql::MySqlRow) -> Result<EventRecord, EventError> {
+fn row_to_event_mysql(
+    r: sqlx::mysql::MySqlRow,
+    include_xml: bool,
+) -> Result<EventRecord, EventError> {
     let map_err = |e: sqlx::Error| EventError::Database(e.to_string());
     Ok(EventRecord {
         public_id: r.try_get(0).map_err(map_err)?,
@@ -732,7 +780,11 @@ fn row_to_event_mysql(r: sqlx::mysql::MySqlRow) -> Result<EventRecord, EventErro
         origin_count: r.try_get(17).map_err(map_err)?,
         magnitude_count: r.try_get(18).map_err(map_err)?,
         arrival_count: r.try_get(19).map_err(map_err)?,
-        quakeml_event_xml: r.try_get(20).map_err(map_err)?,
+        quakeml_event_xml: if include_xml {
+            r.try_get(20).map_err(map_err)?
+        } else {
+            String::new()
+        },
         magnitudes: Vec::new(),
     })
 }
@@ -1266,5 +1318,306 @@ mod tests {
         assert!(sqlite.sql.contains(
             "CASE WHEN mm.matched_mag IS NULL THEN 1 ELSE 0 END ASC, mm.matched_mag ASC"
         ));
+    }
+
+    #[test]
+    fn select_sql_conditionally_projects_quakeml_event_xml_across_dialects() {
+        let filtered_with_xml = EventQuery {
+            min_magnitude: Some(4.0),
+            include_xml: true,
+            ..EventQuery::default()
+        };
+        let filtered_no_xml = EventQuery {
+            include_xml: false,
+            ..filtered_with_xml.clone()
+        };
+        let ids_with_xml = EventQuery {
+            event_ids: vec!["smi:org.example/event/1".to_string()],
+            include_xml: true,
+            ..EventQuery::default()
+        };
+        let ids_no_xml = EventQuery {
+            include_xml: false,
+            ..ids_with_xml.clone()
+        };
+
+        for dialect in [Dialect::Sqlite, Dialect::Postgres, Dialect::MySql] {
+            let built_filtered_xml = build_select_sql(dialect, &filtered_with_xml, true);
+            assert!(built_filtered_xml.sql.contains("e.quakeml_event_xml"));
+
+            let built_filtered_no_xml = build_select_sql(dialect, &filtered_no_xml, true);
+            assert!(!built_filtered_no_xml.sql.contains("quakeml_event_xml"));
+            assert!(
+                built_filtered_no_xml
+                    .sql
+                    .contains("e.arrival_count FROM events AS e")
+            );
+
+            let built_ids_xml = build_select_sql(dialect, &ids_with_xml, true);
+            assert!(built_ids_xml.sql.contains("e.quakeml_event_xml"));
+
+            let built_ids_no_xml = build_select_sql(dialect, &ids_no_xml, true);
+            assert!(!built_ids_no_xml.sql.contains("quakeml_event_xml"));
+            assert!(
+                built_ids_no_xml
+                    .sql
+                    .contains("e.arrival_count FROM events AS e")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn query_events_with_include_xml_false_omits_xml_and_preserves_metadata() {
+        let driver = SqlEventDriver::connect("sqlite::memory:").await.unwrap();
+        let sample = EventRecord {
+            public_id: "smi:org.example/event/ev-1".to_string(),
+            preferred_origin_id: Some("smi:org.example/origin/o-1".to_string()),
+            preferred_magnitude_id: Some("smi:org.example/mag/m-1".to_string()),
+            preferred_focal_mechanism_id: Some("smi:org.example/fm/1".to_string()),
+            catalog: "JMA".to_string(),
+            contributor: "GFZ".to_string(),
+            event_type: Some("earthquake".to_string()),
+            origin_time_ns: 1_700_000_000_123_456_789,
+            latitude: 38.1,
+            longitude: 142.5,
+            depth_km: Some(35.0),
+            magnitude: Some(5.2),
+            mag_type: Some("ML".to_string()),
+            mag_author: "scmag@gfz".to_string(),
+            author: "scevent@gfz".to_string(),
+            region_name: "NEAR EAST COAST OF HONSHU".to_string(),
+            updated_ns: 1_700_000_010_000_000_000,
+            origin_count: 2,
+            magnitude_count: 3,
+            arrival_count: 14,
+            quakeml_event_xml: "<event publicID=\"smi:org.example/event/ev-1\"/>".to_string(),
+            magnitudes: Vec::new(),
+        };
+        driver
+            .upsert_events(std::slice::from_ref(&sample))
+            .await
+            .unwrap();
+
+        let no_xml_rows = driver
+            .query_events(&EventQuery {
+                include_xml: false,
+                ..EventQuery::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(no_xml_rows.len(), 1);
+        let got = &no_xml_rows[0];
+        assert!(got.quakeml_event_xml.is_empty());
+        assert_eq!(got.public_id, sample.public_id);
+        assert_eq!(got.preferred_origin_id, sample.preferred_origin_id);
+        assert_eq!(got.preferred_magnitude_id, sample.preferred_magnitude_id);
+        assert_eq!(
+            got.preferred_focal_mechanism_id,
+            sample.preferred_focal_mechanism_id
+        );
+        assert_eq!(got.catalog, sample.catalog);
+        assert_eq!(got.contributor, sample.contributor);
+        assert_eq!(got.event_type, sample.event_type);
+        assert_eq!(got.origin_time_ns, sample.origin_time_ns);
+        assert_eq!(got.latitude, sample.latitude);
+        assert_eq!(got.longitude, sample.longitude);
+        assert_eq!(got.depth_km, sample.depth_km);
+        assert_eq!(got.magnitude, sample.magnitude);
+        assert_eq!(got.mag_type, sample.mag_type);
+        assert_eq!(got.mag_author, sample.mag_author);
+        assert_eq!(got.author, sample.author);
+        assert_eq!(got.region_name, sample.region_name);
+        assert_eq!(got.updated_ns, sample.updated_ns);
+        assert_eq!(got.origin_count, sample.origin_count);
+        assert_eq!(got.magnitude_count, sample.magnitude_count);
+        assert_eq!(got.arrival_count, sample.arrival_count);
+
+        let id_no_xml_rows = driver
+            .query_events(&EventQuery {
+                event_ids: vec![sample.public_id.clone()],
+                include_xml: false,
+                ..EventQuery::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(id_no_xml_rows.len(), 1);
+        assert!(id_no_xml_rows[0].quakeml_event_xml.is_empty());
+
+        let xml_rows = driver.query_events(&EventQuery::default()).await.unwrap();
+        assert_eq!(xml_rows.len(), 1);
+        assert_eq!(xml_rows[0].quakeml_event_xml, sample.quakeml_event_xml);
+    }
+
+    #[test]
+    fn magnitude_orderby_with_bounds_and_no_mag_type_uses_direct_sort_across_dialects() {
+        let min_only_desc = EventQuery {
+            min_magnitude: Some(4.0),
+            order_by: EventOrderBy::MagnitudeDesc,
+            ..EventQuery::default()
+        };
+        let max_only_asc = EventQuery {
+            max_magnitude: Some(6.5),
+            order_by: EventOrderBy::MagnitudeAsc,
+            ..EventQuery::default()
+        };
+
+        for dialect in [Dialect::Sqlite, Dialect::Postgres, Dialect::MySql] {
+            let built_desc = build_select_sql(dialect, &min_only_desc, true);
+            assert!(!built_desc.sql.contains("CASE WHEN"));
+            assert!(
+                built_desc
+                    .sql
+                    .contains("ORDER BY e.magnitude DESC, e.origin_time_ns DESC, e.public_id ASC")
+            );
+
+            let built_asc = build_select_sql(dialect, &max_only_asc, true);
+            assert!(!built_asc.sql.contains("CASE WHEN"));
+            assert!(
+                built_asc
+                    .sql
+                    .contains("ORDER BY e.magnitude ASC, e.origin_time_ns DESC, e.public_id ASC")
+            );
+        }
+    }
+
+    #[test]
+    fn magnitude_orderby_without_bounds_retains_case_when_nulls_last() {
+        for order_by in [EventOrderBy::MagnitudeDesc, EventOrderBy::MagnitudeAsc] {
+            let q = EventQuery {
+                order_by,
+                ..EventQuery::default()
+            };
+            for dialect in [Dialect::Sqlite, Dialect::Postgres, Dialect::MySql] {
+                let built = build_select_sql(dialect, &q, true);
+                assert!(
+                    built
+                        .sql
+                        .contains("ORDER BY CASE WHEN e.magnitude IS NULL THEN 1 ELSE 0 END ASC")
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn sqlite_magnitude_sort_uses_index_and_preserves_nulls_last() {
+        let driver = SqlEventDriver::connect("sqlite::memory:").await.unwrap();
+        let make_ev = |id: &str, time_ns: i64, mag: Option<f64>| EventRecord {
+            public_id: id.to_string(),
+            preferred_origin_id: None,
+            preferred_magnitude_id: None,
+            preferred_focal_mechanism_id: None,
+            catalog: String::new(),
+            contributor: String::new(),
+            event_type: None,
+            origin_time_ns: time_ns,
+            latitude: 38.0,
+            longitude: 142.0,
+            depth_km: None,
+            magnitude: mag,
+            mag_type: mag.map(|_| "Mw".to_string()),
+            mag_author: String::new(),
+            author: String::new(),
+            region_name: String::new(),
+            updated_ns: time_ns,
+            origin_count: 1,
+            magnitude_count: i32::from(mag.is_some()),
+            arrival_count: 0,
+            quakeml_event_xml: format!("<event publicID=\"{id}\"/>"),
+            magnitudes: Vec::new(),
+        };
+
+        driver
+            .upsert_events(&[
+                make_ev("ev-null-old", 100, None),
+                make_ev("ev-null-new", 200, None),
+                make_ev("ev-3.5", 300, Some(3.5)),
+                make_ev("ev-5.0-a", 400, Some(5.0)),
+                make_ev("ev-5.0-b", 500, Some(5.0)),
+                make_ev("ev-6.2", 250, Some(6.2)),
+            ])
+            .await
+            .unwrap();
+
+        let q_bounded = EventQuery {
+            min_magnitude: Some(4.0),
+            order_by: EventOrderBy::MagnitudeDesc,
+            include_xml: false,
+            ..EventQuery::default()
+        };
+        let built = build_select_sql(Dialect::Sqlite, &q_bounded, true);
+        assert!(!built.sql.contains("CASE WHEN"));
+
+        let SqlBackend::Sqlite(ref pool) = driver.backend else {
+            panic!("expected sqlite backend");
+        };
+        let explain_sql = format!("EXPLAIN QUERY PLAN {}", built.sql);
+        let mut eqp = sqlx::query(&explain_sql);
+        for bind in &built.binds {
+            eqp = match bind {
+                SqlBind::Text(v) => eqp.bind(v),
+                SqlBind::Int(v) => eqp.bind(*v),
+                SqlBind::Float(v) => eqp.bind(*v),
+            };
+        }
+        let plan_rows = eqp.fetch_all(pool).await.unwrap();
+        let plan_details: Vec<String> = plan_rows
+            .into_iter()
+            .map(|r| r.try_get::<String, _>(3).unwrap())
+            .collect();
+        let plan_text = plan_details.join("\n");
+        assert!(
+            plan_text.contains("idx_events_magnitude"),
+            "expected idx_events_magnitude in EXPLAIN QUERY PLAN, got:\n{plan_text}"
+        );
+
+        let bounded_rows = driver.query_events(&q_bounded).await.unwrap();
+        let bounded_ids: Vec<&str> = bounded_rows.iter().map(|e| e.public_id.as_str()).collect();
+        assert_eq!(bounded_ids, vec!["ev-6.2", "ev-5.0-b", "ev-5.0-a"]);
+
+        let unbounded_desc = driver
+            .query_events(&EventQuery {
+                order_by: EventOrderBy::MagnitudeDesc,
+                include_xml: false,
+                ..EventQuery::default()
+            })
+            .await
+            .unwrap();
+        let unbounded_desc_ids: Vec<&str> = unbounded_desc
+            .iter()
+            .map(|e| e.public_id.as_str())
+            .collect();
+        assert_eq!(
+            unbounded_desc_ids,
+            vec![
+                "ev-6.2",
+                "ev-5.0-b",
+                "ev-5.0-a",
+                "ev-3.5",
+                "ev-null-new",
+                "ev-null-old",
+            ]
+        );
+
+        let unbounded_asc = driver
+            .query_events(&EventQuery {
+                order_by: EventOrderBy::MagnitudeAsc,
+                include_xml: false,
+                ..EventQuery::default()
+            })
+            .await
+            .unwrap();
+        let unbounded_asc_ids: Vec<&str> =
+            unbounded_asc.iter().map(|e| e.public_id.as_str()).collect();
+        assert_eq!(
+            unbounded_asc_ids,
+            vec![
+                "ev-3.5",
+                "ev-5.0-b",
+                "ev-5.0-a",
+                "ev-6.2",
+                "ev-null-new",
+                "ev-null-old",
+            ]
+        );
     }
 }

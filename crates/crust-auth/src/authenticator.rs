@@ -16,7 +16,7 @@ use crate::eida::{
     EidaCredentials, derive_eida_digest_ha1, mint_eida_digest_credentials, verify_eida_digest_ha1,
 };
 use crate::error::AuthError;
-use crate::glob::glob_match;
+use crate::glob_match;
 use crate::jwt::JwtVerifier;
 
 /// Authenticated session identity and station permissions.
@@ -70,7 +70,7 @@ pub struct Authenticator {
     digest_algorithm: DigestAlgorithm,
     digest_nonce_ttl_secs: u64,
     nonce_signer: DigestNonceSigner,
-    jwt: JwtVerifier,
+    pub(crate) jwt: JwtVerifier,
     eida_secret: Option<Vec<u8>>,
     eida_token_ttl_secs: u64,
 }

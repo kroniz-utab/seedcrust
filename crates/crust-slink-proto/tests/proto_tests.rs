@@ -263,7 +263,6 @@ fn server_single_station_prior_exclusion_and_select_negation() {
     let sid_b_z = SourceId::parse("FDSN:XX_B_00_B_H_Z").unwrap();
     assert!(srv.slots[0].matches("XX_A", &sid_a_z, 'D'));
     assert!(!srv.slots[0].matches("XX_A", &sid_a_n, 'D'));
-    assert!(!srv.slots[1].matches("XX_A", &sid_a_n, 'D'));
     assert!(srv.slots[1].matches("XX_B", &sid_b_z, 'D'));
     assert!(srv.matches_packet("XX_A", &sid_a_z, 'D'));
     assert!(!srv.matches_packet("XX_A", &sid_a_n, 'D'));
@@ -634,4 +633,264 @@ fn issue68_v3_try_decode_resyncs_not_miniseed_frame_followed_by_sl_slinfo_and_en
     assert_eq!(V3Frame::try_decode(&isolated).unwrap(), None);
     let oversized_garbage = make_v3_raw(9, &vec![b'Z'; 70_000]);
     assert!(V3Frame::try_decode(&oversized_garbage).is_err());
+}
+
+#[test]
+fn station_beyond_max_slots_returns_error_and_session_stays_usable() {
+    let mut srv = ServerSession::new(false).with_max_slots(3);
+    for sta in ["XX_A", "XX_B", "XX_C"] {
+        let actions = srv.handle_command(&format!("STATION {sta}\r\n"));
+        assert!(matches!(
+            actions[0],
+            ServerAction::SendReply(ServerReply::Ok { .. })
+        ));
+        srv.handle_command("DATA\r\n");
+    }
+    let actions = srv.handle_command("STATION XX_D\r\n");
+    assert!(matches!(
+        actions[0],
+        ServerAction::SendReply(ServerReply::Error { .. })
+    ));
+    // The rejected STATION must not flush or replace the pending slot, so repeated attempts
+    // cannot grow the slot list past the cap. Stream commands stay rejected too: they may not
+    // modify the previous station's pending slot.
+    for _ in 0..5 {
+        let rejected = srv.handle_command("STATION XX_D\r\n");
+        assert!(matches!(
+            rejected[0],
+            ServerAction::SendReply(ServerReply::Error {
+                code: Some(V4ErrorCode::Limit),
+                ..
+            })
+        ));
+        let ignored = srv.handle_command("SELECT 00_B_H_Z\r\n");
+        assert!(matches!(
+            ignored.as_slice(),
+            [ServerAction::SendReply(ServerReply::Error {
+                code: Some(V4ErrorCode::Unexpected),
+                ..
+            })]
+        ));
+    }
+    let actions = srv.handle_command("END\r\n");
+    assert_eq!(
+        actions,
+        vec![ServerAction::StartTransfer { fetch_only: false }]
+    );
+    assert_eq!(srv.slots.len(), 3);
+    assert!(srv.slots[2].selectors.is_empty());
+
+    // 0 = unlimited.
+    let mut open = ServerSession::new(false).with_max_slots(0);
+    for i in 0..50 {
+        open.handle_command(&format!("STATION XX_S{i}\r\n"));
+    }
+    open.handle_command("END\r\n");
+    assert_eq!(open.slots.len(), 50);
+}
+
+#[test]
+fn v3_command_line_over_255_bytes_is_rejected() {
+    let long = format!("STATION {} XX\r\n", "A".repeat(300));
+    for proto in [Some(ProtocolVersion::V3_1), None] {
+        assert!(matches!(
+            Command::parse(&long, proto),
+            Err(crust_slink_proto::ProtoError::CommandTooLong { .. })
+        ));
+    }
+    let mut srv = ServerSession::new(false);
+    assert!(matches!(
+        srv.handle_command(&long)[0],
+        ServerAction::SendReply(ServerReply::Error { .. })
+    ));
+
+    // v4 keeps the ordinary 255-byte cap for non-AUTH commands.
+    let long_v4 = format!("STATION {} \r\n", "A".repeat(300));
+    assert!(matches!(
+        Command::parse(&long_v4, Some(ProtocolVersion::V4_0)),
+        Err(crust_slink_proto::ProtoError::CommandTooLong { max: 255, .. })
+    ));
+    // A verb that merely starts with AUTH does not get the exception.
+    let auth_like = format!("AUTHX {}\r\n", "A".repeat(300));
+    assert!(matches!(
+        Command::parse(&auth_like, Some(ProtocolVersion::V4_0)),
+        Err(crust_slink_proto::ProtoError::CommandTooLong { max: 255, .. })
+    ));
+    // AUTH before v4 negotiation (proto unknown) or in v3 stays at 255 bytes.
+    let auth_300 = format!("AUTH JWT {}\r\n", "a".repeat(300));
+    for proto in [Some(ProtocolVersion::V3_1), None] {
+        assert!(matches!(
+            Command::parse(&auth_300, proto),
+            Err(crust_slink_proto::ProtoError::CommandTooLong { max: 255, .. })
+        ));
+    }
+}
+
+#[test]
+fn v4_auth_round_trips_at_8192_bytes() {
+    const MAX: usize = crust_slink_proto::command::DEFAULT_MAX_AUTH_LINE_BYTES;
+    assert_eq!(MAX, 8192);
+
+    let token = "T".repeat(MAX - "AUTH JWT ".len());
+    let creds = AuthCredentials::Jwt(token.clone());
+    let wire = Command::Auth(creds.clone())
+        .to_wire(ProtocolVersion::V4_0)
+        .unwrap();
+    assert_eq!(wire.trim_end_matches("\r\n").len(), MAX);
+
+    // Mixed-case verb and scheme on input still parse to the same credentials.
+    let mixed = format!("aUtH jWt {token}");
+    assert_eq!(
+        Command::parse(&mixed, Some(ProtocolVersion::V4_0)),
+        Ok(Command::Auth(creds.clone()))
+    );
+    assert_eq!(
+        Command::parse(&format!("{mixed}\r\n"), Some(ProtocolVersion::V4_0)),
+        Ok(Command::Auth(creds.clone()))
+    );
+    // v3 has no AUTH exception.
+    assert!(matches!(
+        Command::parse(&mixed, Some(ProtocolVersion::V3_1)),
+        Err(crust_slink_proto::ProtoError::CommandTooLong { max: 255, .. })
+    ));
+
+    // The server session accepts an in-limit AUTH after v4 negotiation.
+    let mut srv = ServerSession::new(false);
+    srv.handle_command("SLPROTO 4.0\r\n");
+    let actions = srv.handle_command(&format!("AUTH JWT {token}\r\n"));
+    assert!(
+        matches!(actions.as_slice(), [ServerAction::VerifyAuth(AuthCredentials::Jwt(t))] if t == &token)
+    );
+
+    // One byte over is rejected by both codec directions.
+    let long_token = "T".repeat(MAX - "AUTH JWT ".len() + 1);
+    let long = format!("AUTH JWT {long_token}");
+    assert_eq!(long.len(), MAX + 1);
+    assert!(matches!(
+        Command::parse(&long, Some(ProtocolVersion::V4_0)),
+        Err(crust_slink_proto::ProtoError::CommandTooLong { len, max }) if len == MAX + 1 && max == MAX
+    ));
+    assert!(matches!(
+        Command::Auth(AuthCredentials::Jwt(long_token)).to_wire(ProtocolVersion::V4_0),
+        Err(crust_slink_proto::ProtoError::CommandTooLong { len, max }) if len == MAX + 1 && max == MAX
+    ));
+}
+
+#[test]
+fn prior_pattern_claims_station_even_when_selectors_reject() {
+    let mut srv = ServerSession::new(false);
+    srv.handle_command("SLPROTO 4.0\r\n");
+    srv.handle_command("STATION XX_A\r\n");
+    srv.handle_command("SELECT 00_B_H_Z\r\n");
+    srv.handle_command("STATION XX_*\r\n");
+    srv.handle_command("END\r\n");
+    let sid_a_n = SourceId::parse("FDSN:XX_A_00_B_H_N").unwrap();
+    let sid_b_n = SourceId::parse("FDSN:XX_B_00_B_H_N").unwrap();
+    assert!(!srv.matches_packet("XX_A", &sid_a_n, 'D'));
+    assert!(srv.matches_packet("XX_B", &sid_b_n, 'D'));
+}
+
+/// After a rejected `STATION` (unparsable here, visibility or max_slots elsewhere), stream
+/// commands must not modify the previous station's pending slot: they answer `ERROR UNEXPECTED`
+/// until the next accepted `STATION`.
+#[test]
+fn stream_commands_after_rejected_station_are_ignored_and_answer_error() {
+    use crust_slink_proto::{ServerPhase, V4ErrorCode};
+
+    let unexpected = |actions: &[ServerAction]| {
+        matches!(
+            actions,
+            [ServerAction::SendReply(ServerReply::Error {
+                code: Some(V4ErrorCode::Unexpected),
+                ..
+            })]
+        )
+    };
+
+    let mut srv = ServerSession::new(false);
+    srv.handle_command("STATION XX_A\r\n");
+    srv.handle_command("SELECT 00_B_H_Z\r\n");
+    srv.handle_command("DATA 000005\r\n");
+    // Invalid STATION line: too many arguments for v3.
+    assert!(matches!(
+        srv.handle_command("STATION XX_B XX_C XX_D\r\n")[0],
+        ServerAction::SendReply(ServerReply::Error { .. })
+    ));
+    let select = srv.handle_command("SELECT 00_L_H_Z\r\n");
+    assert!(unexpected(&select), "got {select:?}");
+    let data = srv.handle_command("DATA 000009\r\n");
+    assert!(unexpected(&data), "got {data:?}");
+    let time = srv.handle_command("TIME 2024,05,01,12,00,00\r\n");
+    assert!(unexpected(&time), "got {time:?}");
+    let fetch = srv.handle_command("FETCH 000000\r\n");
+    assert!(unexpected(&fetch), "got {fetch:?}");
+
+    let end = srv.handle_command("END\r\n");
+    assert_eq!(end, vec![ServerAction::StartTransfer { fetch_only: false }]);
+    assert_eq!(srv.phase, ServerPhase::Streaming);
+    assert_eq!(srv.slots.len(), 1, "rejected STATION must not add a slot");
+    assert_eq!(srv.slots[0].station_pattern, "XX_A");
+    assert_eq!(srv.slots[0].start_seq, Some(5));
+    assert_eq!(srv.slots[0].selectors.len(), 1);
+
+    // The next accepted STATION restores normal handling.
+    let mut srv = ServerSession::new(false);
+    srv.handle_command("STATION XX_A\r\n");
+    srv.handle_command("STATION XX_B XX_C XX_D\r\n");
+    srv.handle_command("STATION XX_C\r\n");
+    let select = srv.handle_command("SELECT 00_L_H_Z\r\n");
+    assert!(matches!(
+        select.as_slice(),
+        [ServerAction::SendReply(ServerReply::Ok { .. })]
+    ));
+    srv.handle_command("DATA\r\n");
+    srv.handle_command("END\r\n");
+    assert_eq!(srv.slots.len(), 2);
+    assert_eq!(srv.slots[1].station_pattern, "XX_C");
+}
+
+#[test]
+fn rejected_station_without_any_accepted_station_ends_as_empty_fetch() {
+    use crust_slink_proto::ServerPhase;
+
+    let mut srv = ServerSession::new(false);
+    srv.handle_command("BATCH\r\n");
+    srv.handle_command("STATION XX_B XX_C XX_D\r\n");
+    // BATCH keeps stream-command errors silent.
+    assert!(srv.handle_command("SELECT 00_B_H_Z\r\n").is_empty());
+    assert!(
+        srv.handle_command("TIME 2024,05,01,12,00,00\r\n")
+            .is_empty()
+    );
+    let end = srv.handle_command("END\r\n");
+    // Nothing was accepted: finish at once as an empty fetch instead of idling.
+    assert_eq!(end, vec![ServerAction::StartTransfer { fetch_only: true }]);
+    assert_eq!(srv.phase, ServerPhase::Fetching);
+    assert!(srv.slots.is_empty());
+
+    // A rejected STATION followed by an accepted one is a normal streaming transfer.
+    let mut srv = ServerSession::new(false);
+    srv.handle_command("STATION XX_B XX_C XX_D\r\n");
+    srv.handle_command("STATION XX_A\r\n");
+    srv.handle_command("DATA\r\n");
+    let end = srv.handle_command("END\r\n");
+    assert_eq!(end, vec![ServerAction::StartTransfer { fetch_only: false }]);
+}
+
+/// A `STATION` refused for missing authentication is a rejected `STATION`: logging in afterwards
+/// must not let its `DATA` open a default slot.
+#[test]
+fn station_before_auth_does_not_open_a_default_slot_after_login() {
+    let mut srv = ServerSession::new(true);
+    srv.handle_command("STATION XX_A\r\n");
+    srv.authenticated = true;
+    assert!(matches!(
+        srv.handle_command("DATA\r\n").as_slice(),
+        [ServerAction::SendReply(ServerReply::Error { .. })]
+    ));
+    srv.handle_command("STATION XX_A\r\n");
+    srv.handle_command("DATA\r\n");
+    srv.handle_command("END\r\n");
+    assert_eq!(srv.slots.len(), 1);
+    assert_eq!(srv.slots[0].station_pattern, "XX_A");
 }

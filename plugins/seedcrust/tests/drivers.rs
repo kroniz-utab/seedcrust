@@ -2,7 +2,8 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::symlink;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crust_mseed::{Encoding, NsTime, PackOptions, SampleSlice, SourceId, pack_v2, pack_v3};
 use seedcrust::SeedcrustService;
@@ -11,11 +12,14 @@ use seedcrust::config::{
     SeedcrustConfig,
 };
 use seedcrust::drivers::Driver;
+use seedcrust::drivers::chain::ChainDriver;
 use seedcrust::drivers::legacy_pipe::{
     LegacyPipeDriver, PLUGIN_FD, PLUGIN_HEADER_SIZE, PluginPacketHeader, PluginPacketType,
 };
 use seedcrust::drivers::mseedscan::MseedScanDriver;
 use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 
 static FD_LOCK: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
@@ -231,6 +235,82 @@ async fn chain_driver_cascades_from_upstream_seedcrust_with_statefile() {
 
 fn build_ms3_with_seq(sid_str: &str, tag: i32) -> Vec<u8> {
     make_ms3(sid_str, tag)
+}
+
+/// SeedLink v3 server that refuses every `STATION`; records each connection's instant.
+async fn spawn_rejecting_seedlink() -> (u16, Arc<std::sync::Mutex<Vec<Instant>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let attempts: Arc<std::sync::Mutex<Vec<Instant>>> = Arc::default();
+    let log = Arc::clone(&attempts);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            log.lock().unwrap().push(Instant::now());
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 1024];
+                loop {
+                    let Ok(n) = socket.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    while let Some(pos) = buf.windows(2).position(|w| w == b"\r\n") {
+                        let line: Vec<u8> = buf.drain(..pos + 2).collect();
+                        let line = String::from_utf8_lossy(&line);
+                        let reply = if line.starts_with("HELLO") {
+                            "SeedLink v3.3 (mock)\r\nmock\r\n"
+                        } else if line.starts_with("STATION") {
+                            "ERROR\r\n"
+                        } else {
+                            "OK\r\n"
+                        };
+                        if socket.write_all(reply.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (port, attempts)
+}
+
+#[tokio::test]
+async fn chain_driver_backs_off_exponentially_when_no_station_is_accepted() {
+    let (port, attempts) = spawn_rejecting_seedlink().await;
+    let cfg = ChainDriverConfig {
+        name: "rejected".into(),
+        enabled: true,
+        endpoint: format!("slink://127.0.0.1:{port}"),
+        protocol: "v3".into(),
+        stations: vec!["IA_BAD".into()],
+        backoff_initial_ms: 50,
+        backoff_max_ms: 2000,
+        ..Default::default()
+    };
+    let mut driver = ChainDriver::new(cfg);
+    let (tx, _rx) = tokio::sync::mpsc::channel(4);
+    driver.start(tx).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    driver.stop().await.unwrap();
+
+    let times = attempts.lock().unwrap().clone();
+    let gaps: Vec<Duration> = times.windows(2).map(|w| w[1] - w[0]).collect();
+    assert!(
+        gaps.first()
+            .is_some_and(|g| *g < Duration::from_millis(300)),
+        "first retry should use the configured initial backoff, not a fixed sleep: {gaps:?}"
+    );
+    assert!(
+        gaps.iter().any(|g| *g >= Duration::from_millis(400)),
+        "no exponential growth: {gaps:?}"
+    );
 }
 
 #[tokio::test]
@@ -616,4 +696,164 @@ async fn mseedscan_driver_ingests_record_larger_than_scan_chunk() {
     assert_eq!(pkt2.raw_mseed, ms2_small);
 
     drv.stop().await.unwrap();
+}
+
+/// Service with one `legacy_pipe` driver whose child records its PID in `pid_file` then sleeps.
+async fn start_pid_driver_service(
+    dir: &TempDir,
+    sleep_secs: u32,
+) -> (SeedcrustService, SeedcrustConfig, std::path::PathBuf) {
+    let root = crust_config::CrustRoot::from_path(dir.path()).unwrap();
+    crust_config::init_root(&root).unwrap();
+    let pid_file = dir.path().join("driver.pid");
+    let mut cfg = SeedcrustConfig::default();
+    cfg.server.bind_addr = "127.0.0.1".into();
+    cfg.server.port = 0;
+    cfg.ringbuffer.size_bytes = 64 * 1024;
+    cfg.shm.enabled = false;
+    cfg.drivers.legacy_pipe = vec![pid_driver_config(&pid_file, sleep_secs)];
+    let svc = SeedcrustService::start(cfg.clone(), &root, None)
+        .await
+        .unwrap();
+    (svc, cfg, pid_file)
+}
+
+fn pid_driver_config(pid_file: &std::path::Path, sleep_secs: u32) -> LegacyPipeDriverConfig {
+    LegacyPipeDriverConfig {
+        name: "pid".into(),
+        enabled: true,
+        command: "/bin/sh".into(),
+        args: vec![
+            "-c".into(),
+            format!(
+                "echo $$ > '{}'; exec sleep {sleep_secs}",
+                pid_file.display()
+            ),
+        ],
+        append_plugin_name: false,
+        restart_delay_ms: 100,
+        shutdown_timeout_ms: 500,
+    }
+}
+
+async fn read_pid(pid_file: &std::path::Path) -> u32 {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(s) = fs::read_to_string(pid_file)
+            && let Ok(pid) = s.trim().parse()
+        {
+            return pid;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "driver pid file never appeared"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn pid_alive(pid: u32) -> bool {
+    std::path::Path::new(&format!("/proc/{pid}")).exists()
+}
+
+#[tokio::test]
+async fn reload_with_only_auth_change_keeps_drivers_running() {
+    let _fd_guard = FD_LOCK.read().await;
+    let dir = TempDir::new().unwrap();
+    let (svc, cfg, pid_file) = start_pid_driver_service(&dir, 600).await;
+    let pid = read_pid(&pid_file).await;
+
+    let mut next = cfg.clone();
+    next.server.organization = "Reloaded".into();
+    next.server.require_auth = true;
+    svc.reload(&next, None).await.unwrap();
+    // A restart would have rewritten the pid file within restart_delay_ms.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    assert_eq!(read_pid(&pid_file).await, pid, "driver was restarted");
+    assert!(pid_alive(pid), "driver process was killed");
+    svc.shutdown().await;
+}
+
+#[tokio::test]
+async fn reload_with_remote_auth_source_keeps_active_snapshot_and_drivers() {
+    let _fd_guard = FD_LOCK.read().await;
+    let dir = TempDir::new().unwrap();
+    let (svc, cfg, pid_file) = start_pid_driver_service(&dir, 600).await;
+    let pid = read_pid(&pid_file).await;
+
+    let mut local = cfg.clone();
+    local.auth.jwt_hs256_secret = "local-secret".into();
+    svc.reload(&local, None).await.unwrap();
+    let caps = |svc: &SeedcrustService| {
+        svc.runtime_snapshot
+            .read()
+            .unwrap()
+            .metadata("2024-01-01T00:00:00Z")
+            .capabilities
+    };
+    assert!(caps(&svc).iter().any(|c| c == "AUTH:JWT"));
+
+    let mut bad = local.clone();
+    bad.auth.jwt_jwks_urls = vec!["https://idp.example/jwks.json".into()];
+    let err = svc
+        .reload(&bad, None)
+        .await
+        .expect_err("remote auth source must be rejected on reload");
+    assert!(err.contains("jwt_jwks_urls"), "{err}");
+
+    // The failed reload replaced neither the auth snapshot nor the running driver.
+    assert!(caps(&svc).iter().any(|c| c == "AUTH:JWT"));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(read_pid(&pid_file).await, pid, "driver was restarted");
+    assert!(pid_alive(pid), "driver process was killed");
+    svc.shutdown().await;
+}
+
+#[tokio::test]
+async fn reload_with_changed_driver_config_restarts_drivers() {
+    let _fd_guard = FD_LOCK.read().await;
+    let dir = TempDir::new().unwrap();
+    let (svc, cfg, pid_file) = start_pid_driver_service(&dir, 600).await;
+    let pid = read_pid(&pid_file).await;
+
+    let mut next = cfg.clone();
+    next.drivers.legacy_pipe = vec![pid_driver_config(&pid_file, 601)];
+    svc.reload(&next, None).await.unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while read_pid(&pid_file).await == pid {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "driver was not restarted"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!pid_alive(pid), "old driver process still running");
+    svc.shutdown().await;
+}
+
+/// Readers must not be able to attach to the ring of an earlier run once `shm` is switched off.
+#[tokio::test]
+async fn disabled_shm_removes_the_ring_of_an_earlier_run() {
+    let _fd_guard = FD_LOCK.read().await;
+    let dir = TempDir::new().unwrap();
+    let root = crust_config::CrustRoot::from_path(dir.path()).unwrap();
+    crust_config::init_root(&root).unwrap();
+    let mut cfg = SeedcrustConfig::default();
+    cfg.server.bind_addr = "127.0.0.1".to_string();
+    cfg.server.port = 0;
+    cfg.ringbuffer.size_bytes = 64 * 1024;
+    cfg.shm.path = dir.path().join("stale.shm").to_string_lossy().into_owned();
+
+    let svc = SeedcrustService::start(cfg.clone(), &root, None)
+        .await
+        .unwrap();
+    svc.shutdown().await;
+    assert!(dir.path().join("stale.shm").exists());
+
+    cfg.shm.enabled = false;
+    let svc = SeedcrustService::start(cfg, &root, None).await.unwrap();
+    assert!(!dir.path().join("stale.shm").exists());
+    svc.shutdown().await;
 }

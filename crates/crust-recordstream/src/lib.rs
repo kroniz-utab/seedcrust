@@ -15,6 +15,7 @@ pub mod uri;
 
 pub use backoff::{BackoffPolicy, BackoffState};
 pub use client::{
+    DEFAULT_MAX_BACKFILL_BUFFER_BYTES, DEFAULT_MAX_BACKFILL_BUFFER_RECORDS,
     DEFAULT_MAX_INFO_PENDING_BYTES, DEFAULT_MAX_INFO_PENDING_RECORDS, RecordStream,
     RecordStreamConfig, StreamOrigin, StreamRecord,
 };
