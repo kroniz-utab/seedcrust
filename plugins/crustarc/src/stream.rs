@@ -694,7 +694,8 @@ pub async fn run_archiver_with_stop_budget(
                                 new_cfg.overlap,
                             )
                             .with_max_open_files(new_cfg.max_open_files)
-                            .with_stop_flag(Arc::clone(&stop));
+                            .with_stop_flag(Arc::clone(&stop))
+                            .with_stop_budget(stop_budget);
                         }
                         config = *new_cfg;
                         if endpoint_changed {

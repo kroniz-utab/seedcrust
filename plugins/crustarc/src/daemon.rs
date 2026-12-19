@@ -54,10 +54,12 @@ impl PluginHooks for CrustArcHooks {
     }
 
     fn on_shutdown(&mut self) {
+        // Flag first: the archiver may handle `Shutdown` at once, and its sync budget (#147)
+        // only applies once the stop flag is set.
+        self.stop.store(true, Ordering::SeqCst);
         let _ = self.tx.send(DaemonControlEvent::Shutdown);
         // `notify_one` keeps a permit when no one is waiting yet (e.g. while the initial connect
         // retries), unlike `notify_waiters` which drops the signal. Exactly one task waits here.
-        self.stop.store(true, Ordering::SeqCst);
         self.shutdown.notify_one();
     }
 }
@@ -70,8 +72,8 @@ fn run_control_thread(
     shutdown: &Notify,
 ) -> Result<(), CrustArcError> {
     let res = run();
-    let _ = tx.send(DaemonControlEvent::Shutdown);
     stop.store(true, Ordering::SeqCst);
+    let _ = tx.send(DaemonControlEvent::Shutdown);
     shutdown.notify_one();
     res
 }

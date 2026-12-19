@@ -174,7 +174,7 @@ fn run_config(
 #[tokio::test]
 async fn out_of_budget_stop_exits_ok_and_keeps_state_file_byte_identical() {
     let dir = TempDir::new().unwrap();
-    let (cfg, mut writer, state_path, _sds) = run_config(&dir);
+    let (cfg, mut writer, state_path, sds) = run_config(&dir);
     let shutdown = Arc::new(Notify::new());
     let stop = Arc::new(AtomicBool::new(false));
     let task = tokio::spawn(run_archiver_with_stop_budget(
@@ -218,4 +218,21 @@ async fn out_of_budget_stop_exits_ok_and_keeps_state_file_byte_identical() {
     let (parsed, _) = StateFile::parse(&String::from_utf8(checkpointed).unwrap());
     let entry = parsed.entries.iter().find(|e| e.station_id == "XX_TEST");
     assert_eq!(entry.and_then(|e| e.sequence), Some(2));
+    // Out of budget skips the sync, never the write: all 5 records are in the archive.
+    let record_len = build_ms2("TEST", 0).len() as u64;
+    assert_eq!(dir_bytes(&sds), 5 * record_len);
+}
+
+fn dir_bytes(dir: &std::path::Path) -> u64 {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|e| {
+            let path = e.unwrap().path();
+            if path.is_dir() {
+                dir_bytes(&path)
+            } else {
+                fs::metadata(&path).unwrap().len()
+            }
+        })
+        .sum()
 }
