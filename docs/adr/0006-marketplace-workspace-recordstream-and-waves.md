@@ -26,7 +26,7 @@ The `kroniz-utab/seedcrust` repository is structured as a single Cargo workspace
   - `rust/` — `$rust-anything` tracking artifacts (`MAP.md`, `DECISIONS.md`) and thin C oracle wrappers (`oracles/`).
   - `docs/` — Architecture plan (`PLAN.md`), ADRs (`adr/`), agent guidelines (`agents/`), and primary-source research (`research/`).
 - **CrustComP SDK Wiring & Runtime Stack**:
-  - Wire `crust-plugin-sdk`, `crust-ipc`, `crust-inventory`, and `crust-config` via relative path dependencies (`../crustcomp/crates/...`) during active `development`, switching to pinned git/tag refs before `nightly`/`stable` releases.
+  - Wire `crust-plugin-sdk`, `crust-ipc`, `crust-inventory`, and `crust-config` via relative path dependencies (`../crustcomp/crates/...`) during active `development`, switching to pinned git/tag refs before `nightly`/`stable` releases. *Superseded:* they now resolve from crates.io at `0.1.1`.
   - Standardize the `seedcrust` async Plugins and `crust-recordstream` on `tokio` (`rt-multi-thread`, `net`, `io-util`, `sync`, `time`, `signal`), `rustls` / `tokio-rustls`, and `axum` (for `crust-watcher`).
   - Host `crust_plugin_sdk::PluginRuntime::run()` on a dedicated OS thread per Plugin binary, forwarding `on_reload`, `on_assign_stations`, `on_unassign_stations`, `on_scope_filter`, and `on_shutdown` hooks into the Tokio runtime via channels.
 - **Manifest Capabilities & Distributed Topology**:

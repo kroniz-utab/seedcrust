@@ -17,6 +17,8 @@ Dated audit of structured logging and `tracing` instrumentation as of 2026-11-25
 
 ## 2. Sibling `crustcomp` SDK & Supervisor Log Routing
 
+> Paths below are in the sibling `crustcomp` checkout (reference only). SeedCrust itself builds against the crates.io release of the SDK.
+
 - `crust_plugin_sdk::log_structured` (`../crustcomp/crates/crust-plugin-sdk/src/lib.rs:205-220`) serializes JSON lines (`ts_unix`, `level`, `plugin`, `pid`, `msg`) to `stdout` and flushes.
 - `Supervisor::spawn_plugin` (`../crustcomp/bins/crustcomp/src/cmd_supervisor.rs:1223-1264`) opens `$CRUSTCOMP_ROOT/var/log/<plugin>.log` in append mode and redirects both `stdout` and `stderr` of the spawned plugin process to that file.
 
