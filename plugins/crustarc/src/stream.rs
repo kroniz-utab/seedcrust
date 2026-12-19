@@ -13,7 +13,7 @@ use tokio::sync::{Notify, mpsc};
 use tokio::time::{Instant as TokioInstant, MissedTickBehavior};
 use tracing::{info, warn};
 
-use crate::archive::{ArchiveLayout, ArchiveSet};
+use crate::archive::{ArchiveLayout, ArchiveSet, STOP_SYNC_BUDGET};
 use crate::config::{ArchiverRunConfig, SyncMode};
 use crate::error::CrustArcError;
 use crate::retention::{PurgeReport, purge_archive_target, utc_today_yday};
@@ -540,10 +540,22 @@ pub async fn run_archiver(
 /// checkpoint already syncing archive files finishes them concurrently (#126) instead of one at
 /// a time. Between stops checkpoints sync serially.
 pub async fn run_archiver_with_stop(
+    config: ArchiverRunConfig,
+    control_rx: Option<mpsc::UnboundedReceiver<DaemonControlEvent>>,
+    shutdown: Arc<Notify>,
+    stop: Arc<AtomicBool>,
+) -> Result<ArchiverSummary, CrustArcError> {
+    run_archiver_with_stop_budget(config, control_rx, shutdown, stop, STOP_SYNC_BUDGET).await
+}
+
+/// [`run_archiver_with_stop`] with the stop sync budget as a test seam.
+#[doc(hidden)]
+pub async fn run_archiver_with_stop_budget(
     mut config: ArchiverRunConfig,
     mut control_rx: Option<mpsc::UnboundedReceiver<DaemonControlEvent>>,
     shutdown: Arc<Notify>,
     stop: Arc<AtomicBool>,
+    stop_budget: Duration,
 ) -> Result<ArchiverSummary, CrustArcError> {
     if config.archives.is_empty() {
         warn!("no archive output targets configured (-SDS/-BUD/-DLOG/-A)");
@@ -556,7 +568,8 @@ pub async fn run_archiver_with_stop(
         config.overlap,
     )
     .with_max_open_files(config.max_open_files)
-    .with_stop_flag(Arc::clone(&stop));
+    .with_stop_flag(Arc::clone(&stop))
+    .with_stop_budget(stop_budget);
     let mut visibility = StationVisibility::from_config(&config);
 
     // The initial connect retries forever while the server is unreachable; SIGTERM must still exit.
@@ -924,6 +937,25 @@ pub async fn run_archiver_with_stop(
         } else {
             Ok(())
         };
+
+    // Out of stop budget: unsynced records stay in the page cache and the State File stays at the
+    // last checkpoint (the guard above), so the next start re-reads them. Exit 0, one warning.
+    let mut unsynced = None;
+    let mut absorb = |res: Result<(), CrustArcError>| match res {
+        Err(CrustArcError::StopBudgetExceeded { unsynced: n }) => {
+            unsynced = unsynced.max(Some(n));
+            Ok(())
+        }
+        other => other,
+    };
+    let loop_err = loop_err.and_then(|err| absorb(Err(err)).err());
+    let shutdown_res = absorb(shutdown_res);
+    if let Some(unsynced) = unsynced {
+        warn!(
+            unsynced,
+            "stop sync budget exceeded; State File not advanced"
+        );
+    }
 
     if let Some(err) = loop_err {
         if let Err(ref shutdown_err) = shutdown_res {

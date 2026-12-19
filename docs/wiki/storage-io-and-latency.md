@@ -70,3 +70,12 @@ Reanalysis on 2026-11-26 across all 12 post-fix `crustcomp-bench@9dea782` campai
 - **SHM `tmpfs` wiring (`plugins/{seedcrust,crustarc,crust-watcher}`):** Wired `CrustRoot::ensure_shm_dir()`, `CrustRoot::shm_dir()`, and `resolve_shm_uri()`, with deprecation-logged fallback from legacy `var/run/seedcrust-waveforms.shm` when absent.
 - **`SyncMode::Periodic` + 3-phase `sync_file_range(WRITE)` (`plugins/crustarc`):** Added `SyncMode` (`Periodic` default, `Strict`, `Buffered`) and `prefetch_writeback_dirty()` (`libc::sync_file_range(fd, 0, 0, SYNC_FILE_RANGE_WRITE)`), cutting 120-ch / `11,141`-record disk write amplification from `43.52 MiB` / `13.511s` to `5.62 MiB` / `0.066s` while preserving strict state-after-sync ordering.
 - **Overrun headroom + Ringbuffer polish (`crates/crust-recordstream`, `plugins/seedcrust`):** Wired auto overrun headroom `(slot_count / 4).min(256)` on rings `>= 16` slots, cleared stale post-backfill `lookahead`, scoped `RingBuffer::graceful_shutdown()` flush to `RING_HEADER_SIZE..write_pos`, and removed the redundant Linux `msync(MS_ASYNC)` periodic `ring.write()` lock task.
+
+---
+
+## 5. Stop sync budget (`#147`)
+
+- **Problem:** after a restart, every stop rewrites already-allocated tail blocks in `HashMap` order. On a busy HDD that is ~2,900 seek-bound writes, and the stop outlived the 15 s Supervisor grace (up to 21 s measured).
+- **Fix (`plugins/crustarc/src/{archive.rs,stream.rs}`):** once the stop flag is seen, the pool workers skip every file not started within `STOP_SYNC_BUDGET` (8 s, one clock shared by the checkpoint and `shutdown()`). `sync_files_concurrently` returns `StopBudgetExceeded { unsynced }`, the files stay dirty, and the exit path logs one warning and exits 0. A reload has no deadline.
+- **Consequence:** an out-of-budget stop does not advance the State File, so the next start re-reads at most one checkpoint interval from the ring. Without `initial_overlap_secs` (`-Fi`) those records are written twice, exactly as after a SIGKILL today.
+- **Rejected:** skipping the prefetch pass (3x slower), raising the grace (no measured bound), sorting by physical offset (ext4-specific, unbounded).
