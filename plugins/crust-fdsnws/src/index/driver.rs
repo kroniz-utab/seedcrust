@@ -343,7 +343,7 @@ pub(crate) fn batch_result(failures: Vec<(usize, IndexError)>) -> Result<(), Ind
 /// Pluggable SQL persistence trait behind `crust-fdsnws` availability and archive indexing.
 ///
 /// Implementations store normalized `archive_files`, `sections` (with sparse `timeindex_blob`),
-/// and `spans` rows across SQLite WAL, PostgreSQL, and MySQL/MariaDB.
+/// and `spans` rows across SQLite WAL, PostgreSQL, and MySQL.
 pub trait AvailabilityIndexDriver: Send + Sync + fmt::Debug {
     /// Human-readable backend name (`"sqlite"`, `"postgres"`, `"mysql"`).
     fn backend_name(&self) -> &'static str;

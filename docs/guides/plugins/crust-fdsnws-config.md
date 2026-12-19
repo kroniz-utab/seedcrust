@@ -9,6 +9,8 @@ All fields below are verified directly from `plugins/crust-fdsnws/src/config.rs`
 > - **Misspelled or unknown keys are silently ignored** and inherit defaults. Always inspect resolved config with `crustcomp config show crust-fdsnws` after edits.
 > - Defining `[[archives]]` or `[[auth.users]]` in `crust-fdsnws.toml` **replaces** the corresponding array from `defaults.toml`.
 
+> **Supported SQL backends:** SQLite, PostgreSQL, MySQL. Other databases (MariaDB included) are not recommended and are not verified.
+
 ---
 
 ## 1. `[logging]`

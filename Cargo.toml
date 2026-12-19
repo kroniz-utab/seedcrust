@@ -29,11 +29,12 @@ unwrap_used = "deny"
 expect_used = "deny"
 
 [workspace.dependencies]
-# CrustComP SDK crates (path dependencies on development branch)
-crust-config = { path = "../crustcomp/crates/crust-config" }
-crust-inventory = { path = "../crustcomp/crates/crust-inventory" }
-crust-ipc = { path = "../crustcomp/crates/crust-ipc" }
-crust-plugin-sdk = { path = "../crustcomp/crates/crust-plugin-sdk" }
+# CrustComP SDK crates (published from kroniz-utab/crustcomp-sdk)
+crust-config = "0.1.1"
+crust-inventory = "0.1.1"
+crust-ipc = "0.1.1"
+crust-plugin-sdk = "0.1.1"
+crust-marketplace = "0.1.1"
 
 # Async runtime & web/TLS stack
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "signal", "macros", "fs"] }

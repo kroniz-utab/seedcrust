@@ -116,7 +116,7 @@ enum SqlBackend {
 }
 
 /// Pluggable SQL [`AvailabilityIndexDriver`] backed by pure-Rust `sqlx` across SQLite WAL,
-/// PostgreSQL, and MySQL/MariaDB.
+/// PostgreSQL, and MySQL.
 pub struct SqlAvailabilityIndexDriver {
     backend: SqlBackend,
 }

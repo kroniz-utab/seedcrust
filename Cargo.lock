@@ -435,7 +435,9 @@ dependencies = [
 
 [[package]]
 name = "crust-config"
-version = "0.1.0"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e03374e2b62140dbc51300b43b67b6c9816491eabeb687c5d5fff36fda596702"
 dependencies = [
  "libc",
  "serde",
@@ -489,7 +491,9 @@ dependencies = [
 
 [[package]]
 name = "crust-inventory"
-version = "0.1.0"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7d892395690e537e1c000537c154ae3927e897418530ab4beb81de65a67834c8"
 dependencies = [
  "crust-config",
  "memmap2",
@@ -503,7 +507,9 @@ dependencies = [
 
 [[package]]
 name = "crust-ipc"
-version = "0.1.0"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d9d2188eca75e8849f095f8fdd0270d61ae26e251322ac376c164fa87d8d0c65"
 dependencies = [
  "libc",
  "memmap2",
@@ -528,7 +534,9 @@ dependencies = [
 
 [[package]]
 name = "crust-marketplace"
-version = "0.1.0"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "119c8057f69e7782ac06dc983956d98a52cb18e3c31b020c1f8833ec865b38fa"
 dependencies = [
  "crust-config",
  "ed25519-dalek",
@@ -555,7 +563,9 @@ dependencies = [
 
 [[package]]
 name = "crust-plugin-sdk"
-version = "0.1.0"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "61981e036859504d6d107e5c89ec6a6e31b5ed1e3e29fd7b1e4bacf569458624"
 dependencies = [
  "crust-config",
  "crust-inventory",

@@ -1,5 +1,5 @@
 //! Pluggable SQL `AvailabilityIndexDriver` indexing miniSEED v2 & v3 archive trees across
-//! SQLite WAL, PostgreSQL, and MySQL/MariaDB.
+//! SQLite WAL, PostgreSQL, and MySQL.
 
 pub mod driver;
 pub mod scanner;
