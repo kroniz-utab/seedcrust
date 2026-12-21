@@ -1,6 +1,6 @@
-//! Heap budget for the ring index: a filled ring's heap must scale with a small fixed
-//! number of bytes per entry, not with cloned stream identifiers. One binary per file,
-//! so the counting `#[global_allocator]` here does not affect the other integration tests.
+//! Heap budget for the ring index: it must grow with segments and streams, not with packets.
+//! One binary per file, so the counting `#[global_allocator]` here does not affect the other
+//! integration tests.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -37,85 +37,62 @@ static ALLOC: Counting = Counting;
 
 const NETS: [&str; 6] = ["IU", "GE", "II", "AU", "NZ", "TW"];
 const CHANS: [&str; 3] = ["HHZ", "HHN", "HHE"];
-const STATIONS: usize = 1147;
+const STATIONS: usize = 200;
+const SEGMENTS: usize = 4;
 
-/// Realistic production shape: 1,147 stations x 3 channels, 6 networks, 5-char station
-/// codes, location "00" on half the stations and empty on the rest.
+/// Realistic production shape: 3 channels per station, 6 networks, 5-char station codes,
+/// location "00" on half the stations and empty on the rest.
 fn realistic_records() -> Vec<Vec<u8>> {
     let t0 = NsTime::from_ymd_hms_ns(2026, 12, 1, 0, 0, 0, 0).unwrap();
-    let mut ids = Vec::new();
+    let mut recs = Vec::new();
     for i in 0..STATIONS {
         let net = NETS[i % NETS.len()];
         let sta = format!("S{i:04}");
         let loc = if i % 2 == 0 { "00" } else { "" };
         for c in CHANS {
-            ids.push(SourceId::from_nslc(net, &sta, loc, c).unwrap());
+            let sid = SourceId::from_nslc(net, &sta, loc, c).unwrap();
+            let mut opts = PackOptions::new(sid, t0, 100.0);
+            opts.encoding = Encoding::Steim2;
+            opts.record_len = 512;
+            recs.push(
+                pack_v2(&opts, SampleSlice::I32(&[1, 2, 3]))
+                    .unwrap()
+                    .0
+                    .pop()
+                    .unwrap(),
+            );
         }
     }
-    ids.iter()
-        .enumerate()
-        .map(|(k, sid)| {
-            let mut o =
-                PackOptions::new(sid.clone(), NsTime(t0.0 + k as i64 * 4_000_000_000), 100.0);
-            o.encoding = Encoding::Steim2;
-            o.record_len = 512;
-            pack_v2(&o, SampleSlice::I32(&[1, 2, 3, 4]))
-                .unwrap()
-                .0
-                .pop()
-                .unwrap()
-        })
-        .collect()
+    recs
+}
+
+/// `(records retained, heap held)` by a ring of `SEGMENTS` segments after wrapping twice.
+fn filled(records: &[Vec<u8>], per_segment: usize) -> (usize, usize) {
+    let segment = per_segment * 552;
+    let dir = TempDir::new().unwrap();
+    let h0 = LIVE.load(Relaxed);
+    let mut rb =
+        RingBuffer::open_with_segment_bytes(dir.path().join("heap"), SEGMENTS * segment, segment)
+            .unwrap();
+    for k in 0..2 * SEGMENTS * per_segment {
+        rb.append(&records[k % records.len()]).unwrap();
+    }
+    (rb.len(), LIVE.load(Relaxed) - h0)
 }
 
 #[test]
-fn full_ring_heap_per_entry_within_budget() {
-    let dir = TempDir::new().unwrap();
+fn index_heap_stays_flat_as_records_grow_at_a_fixed_segment_count() {
     let records = realistic_records();
-    let ring_bytes = 8 * 1024 * 1024;
-    let slot = 40 + 512usize;
-    let cap_entries = (ring_bytes - 4096) / slot;
-    let n = cap_entries + cap_entries / 5; // overfill 20% so eviction runs
+    let (small_len, small_heap) = filled(&records, 5_000);
+    let (large_len, large_heap) = filled(&records, 40_000);
+    assert!(large_len >= 7 * small_len);
 
-    let h0 = LIVE.load(Relaxed);
-    let mut rb = RingBuffer::open_or_create(dir.path().join("heap.bin"), ring_bytes).unwrap();
-    for k in 0..n {
-        rb.append(&records[k % records.len()]).unwrap();
-    }
-    let held = rb.len();
-    let total = LIVE.load(Relaxed) - h0;
-    let index = rb.index_heap_bytes();
-    let windows = rb.stream_window_heap_bytes();
-    let per_stream = (total - index - windows) as f64 / (STATIONS * CHANS.len()) as f64;
+    let per_record = (large_heap as f64 - small_heap as f64) / (large_len - small_len) as f64;
     println!(
-        "entries={held} total={:.1} B/entry index={:.1} windows={:.1} other={per_stream:.1} B/stream",
-        total as f64 / held as f64,
-        index as f64 / held as f64,
-        windows as f64 / held as f64,
+        "{small_len} records: {small_heap} B; {large_len} records: {large_heap} B; \
+         {per_record:.2} B per added record"
     );
-
-    assert!(held > 0);
-    assert_eq!(
-        std::mem::size_of::<seedcrust::ringbuffer::RingIndexEntry>(),
-        48
-    );
-    // The index is fixed-size entries only: no per-entry strings, so a full ring sits at
-    // about 52 B/entry (power-of-two VecDeque slack over the 48 B entry).
-    assert!(
-        index as f64 / held as f64 <= 64.0,
-        "index is {:.1} B/entry",
-        index as f64 / held as f64
-    );
-    // The stream window deques are a separate, out-of-scope cost; bound them too so a
-    // regression that reintroduced per-entry clones here would still be caught.
-    assert!(
-        windows as f64 / held as f64 <= 64.0,
-        "window deques are {:.1} B/entry",
-        windows as f64 / held as f64
-    );
-    // Per-stream overhead (interned ids and stats) is O(distinct streams), not O(entries).
-    assert!(
-        per_stream <= 2048.0,
-        "per-stream overhead is {per_stream:.1} B"
-    );
+    // Only the open segment keeps one offset per record (8 B, at most a quarter of the ring
+    // here); the fixed-entry index this replaces held more than 50 B per record.
+    assert!(per_record < 6.0, "{per_record:.2} B per added record");
 }

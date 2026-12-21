@@ -4,6 +4,8 @@ use crust_config::CrustRoot;
 use crust_ipc::resolve_shm_uri;
 use serde::{Deserialize, Serialize};
 
+use crate::ringbuffer::{RingBuffer, RingError};
+
 /// Top-level `seedcrust` configuration deserialized from CrustComP's 6-layer TOML config.
 ///
 /// Unknown top-level tables from `etc/global.toml` (`[node]`, `[inventory]`, `[logging]`, etc.)
@@ -20,10 +22,10 @@ pub struct SeedcrustConfig {
 }
 
 impl SeedcrustConfig {
-    /// Resolve the Ringbuffer file path (`$CRUSTCOMP_ROOT/var/data/seedcrust/ring.bin` when unset).
+    /// Resolve the Ringbuffer directory (`$CRUSTCOMP_ROOT/var/data/seedcrust/ring/` when unset).
     pub fn ringbuffer_path(&self, root: &CrustRoot) -> PathBuf {
         if self.ringbuffer.path.trim().is_empty() {
-            root.var_data_dir().join("seedcrust").join("ring.bin")
+            root.var_data_dir().join("seedcrust").join("ring")
         } else {
             PathBuf::from(&self.ringbuffer.path)
         }
@@ -143,8 +145,12 @@ pub use crust_auth::{AuthConfig, UserPassEntry};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RingbufferConfig {
+    /// Directory holding the segment files.
     pub path: String,
+    /// Total budget across segments.
     pub size_bytes: usize,
+    /// Segment size; `0` = 64 MiB, or `size_bytes / 4` when that is smaller.
+    pub segment_bytes: usize,
     pub flush_interval_ms: u64,
 }
 
@@ -153,7 +159,24 @@ impl Default for RingbufferConfig {
         Self {
             path: String::new(),
             size_bytes: 256 * 1024 * 1024,
+            segment_bytes: 0,
             flush_interval_ms: 1000,
+        }
+    }
+}
+
+/// Smallest explicit `segment_bytes`: a segment must hold any record a Driver normally delivers.
+pub const MIN_SEGMENT_BYTES: usize = 16 * 1024;
+
+impl RingbufferConfig {
+    /// Open the ring at `path` with these sizes.
+    pub fn open(&self, path: &Path) -> Result<RingBuffer, RingError> {
+        match self.segment_bytes {
+            0 => RingBuffer::open_or_create(path, self.size_bytes),
+            n if n < MIN_SEGMENT_BYTES => Err(RingError::InvalidConfig(format!(
+                "ringbuffer segment_bytes ({n}) must be >= {MIN_SEGMENT_BYTES} (or 0 for automatic)"
+            ))),
+            n => RingBuffer::open_with_segment_bytes(path, self.size_bytes, n),
         }
     }
 }

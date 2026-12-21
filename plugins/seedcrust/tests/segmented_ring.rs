@@ -1,0 +1,305 @@
+//! Segmented Ringbuffer (#121): rotation, whole-segment eviction, restart, torn writes, filtered
+//! reads and config errors, all through the public API and the ring directory.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crust_mseed::{Encoding, NsTime, PackOptions, SampleSlice, SourceId, pack_v2};
+use seedcrust::SeedcrustService;
+use seedcrust::config::SeedcrustConfig;
+use seedcrust::ringbuffer::RingBuffer;
+use tempfile::TempDir;
+
+/// Slot of one 512 B record: 40 B header + payload.
+const SLOT: usize = 552;
+/// Four records per segment.
+const SEGMENT: usize = 4 * SLOT;
+
+fn rec(sta: &str) -> Vec<u8> {
+    let sid = SourceId::from_nslc("XX", sta, "00", "BHZ").unwrap();
+    let t = NsTime::from_ymd_hms_ns(2024, 6, 1, 0, 0, 0, 0).unwrap();
+    let mut opts = PackOptions::new(sid, t, 100.0);
+    opts.encoding = Encoding::Steim2;
+    opts.record_len = 512;
+    pack_v2(&opts, SampleSlice::I32(&[1, 2, 3]))
+        .unwrap()
+        .0
+        .pop()
+        .unwrap()
+}
+
+fn open(path: &Path, segments: usize) -> RingBuffer {
+    RingBuffer::open_with_segment_bytes(path, segments * SEGMENT, SEGMENT).unwrap()
+}
+
+fn files(dir: &Path, ext: &str) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == ext))
+        .collect();
+    out.sort();
+    out
+}
+
+fn seqs(rb: &RingBuffer) -> Vec<u64> {
+    rb.read_from(1, usize::MAX)
+        .0
+        .iter()
+        .map(|p| p.seq)
+        .collect()
+}
+
+#[test]
+fn rotation_evicts_whole_segments_and_counts_them() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("ring");
+    let mut rb = open(&path, 3);
+    for _ in 0..20 {
+        rb.append(&rec("SEG")).unwrap();
+    }
+    let names: Vec<String> = files(&path, "seg")
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "0000000000000009.seg",
+            "000000000000000d.seg",
+            "0000000000000011.seg"
+        ]
+    );
+    // One sidecar per sealed segment still on disk, none left behind by eviction.
+    assert_eq!(files(&path, "idx").len(), 2);
+    assert_eq!((rb.oldest_seq(), rb.newest_seq()), (Some(9), Some(20)));
+    assert_eq!(rb.len(), 12);
+    assert_eq!(seqs(&rb), (9..=20).collect::<Vec<u64>>());
+    assert_eq!(rb.evicted_since("XX_SEG", 1), Some(8));
+    assert_eq!(rb.evicted_since("XX_SEG", 8), Some(1));
+    assert_eq!(rb.evicted_since("XX_SEG", 9), None);
+    let st = &rb.station_stats()["XX_SEG"];
+    assert_eq!((st.begin_seq, st.end_seq), (9, 20));
+    assert_eq!(st.streams.values().next().unwrap().packet_count, 12);
+}
+
+/// Sealed segments are zeroed before reopening: their records can only still be indexed if the
+/// restart trusted the sidecar and scanned the open segment alone.
+#[test]
+fn restart_scans_only_the_open_segment() {
+    for clean in [true, false] {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("ring");
+        let epoch = {
+            let mut rb = open(&path, 8);
+            for _ in 0..10 {
+                rb.append(&rec("SEG")).unwrap();
+            }
+            if clean {
+                rb.graceful_shutdown().unwrap();
+            }
+            rb.epoch()
+        };
+        for sealed in &files(&path, "seg")[..2] {
+            let len = fs::metadata(sealed).unwrap().len() as usize;
+            fs::write(sealed, vec![0u8; len]).unwrap();
+        }
+        let rb = open(&path, 8);
+        assert_eq!(rb.recovered_from_scan(), !clean, "clean={clean}");
+        assert_eq!((rb.len(), rb.next_seq(), rb.epoch()), (10, 11, epoch));
+        assert_eq!(rb.station_stats()["XX_SEG"].begin_seq, 1);
+        assert_eq!(seqs(&rb), vec![9, 10], "corrupt slots are never served");
+    }
+}
+
+#[test]
+fn crash_mid_seal_rescans_segments_with_missing_or_corrupt_sidecar() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("ring");
+    {
+        let mut rb = open(&path, 8);
+        for _ in 0..10 {
+            rb.append(&rec("SEG")).unwrap();
+        }
+    }
+    let idx = files(&path, "idx");
+    fs::remove_file(&idx[0]).unwrap();
+    let mut torn = fs::read(&idx[1]).unwrap();
+    torn.truncate(torn.len() / 2);
+    fs::write(&idx[1], torn).unwrap();
+
+    let rb = open(&path, 8);
+    assert_eq!(rb.len(), 10);
+    assert_eq!(seqs(&rb), (1..=10).collect::<Vec<u64>>());
+    assert_eq!(files(&path, "idx"), idx, "sidecars are rewritten");
+}
+
+#[test]
+fn torn_write_at_the_tail_is_dropped_and_its_sequence_reused() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("ring");
+    {
+        let mut rb = open(&path, 8);
+        for _ in 0..6 {
+            rb.append(&rec("SEG")).unwrap();
+        }
+    }
+    let tail = files(&path, "seg").pop().unwrap();
+    let len = fs::metadata(&tail).unwrap().len();
+    let f = fs::OpenOptions::new().write(true).open(&tail).unwrap();
+    f.set_len(len - 100).unwrap();
+
+    {
+        let mut rb = open(&path, 8);
+        assert!(rb.recovered_from_scan());
+        assert_eq!((rb.newest_seq(), rb.next_seq()), (Some(5), 6));
+        assert_eq!(fs::metadata(&tail).unwrap().len(), SLOT as u64);
+        assert_eq!(rb.append(&rec("SEG")).unwrap().seq, 6);
+    }
+    assert_eq!(seqs(&open(&path, 8)), (1..=6).collect::<Vec<u64>>());
+}
+
+#[test]
+fn filtered_read_skips_segments_without_wanted_streams() {
+    let dir = TempDir::new().unwrap();
+    let mut rb = open(&dir.path().join("ring"), 16);
+    for _ in 0..40 {
+        rb.append(&rec("BUSY")).unwrap();
+    }
+    rb.append(&rec("QUIET")).unwrap();
+
+    let mut scanned = 0;
+    let (mut cursor, mut got) = (1, Vec::new());
+    for _ in 0..3 {
+        let (pkts, next) = rb.read_from_selected(
+            cursor,
+            8,
+            8,
+            |station, _, _| station == "XX_QUIET",
+            |e| {
+                scanned += 1;
+                e.station_id == "XX_QUIET"
+            },
+        );
+        got.extend(pkts.iter().map(|p| p.seq));
+        cursor = next;
+    }
+    assert_eq!(got, vec![41]);
+    assert_eq!(cursor, 42);
+    assert_eq!(scanned, 1, "only the open segment's record was looked at");
+}
+
+#[test]
+fn filtered_read_seeks_within_a_segment_to_the_wanted_stream() {
+    let dir = TempDir::new().unwrap();
+    let mut rb = open(&dir.path().join("ring"), 16);
+    for sta in ["BUSY", "BUSY", "QUIET", "BUSY", "BUSY"] {
+        rb.append(&rec(sta)).unwrap();
+    }
+    let mut seen = Vec::new();
+    rb.read_from_selected(
+        1,
+        8,
+        8,
+        |station, _, _| station == "XX_QUIET",
+        |e| {
+            seen.push(e.seq);
+            false
+        },
+    );
+    assert_eq!(seen, vec![3, 4, 5]);
+}
+
+#[test]
+fn losing_the_segments_behind_a_clean_stop_changes_the_epoch() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("ring");
+    let epoch = {
+        let mut rb = open(&path, 8);
+        rb.append(&rec("SEG")).unwrap();
+        rb.graceful_shutdown().unwrap();
+        rb.epoch()
+    };
+    assert_eq!(open(&path, 8).epoch(), epoch);
+    for seg in files(&path, "seg") {
+        fs::remove_file(seg).unwrap();
+    }
+    let rb = open(&path, 8);
+    assert_eq!(rb.next_seq(), 1);
+    assert_ne!(rb.epoch(), epoch);
+}
+
+#[test]
+fn record_larger_than_a_segment_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let mut rb = RingBuffer::open_with_segment_bytes(dir.path().join("r"), 8192, 1024).unwrap();
+    let sid = SourceId::from_nslc("XX", "BIG", "00", "BHZ").unwrap();
+    let t = NsTime::from_ymd_hms_ns(2024, 6, 1, 0, 0, 0, 0).unwrap();
+    let mut opts = PackOptions::new(sid, t, 100.0);
+    opts.record_len = 2048;
+    let big = pack_v2(&opts, SampleSlice::I32(&[1]))
+        .unwrap()
+        .0
+        .pop()
+        .unwrap();
+    let err = rb.append(&big).unwrap_err().to_string();
+    assert!(err.contains("exceeds"), "{err}");
+}
+
+async fn start_error(tweak: impl FnOnce(&mut SeedcrustConfig, &Path)) -> String {
+    let dir = TempDir::new().unwrap();
+    let root = crust_config::CrustRoot::from_path(dir.path()).unwrap();
+    crust_config::init_root(&root).unwrap();
+    let mut cfg = SeedcrustConfig::default();
+    cfg.server.bind_addr = "127.0.0.1".into();
+    cfg.server.port = 0;
+    cfg.shm.enabled = false;
+    tweak(&mut cfg, dir.path());
+    SeedcrustService::start(cfg, &root, None)
+        .await
+        .err()
+        .expect("start must fail")
+}
+
+#[tokio::test]
+async fn config_errors_fail_startup() {
+    let err = start_error(|cfg, dir| {
+        let file = dir.join("ring.bin");
+        fs::write(&file, b"legacy").unwrap();
+        cfg.ringbuffer.path = file.to_string_lossy().into_owned();
+    })
+    .await;
+    assert!(err.contains("must be a directory"), "{err}");
+
+    let err = start_error(|cfg, _| {
+        cfg.ringbuffer.size_bytes = 100 * 1024;
+        cfg.ringbuffer.segment_bytes = 64 * 1024;
+    })
+    .await;
+    assert!(err.contains("2 * segment_bytes"), "{err}");
+
+    let err = start_error(|cfg, _| cfg.ringbuffer.segment_bytes = 4096).await;
+    assert!(err.contains("segment_bytes"), "{err}");
+}
+
+/// The default directory sits next to the legacy `ring.bin`, which is left alone.
+#[tokio::test]
+async fn default_path_is_a_directory_and_legacy_ring_bin_is_kept() {
+    let dir = TempDir::new().unwrap();
+    let root = crust_config::CrustRoot::from_path(dir.path()).unwrap();
+    crust_config::init_root(&root).unwrap();
+    let data = dir.path().join("var/data/seedcrust");
+    fs::create_dir_all(&data).unwrap();
+    fs::write(data.join("ring.bin"), b"legacy").unwrap();
+
+    let mut cfg = SeedcrustConfig::default();
+    cfg.server.bind_addr = "127.0.0.1".into();
+    cfg.server.port = 0;
+    cfg.shm.enabled = false;
+    let svc = SeedcrustService::start(cfg, &root, None).await.unwrap();
+    svc.pipeline.ingest_record(&rec("SEG")).unwrap();
+    svc.shutdown().await;
+
+    assert_eq!(files(&data.join("ring"), "seg").len(), 1);
+    assert_eq!(fs::read(data.join("ring.bin")).unwrap(), b"legacy");
+}

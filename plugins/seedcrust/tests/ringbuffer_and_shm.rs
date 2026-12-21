@@ -290,23 +290,26 @@ fn build_ms2_with_reclen_and_sec(
 fn ringbuffer_post_wrap_incremental_stats_and_full_eviction() {
     use std::collections::BTreeMap;
 
-    // 1. Evicting ALL prior entries in a single append must remove evicted stations cleanly.
+    // 1. Evicting whole segments must remove fully evicted stations cleanly.
     {
         let dir = TempDir::new().unwrap();
-        let ring_path = dir.path().join("evict_all.bin");
-        // 16 KiB total -> 12 KiB (12288 B) data capacity.
-        let mut rb = RingBuffer::open_or_create(&ring_path, 16 * 1024).unwrap();
+        let ring_path = dir.path().join("evict_all");
+        // A segment holds one 8192 B record; the budget holds two segments.
+        let mut rb = RingBuffer::open_with_segment_bytes(&ring_path, 2 * 8232, 8232).unwrap();
         for i in 0..10u8 {
             rb.append(&build_ms2_with_reclen_and_sec("XX", "OLD", "BHZ", 512, i))
                 .unwrap();
         }
         rb.append(&build_ms2_with_reclen_and_sec("XX", "PAD", "BHZ", 4096, 11))
             .unwrap();
-        // Remaining space at tail is < 8232 B, so 8192 B record wraps to 0 and evicts all 11 prior entries.
-        rb.append(&build_ms2_with_reclen_and_sec("XX", "BIG", "BHZ", 8192, 12))
+        for sec in [12, 13] {
+            rb.append(&build_ms2_with_reclen_and_sec(
+                "XX", "BIG", "BHZ", 8192, sec,
+            ))
             .unwrap();
+        }
 
-        assert_eq!(rb.len(), 1);
+        assert_eq!(rb.len(), 2);
         assert!(
             !rb.station_stats().contains_key("XX_OLD"),
             "fully evicted station XX_OLD remained in station_stats"
@@ -316,14 +319,14 @@ fn ringbuffer_post_wrap_incremental_stats_and_full_eviction() {
             "fully evicted station XX_PAD remained in station_stats"
         );
         assert_eq!(rb.station_stats()["XX_BIG"].begin_seq, 12);
-        assert_eq!(rb.station_stats()["XX_BIG"].end_seq, 12);
+        assert_eq!(rb.station_stats()["XX_BIG"].end_seq, 13);
     }
 
     // 2. Write >2.5x ringbuffer capacity across mixed stations/streams/timestamps and verify
     //    incremental stats match ground-truth read_from() at every checkpoint.
     let dir = TempDir::new().unwrap();
     let ring_path = dir.path().join("wrap_stats.bin");
-    // 64 KiB total -> 60 KiB data capacity (~111 x 512B slots per revolution).
+    // 64 KiB total -> four 16 KiB segments (~29 x 512B slots each).
     let mut rb = RingBuffer::open_or_create(&ring_path, 64 * 1024).unwrap();
 
     for i in 1..=350i32 {
@@ -400,76 +403,48 @@ fn ringbuffer_post_wrap_incremental_stats_and_full_eviction() {
     assert!(!rb.station_stats().contains_key("XX_EARLY"));
 }
 
-fn read_ring_header_flags_and_gen(path: &std::path::Path) -> (u32, u64) {
-    let bytes = std::fs::read(path).unwrap();
-    assert!(bytes.len() >= 60);
-    assert_eq!(&bytes[0..8], b"SCRING01");
-    let flags = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
-    let generation = u64::from_le_bytes(bytes[48..56].try_into().unwrap());
-    (flags, generation)
+/// Name and content of every file in the ring directory.
+fn ring_files(path: &std::path::Path) -> std::collections::BTreeMap<std::ffi::OsString, Vec<u8>> {
+    std::fs::read_dir(path)
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            (e.file_name(), std::fs::read(e.path()).unwrap())
+        })
+        .collect()
 }
 
 #[test]
-fn idle_flush_does_not_mutate_header_generation() {
+fn flush_never_rewrites_ring_files() {
     let dir = TempDir::new().unwrap();
-    let ring_path = dir.path().join("idle_flush.bin");
+    let ring_path = dir.path().join("idle_flush");
 
     let mut rb = RingBuffer::open_or_create(&ring_path, 32 * 1024).unwrap();
-    let (_, gen_initial) = read_ring_header_flags_and_gen(&ring_path);
+    let initial = ring_files(&ring_path);
+    assert!(!rb.has_pending_flush());
+    rb.flush().unwrap();
+    assert_eq!(ring_files(&ring_path), initial);
 
-    for _ in 0..5 {
-        rb.flush().unwrap();
-    }
-    let (_, gen_after_idle) = read_ring_header_flags_and_gen(&ring_path);
-    assert_eq!(
-        gen_after_idle, gen_initial,
-        "idle periodic flush must be a no-op and must not increment header generation"
-    );
-
-    // Append records, flush once, then flush repeatedly while idle.
     for i in 1..=3 {
         rb.append(&build_ms2("XX", "IDLE", "BHZ", i)).unwrap();
     }
-    rb.flush().unwrap();
-    let (flags_active, gen_after_active) = read_ring_header_flags_and_gen(&ring_path);
-    assert_eq!(
-        flags_active, 0,
-        "active ringbuffer header must remain FLAG_DIRTY"
-    );
-
+    assert!(rb.has_pending_flush());
+    let appended = ring_files(&ring_path);
     for _ in 0..5 {
         rb.flush().unwrap();
+        assert!(!rb.has_pending_flush());
     }
-    let (_, gen_after_second_idle) = read_ring_header_flags_and_gen(&ring_path);
-    assert_eq!(
-        gen_after_second_idle, gen_after_active,
-        "idle flush after active flush must not increment header generation"
-    );
+    assert_eq!(ring_files(&ring_path), appended);
 
-    // Subsequent active appends when already FLAG_DIRTY must not rewrite header on every flush tick.
-    rb.append(&build_ms2("XX", "IDLE", "BHZ", 4)).unwrap();
-    rb.flush().unwrap();
-    let (_, gen_after_dirty_tick) = read_ring_header_flags_and_gen(&ring_path);
-    assert_eq!(
-        gen_after_dirty_tick, gen_after_active,
-        "flush while already FLAG_DIRTY must not rewrite header or bump generation"
-    );
-
-    // Reopen after graceful_shutdown() -> idle flush must also not bump generation.
     rb.graceful_shutdown().unwrap();
     drop(rb);
 
     let mut reopened = RingBuffer::open_or_create(&ring_path, 32 * 1024).unwrap();
     assert!(!reopened.recovered_from_scan());
-    let (_, gen_reopened) = read_ring_header_flags_and_gen(&ring_path);
-    for _ in 0..5 {
-        reopened.flush().unwrap();
-    }
-    let (_, gen_reopened_idle) = read_ring_header_flags_and_gen(&ring_path);
-    assert_eq!(
-        gen_reopened_idle, gen_reopened,
-        "idle flush on reopened clean ringbuffer must not bump header generation"
-    );
+    assert!(!reopened.has_pending_flush());
+    let clean = ring_files(&ring_path);
+    reopened.flush().unwrap();
+    assert_eq!(ring_files(&ring_path), clean);
 }
 
 #[test]
@@ -531,9 +506,9 @@ fn crash_recovery_after_periodic_flush_recovers_all_records() {
 }
 
 #[test]
-fn graceful_shutdown_persists_flag_clean_and_flushes_cleanly() {
+fn graceful_shutdown_marks_the_ring_clean() {
     let dir = TempDir::new().unwrap();
-    let ring_path = dir.path().join("graceful_clean.bin");
+    let ring_path = dir.path().join("graceful_clean");
 
     {
         let mut rb = RingBuffer::open_or_create(&ring_path, 32 * 1024).unwrap();
@@ -541,21 +516,11 @@ fn graceful_shutdown_persists_flag_clean_and_flushes_cleanly() {
             rb.append(&build_ms2("XX", "GRAC", "BHZ", i)).unwrap();
         }
         rb.flush().unwrap();
-        let (flags_dirty, gen_before_shutdown) = read_ring_header_flags_and_gen(&ring_path);
-        assert_eq!(
-            flags_dirty, 0,
-            "expected FLAG_DIRTY before graceful_shutdown"
-        );
-
+        let before = ring_files(&ring_path)["meta".as_ref() as &std::ffi::OsStr].clone();
         rb.graceful_shutdown().unwrap();
-        let (flags_clean, gen_after_shutdown) = read_ring_header_flags_and_gen(&ring_path);
-        assert_eq!(
-            flags_clean, 1,
-            "expected FLAG_CLEAN after graceful_shutdown"
-        );
-        assert!(
-            gen_after_shutdown > gen_before_shutdown,
-            "graceful_shutdown must write a new clean header generation"
+        assert_ne!(
+            ring_files(&ring_path)["meta".as_ref() as &std::ffi::OsStr],
+            before
         );
     }
 
@@ -576,19 +541,20 @@ async fn concurrent_ingest_record_latency_does_not_stall_during_periodic_flush()
     cfg.server.bind_addr = "127.0.0.1".into();
     cfg.server.port = 0;
     cfg.ringbuffer.path = ring_path.to_string_lossy().into_owned();
-    cfg.ringbuffer.size_bytes = 2 * 1024 * 1024;
+    let cfg_size = 2 * 1024 * 1024;
+    cfg.ringbuffer.size_bytes = cfg_size;
     cfg.ringbuffer.flush_interval_ms = 100;
     cfg.shm.enabled = false;
 
     let svc = SeedcrustService::start(cfg, &root, None).await.unwrap();
 
-    // 1. Verify idle periodic flush ticks do not mutate header generation.
-    let (_, gen_idle_start) = read_ring_header_flags_and_gen(&ring_path);
+    // 1. Verify idle periodic flush ticks do not touch the ring.
+    let idle_start = ring_files(&ring_path);
     tokio::time::sleep(Duration::from_millis(260)).await;
-    let (_, gen_idle_end) = read_ring_header_flags_and_gen(&ring_path);
     assert_eq!(
-        gen_idle_end, gen_idle_start,
-        "periodic background flush task mutated header generation while idle"
+        ring_files(&ring_path),
+        idle_start,
+        "periodic background flush task rewrote ring files while idle"
     );
 
     // 2. Continuously ingest records across multiple periodic flush ticks and bound per-record latency.
@@ -612,15 +578,17 @@ async fn concurrent_ingest_record_latency_does_not_stall_during_periodic_flush()
     );
     assert_eq!(svc.ring.read().unwrap().newest_seq(), Some(350));
 
-    let (_, gen_after_active_ticks) = read_ring_header_flags_and_gen(&ring_path);
-    assert_eq!(
-        gen_after_active_ticks, gen_idle_start,
-        "active periodic flush ticks must not rewrite header generation once already FLAG_DIRTY"
-    );
+    // The periodic task hands every appended byte to writeback.
+    tokio::time::sleep(Duration::from_millis(260)).await;
+    assert!(!svc.ring.read().unwrap().has_pending_flush());
 
     svc.shutdown().await;
-    let (flags_final, _) = read_ring_header_flags_and_gen(&ring_path);
-    assert_eq!(flags_final, 1, "shutdown must persist FLAG_CLEAN");
+    assert!(
+        !RingBuffer::open_or_create(&ring_path, cfg_size)
+            .unwrap()
+            .recovered_from_scan(),
+        "shutdown must mark the ring clean"
+    );
 }
 
 #[test]
@@ -725,10 +693,10 @@ fn shm_egress_in_ensure_shm_dir_causes_zero_disk_write_amplification() {
 }
 
 #[test]
-fn wrapped_ringbuffer_graceful_shutdown_persists_clean_header_and_fast_recovers() {
+fn wrapped_ringbuffer_graceful_shutdown_recovers_cleanly() {
     let dir = TempDir::new().unwrap();
-    let ring_path = dir.path().join("wrapped_clean.bin");
-    // 32 KiB total -> 28 KiB data capacity; 120 x 552B slots (~64.7 KiB) wraps >2x.
+    let ring_path = dir.path().join("wrapped_clean");
+    // 32 KiB budget; 120 x 552B slots (~64.7 KiB) evicts more than a budget's worth.
     let size_bytes = 32 * 1024;
     let total = 120usize;
 
@@ -741,16 +709,11 @@ fn wrapped_ringbuffer_graceful_shutdown_persists_clean_header_and_fast_recovers(
         rb.graceful_shutdown().unwrap();
     }
 
-    let (flags, _) = read_ring_header_flags_and_gen(&ring_path);
-    assert_eq!(
-        flags, 1,
-        "expected FLAG_CLEAN after wrapped graceful_shutdown"
-    );
-
     let reopened = RingBuffer::open_or_create(&ring_path, size_bytes).unwrap();
     assert!(!reopened.recovered_from_scan());
     assert_eq!(reopened.newest_seq(), Some(total as u64));
     let oldest = reopened.oldest_seq().unwrap();
+    assert!(oldest > 1);
     let (pkts, next_c) = reopened.read_from(oldest, total);
     assert_eq!(next_c, (total + 1) as u64);
     let seqs: Vec<u64> = pkts.iter().map(|p| p.seq).collect();
@@ -808,8 +771,8 @@ fn second_shm_egress_on_same_path_fails_without_replacing_file() {
 }
 
 // ---------------------------------------------------------------------------
-// R2 characterization tests: on-disk format and station stats must not change
-// when the in-memory ring index is compacted.
+// R2 characterization tests: the slot format and station stats must not change
+// when the ring index or its storage layout changes.
 // ---------------------------------------------------------------------------
 
 /// Deterministic mixed v2/v3 append sequence (2 stations, 3 streams, two qualities).
@@ -827,24 +790,26 @@ fn r2_fixed_sequence() -> Vec<Vec<u8>> {
 }
 
 #[test]
-fn ring_file_bytes_unchanged_by_r2() {
+fn slot_bytes_unchanged_from_the_single_file_ring() {
     let dir = TempDir::new().unwrap();
-    let ring_path = dir.path().join("golden.bin");
+    let ring_path = dir.path().join("golden");
     {
-        let mut rb = RingBuffer::open_or_create(&ring_path, 64 * 1024).unwrap();
+        let mut rb = RingBuffer::open_with_segment_bytes(&ring_path, 64 * 1024, 4096).unwrap();
         for rec in r2_fixed_sequence() {
             rb.append(&rec).unwrap();
         }
         rb.graceful_shutdown().unwrap();
     }
-    let mut bytes = std::fs::read(&ring_path).unwrap();
-    // Epoch (64..72) and its CRC (72..76) are random per ring instance; everything else is
-    // deterministic for a fixed operation sequence.
-    bytes[64..76].fill(0);
+    let segments: Vec<u8> = ring_files(&ring_path)
+        .into_iter()
+        .filter(|(name, _)| name.to_string_lossy().ends_with(".seg"))
+        .flat_map(|(_, bytes)| bytes)
+        .collect();
+    assert_eq!(segments.len(), R2_GOLDEN_SLOT_BYTES);
     assert_eq!(
-        crust_mseed::crc32c(&bytes, 0),
-        R2_GOLDEN_RING_CRC,
-        "ring.bin layout changed: the on-disk format must be byte-identical across R2"
+        crust_mseed::crc32c(&segments, 0),
+        R2_GOLDEN_SLOT_CRC,
+        "slot layout changed: it must be byte-identical to the single-file ring"
     );
 }
 
@@ -852,8 +817,9 @@ fn ring_file_bytes_unchanged_by_r2() {
 fn station_and_stream_stats_unchanged() {
     let dir = TempDir::new().unwrap();
     let ring_path = dir.path().join("stats_golden.bin");
-    // 16 KiB ring: a 30-record sequence wraps and evicts the oldest station.
-    let mut rb = RingBuffer::open_or_create(&ring_path, 16 * 1024).unwrap();
+    // A segment holds one cycle of the sequence (3 x 552 + 168 B), and the budget forces out
+    // exactly the first one.
+    let mut rb = RingBuffer::open_with_segment_bytes(&ring_path, 13_000, 1824).unwrap();
     for rec in r2_fixed_sequence() {
         rb.append(&rec).unwrap();
     }
@@ -885,7 +851,9 @@ fn station_and_stream_stats_unchanged() {
 }
 
 /// Golden values captured on phase4/heap-ring @ a487da1, before R2 compaction.
-const R2_GOLDEN_RING_CRC: u32 = 207036927;
+/// The slot region of the single-file ring for the same sequence, captured at b78ef25.
+const R2_GOLDEN_SLOT_CRC: u32 = 3825597459;
+const R2_GOLDEN_SLOT_BYTES: usize = 13872;
 const R2_GOLDEN_STATS: &str = concat!(
     "GE_APE net=GE sta=APE seq=7..27\n",
     "  00 BHZ D v2 seq=7..27 n=6 t=1717200007000000000..1717200027020000000\n",

@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::BufReader;
@@ -1076,12 +1077,24 @@ where
         let oldest = guard.oldest_seq();
         // Conservative superset of the post-loop below: it runs on pre-batch slot state and never
         // rejects a packet the post-loop would deliver or use to change state.
-        let (pkts, next_c) =
-            guard.read_from_filtered(min_cursor, STREAM_BATCH_LIMIT, STREAM_SCAN_LIMIT, |e| {
+        // Both filters claim stations; neither holds the borrow across the other.
+        let claims = RefCell::new(&mut *slot_claims);
+        let claim = |station: &str| claiming_slot(&mut claims.borrow_mut(), slots, station);
+        let (pkts, next_c) = guard.read_from_selected(
+            min_cursor,
+            STREAM_BATCH_LIMIT,
+            STREAM_SCAN_LIMIT,
+            |station_id, source_id, data_type| {
+                claim(station_id).is_some_and(|idx| {
+                    let s = &slots[idx];
+                    !s.finished && s.slot.matches(station_id, source_id, data_type)
+                })
+            },
+            |e| {
                 if fetch_only && e.seq >= fetch_snapshot_end {
                     return true;
                 }
-                let Some(idx) = claiming_slot(slot_claims, slots, e.station_id) else {
+                let Some(idx) = claim(e.station_id) else {
                     return false;
                 };
                 let s = &slots[idx];
@@ -1105,7 +1118,8 @@ where
                     return !slot_is_fetch && !s.saw_past_end;
                 }
                 true
-            });
+            },
+        );
         (pkts, next_c, head, oldest)
     };
 

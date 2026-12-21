@@ -70,7 +70,6 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
 clap = { version = "4", features = ["derive"] }
 toml = "0.8"
-memmap2 = "0.9"
 libc = "0.2"
 tempfile = "3"
 cc = "1"
