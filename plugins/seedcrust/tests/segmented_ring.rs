@@ -362,3 +362,20 @@ fn a_smaller_budget_is_enforced_at_startup() {
     assert_eq!(files(&path, "seg").len(), 3);
     assert_eq!(rb.oldest_seq(), Some(9));
 }
+
+#[test]
+fn a_shut_down_ring_refuses_appends() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("ring");
+    let mut rb = open(&path, 8);
+    // Fill the open segment, so the refused append would otherwise start a new one.
+    for _ in 0..4 {
+        rb.append(&rec("SEG")).unwrap();
+    }
+    rb.graceful_shutdown().unwrap();
+    let err = rb.append(&rec("SEG")).unwrap_err().to_string();
+    assert!(err.contains("closed"), "{err}");
+    assert_eq!(files(&path, "seg").len(), 1);
+    drop(rb);
+    assert!(!open(&path, 8).recovered_from_scan());
+}

@@ -37,6 +37,8 @@ pub enum RingError {
     Mseed(#[from] crust_mseed::MseedError),
     #[error("record length {len} exceeds ringbuffer segment capacity {cap}")]
     RecordTooLarge { len: usize, cap: usize },
+    #[error("ringbuffer is closed")]
+    Closed,
 }
 
 #[derive(Debug, Clone)]
@@ -190,6 +192,8 @@ pub struct RingBuffer {
     /// Per station: (last evicted seq, packets evicted since start). One entry per station; feeds ring-loss reporting only.
     evicted: HashMap<String, (u64, u64)>,
     recovered_from_scan: bool,
+    /// Set by [`Self::graceful_shutdown`]: an append would invalidate the clean marker.
+    closed: bool,
     epoch: u64,
     slot_buf: Vec<u8>,
 }
@@ -265,6 +269,7 @@ impl RingBuffer {
             stations: BTreeMap::new(),
             evicted: HashMap::new(),
             recovered_from_scan: false,
+            closed: false,
             epoch: 0,
             slot_buf: Vec::new(),
         };
@@ -356,9 +361,7 @@ impl RingBuffer {
                 if m.epoch != 0
                     && self.next_seq >= m.clean_next_seq
                     && !(self.recovered_from_scan && self.next_seq == 1)
-                    && !(self.recovered_from_scan
-                        && !boot_id.is_empty()
-                        && m.boot_id != boot_id) =>
+                    && !(self.recovered_from_scan && !same_boot(&m.boot_id, &boot_id)) =>
             {
                 m.epoch
             }
@@ -452,6 +455,9 @@ impl RingBuffer {
 
     /// Append a raw miniSEED v2 or v3 record, returning its newly assigned 64-bit [`Sequence`](u64).
     pub fn append(&mut self, raw: &[u8]) -> Result<RingPacket, RingError> {
+        if self.closed {
+            return Err(RingError::Closed);
+        }
         let hdr = parse_header(raw)?;
         let aligned = aligned_len_of(raw.len()) as u64;
         if aligned > self.segment_bytes {
@@ -806,6 +812,7 @@ impl RingBuffer {
 
     /// Sync the open segment and record the clean shutdown.
     pub fn graceful_shutdown(&mut self) -> Result<(), RingError> {
+        self.closed = true;
         let io_err = |source| RingError::Io {
             path: self.path.clone(),
             source,
@@ -829,6 +836,11 @@ impl RingBuffer {
 
 /// What the retained segments hold of a stream: (begin_seq, begin_time, end_time).
 type Remaining = (u64, NsTime, NsTime);
+
+/// An unknown (empty) boot id on either side proves nothing.
+fn same_boot(stored: &str, current: &str) -> bool {
+    !current.is_empty() && stored == current
+}
 
 /// Header of a record that was fully validated when it was appended.
 fn parse_stored(record: &[u8]) -> Option<crust_mseed::RecordHeader<'_>> {
@@ -1104,6 +1116,32 @@ mod tests {
             epoch,
             "reused Sequences must come with a new epoch"
         );
+    }
+
+    #[test]
+    fn unclean_stop_with_an_unknown_boot_id_changes_the_epoch() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("epoch_no_boot_id");
+        let epoch = {
+            let mut rb = RingBuffer::open_or_create(&path, 32 * 1024).unwrap();
+            rb.append(&epoch_test_record()).unwrap();
+            rb.epoch()
+        };
+        let mut meta = read_meta(&path).unwrap();
+        meta.boot_id = String::new();
+        write_meta(&path, &meta, false).unwrap();
+
+        let rb = RingBuffer::open_or_create(&path, 32 * 1024).unwrap();
+        assert!(rb.recovered_from_scan());
+        assert_ne!(rb.epoch(), epoch, "cannot prove it was the same boot");
+    }
+
+    #[test]
+    fn only_two_known_equal_boot_ids_are_the_same_boot() {
+        assert!(same_boot("a", "a"));
+        for (stored, current) in [("a", "b"), ("", "a"), ("a", ""), ("", "")] {
+            assert!(!same_boot(stored, current), "{stored:?} {current:?}");
+        }
     }
 
     #[test]
