@@ -65,13 +65,19 @@ The directory is created if missing and belongs to one `seedcrust` process. It h
 
 A 512 B record takes 552 B in a segment, so the buffered time is about `size_bytes / (records_per_second * 552)`:
 
-| `size_bytes` | Depth at 1,100 records/s |
-| :--- | :--- |
-| 256 MiB (default) | 7 min |
-| 4 GiB | 1.9 h |
-| 16 GiB | 7.9 h |
+| `size_bytes` | Segments | Depth at 1,100 records/s | SeedLink v3 resume |
+| :--- | :--- | :--- | :--- |
+| 256 MiB (default) | 4 × 64 MiB | 7 min | full depth |
+| 4 GiB | 64 × 64 MiB | 1.9 h | full depth |
+| 16 GiB | 64 × 256 MiB | 7.9 h | reliable up to the last ~4.2 h |
 
 The oldest segment is deleted whole, so the depth varies by one segment (`segment_bytes`). Sidecars add less than 1% on top of `size_bytes`.
+
+**SeedLink v3 clients and deep rings.** A v3 sequence number has 24 bits and wraps after 2^24 records (about 4.2 h at 1,100 records/s, 8.6 GiB of 512 B records). A v3 client that was stalled for longer than that when it reconnects is resumed at the newest record carrying its number, without error, and misses everything in between. `seedcrust` logs `ring_loss` with `kind=v3_resume_ambiguous` when it resolves a v3 resume on a ring holding more than 2^24 records. A v4 client (and `crustarc`, which resumes by 64-bit sequence) always gets the full depth.
+
+**Memory and restart.** The index takes one 56 B summary per stream per segment: with 3,900 streams, about 14 MiB at 64 segments and 56 MiB at 256, however many records are stored. A restart reads one sidecar per sealed segment and scans only the open segment, at most 256 MiB.
+
+**Damaged or lost records.** Slots that fail their checksum, or a tail lost in a power cut, are skipped. A backfill that crosses them continues and `seedcrust` logs `ring_loss` with `kind=store_gap` and the number of Sequences missing; it does not fail the session.
 
 ### Upgrading from `ring.bin`
 

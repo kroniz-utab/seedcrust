@@ -30,7 +30,10 @@ use crate::ringbuffer::{ReadResume, RingBuffer};
 use crate::scope::ScopeState;
 
 const STREAM_BATCH_LIMIT: usize = 64;
-// 16 batches of index-only checks ≈ one 64-packet copy, measured ~60-90 ns vs ~1.5 µs per entry.
+// Records scanned per batch. A scanned record is read and its header parsed (about 2 µs) even
+// when the filter rejects it, so a batch costs at most ~2 ms of disk-thread time, and the 1024
+// bounds how long a client whose streams are rare can hold a blocking thread. A sealed segment
+// without a wanted stream costs only its stream count.
 const STREAM_SCAN_LIMIT: usize = 1024;
 
 pub type ConnectionRegistry = Arc<RwLock<BTreeMap<u64, ConnectionInfo>>>;
@@ -396,6 +399,14 @@ fn claiming_slot(
         .position(|s| glob_match(station, &s.slot.station_pattern));
     claims.insert(station.to_string(), c);
     c
+}
+
+/// A v3 wire sequence number repeats every 2^24 records. When the ring holds an older record with
+/// the number a resume resolved to, a client stalled that long was resumed at the wrong one.
+fn v3_resume_ambiguous(resolved: u64, oldest: u64) -> bool {
+    resolved
+        .checked_sub(1 << 24)
+        .is_some_and(|older| older >= oldest)
 }
 
 /// Add `skipped` to the process-wide counter for `kind`; returns the new total.
@@ -1002,7 +1013,21 @@ fn init_active_slots(
                 // A time window filters for itself: skipping to the wrap point would drop older data.
                 ProtocolVersion::V3_1 if n == 0 && start_time.is_some() => oldest_seq,
                 // v3 sequence numbers wrap, so a miss is ambiguous: no loss event there.
-                ProtocolVersion::V3_1 => guard.resolve_v3_start_seq(n as u32),
+                ProtocolVersion::V3_1 => {
+                    let seq = guard.resolve_v3_start_seq(n as u32);
+                    if v3_resume_ambiguous(seq, oldest_seq) {
+                        tracing::warn!(
+                            kind = "v3_resume_ambiguous",
+                            peer = %peer,
+                            station = %slot.station_pattern,
+                            wire_seq = n,
+                            resumed_seq = seq,
+                            oldest_seq,
+                            "ring_loss"
+                        );
+                    }
+                    seq
+                }
             },
             None => {
                 if start_time.is_some() || slot.fetch_mode {
@@ -1620,6 +1645,15 @@ mod ring_loss_tests {
         // after the first drain, a real lap is still reported
         assert_eq!(client_lapped_skipped(10, 11, false), Some(1));
         assert_eq!(client_lapped_skipped(11, 11, false), None);
+    }
+
+    #[test]
+    fn v3_resume_is_ambiguous_only_when_the_ring_holds_a_record_2_pow_24_older() {
+        let wrap = 1 << 24;
+        assert!(!v3_resume_ambiguous(wrap + 4, 5));
+        assert!(v3_resume_ambiguous(wrap + 5, 5));
+        assert!(v3_resume_ambiguous(3 * wrap, 5));
+        assert!(!v3_resume_ambiguous(100, 1));
     }
 
     #[test]
