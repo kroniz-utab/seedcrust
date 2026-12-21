@@ -10,7 +10,7 @@ SeedCrust replaces the SeisComP SeedLink acquisition suite (`seedlink`, `slarchi
 
 | Plugin | Version | Provides | Consumes | Role |
 | :--- | :---: | :--- | :--- | :--- |
-| `seedcrust` | `0.1.0` | `seedlink-server`, `waveform-shm` | — | Persistent `mmap` **Ringbuffer** (`ring.bin`), lock-free `shm://` waveform egress, dual-version SeedLink v3.1 / FDSN v4.0 TCP (`18000`) & opt-in TLS (`18500`) server with `AUTH USERPASS \| JWT`, native **Drivers** (`chain`, `mseedscan`, `mseedfifo`), and opt-in `fd 63` **Legacy Shim** (`legacy_pipe`). |
+| `seedcrust` | `0.1.0` | `seedlink-server`, `waveform-shm` | — | Persistent segmented **Ringbuffer** (`ring/`), lock-free `shm://` waveform egress, dual-version SeedLink v3.1 / FDSN v4.0 TCP (`18000`) & opt-in TLS (`18500`) server with `AUTH USERPASS \| JWT`, native **Drivers** (`chain`, `mseedscan`, `mseedfifo`), and opt-in `fd 63` **Legacy Shim** (`legacy_pipe`). |
 | `crustarc` | `0.1.0` | — | `waveform-shm`, `seedlink-server` | Waveform archiver (`SDS`, `BUD`, `DLOG`, and custom **Archive Layouts**) with `-Fi`/`-Fc` **Overlap Filters**, `RLIMIT_NOFILE` idle-FD eviction, two-phase dirty-FD syncing, atomic `#V2`/legacy **State Files**, and automatic SeedLink backfill on shared-memory `OverrunGap` (plus `slarchive`-compatible standalone CLI mode). |
 | `crust-watcher` | `0.1.0` | — | `waveform-shm`, `seedlink-server` | Real-time stream latency monitor computing **Data Latency**, **Feed Latency**, and **Diff Latency** with channel-band priority (`HH > BH > SH > EH > LH > other`), worst-channel **Station Rollup**, `MmapInventory` coordinate enrichment, `axum` HTTP JSON API (`127.0.0.1:18080`), and opt-in Prometheus `/metrics`. |
 
@@ -138,7 +138,7 @@ crustcomp config show crust-watcher
 
 Default ports and endpoints:
 
-- **`seedcrust`**: SeedLink TCP on `0.0.0.0:18000`, opt-in TLS on `0.0.0.0:18500`, shared-memory egress at `var/run/seedcrust-waveforms.shm`, persistent Ringbuffer at `var/data/seedcrust/ring.bin`.
+- **`seedcrust`**: SeedLink TCP on `0.0.0.0:18000`, opt-in TLS on `0.0.0.0:18500`, shared-memory egress at `var/run/seedcrust-waveforms.shm`, persistent Ringbuffer in `var/data/seedcrust/ring/`.
 - **`crustarc`**: Archives to `var/data/archive` (`layout = "sds"`), persists **State File** at `var/data/crustarc/crustarc.state` (`state_interval = 2000`, `sync_interval_secs = 10`, `idle_flush_secs = 2`).
 - **`crust-watcher`**: HTTP API on `127.0.0.1:18080` exposing `/healthz`, `/api/v1/summary`, `/api/v1/stations`, `/api/v1/stations/{net}_{sta}`, `/api/v1/streams`, `/api/v1/gaps`, and opt-in `/metrics` (`[metrics] prometheus_enabled = true`).
 

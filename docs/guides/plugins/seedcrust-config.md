@@ -40,13 +40,42 @@ See `crates/crust-auth` for `users`, `restricted_stations` and the JWT keys (`jw
 
 | Key | Type | `defaults.toml` | Description |
 | :--- | :--- | :---: | :--- |
-| `ringbuffer.path` | `string` | `""` | Ring file path. Empty resolves to `$CRUSTCOMP_ROOT/var/data/seedcrust/ring.bin`. |
-| `ringbuffer.size_bytes` | `integer` (`usize`) | `268435456` | Ring capacity in bytes. |
-| `ringbuffer.flush_interval_ms` | `integer` (`u64`) | `1000` | Periodic flush interval (non-Linux targets only; Linux relies on kernel writeback). |
+| `ringbuffer.path` | `string` | `""` | **Directory** holding the ring's segment files. Empty resolves to `$CRUSTCOMP_ROOT/var/data/seedcrust/ring/`. Startup fails if it is a file. |
+| `ringbuffer.size_bytes` | `integer` (`usize`) | `268435456` | Total budget across segments, in bytes. |
+| `ringbuffer.segment_bytes` | `integer` (`usize`) | `0` | Size of one segment file. `0` = 64 MiB, or `size_bytes / 4` when that is smaller. An explicit value must be at least 16 KiB, at most 1 GiB, and at most `size_bytes / 2`. A record that does not fit in a segment is rejected. |
+| `ringbuffer.flush_interval_ms` | `integer` (`u64`) | `1000` | How often Linux is asked to start writing new records back (`sync_file_range`, non-blocking; minimum 100). |
 | `shm.enabled` | `bool` | `true` | Publishes waveforms to the `shm://` egress. |
 | `shm.path` | `string` | `""` | `shm://` path or logical name; empty resolves under the configured shm dir. |
 | `shm.slot_count` | `integer` (`u32`) | `4096` | Number of egress slots. |
 | `shm.slot_data_capacity` | `integer` (`u32`) | `4352` | Bytes per egress slot. |
+
+### Where the ring lives
+
+`ringbuffer.path` chooses the disk. To keep the ring off a disk that is busy with archive writes, point it at a directory on another one:
+
+```toml
+[ringbuffer]
+path = "/mnt/ring-disk/seedcrust"
+size_bytes = 17179869184   # 16 GiB
+```
+
+The directory is created if missing and belongs to one `seedcrust` process. It holds `<first_seq>.seg` segments, a `.idx` summary per full segment, `meta` and `lock`. Do not put other files named `*.seg` there, and stop `seedcrust` before moving or emptying it.
+
+### Sizing
+
+A 512 B record takes 552 B in a segment, so the buffered time is about `size_bytes / (records_per_second * 552)`:
+
+| `size_bytes` | Depth at 1,100 records/s |
+| :--- | :--- |
+| 256 MiB (default) | 7 min |
+| 4 GiB | 1.9 h |
+| 16 GiB | 7.9 h |
+
+The oldest segment is deleted whole, so the depth varies by one segment (`segment_bytes`). Sidecars add less than 1% on top of `size_bytes`.
+
+### Upgrading from `ring.bin`
+
+Versions before the segmented ring stored one `ring.bin` file. It is no longer read, and nothing is imported: the new ring starts empty with a new epoch, so consumers reset their sequence watermarks. `seedcrust` logs one warning while `var/data/seedcrust/ring.bin` exists; delete the file when convenient. If `ringbuffer.path` was set to a ring file, change it to a directory, or startup fails.
 
 ---
 

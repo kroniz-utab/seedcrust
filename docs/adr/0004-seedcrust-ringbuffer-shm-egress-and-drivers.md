@@ -6,6 +6,8 @@ status: accepted
 
 `seedcrust` replaces SeisComP's per-station segment directory tree and external-process-first plugin model with a unified persistent `mmap` Ringbuffer, non-blocking `crust-ipc` `shm://` waveform egress, and compiled native Rust `Driver` backends plus an opt-in clean-room `fd 63` Legacy Shim.
 
+The storage of the Ringbuffer (a single `mmap`'d `ring.bin`) is amended by [ADR-0014](0014-segmented-ringbuffer-storage.md).
+
 ## Considered Options
 
 - **Per-station segment files (`filebase/<STA>/segments/`)**: Rejected because it creates thousands of files and file-descriptor pressure on 2,000+ station nodes and complicates variable-length miniSEED v3 storage.
