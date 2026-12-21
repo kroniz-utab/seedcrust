@@ -18,8 +18,14 @@ use segment::{
     encode_slot, read_meta, segment_path, sidecar_path, walk_slots, write_meta,
 };
 
-/// Segment size of a ring whose budget allows at least four of them.
-pub const DEFAULT_SEGMENT_BYTES: usize = 64 * 1024 * 1024;
+const MIB: usize = 1024 * 1024;
+
+/// The automatic segment size: a 64th of the budget, so the segment count (and with it the index
+/// RAM and the cost of an eviction) stays bounded, within 64..=256 MiB, and at most a quarter of
+/// the budget for a small ring.
+pub fn auto_segment_bytes(size_bytes: usize) -> usize {
+    (size_bytes / 64).clamp(64 * MIB, 256 * MIB).min(size_bytes / 4)
+}
 /// Offsets within a segment are kept as `u32`.
 const MAX_SEGMENT_BYTES: usize = 1 << 30;
 
@@ -206,14 +212,10 @@ pub struct RingBuffer {
 }
 
 impl RingBuffer {
-    /// Open or create the ring directory `path` holding at most `size_bytes` of segments, using
-    /// [`DEFAULT_SEGMENT_BYTES`] or a quarter of the budget when that is smaller.
+    /// Open or create the ring directory `path` holding at most `size_bytes` of segments, of
+    /// [`auto_segment_bytes`].
     pub fn open_or_create(path: impl AsRef<Path>, size_bytes: usize) -> Result<Self, RingError> {
-        Self::open_with_segment_bytes(
-            path,
-            size_bytes,
-            (size_bytes / 4).min(DEFAULT_SEGMENT_BYTES),
-        )
+        Self::open_with_segment_bytes(path, size_bytes, auto_segment_bytes(size_bytes))
     }
 
     /// [`Self::open_or_create`] with an explicit segment size.
@@ -1197,6 +1199,21 @@ fn new_epoch() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_segment_size_bounds_the_segment_count() {
+        let sizes = [
+            (32 * 1024, 8 * 1024),
+            (256 * MIB, 64 * MIB),
+            (4096 * MIB, 64 * MIB),
+            (8192 * MIB, 128 * MIB),
+            (16384 * MIB, 256 * MIB),
+            (65536 * MIB, 256 * MIB),
+        ];
+        for (budget, segment) in sizes {
+            assert_eq!(auto_segment_bytes(budget), segment, "budget {budget}");
+        }
+    }
     use crust_mseed::{Encoding, PackOptions, SampleSlice, pack_v2, pack_v3, parse_header};
     use tempfile::TempDir;
 

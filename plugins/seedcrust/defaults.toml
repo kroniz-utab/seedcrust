@@ -48,7 +48,8 @@ jwt_audience = ""
 path = ""
 # Total budget across segments.
 size_bytes = 268435456
-# 0 = 64 MiB, or size_bytes / 4 when that is smaller. Explicit values: >= 16 KiB, size_bytes >= 2x.
+# 0 = size_bytes / 64 within 64..=256 MiB, or size_bytes / 4 when that is smaller.
+# Explicit values: >= 16 KiB, size_bytes >= 2x.
 segment_bytes = 0
 flush_interval_ms = 1000
 

@@ -149,7 +149,7 @@ pub struct RingbufferConfig {
     pub path: String,
     /// Total budget across segments.
     pub size_bytes: usize,
-    /// Segment size; `0` = 64 MiB, or `size_bytes / 4` when that is smaller.
+    /// Segment size; `0` = `size_bytes / 64` within 64..=256 MiB, or `size_bytes / 4` when that is smaller.
     pub segment_bytes: usize,
     pub flush_interval_ms: u64,
 }
