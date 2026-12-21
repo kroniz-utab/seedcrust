@@ -644,7 +644,7 @@ impl RingBuffer {
     }
 
     /// Read up to `limit` packets starting at `start_seq`, returning `(packets, next_cursor_seq)`.
-    pub fn read_from(&self, start_seq: u64, limit: usize) -> (Vec<RingPacket>, u64) {
+    pub fn read_from(&self, start_seq: u64, limit: usize) -> ReadResult {
         self.read_from_filtered(start_seq, limit, limit, |_| true)
     }
 
@@ -657,7 +657,7 @@ impl RingBuffer {
         limit: usize,
         scan_limit: usize,
         keep: impl FnMut(&RingEntryView<'_>) -> bool,
-    ) -> (Vec<RingPacket>, u64) {
+    ) -> ReadResult {
         self.read_from_selected(start_seq, limit, scan_limit, |_, _, _| true, keep)
     }
 
@@ -665,6 +665,8 @@ impl RingBuffer {
     /// data_type)`, that lets a sealed segment be skipped, or entered further in, without reading
     /// it. It must accept every stream `keep` may accept. A skipped segment costs its stream
     /// count against `scan_limit`, which bounds the lock hold.
+    ///
+    /// A segment that cannot be read is an error, so the caller keeps its cursor.
     pub fn read_from_selected(
         &self,
         start_seq: u64,
@@ -672,13 +674,13 @@ impl RingBuffer {
         scan_limit: usize,
         mut wants: impl FnMut(&str, &SourceId, char) -> bool,
         mut keep: impl FnMut(&RingEntryView<'_>) -> bool,
-    ) -> (Vec<RingPacket>, u64) {
+    ) -> ReadResult {
         let Some(oldest) = self.oldest_seq() else {
-            return (Vec::new(), self.next_seq);
+            return Ok((Vec::new(), self.next_seq));
         };
         let start = start_seq.max(oldest);
         if start >= self.next_seq {
-            return (Vec::new(), self.next_seq);
+            return Ok((Vec::new(), self.next_seq));
         }
         let mut out = Vec::new();
         let mut cursor = start;
@@ -710,6 +712,10 @@ impl RingBuffer {
                 seek = seek.max(first);
             }
 
+            let read_err = |source| RingError::Io {
+                path: segment_path(&self.path, seg.first_seq),
+                source,
+            };
             let sealed_file;
             let file = match &self.open_file {
                 Some(file) if i == open => file.as_ref(),
@@ -718,15 +724,17 @@ impl RingBuffer {
                         sealed_file = file;
                         &sealed_file
                     }
-                    Err(err) => {
-                        tracing::warn!(segment = seg.first_seq, %err, "ringbuffer segment unreadable");
+                    // Deleted behind our back: its records are gone.
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        tracing::warn!(segment = seg.first_seq, "ringbuffer segment is missing");
                         cursor = seg.last_seq + 1;
                         continue;
                     }
+                    Err(err) => return Err(read_err(err)),
                 },
             };
             let mut full = false;
-            let walked = walk_slots(
+            walk_slots(
                 file,
                 seg.seek(seek),
                 seg.bytes,
@@ -770,16 +778,14 @@ impl RingBuffer {
                     }
                     true
                 },
-            );
-            if let Err(err) = walked {
-                tracing::warn!(segment = seg.first_seq, %err, "ringbuffer segment read failed");
-            }
+            )
+            .map_err(read_err)?;
             if full {
                 break;
             }
             cursor = seg.last_seq + 1;
         }
-        (out, cursor)
+        Ok((out, cursor))
     }
 
     /// Interned stream identity count; ids are per-instance and rebuilt on open.
@@ -840,6 +846,9 @@ impl RingBuffer {
         Ok(())
     }
 }
+
+/// `(packets, next_cursor_seq)` of a read.
+pub type ReadResult = Result<(Vec<RingPacket>, u64), RingError>;
 
 /// What the retained segments hold of a stream: (begin_seq, begin_time, end_time).
 type Remaining = (u64, NsTime, NsTime);
@@ -1044,7 +1053,9 @@ mod tests {
         ] {
             assert_eq!(rb.resolve_v3_start_seq(wire), seq, "wire {wire:06X}");
         }
-        let (pkts, _) = rb.read_from(rb.resolve_v3_start_seq(0x00FF_FFFF), usize::MAX);
+        let (pkts, _) = rb
+            .read_from(rb.resolve_v3_start_seq(0x00FF_FFFF), usize::MAX)
+            .unwrap();
         assert_eq!(
             pkts.iter().map(|p| p.seq).collect::<Vec<_>>(),
             (0x00FF_FFFF..=0x0100_0003).collect::<Vec<u64>>()
@@ -1266,7 +1277,7 @@ mod tests {
         assert_eq!(reopened.len(), 1);
         assert_eq!(reopened.oldest_seq(), Some(1));
         assert_eq!(reopened.newest_seq(), Some(1));
-        let (pkts, next) = reopened.read_from(1, 10);
+        let (pkts, next) = reopened.read_from(1, 10).unwrap();
         assert_eq!(pkts.len(), 1);
         assert_eq!(pkts[0].seq, 1);
         assert_eq!(pkts[0].raw, rec);
@@ -1308,7 +1319,7 @@ mod tests {
         assert_eq!(reopened.len(), 2);
         assert_eq!(reopened.oldest_seq(), Some(6));
         assert_eq!(reopened.newest_seq(), Some(7));
-        let (pkts, next) = reopened.read_from(1, 10);
+        let (pkts, next) = reopened.read_from(1, 10).unwrap();
         assert_eq!(pkts.iter().map(|p| p.seq).collect::<Vec<_>>(), vec![6, 7]);
         assert_eq!(pkts[0].raw, big_rec);
         assert_eq!(next, 8);
@@ -1372,7 +1383,7 @@ mod tests {
             expected.push((pkt.seq, sid, t, hdr.end_time(), hdr.format_version, raw));
         }
         let oldest = rb.oldest_seq().unwrap();
-        let (pkts, _) = rb.read_from(oldest, usize::MAX);
+        let (pkts, _) = rb.read_from(oldest, usize::MAX).unwrap();
         assert_eq!(pkts.len(), expected.len());
         for (p, (seq, sid, st, et, ver, raw)) in pkts.iter().zip(&expected) {
             assert_eq!(p.seq, *seq);
@@ -1454,7 +1465,7 @@ mod tests {
         assert!(rb.recovered_from_scan());
         assert_eq!(rb.interned_stream_count(), 3);
         let oldest = rb.oldest_seq().unwrap();
-        let (pkts, _) = rb.read_from(oldest, usize::MAX);
+        let (pkts, _) = rb.read_from(oldest, usize::MAX).unwrap();
         for p in &pkts {
             let orig = originals
                 .iter()
@@ -1472,7 +1483,7 @@ mod tests {
         let rb = RingBuffer::open_or_create(&path, 32 * 1024).unwrap();
         assert!(!rb.recovered_from_scan());
         assert_eq!(rb.interned_stream_count(), 3);
-        let (pkts2, _) = rb.read_from(oldest, usize::MAX);
+        let (pkts2, _) = rb.read_from(oldest, usize::MAX).unwrap();
         assert_eq!(
             pkts2.iter().map(|p| p.seq).collect::<Vec<_>>(),
             pkts.iter().map(|p| p.seq).collect::<Vec<_>>()
@@ -1504,7 +1515,7 @@ mod tests {
             }
             // Live: every retained record's payload equals the appended bytes.
             let oldest = rb.oldest_seq().unwrap();
-            let (pkts, _) = rb.read_from(oldest, usize::MAX);
+            let (pkts, _) = rb.read_from(oldest, usize::MAX).unwrap();
             for p in &pkts {
                 let (_, rec) = appended.iter().find(|(s, _)| *s == p.seq).unwrap();
                 assert_eq!(&p.raw, rec, "live seq {}", p.seq);
@@ -1514,7 +1525,7 @@ mod tests {
         let rb = RingBuffer::open_or_create(&path, 16 * 1024).unwrap();
         assert!(rb.recovered_from_scan());
         let oldest = rb.oldest_seq().unwrap();
-        let (pkts, _) = rb.read_from(oldest, usize::MAX);
+        let (pkts, _) = rb.read_from(oldest, usize::MAX).unwrap();
         assert!(!pkts.is_empty());
         for p in &pkts {
             let (_, rec) = appended.iter().find(|(s, _)| *s == p.seq).unwrap();
@@ -1549,10 +1560,14 @@ mod tests {
         for rec in [&a, &b, &a, &b, &b] {
             rb.append(rec).unwrap();
         }
-        let (pkts, cursor) = rb.read_from_filtered(1, 64, 64, |e| e.station_id == "XX_A");
+        let (pkts, cursor) = rb
+            .read_from_filtered(1, 64, 64, |e| e.station_id == "XX_A")
+            .unwrap();
         assert_eq!(pkts.iter().map(|p| p.seq).collect::<Vec<_>>(), vec![1, 3]);
         assert_eq!(cursor, 6);
-        let (empty, head_cursor) = rb.read_from_filtered(6, 64, 64, |e| e.station_id == "XX_A");
+        let (empty, head_cursor) = rb
+            .read_from_filtered(6, 64, 64, |e| e.station_id == "XX_A")
+            .unwrap();
         assert!(empty.is_empty());
         assert_eq!(head_cursor, 6);
     }
@@ -1565,7 +1580,9 @@ mod tests {
         for rec in [&a, &b, &a] {
             rb.append(rec).unwrap();
         }
-        let (pkts, cursor) = rb.read_from_filtered(1, 64, 64, |e| e.station_id == "XX_A");
+        let (pkts, cursor) = rb
+            .read_from_filtered(1, 64, 64, |e| e.station_id == "XX_A")
+            .unwrap();
         assert_eq!(pkts.iter().map(|p| p.seq).collect::<Vec<_>>(), vec![1, 3]);
         assert_eq!(
             pkts.iter().map(|p| p.raw.clone()).collect::<Vec<_>>(),
@@ -1584,15 +1601,19 @@ mod tests {
         }
         rb.append(&a).unwrap();
         let mut calls = 0;
-        let (pkts, cursor) = rb.read_from_filtered(1, 64, 4, |e| {
-            calls += 1;
-            e.station_id == "XX_A"
-        });
+        let (pkts, cursor) = rb
+            .read_from_filtered(1, 64, 4, |e| {
+                calls += 1;
+                e.station_id == "XX_A"
+            })
+            .unwrap();
         assert!(pkts.is_empty());
         assert_eq!(calls, 4);
         assert_eq!(cursor, 5);
         // Third call starting at 9 reaches A (seq 11).
-        let (pkts, cursor) = rb.read_from_filtered(9, 64, 4, |e| e.station_id == "XX_A");
+        let (pkts, cursor) = rb
+            .read_from_filtered(9, 64, 4, |e| e.station_id == "XX_A")
+            .unwrap();
         assert_eq!(pkts.iter().map(|p| p.seq).collect::<Vec<_>>(), vec![11]);
         assert_eq!(cursor, 12);
     }
@@ -1605,10 +1626,12 @@ mod tests {
             rb.append(&a).unwrap();
         }
         let mut calls = 0;
-        let (pkts, cursor) = rb.read_from_filtered(1, 2, 64, |_| {
-            calls += 1;
-            true
-        });
+        let (pkts, cursor) = rb
+            .read_from_filtered(1, 2, 64, |_| {
+                calls += 1;
+                true
+            })
+            .unwrap();
         assert_eq!(pkts.iter().map(|p| p.seq).collect::<Vec<_>>(), vec![1, 2]);
         assert_eq!(cursor, 3);
         assert_eq!(calls, 2);
@@ -1626,18 +1649,20 @@ mod tests {
         let head = rb.next_seq();
         assert!(oldest > 1);
         // A start below oldest reads from oldest.
-        let (pkts, _) = rb.read_from_filtered(0, 4, 4, |_| true);
+        let (pkts, _) = rb.read_from_filtered(0, 4, 4, |_| true).unwrap();
         assert_eq!(pkts.first().map(|p| p.seq), Some(oldest));
         // A start at or past the head reads nothing and returns the head.
         for start in [head, head + 10] {
-            let (pkts, cursor) = rb.read_from_filtered(start, 4, 4, |_| true);
+            let (pkts, cursor) = rb.read_from_filtered(start, 4, 4, |_| true).unwrap();
             assert!(pkts.is_empty());
             assert_eq!(cursor, head);
         }
         // Keep-all with scan_limit == limit is exactly read_from, including limit 0.
         for (start, limit) in [(oldest, 3), (oldest + 5, 7), (oldest, 0)] {
-            let filtered = rb.read_from_filtered(start, limit, limit, |_| true);
-            let plain = rb.read_from(start, limit);
+            let filtered = rb
+                .read_from_filtered(start, limit, limit, |_| true)
+                .unwrap();
+            let plain = rb.read_from(start, limit).unwrap();
             assert_eq!(
                 filtered.0.iter().map(|p| p.seq).collect::<Vec<_>>(),
                 plain.0.iter().map(|p| p.seq).collect::<Vec<_>>()

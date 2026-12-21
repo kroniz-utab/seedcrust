@@ -87,7 +87,7 @@ fn ringbuffer_wraparound_graceful_reload_and_crash_recovery() {
     assert_eq!(rb.newest_seq(), Some(55));
     assert_eq!(rb.next_seq(), 56);
     let oldest = rb.oldest_seq().unwrap();
-    let (pkts, next_c) = rb.read_from(oldest, 100);
+    let (pkts, next_c) = rb.read_from(oldest, 100).unwrap();
     assert_eq!(next_c, 56);
     let seqs: Vec<u64> = pkts.iter().map(|p| p.seq).collect();
     assert_eq!(seqs, (oldest..=55).collect::<Vec<u64>>());
@@ -344,7 +344,7 @@ fn ringbuffer_post_wrap_incremental_stats_and_full_eviction() {
 
         if i % 25 == 0 || i == 350 {
             let oldest = rb.oldest_seq().unwrap();
-            let (pkts, _) = rb.read_from(oldest, usize::MAX);
+            let (pkts, _) = rb.read_from(oldest, usize::MAX).unwrap();
 
             type StreamKey = (String, String, String, char);
             type StreamAgg = (NsTime, NsTime, u64, u64, u64);
@@ -488,7 +488,7 @@ fn crash_recovery_after_periodic_flush_recovers_all_records() {
     assert_eq!(recovered.newest_seq(), Some(45));
     assert_eq!(recovered.next_seq(), 46);
     let oldest = recovered.oldest_seq().unwrap();
-    let (pkts, next_c) = recovered.read_from(oldest, 100);
+    let (pkts, next_c) = recovered.read_from(oldest, 100).unwrap();
     assert_eq!(next_c, 46);
     let seqs: Vec<u64> = pkts.iter().map(|p| p.seq).collect();
     assert_eq!(seqs, (oldest..=45).collect::<Vec<u64>>());
@@ -721,7 +721,7 @@ fn wrapped_ringbuffer_graceful_shutdown_recovers_cleanly() {
     assert_eq!(reopened.newest_seq(), Some(total as u64));
     let oldest = reopened.oldest_seq().unwrap();
     assert!(oldest > 1);
-    let (pkts, next_c) = reopened.read_from(oldest, total);
+    let (pkts, next_c) = reopened.read_from(oldest, total).unwrap();
     assert_eq!(next_c, (total + 1) as u64);
     let seqs: Vec<u64> = pkts.iter().map(|p| p.seq).collect();
     assert_eq!(seqs, (oldest..=total as u64).collect::<Vec<u64>>());

@@ -1080,7 +1080,7 @@ where
         // Both filters claim stations; neither holds the borrow across the other.
         let claims = RefCell::new(&mut *slot_claims);
         let claim = |station: &str| claiming_slot(&mut claims.borrow_mut(), slots, station);
-        let (pkts, next_c) = guard.read_from_selected(
+        let read = guard.read_from_selected(
             min_cursor,
             STREAM_BATCH_LIMIT,
             STREAM_SCAN_LIMIT,
@@ -1120,6 +1120,9 @@ where
                 true
             },
         );
+        // An unreadable ring must close the session: going on, or sending END, would hide a gap.
+        let (pkts, next_c) =
+            read.map_err(|err| tracing::warn!(%err, peer = %peer, "ringbuffer read failed"))?;
         (pkts, next_c, head, oldest)
     };
 
@@ -1894,6 +1897,39 @@ mod info_connections_tests {
             handle_client_stream(server, peer, state, shutdown_rx, connections, conn_id).await;
         });
         (client, handle)
+    }
+
+    #[tokio::test]
+    async fn a_fetch_that_cannot_read_the_ring_closes_without_end() {
+        let fx = fixture(&SeedcrustConfig::default(), &["OPEN"]).await;
+        // Fill enough segments that the first record lives in a sealed one, then break it.
+        let rec = fx.state.ring.read().unwrap().read_from(1, 1).unwrap().0[0]
+            .raw
+            .clone();
+        for _ in 0..200 {
+            fx.state.ring.write().unwrap().append(&rec).unwrap();
+        }
+        let ring_dir = fx.state.ring.read().unwrap().path().to_path_buf();
+        let sealed = ring_dir.join("0000000000000001.seg");
+        std::fs::remove_file(&sealed).unwrap();
+        std::fs::create_dir(&sealed).unwrap();
+
+        let (mut client, handle) = spawn_session(&fx, "127.0.0.1:4000".parse().unwrap(), 1);
+        client
+            .write_all(b"STATION OPEN XX\r\nFETCH 000001\r\nEND\r\n")
+            .await
+            .unwrap();
+        read_ok(&mut client, 2).await;
+        let mut rest = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.read_to_end(&mut rest),
+        )
+        .await
+        .expect("session closes")
+        .unwrap();
+        assert_eq!(String::from_utf8_lossy(&rest), "");
+        handle.await.unwrap();
     }
 
     /// Read `count` `OK\r\n` replies straight from the client end.

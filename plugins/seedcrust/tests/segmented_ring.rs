@@ -44,6 +44,7 @@ fn files(dir: &Path, ext: &str) -> Vec<PathBuf> {
 
 fn seqs(rb: &RingBuffer) -> Vec<u64> {
     rb.read_from(1, usize::MAX)
+        .unwrap()
         .0
         .iter()
         .map(|p| p.seq)
@@ -171,16 +172,18 @@ fn filtered_read_skips_segments_without_wanted_streams() {
     let mut scanned = 0;
     let (mut cursor, mut got) = (1, Vec::new());
     for _ in 0..3 {
-        let (pkts, next) = rb.read_from_selected(
-            cursor,
-            8,
-            8,
-            |station, _, _| station == "XX_QUIET",
-            |e| {
-                scanned += 1;
-                e.station_id == "XX_QUIET"
-            },
-        );
+        let (pkts, next) = rb
+            .read_from_selected(
+                cursor,
+                8,
+                8,
+                |station, _, _| station == "XX_QUIET",
+                |e| {
+                    scanned += 1;
+                    e.station_id == "XX_QUIET"
+                },
+            )
+            .unwrap();
         got.extend(pkts.iter().map(|p| p.seq));
         cursor = next;
     }
@@ -206,7 +209,8 @@ fn filtered_read_seeks_within_a_segment_to_the_wanted_stream() {
             seen.push(e.seq);
             false
         },
-    );
+    )
+    .unwrap();
     assert_eq!(seen, vec![3, 4, 5]);
 }
 
@@ -332,16 +336,18 @@ fn resume_inside_a_sealed_segment_skips_it_when_no_wanted_stream_is_left() {
         rb.append(&rec(sta)).unwrap();
     }
     let mut looked = 0;
-    let (pkts, next) = rb.read_from_selected(
-        3,
-        8,
-        8,
-        |station, _, _| station == "XX_QUIET",
-        |e| {
-            looked += 1;
-            e.station_id == "XX_QUIET"
-        },
-    );
+    let (pkts, next) = rb
+        .read_from_selected(
+            3,
+            8,
+            8,
+            |station, _, _| station == "XX_QUIET",
+            |e| {
+                looked += 1;
+                e.station_id == "XX_QUIET"
+            },
+        )
+        .unwrap();
     assert_eq!(pkts.iter().map(|p| p.seq).collect::<Vec<_>>(), vec![5]);
     assert_eq!(next, 6);
     assert_eq!(looked, 1, "the BUSY tail of the sealed segment was read");
@@ -436,4 +442,26 @@ fn shutdown_syncs_sealed_segments_before_marking_the_ring_clean() {
     fs::remove_file(&sealed).unwrap();
     fs::copy(&saved, &sealed).unwrap();
     assert!(open(&path, 8).recovered_from_scan(), "no clean marker");
+}
+
+#[test]
+fn an_unreadable_sealed_segment_fails_the_read() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("ring");
+    let mut rb = open(&path, 8);
+    for _ in 0..10 {
+        rb.append(&rec("SEG")).unwrap();
+    }
+    let second = files(&path, "seg").remove(1);
+    // `open` fails (ELOOP).
+    make_unopenable(&second);
+    let err = rb.read_from(1, usize::MAX).unwrap_err().to_string();
+    assert!(err.contains("0000000000000005.seg"), "{err}");
+    // What was read before it is still served.
+    assert_eq!(rb.read_from(1, 4).unwrap().1, 5);
+
+    // `open` works but `pread` fails (EISDIR).
+    fs::remove_file(&second).unwrap();
+    fs::create_dir(&second).unwrap();
+    rb.read_from(5, usize::MAX).unwrap_err();
 }
