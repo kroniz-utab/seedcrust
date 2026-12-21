@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::BufReader;
@@ -27,7 +26,7 @@ use crate::config::{AuthConfig, SeedcrustConfig};
 use crate::info::{
     ConnectionInfo, ServerMetadata, build_cat_response, build_v3_info_xml, build_v4_info_json,
 };
-use crate::ringbuffer::{RingBuffer, RingPacket};
+use crate::ringbuffer::RingBuffer;
 use crate::scope::ScopeState;
 
 const STREAM_BATCH_LIMIT: usize = 64;
@@ -1033,7 +1032,7 @@ enum DrainResult {
 async fn drain_matching_packets<S>(
     stream: &mut S,
     session: &ServerSession,
-    slots: &mut [ActiveSlotRuntime],
+    slots: &mut Vec<ActiveSlotRuntime>,
     slot_claims: &mut HashMap<String, Option<usize>>,
     ring: &Arc<RwLock<RingBuffer>>,
     peer: SocketAddr,
@@ -1071,60 +1070,65 @@ where
         return Ok(DrainResult::Finished);
     };
 
-    let (packets, next_cursor, current_head, oldest): (Vec<RingPacket>, u64, u64, Option<u64>) = {
+    // Only the plan is made under the ring lock; the disk reads run on a blocking thread.
+    let (plan, current_head, oldest) = {
         let guard = ring.read().map_err(|_| ())?;
-        let head = guard.next_seq();
-        let oldest = guard.oldest_seq();
-        // Conservative superset of the post-loop below: it runs on pre-batch slot state and never
-        // rejects a packet the post-loop would deliver or use to change state.
-        // Both filters claim stations; neither holds the borrow across the other.
-        let claims = RefCell::new(&mut *slot_claims);
-        let claim = |station: &str| claiming_slot(&mut claims.borrow_mut(), slots, station);
-        let read = guard.read_from_selected(
+        let plan = guard.plan_read(
             min_cursor,
-            STREAM_BATCH_LIMIT,
             STREAM_SCAN_LIMIT,
             |station_id, source_id, data_type| {
-                claim(station_id).is_some_and(|idx| {
+                claiming_slot(slot_claims, slots, station_id).is_some_and(|idx| {
                     let s = &slots[idx];
                     !s.finished && s.slot.matches(station_id, source_id, data_type)
                 })
             },
-            |e| {
-                if fetch_only && e.seq >= fetch_snapshot_end {
-                    return true;
-                }
-                let Some(idx) = claim(e.station_id) else {
-                    return false;
-                };
-                let s = &slots[idx];
-                if s.finished {
-                    return false;
-                }
-                let slot_is_fetch = fetch_only || s.slot.fetch_mode;
-                if slot_is_fetch && e.seq >= fetch_snapshot_end {
-                    return true;
-                }
-                if e.seq < s.cursor_seq {
-                    return false;
-                }
-                if !s.slot.matches(e.station_id, e.source_id, e.data_type) {
-                    return false;
-                }
-                if s.start_time.is_some_and(|t0| e.end_time < t0) {
-                    return false;
-                }
-                if s.end_time.is_some_and(|t1| e.start_time > t1) {
-                    return !slot_is_fetch && !s.saw_past_end;
-                }
-                true
-            },
         );
-        // An unreadable ring must close the session: going on, or sending END, would hide a gap.
-        let (pkts, next_c) =
-            read.map_err(|err| tracing::warn!(%err, peer = %peer, "ringbuffer read failed"))?;
-        (pkts, next_c, head, oldest)
+        (plan, guard.next_seq(), guard.oldest_seq())
     };
+    // Lent to the blocking thread and taken back after the read.
+    let lent_slots = std::mem::take(slots);
+    let mut claims = std::mem::take(slot_claims);
+    let (read, lent_slots, claims) = tokio::task::spawn_blocking(move || {
+        // Conservative superset of the post-loop below: it runs on pre-batch slot state and never
+        // rejects a packet the post-loop would deliver or use to change state.
+        let read = plan.read(STREAM_BATCH_LIMIT, STREAM_SCAN_LIMIT, |e| {
+            if fetch_only && e.seq >= fetch_snapshot_end {
+                return true;
+            }
+            let Some(idx) = claiming_slot(&mut claims, &lent_slots, e.station_id) else {
+                return false;
+            };
+            let s = &lent_slots[idx];
+            if s.finished {
+                return false;
+            }
+            let slot_is_fetch = fetch_only || s.slot.fetch_mode;
+            if slot_is_fetch && e.seq >= fetch_snapshot_end {
+                return true;
+            }
+            if e.seq < s.cursor_seq {
+                return false;
+            }
+            if !s.slot.matches(e.station_id, e.source_id, e.data_type) {
+                return false;
+            }
+            if s.start_time.is_some_and(|t0| e.end_time < t0) {
+                return false;
+            }
+            if s.end_time.is_some_and(|t1| e.start_time > t1) {
+                return !slot_is_fetch && !s.saw_past_end;
+            }
+            true
+        });
+        (read, lent_slots, claims)
+    })
+    .await
+    .map_err(|_| ())?;
+    *slots = lent_slots;
+    *slot_claims = claims;
+    // An unreadable ring must close the session: going on, or sending END, would hide a gap.
+    let (packets, next_cursor) =
+        read.map_err(|err| tracing::warn!(%err, peer = %peer, "ringbuffer read failed"))?;
 
     // One event per session per lap (keyed on the shared min cursor, not per slot, so a
     // 1,000-station session doesn't log or count the same gap 1,000 times). read_from moves
@@ -1929,6 +1933,44 @@ mod info_connections_tests {
         .expect("session closes")
         .unwrap();
         assert_eq!(String::from_utf8_lossy(&rest), "");
+        handle.await.unwrap();
+    }
+
+    /// A FIFO in a sealed segment's place makes `open` block, as a slow disk would.
+    #[tokio::test]
+    async fn a_cold_read_blocks_neither_ingest_nor_the_runtime() {
+        let fx = fixture(&SeedcrustConfig::default(), &["OPEN"]).await;
+        let rec = fx.state.ring.read().unwrap().read_from(1, 1).unwrap().0[0]
+            .raw
+            .clone();
+        for _ in 0..200 {
+            fx.state.ring.write().unwrap().append(&rec).unwrap();
+        }
+        let ring_dir = fx.state.ring.read().unwrap().path().to_path_buf();
+        let sealed = ring_dir.join("0000000000000001.seg");
+        std::fs::remove_file(&sealed).unwrap();
+        let fifo = std::ffi::CString::new(sealed.to_str().unwrap()).unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let unstick = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            std::fs::File::options().write(true).open(sealed).unwrap()
+        });
+
+        let started = std::time::Instant::now();
+        let (mut client, handle) = spawn_session(&fx, "127.0.0.1:4000".parse().unwrap(), 1);
+        client
+            .write_all(b"STATION OPEN XX\r\nFETCH 000001\r\nEND\r\n")
+            .await
+            .unwrap();
+        read_ok(&mut client, 2).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        fx.state.ring.try_write().unwrap().append(&rec).unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "the read ran on the async worker"
+        );
+        let _writer = unstick.join().unwrap();
         handle.await.unwrap();
     }
 

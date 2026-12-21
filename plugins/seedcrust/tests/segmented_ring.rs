@@ -465,3 +465,48 @@ fn an_unreadable_sealed_segment_fails_the_read() {
     fs::create_dir(&second).unwrap();
     rb.read_from(5, usize::MAX).unwrap_err();
 }
+
+#[test]
+fn a_planned_read_needs_no_ring_lock_and_survives_eviction() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("ring");
+    let mut rb = open(&path, 3);
+    for _ in 0..12 {
+        rb.append(&rec("SEG")).unwrap();
+    }
+    let all = |_: &str, _: &SourceId, _: char| true;
+    let stale = rb.plan_read(1, usize::MAX, all);
+    let live = rb.plan_read(9, usize::MAX, all);
+    for _ in 0..8 {
+        rb.append(&rec("SEG")).unwrap();
+    }
+    // The planned segments are gone: nothing is read and the cursor stays, so the next read
+    // sees that it was lapped.
+    let (pkts, cursor) = stale.read(usize::MAX, usize::MAX, |_| true).unwrap();
+    assert!(pkts.is_empty());
+    assert_eq!(cursor, 1);
+    assert_eq!(seqs(&rb).first(), Some(&9));
+    // The segment that was open when planned is still read, through the descriptor it holds.
+    for _ in 0..8 {
+        rb.append(&rec("SEG")).unwrap();
+    }
+    let (pkts, cursor) = live.read(usize::MAX, usize::MAX, |_| true).unwrap();
+    assert_eq!(
+        pkts.iter().map(|p| p.seq).collect::<Vec<_>>(),
+        vec![9, 10, 11, 12]
+    );
+    assert_eq!(cursor, 13);
+}
+
+/// Deleted by hand, not evicted: the ring still lists it, so the read must move past it.
+#[test]
+fn a_segment_deleted_behind_the_ring_is_skipped() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("ring");
+    let mut rb = open(&path, 8);
+    for _ in 0..10 {
+        rb.append(&rec("SEG")).unwrap();
+    }
+    fs::remove_file(&files(&path, "seg")[0]).unwrap();
+    assert_eq!(seqs(&rb), (5..=10).collect::<Vec<u64>>());
+}

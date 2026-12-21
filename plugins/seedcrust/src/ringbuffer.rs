@@ -4,6 +4,7 @@ use std::io::{self};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crust_mseed::{NsTime, ParseOptions, SourceId, parse_header, parse_header_with_options};
 use crust_slink_proto::v3_wire_seq;
@@ -57,7 +58,7 @@ pub struct RingPacket {
 pub struct StreamId(u32);
 
 /// Interned stream identity shared by every index entry of one `SourceId`.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct StreamMeta {
     pub(crate) source_id: Arc<SourceId>,
     pub(crate) station_id: String,
@@ -65,7 +66,7 @@ pub(crate) struct StreamMeta {
 
 /// Append-only interner of stream identities for one [`RingBuffer`] instance.
 /// IDs are process-local and rebuilt on every open.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 struct StreamInterner {
     metas: Vec<StreamMeta>,
     /// Keyed by `SourceId` (lookups go through `Arc<SourceId>: Borrow<SourceId>`); the `Arc`
@@ -187,7 +188,10 @@ pub struct RingBuffer {
     total_bytes: u64,
     len: u64,
     next_seq: u64,
-    streams: StreamInterner,
+    /// Shared with read plans, so copied when a new stream appears while one is alive.
+    streams: Arc<StreamInterner>,
+    /// First Sequence of the newest evicted segment (`0`: none), for plans that outlive it.
+    evicted_upto: Arc<AtomicU64>,
     stations: BTreeMap<String, StationRingStats>,
     /// Per station: (last evicted seq, packets evicted since start). One entry per station; feeds ring-loss reporting only.
     evicted: HashMap<String, (u64, u64)>,
@@ -265,7 +269,8 @@ impl RingBuffer {
             total_bytes: 0,
             len: 0,
             next_seq: 1,
-            streams: StreamInterner::default(),
+            streams: Arc::default(),
+            evicted_upto: Arc::default(),
             stations: BTreeMap::new(),
             evicted: HashMap::new(),
             recovered_from_scan: false,
@@ -302,7 +307,7 @@ impl RingBuffer {
                 // Written again when it is sealed.
                 let _ = fs::remove_file(sidecar_path(&self.path, first_seq));
             }
-            let streams = &mut self.streams;
+            let streams = Arc::make_mut(&mut self.streams);
             let sidecar = (!open)
                 .then(|| {
                     Segment::from_sidecar(&self.path, first_seq, file_len, |s| streams.intern(s))
@@ -386,7 +391,7 @@ impl RingBuffer {
         let mut slots = StreamSlots::new();
         walk_slots(file, 0, file_len, first_seq, |offset, slot, record| {
             if let Some(hdr) = parse_stored(record) {
-                let id = self.streams.intern(&hdr.source_id);
+                let id = intern(&mut self.streams, &hdr.source_id);
                 seg.add(&mut slots, offset, record.len(), seg_stream(id, slot));
             }
             true
@@ -495,7 +500,7 @@ impl RingBuffer {
             return Err(io_err(source));
         }
 
-        let id = self.streams.intern(&hdr.source_id);
+        let id = intern(&mut self.streams, &hdr.source_id);
         let entry = seg_stream(id, &slot);
         seg.add(&mut self.open_slots, offset, raw.len(), entry);
         add_station_stats(&mut self.stations, self.streams.get(id), &entry);
@@ -552,6 +557,8 @@ impl RingBuffer {
             return false;
         };
         let path = segment_path(&self.path, first_seq);
+        // Set before the unlink, so a plan that finds the file gone also sees the mark.
+        self.evicted_upto.store(first_seq, Ordering::Release);
         if let Err(err) = fs::remove_file(&path)
             && err.kind() != io::ErrorKind::NotFound
         {
@@ -673,37 +680,56 @@ impl RingBuffer {
         self.read_from_selected(start_seq, limit, scan_limit, |_, _, _| true, keep)
     }
 
-    /// [`Self::read_from_filtered`] with a per-stream test, `wants(station_id, source_id,
-    /// data_type)`, that lets a sealed segment be skipped, or entered further in, without reading
-    /// it. It must accept every stream `keep` may accept. A skipped segment costs its stream
-    /// count against `scan_limit`, which bounds the lock hold.
-    ///
-    /// A segment that cannot be read is an error, so the caller keeps its cursor.
+    /// [`Self::read_from_filtered`] with a per-stream test, `wants`, as in [`Self::plan_read`].
     pub fn read_from_selected(
         &self,
         start_seq: u64,
         limit: usize,
         scan_limit: usize,
-        mut wants: impl FnMut(&str, &SourceId, char) -> bool,
-        mut keep: impl FnMut(&RingEntryView<'_>) -> bool,
+        wants: impl FnMut(&str, &SourceId, char) -> bool,
+        keep: impl FnMut(&RingEntryView<'_>) -> bool,
     ) -> ReadResult {
+        self.plan_read(start_seq, scan_limit, wants)
+            .read(limit, scan_limit, keep)
+    }
+
+    /// Decide, without touching the disk, what a read from `start_seq` has to look at. The plan
+    /// borrows nothing from the ring, so the ring lock can be released before [`ReadPlan::read`].
+    ///
+    /// `wants(station_id, source_id, data_type)` lets a sealed segment be skipped, or entered
+    /// further in; it must accept every stream the read may keep. A skipped segment costs its
+    /// stream count against `scan_limit`.
+    pub fn plan_read(
+        &self,
+        start_seq: u64,
+        scan_limit: usize,
+        mut wants: impl FnMut(&str, &SourceId, char) -> bool,
+    ) -> ReadPlan {
+        let mut plan = ReadPlan {
+            dir: self.path.clone(),
+            steps: Vec::new(),
+            streams: Arc::clone(&self.streams),
+            evicted_upto: Arc::clone(&self.evicted_upto),
+            cursor: self.next_seq,
+        };
         let Some(oldest) = self.oldest_seq() else {
-            return Ok((Vec::new(), self.next_seq));
+            return plan;
         };
         let start = start_seq.max(oldest);
         if start >= self.next_seq {
-            return Ok((Vec::new(), self.next_seq));
+            return plan;
         }
-        let mut out = Vec::new();
+        plan.cursor = start;
         let mut cursor = start;
-        let mut scanned = 0;
+        // Upper bound of what the steps planned so far can scan.
+        let mut planned = 0;
         let open = self.segments.len() - 1;
         let from = self
             .segments
             .partition_point(|s| s.first_seq <= start)
             .saturating_sub(1);
         for (i, seg) in self.segments.iter().enumerate().skip(from) {
-            if out.len() >= limit || scanned >= scan_limit {
+            if planned >= scan_limit {
                 break;
             }
             if seg.count == 0 || seg.last_seq < cursor {
@@ -718,86 +744,27 @@ impl RingBuffer {
                 });
                 let Some(first) = wanted.map(|s| s.first_seq).min() else {
                     cursor = seg.last_seq + 1;
-                    scanned += seg.streams.len();
+                    planned += seg.streams.len();
+                    plan.steps.push(Step::Skip {
+                        cost: seg.streams.len(),
+                        next: cursor,
+                    });
                     continue;
                 };
                 seek = seek.max(first);
             }
-
-            let read_err = |source| RingError::Io {
-                path: segment_path(&self.path, seg.first_seq),
-                source,
-            };
-            let sealed_file;
-            let file = match &self.open_file {
-                Some(file) if i == open => file.as_ref(),
-                _ => match File::open(segment_path(&self.path, seg.first_seq)) {
-                    Ok(file) => {
-                        sealed_file = file;
-                        &sealed_file
-                    }
-                    // Deleted behind our back: its records are gone.
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                        tracing::warn!(segment = seg.first_seq, "ringbuffer segment is missing");
-                        cursor = seg.last_seq + 1;
-                        continue;
-                    }
-                    Err(err) => return Err(read_err(err)),
-                },
-            };
-            let mut full = false;
-            walk_slots(
-                file,
-                seg.seek(seek),
-                seg.bytes,
-                seg.first_seq,
-                |_, slot, record| {
-                    if slot.seq < seek {
-                        return true;
-                    }
-                    if out.len() >= limit || scanned >= scan_limit {
-                        full = true;
-                        return false;
-                    }
-                    scanned += 1;
-                    cursor = slot.seq + 1;
-                    let Some(hdr) = parse_stored(record) else {
-                        return true;
-                    };
-                    let Some(id) = self.streams.lookup(&hdr.source_id) else {
-                        return true;
-                    };
-                    let meta = self.streams.get(id);
-                    let view = RingEntryView {
-                        seq: slot.seq,
-                        start_time: slot.start_time,
-                        end_time: slot.end_time,
-                        station_id: &meta.station_id,
-                        source_id: &meta.source_id,
-                        data_type: slot.data_type,
-                    };
-                    if keep(&view) {
-                        out.push(RingPacket {
-                            seq: slot.seq,
-                            mseed_version: slot.mseed_version,
-                            data_type: slot.data_type,
-                            source_id: (*meta.source_id).clone(),
-                            station_id: meta.station_id.clone(),
-                            start_time: slot.start_time,
-                            end_time: slot.end_time,
-                            raw: record.to_vec(),
-                        });
-                    }
-                    true
-                },
-            )
-            .map_err(read_err)?;
-            if full {
-                break;
-            }
+            planned = planned.saturating_add((seg.last_seq + 1).saturating_sub(seek) as usize);
             cursor = seg.last_seq + 1;
+            plan.steps.push(Step::Read {
+                first_seq: seg.first_seq,
+                open: self.open_file.clone().filter(|_| i == open),
+                from: seg.seek(seek),
+                bytes: seg.bytes,
+                seek,
+                next: cursor,
+            });
         }
-        Ok((out, cursor))
+        plan
     }
 
     /// Interned stream identity count; ids are per-instance and rebuilt on open.
@@ -861,6 +828,141 @@ impl RingBuffer {
 
 /// `(packets, next_cursor_seq)` of a read.
 pub type ReadResult = Result<(Vec<RingPacket>, u64), RingError>;
+
+/// What a read will look at, snapshotted under the ring lock by [`RingBuffer::plan_read`].
+pub struct ReadPlan {
+    dir: PathBuf,
+    steps: Vec<Step>,
+    streams: Arc<StreamInterner>,
+    evicted_upto: Arc<AtomicU64>,
+    /// Where the read starts.
+    cursor: u64,
+}
+
+enum Step {
+    /// A sealed segment without a wanted stream.
+    Skip { cost: usize, next: u64 },
+    Read {
+        first_seq: u64,
+        /// The open segment's descriptor; a sealed one is opened by the read.
+        open: Option<Arc<File>>,
+        from: u64,
+        bytes: u64,
+        seek: u64,
+        next: u64,
+    },
+}
+
+impl ReadPlan {
+    /// Do the disk reads: up to `limit` packets that `keep` accepts, scanning at most
+    /// `scan_limit` records. Returns them with the Sequence to go on from, which can be short of
+    /// the head. A segment evicted since planning ends the read before it, so the next plan sees
+    /// that the reader was lapped.
+    pub fn read(
+        self,
+        limit: usize,
+        scan_limit: usize,
+        mut keep: impl FnMut(&RingEntryView<'_>) -> bool,
+    ) -> ReadResult {
+        let mut out = Vec::new();
+        let mut cursor = self.cursor;
+        let mut scanned = 0;
+        for step in self.steps {
+            if out.len() >= limit || scanned >= scan_limit {
+                break;
+            }
+            let (first_seq, open, from, bytes, seek, next) = match step {
+                Step::Skip { cost, next } => {
+                    scanned += cost;
+                    cursor = next;
+                    continue;
+                }
+                Step::Read {
+                    first_seq,
+                    open,
+                    from,
+                    bytes,
+                    seek,
+                    next,
+                } => (first_seq, open, from, bytes, seek, next),
+            };
+            let read_err = |source| RingError::Io {
+                path: segment_path(&self.dir, first_seq),
+                source,
+            };
+            let file = match open {
+                Some(file) => file,
+                None => match File::open(segment_path(&self.dir, first_seq)) {
+                    Ok(file) => Arc::new(file),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        if first_seq <= self.evicted_upto.load(Ordering::Acquire) {
+                            break;
+                        }
+                        // Deleted behind our back: its records are gone.
+                        tracing::warn!(segment = first_seq, "ringbuffer segment is missing");
+                        cursor = next;
+                        continue;
+                    }
+                    Err(err) => return Err(read_err(err)),
+                },
+            };
+            let mut full = false;
+            walk_slots(&file, from, bytes, first_seq, |_, slot, record| {
+                if slot.seq < seek {
+                    return true;
+                }
+                if out.len() >= limit || scanned >= scan_limit {
+                    full = true;
+                    return false;
+                }
+                scanned += 1;
+                cursor = slot.seq + 1;
+                let Some(hdr) = parse_stored(record) else {
+                    return true;
+                };
+                let Some(id) = self.streams.lookup(&hdr.source_id) else {
+                    return true;
+                };
+                let meta = self.streams.get(id);
+                let view = RingEntryView {
+                    seq: slot.seq,
+                    start_time: slot.start_time,
+                    end_time: slot.end_time,
+                    station_id: &meta.station_id,
+                    source_id: &meta.source_id,
+                    data_type: slot.data_type,
+                };
+                if keep(&view) {
+                    out.push(RingPacket {
+                        seq: slot.seq,
+                        mseed_version: slot.mseed_version,
+                        data_type: slot.data_type,
+                        source_id: (*meta.source_id).clone(),
+                        station_id: meta.station_id.clone(),
+                        start_time: slot.start_time,
+                        end_time: slot.end_time,
+                        raw: record.to_vec(),
+                    });
+                }
+                true
+            })
+            .map_err(read_err)?;
+            if full {
+                break;
+            }
+            cursor = next;
+        }
+        Ok((out, cursor))
+    }
+}
+
+/// Only a new stream copies the table away from the read plans holding it.
+fn intern(streams: &mut Arc<StreamInterner>, sid: &SourceId) -> StreamId {
+    match streams.lookup(sid) {
+        Some(id) => id,
+        None => Arc::make_mut(streams).intern(sid),
+    }
+}
 
 /// What the retained segments hold of a stream: (begin_seq, begin_time, end_time).
 type Remaining = (u64, NsTime, NsTime);
