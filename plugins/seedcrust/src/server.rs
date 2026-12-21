@@ -402,10 +402,11 @@ fn claiming_slot(
 fn record_ring_loss(kind: &'static str, skipped: u64) -> u64 {
     static REQUEST_OLDER: AtomicU64 = AtomicU64::new(0);
     static LAPPED: AtomicU64 = AtomicU64::new(0);
-    let c = if kind == "client_lapped" {
-        &LAPPED
-    } else {
-        &REQUEST_OLDER
+    static STORE_GAP: AtomicU64 = AtomicU64::new(0);
+    let c = match kind {
+        "client_lapped" => &LAPPED,
+        "store_gap" => &STORE_GAP,
+        _ => &REQUEST_OLDER,
     };
     c.fetch_add(skipped, Ordering::Relaxed) + skipped
 }
@@ -1140,8 +1141,21 @@ where
     *slot_claims = claims;
     *resume = position;
     // An unreadable ring must close the session: going on, or sending END, would hide a gap.
-    let (packets, next_cursor) =
+    let (packets, next_cursor, lost) =
         read.map_err(|err| tracing::warn!(%err, peer = %peer, "ringbuffer read failed"))?;
+    // Not an error: failing the read would block the backfill until the segment is evicted.
+    if lost > 0 {
+        let total = record_ring_loss("store_gap", lost);
+        tracing::warn!(
+            kind = "store_gap",
+            skipped = lost,
+            total,
+            peer = %peer,
+            cursor_seq = min_cursor,
+            next_cursor,
+            "ring_loss"
+        );
+    }
 
     // One event per session per lap (keyed on the shared min cursor, not per slot, so a
     // 1,000-station session doesn't log or count the same gap 1,000 times). read_from moves
@@ -1612,6 +1626,13 @@ mod ring_loss_tests {
     fn record_ring_loss_accumulates_per_kind() {
         let a = record_ring_loss("client_lapped", 3);
         assert_eq!(record_ring_loss("client_lapped", 4), a + 4);
+        let g = record_ring_loss("store_gap", 2);
+        assert_eq!(record_ring_loss("store_gap", 1), g + 1);
+        assert_eq!(
+            record_ring_loss("client_lapped", 0),
+            a + 4,
+            "kinds are separate"
+        );
     }
 }
 

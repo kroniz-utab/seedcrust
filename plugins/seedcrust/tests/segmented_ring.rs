@@ -2,6 +2,7 @@
 //! reads and config errors, all through the public API and the ring directory.
 
 use std::fs;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -525,7 +526,7 @@ fn a_planned_read_needs_no_ring_lock_and_survives_eviction() {
     }
     // The planned segments are gone: nothing is read and the cursor stays, so the next read
     // sees that it was lapped.
-    let (pkts, cursor) = stale
+    let (pkts, cursor, _) = stale
         .read(usize::MAX, usize::MAX, &mut None, |_| true)
         .unwrap();
     assert!(pkts.is_empty());
@@ -535,7 +536,7 @@ fn a_planned_read_needs_no_ring_lock_and_survives_eviction() {
     for _ in 0..8 {
         rb.append(&rec("SEG")).unwrap();
     }
-    let (pkts, cursor) = live
+    let (pkts, cursor, _) = live
         .read(usize::MAX, usize::MAX, &mut None, |_| true)
         .unwrap();
     assert_eq!(
@@ -598,7 +599,7 @@ fn a_bounded_read_opens_nothing_past_its_end() {
     let rb = open(&path, 8);
     make_unopenable(&files(&path, "seg")[1]);
 
-    let (pkts, cursor) = rb
+    let (pkts, cursor, _) = rb
         .plan_read(1, usize::MAX, |_, _, _| true)
         .until(5)
         .read(usize::MAX, usize::MAX, &mut None, |_| true)
@@ -624,7 +625,7 @@ fn a_resumed_read_keeps_its_segment_open() {
     let mut got = Vec::new();
     let mut cursor = 1;
     while cursor < rb.next_seq() {
-        let (pkts, next) = rb
+        let (pkts, next, _) = rb
             .plan_read(cursor, 3, all)
             .read(3, 3, &mut resume, |_| true)
             .unwrap();
@@ -637,7 +638,7 @@ fn a_resumed_read_keeps_its_segment_open() {
     }
     assert_eq!(got, (1..=10).collect::<Vec<u64>>());
     // A read that goes back does not use the position left further on.
-    let (pkts, _) = rb
+    let (pkts, _, _) = rb
         .plan_read(5, 3, all)
         .read(3, 3, &mut resume, |_| true)
         .unwrap();
@@ -669,4 +670,127 @@ fn shutdown_refuses_a_sealed_segment_that_is_not_the_indexed_file() {
             "replace_with_dir={replace_with_dir}"
         );
     }
+}
+
+/// Sealed segment 1 lost its last record and the open segment 5 lost everything, as after a
+/// power cut: Sequence 4 is gone and `next_seq` is 5.
+fn lost_tail_before_an_empty_open_segment(path: &Path) -> RingBuffer {
+    {
+        let mut rb = open(path, 8);
+        for _ in 0..5 {
+            rb.append(&rec("SEG")).unwrap();
+        }
+    }
+    let cut = |first: u64, len: usize| {
+        let f = fs::OpenOptions::new()
+            .write(true)
+            .open(path.join(format!("{first:016x}.seg")))
+            .unwrap();
+        f.set_len(len as u64).unwrap();
+    };
+    cut(1, 3 * SLOT);
+    cut(5, 0);
+    open(path, 8)
+}
+
+#[test]
+fn a_read_past_a_lost_tail_reaches_the_head_and_counts_the_loss() {
+    let dir = TempDir::new().unwrap();
+    let rb = lost_tail_before_an_empty_open_segment(&dir.path().join("ring"));
+    assert_eq!(rb.next_seq(), 5);
+    let all = |_: &str, _: &SourceId, _: char| true;
+    let (pkts, cursor, lost) = rb
+        .plan_read(1, 64, all)
+        .read(64, 64, &mut None, |_| true)
+        .unwrap();
+    assert_eq!(pkts.len(), 3);
+    // Sequence 4 is not coming back: the reader must not be left asking for it.
+    assert_eq!((cursor, lost), (5, 1));
+    let (pkts, cursor, lost) = rb
+        .plan_read(4, 64, all)
+        .read(64, 64, &mut None, |_| true)
+        .unwrap();
+    assert_eq!((pkts.len(), cursor, lost), (0, 5, 1));
+}
+
+#[test]
+fn damaged_slots_inside_a_segment_are_counted_as_lost_once() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("ring");
+    let mut rb = open(&path, 8);
+    for _ in 0..12 {
+        rb.append(&rec("SEG")).unwrap();
+    }
+    // Sequence 2 (middle), 8 (last of a sealed segment) and 9 (first of the open one): flip a
+    // payload byte, so the checksum fails.
+    for (first, slot) in [(1u64, 1usize), (5, 3), (9, 0)] {
+        let f = fs::OpenOptions::new()
+            .write(true)
+            .open(path.join(format!("{first:016x}.seg")))
+            .unwrap();
+        f.write_all_at(&[0xFF], (slot * SLOT + 100) as u64).unwrap();
+    }
+    let all = |_: &str, _: &SourceId, _: char| true;
+    for batch in [64, 2] {
+        let (mut cursor, mut lost_total, mut got) = (1, 0, Vec::new());
+        let mut resume = None;
+        while cursor < rb.next_seq() {
+            let (pkts, next, lost) = rb
+                .plan_read(cursor, batch, all)
+                .read(batch, batch, &mut resume, |_| true)
+                .unwrap();
+            got.extend(pkts.iter().map(|p| p.seq));
+            lost_total += lost;
+            cursor = next;
+        }
+        assert_eq!(got, [1, 3, 4, 5, 6, 7, 10, 11, 12], "batch {batch}");
+        assert_eq!((cursor, lost_total), (13, 3), "batch {batch}");
+    }
+}
+
+/// A FETCH over a ring whose lost tail leaves the reader short of the head must still end.
+#[tokio::test]
+async fn fetch_over_a_lost_tail_ends() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("ring");
+    let seg = 16 * 1024; // 29 slots
+    {
+        let mut rb = RingBuffer::open_with_segment_bytes(&path, 8 * seg, seg).unwrap();
+        for _ in 0..30 {
+            rb.append(&rec("AAA")).unwrap();
+        }
+    }
+    let cut = |first: u64, len: usize| {
+        let f = fs::OpenOptions::new()
+            .write(true)
+            .open(path.join(format!("{first:016x}.seg")))
+            .unwrap();
+        f.set_len(len as u64).unwrap();
+    };
+    cut(1, 28 * SLOT);
+    cut(30, 0);
+
+    let root = crust_config::CrustRoot::from_path(dir.path()).unwrap();
+    crust_config::init_root(&root).unwrap();
+    let mut cfg = SeedcrustConfig::default();
+    cfg.server.bind_addr = "127.0.0.1".into();
+    cfg.server.port = 0;
+    cfg.shm.enabled = false;
+    cfg.ringbuffer.path = path.to_string_lossy().into_owned();
+    cfg.ringbuffer.size_bytes = 8 * seg;
+    cfg.ringbuffer.segment_bytes = seg;
+    let svc = SeedcrustService::start(cfg, &root, None).await.unwrap();
+    let mut tcp = tokio::net::TcpStream::connect(svc.tcp_addr).await.unwrap();
+    tcp.write_all(b"STATION AAA XX\r\nFETCH 000001\r\nEND\r\n")
+        .await
+        .unwrap();
+    let mut out = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), tcp.read_to_end(&mut out))
+        .await
+        .expect("FETCH never ended")
+        .unwrap();
+    assert!(out.ends_with(b"END"));
+    // Two `OK\r\n` replies, 28 records of 8 + 512 bytes, `END`.
+    assert_eq!(out.len(), 2 * 4 + 28 * 520 + 3);
 }

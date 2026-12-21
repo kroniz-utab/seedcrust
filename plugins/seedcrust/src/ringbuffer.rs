@@ -692,8 +692,10 @@ impl RingBuffer {
         wants: impl FnMut(&str, &SourceId, char) -> bool,
         keep: impl FnMut(&RingEntryView<'_>) -> bool,
     ) -> ReadResult {
-        self.plan_read(start_seq, scan_limit, wants)
-            .read(limit, scan_limit, &mut None, keep)
+        let (pkts, cursor, _) = self
+            .plan_read(start_seq, scan_limit, wants)
+            .read(limit, scan_limit, &mut None, keep)?;
+        Ok((pkts, cursor))
     }
 
     /// Decide, without touching the disk, what a read from `start_seq` has to look at. The plan
@@ -715,6 +717,7 @@ impl RingBuffer {
             evicted_upto: Arc::clone(&self.evicted_upto),
             cursor: self.next_seq,
             end: u64::MAX,
+            head: None,
         };
         let Some(oldest) = self.oldest_seq() else {
             return plan;
@@ -732,8 +735,10 @@ impl RingBuffer {
             .segments
             .partition_point(|s| s.first_seq <= start)
             .saturating_sub(1);
+        let mut complete = true;
         for (i, seg) in self.segments.iter().enumerate().skip(from) {
             if planned >= scan_limit {
+                complete = false;
                 break;
             }
             if seg.count == 0 || seg.last_seq < cursor {
@@ -751,6 +756,7 @@ impl RingBuffer {
                     planned += seg.streams.len();
                     plan.steps.push(Step::Skip {
                         cost: seg.streams.len(),
+                        first: seg.first_record_seq().unwrap_or(cursor),
                         next: cursor,
                     });
                     continue;
@@ -768,6 +774,8 @@ impl RingBuffer {
                 next: cursor,
             });
         }
+        // The steps reach the head: what they do not return is lost, not still to come.
+        plan.head = complete.then_some(self.next_seq);
         plan
     }
 
@@ -874,6 +882,8 @@ pub struct ReadPlan {
     cursor: u64,
     /// Exclusive: see [`Self::until`].
     end: u64,
+    /// `next_seq` at planning, when the steps run up to it.
+    head: Option<u64>,
 }
 
 /// Where a reader stopped, so its next batch goes on from there instead of opening the segment
@@ -888,7 +898,7 @@ pub struct ReadResume {
 
 enum Step {
     /// A sealed segment without a wanted stream.
-    Skip { cost: usize, next: u64 },
+    Skip { cost: usize, first: u64, next: u64 },
     Read {
         first_seq: u64,
         /// The open segment's descriptor; a sealed one is opened by the read.
@@ -912,28 +922,41 @@ impl ReadPlan {
     /// `scan_limit` records. Returns them with the Sequence to go on from, which can be short of
     /// the head. A segment evicted since planning ends the read before it, so the next plan sees
     /// that the reader was lapped. A reader keeps `resume` between its batches (`None` to start).
+    ///
+    /// The third value counts Sequences that the store should hold between the start and the
+    /// returned cursor but does not (damaged slots, a tail lost in a crash); the cursor moves
+    /// over them, since they are not coming back.
     pub fn read(
         self,
         limit: usize,
         scan_limit: usize,
         resume: &mut Option<ReadResume>,
         mut keep: impl FnMut(&RingEntryView<'_>) -> bool,
-    ) -> ReadResult {
+    ) -> Result<(Vec<RingPacket>, u64, u64), RingError> {
         let mut out = Vec::new();
+        let mut lost = 0;
         let mut cursor = self.cursor;
+        // Sequences are dense in the store: the one the next slot must carry, up to which
+        // everything is accounted for.
+        let mut expected = self.cursor;
         let mut scanned = 0;
+        let mut exhausted = true;
         for step in self.steps {
             if out.len() >= limit || scanned >= scan_limit {
+                exhausted = false;
                 break;
             }
             let (first_seq, open, mut from, bytes, seek, next) = match step {
-                Step::Skip { cost, next } => {
+                Step::Skip { cost, first, next } => {
                     scanned += cost;
+                    lost += first.saturating_sub(expected);
                     cursor = next;
+                    expected = next;
                     continue;
                 }
                 Step::Read { first_seq, .. } if first_seq >= self.end => {
                     cursor = cursor.max(self.end);
+                    exhausted = false;
                     break;
                 }
                 Step::Read {
@@ -965,6 +988,7 @@ impl ReadPlan {
                         if err.kind() == io::ErrorKind::NotFound
                             && first_seq <= self.evicted_upto.load(Ordering::Acquire) =>
                     {
+                        exhausted = false;
                         break;
                     }
                     Err(err) => return Err(read_err(err)),
@@ -976,12 +1000,18 @@ impl ReadPlan {
                 if slot.seq >= self.end {
                     return false;
                 }
-                if slot.seq < seek {
-                    return true;
-                }
-                if out.len() >= limit || scanned >= scan_limit {
+                if slot.seq >= seek && (out.len() >= limit || scanned >= scan_limit) {
                     full = true;
                     return false;
+                }
+                // After the stop above, so a gap before a slot left for the next batch is
+                // counted by that batch only.
+                if slot.seq >= expected {
+                    lost += slot.seq - expected;
+                    expected = slot.seq + 1;
+                }
+                if slot.seq < seek {
+                    return true;
                 }
                 scanned += 1;
                 cursor = slot.seq + 1;
@@ -1025,11 +1055,22 @@ impl ReadPlan {
                 });
             }
             if full {
+                exhausted = false;
                 break;
             }
+            // The segment ends short of what its index says it holds.
+            let end = next.min(self.end);
+            lost += end.saturating_sub(expected);
+            expected = expected.max(end);
             cursor = next;
         }
-        Ok((out, cursor))
+        // Nothing planned lies between the last step and the head.
+        if let (true, Some(head)) = (exhausted, self.head) {
+            let end = head.min(self.end);
+            lost += end.saturating_sub(expected);
+            cursor = cursor.max(end);
+        }
+        Ok((out, cursor, lost))
     }
 }
 
