@@ -303,6 +303,16 @@ impl RingBuffer {
         Ok(rb)
     }
 
+    /// Whether the ring that `m` described is the one just loaded. Not when it is new (or
+    /// emptied), or when Sequences already handed out may be reused: clients must then not trust
+    /// their old watermarks.
+    fn keeps_epoch(&self, m: &Meta, boot_id: &str) -> bool {
+        m.epoch != 0
+            && self.next_seq >= m.clean_next_seq
+            && !(self.recovered_from_scan && self.next_seq == 1)
+            && !(self.recovered_from_scan && !same_boot(&m.boot_id, boot_id))
+    }
+
     /// Rebuild the index: sealed segments from their sidecars, the open one by scanning it.
     fn load(&mut self) -> io::Result<()> {
         let mut firsts = Vec::new();
@@ -319,41 +329,7 @@ impl RingBuffer {
 
         for (i, &first_seq) in firsts.iter().enumerate() {
             let open = i + 1 == firsts.len();
-            let file = OpenOptions::new()
-                .read(true)
-                .write(open)
-                .open(segment_path(&self.path, first_seq))?;
-            let file_len = file.metadata()?.len();
-            if open {
-                // Written again when it is sealed.
-                let _ = fs::remove_file(sidecar_path(&self.path, first_seq));
-            }
-            let streams = Arc::make_mut(&mut self.streams);
-            let sidecar = (!open)
-                .then(|| {
-                    Segment::from_sidecar(&self.path, first_seq, file_len, |s| streams.intern(s))
-                })
-                .flatten();
-            let seg = match sidecar {
-                Some(seg) => seg,
-                None => {
-                    let (mut seg, slots) = self.scan(&file, first_seq, file_len)?;
-                    if open {
-                        // Drop a torn tail so later appends start on clean bytes.
-                        if seg.bytes < file_len {
-                            file.set_len(seg.bytes)?;
-                        }
-                        self.open_slots = slots;
-                        self.flushed = seg.bytes;
-                    } else {
-                        // Keep the real length: a damaged tail still counts towards the budget.
-                        seg.bytes = file_len;
-                        seg.seal();
-                        self.save_sidecar(&seg);
-                    }
-                    seg
-                }
-            };
+            let (seg, file) = self.load_segment(first_seq, open)?;
             for s in &seg.streams {
                 if add_station_stats(&mut self.stations, self.streams.get(s.id), s) {
                     self.unordered.insert(s.id, seg.last_seq);
@@ -384,17 +360,8 @@ impl RingBuffer {
         let on_disk = !self.recovered_from_scan;
         self.segments.iter_mut().for_each(|s| s.synced = on_disk);
         let boot_id = current_boot_id();
-        self.epoch = match meta {
-            // The ring is new (or emptied), or Sequences already handed out may be reused:
-            // clients must not trust old watermarks.
-            Some(m)
-                if m.epoch != 0
-                    && self.next_seq >= m.clean_next_seq
-                    && !(self.recovered_from_scan && self.next_seq == 1)
-                    && !(self.recovered_from_scan && !same_boot(&m.boot_id, &boot_id)) =>
-            {
-                m.epoch
-            }
+        self.epoch = match &meta {
+            Some(m) if self.keeps_epoch(m, &boot_id) => m.epoch,
             _ => new_epoch(),
         };
         // Durable "running" marker, so any unclean stop is seen as one at the next start.
@@ -405,6 +372,42 @@ impl RingBuffer {
         };
         write_meta(&self.path, &meta, true)?;
         Ok(())
+    }
+
+    /// One segment's index, from its sidecar when it is sealed and has a good one, else by
+    /// scanning it. The open one is also trimmed of a torn tail; its file comes back too.
+    fn load_segment(&mut self, first_seq: u64, open: bool) -> io::Result<(Segment, File)> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(open)
+            .open(segment_path(&self.path, first_seq))?;
+        let file_len = file.metadata()?.len();
+        if open {
+            // Written again when it is sealed.
+            let _ = fs::remove_file(sidecar_path(&self.path, first_seq));
+        }
+        let streams = Arc::make_mut(&mut self.streams);
+        let sidecar = (!open)
+            .then(|| Segment::from_sidecar(&self.path, first_seq, file_len, |s| streams.intern(s)))
+            .flatten();
+        if let Some(seg) = sidecar {
+            return Ok((seg, file));
+        }
+        let (mut seg, slots) = self.scan(&file, first_seq, file_len)?;
+        if open {
+            // Drop a torn tail so later appends start on clean bytes.
+            if seg.bytes < file_len {
+                file.set_len(seg.bytes)?;
+            }
+            self.open_slots = slots;
+            self.flushed = seg.bytes;
+        } else {
+            // Keep the real length: a damaged tail still counts towards the budget.
+            seg.bytes = file_len;
+            seg.seal();
+            self.save_sidecar(&seg);
+        }
+        Ok((seg, file))
     }
 
     fn scan(
@@ -437,7 +440,9 @@ impl RingBuffer {
         &self.path
     }
 
-    /// Identity of this ring's sequence space; changes whenever `next_seq` restarts at 1.
+    /// Identity of this ring's sequence space. Changes whenever `next_seq` restarts at 1, after an
+    /// unclean stop across a reboot (Sequences already handed out may be lost), and after a
+    /// shutdown whose sync failed.
     pub fn epoch(&self) -> u64 {
         self.epoch
     }
@@ -706,23 +711,13 @@ impl RingBuffer {
 
     /// Read up to `limit` packets starting at `start_seq`, returning `(packets, next_cursor_seq)`.
     pub fn read_from(&self, start_seq: u64, limit: usize) -> ReadResult {
-        self.read_from_filtered(start_seq, limit, limit, |_| true)
+        self.read_from_selected(start_seq, limit, limit, |_, _, _| true, |_| true)
     }
 
     /// Read up to `limit` packets that `keep` accepts, scanning at most `scan_limit` records
-    /// from `start_seq`. `keep` runs under the caller's ring lock and only accepted records'
-    /// payloads are copied. The cursor moves past every scanned record, accepted or not.
-    pub fn read_from_filtered(
-        &self,
-        start_seq: u64,
-        limit: usize,
-        scan_limit: usize,
-        keep: impl FnMut(&RingEntryView<'_>) -> bool,
-    ) -> ReadResult {
-        self.read_from_selected(start_seq, limit, scan_limit, |_, _, _| true, keep)
-    }
-
-    /// [`Self::read_from_filtered`] with a per-stream test, `wants`, as in [`Self::plan_read`].
+    /// from `start_seq`, with a per-stream test, `wants`, as in [`Self::plan_read`]. Only
+    /// accepted records' payloads are copied. The cursor moves past every scanned record,
+    /// accepted or not.
     pub fn read_from_selected(
         &self,
         start_seq: u64,
@@ -981,6 +976,24 @@ enum Step {
 }
 
 impl ReadPlan {
+    /// The descriptor `held` or the segment's file; `None` when the segment was evicted since
+    /// planning. A segment that is still indexed but missing has lost records: an error.
+    fn step_file(&self, first_seq: u64, held: Option<Arc<File>>) -> io::Result<Option<Arc<File>>> {
+        if held.is_some() {
+            return Ok(held);
+        }
+        match File::open(segment_path(&self.dir, first_seq)) {
+            Ok(file) => Ok(Some(Arc::new(file))),
+            Err(err)
+                if err.kind() == io::ErrorKind::NotFound
+                    && first_seq <= self.evicted_upto.load(Ordering::Acquire) =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     /// Stop before the Sequence `end`: no record at or after it is returned, and no segment that
     /// starts there is opened. The cursor of a read that got that far is at least `end`.
     pub fn until(mut self, end: u64) -> Self {
@@ -997,7 +1010,7 @@ impl ReadPlan {
     /// returned cursor but does not (damaged slots, a tail lost in a crash); the cursor moves
     /// over them, since they are not coming back.
     pub fn read(
-        self,
+        mut self,
         limit: usize,
         scan_limit: usize,
         resume: &mut Option<ReadResume>,
@@ -1011,7 +1024,7 @@ impl ReadPlan {
         let mut expected = self.cursor;
         let mut scanned = 0;
         let mut exhausted = true;
-        for step in self.steps {
+        for step in std::mem::take(&mut self.steps) {
             if out.len() >= limit || scanned >= scan_limit {
                 exhausted = false;
                 break;
@@ -1049,20 +1062,10 @@ impl ReadPlan {
             {
                 from = from.max(r.offset);
             }
-            let file = match open.or_else(|| resumed.map(|r| Arc::clone(&r.file))) {
-                Some(file) => file,
-                None => match File::open(segment_path(&self.dir, first_seq)) {
-                    Ok(file) => Arc::new(file),
-                    // Evicted since planning. One still indexed has lost records: an error.
-                    Err(err)
-                        if err.kind() == io::ErrorKind::NotFound
-                            && first_seq <= self.evicted_upto.load(Ordering::Acquire) =>
-                    {
-                        exhausted = false;
-                        break;
-                    }
-                    Err(err) => return Err(read_err(err)),
-                },
+            let held = open.or_else(|| resumed.map(|r| Arc::clone(&r.file)));
+            let Some(file) = self.step_file(first_seq, held).map_err(read_err)? else {
+                exhausted = false;
+                break;
             };
             let mut stopped = None;
             let mut full = false;
@@ -1492,7 +1495,7 @@ mod tests {
             let mut rb = RingBuffer::open_or_create(&path, 32 * 1024).unwrap();
             assert!(!rb.recovered_from_scan());
             assert_eq!(rb.epoch(), epoch);
-            // Dropped without graceful_shutdown: header stays FLAG_DIRTY.
+            // Dropped without graceful_shutdown: `meta` keeps its running marker.
             rb.append(&rec).unwrap();
         }
         let rb = RingBuffer::open_or_create(&path, 32 * 1024).unwrap();
@@ -1858,7 +1861,7 @@ mod tests {
                 let pkt = rb.append(rec).unwrap();
                 originals.push((pkt.seq, pkt.station_id, pkt.raw));
             }
-            // Drop without graceful_shutdown: header stays FLAG_DIRTY.
+            // Drop without graceful_shutdown: `meta` keeps its running marker.
         }
         let rb = RingBuffer::open_or_create(&path, 32 * 1024).unwrap();
         assert!(rb.recovered_from_scan());
@@ -1960,12 +1963,12 @@ mod tests {
             rb.append(rec).unwrap();
         }
         let (pkts, cursor) = rb
-            .read_from_filtered(1, 64, 64, |e| e.station_id == "XX_A")
+            .read_from_selected(1, 64, 64, |_, _, _| true, |e| e.station_id == "XX_A")
             .unwrap();
         assert_eq!(pkts.iter().map(|p| p.seq).collect::<Vec<_>>(), vec![1, 3]);
         assert_eq!(cursor, 6);
         let (empty, head_cursor) = rb
-            .read_from_filtered(6, 64, 64, |e| e.station_id == "XX_A")
+            .read_from_selected(6, 64, 64, |_, _, _| true, |e| e.station_id == "XX_A")
             .unwrap();
         assert!(empty.is_empty());
         assert_eq!(head_cursor, 6);
@@ -1980,7 +1983,7 @@ mod tests {
             rb.append(rec).unwrap();
         }
         let (pkts, cursor) = rb
-            .read_from_filtered(1, 64, 64, |e| e.station_id == "XX_A")
+            .read_from_selected(1, 64, 64, |_, _, _| true, |e| e.station_id == "XX_A")
             .unwrap();
         assert_eq!(pkts.iter().map(|p| p.seq).collect::<Vec<_>>(), vec![1, 3]);
         assert_eq!(
@@ -2001,17 +2004,23 @@ mod tests {
         rb.append(&a).unwrap();
         let mut calls = 0;
         let (pkts, cursor) = rb
-            .read_from_filtered(1, 64, 4, |e| {
-                calls += 1;
-                e.station_id == "XX_A"
-            })
+            .read_from_selected(
+                1,
+                64,
+                4,
+                |_, _, _| true,
+                |e| {
+                    calls += 1;
+                    e.station_id == "XX_A"
+                },
+            )
             .unwrap();
         assert!(pkts.is_empty());
         assert_eq!(calls, 4);
         assert_eq!(cursor, 5);
         // Third call starting at 9 reaches A (seq 11).
         let (pkts, cursor) = rb
-            .read_from_filtered(9, 64, 4, |e| e.station_id == "XX_A")
+            .read_from_selected(9, 64, 4, |_, _, _| true, |e| e.station_id == "XX_A")
             .unwrap();
         assert_eq!(pkts.iter().map(|p| p.seq).collect::<Vec<_>>(), vec![11]);
         assert_eq!(cursor, 12);
@@ -2026,10 +2035,16 @@ mod tests {
         }
         let mut calls = 0;
         let (pkts, cursor) = rb
-            .read_from_filtered(1, 2, 64, |_| {
-                calls += 1;
-                true
-            })
+            .read_from_selected(
+                1,
+                2,
+                64,
+                |_, _, _| true,
+                |_| {
+                    calls += 1;
+                    true
+                },
+            )
             .unwrap();
         assert_eq!(pkts.iter().map(|p| p.seq).collect::<Vec<_>>(), vec![1, 2]);
         assert_eq!(cursor, 3);
@@ -2048,18 +2063,22 @@ mod tests {
         let head = rb.next_seq();
         assert!(oldest > 1);
         // A start below oldest reads from oldest.
-        let (pkts, _) = rb.read_from_filtered(0, 4, 4, |_| true).unwrap();
+        let (pkts, _) = rb
+            .read_from_selected(0, 4, 4, |_, _, _| true, |_| true)
+            .unwrap();
         assert_eq!(pkts.first().map(|p| p.seq), Some(oldest));
         // A start at or past the head reads nothing and returns the head.
         for start in [head, head + 10] {
-            let (pkts, cursor) = rb.read_from_filtered(start, 4, 4, |_| true).unwrap();
+            let (pkts, cursor) = rb
+                .read_from_selected(start, 4, 4, |_, _, _| true, |_| true)
+                .unwrap();
             assert!(pkts.is_empty());
             assert_eq!(cursor, head);
         }
         // Keep-all with scan_limit == limit is exactly read_from, including limit 0.
         for (start, limit) in [(oldest, 3), (oldest + 5, 7), (oldest, 0)] {
             let filtered = rb
-                .read_from_filtered(start, limit, limit, |_| true)
+                .read_from_selected(start, limit, limit, |_, _, _| true, |_| true)
                 .unwrap();
             let plain = rb.read_from(start, limit).unwrap();
             assert_eq!(

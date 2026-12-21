@@ -88,3 +88,60 @@ fn eviction_and_startup_trim_stay_cheap_at_256_segments_of_3900_streams() {
         with - without
     );
 }
+
+fn rss_anon_mib() -> f64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let kib: f64 = status
+        .lines()
+        .find_map(|l| l.strip_prefix("RssAnon:"))
+        .and_then(|v| v.trim().trim_end_matches(" kB").parse().ok())
+        .unwrap();
+    kib / 1024.0
+}
+
+/// Fill a ring of `RING_SCALE_GIB` (default 4) GiB with the records of 3,900 streams, ticking
+/// the flush task's work every 250,000 records, then time a shutdown and a restart.
+#[test]
+#[ignore = "writes RING_SCALE_GIB of data; run in release"]
+fn fill_then_shut_down_and_restart() {
+    let gib: usize = std::env::var("RING_SCALE_GIB").map_or(4, |v| v.parse().unwrap());
+    let size = gib << 30;
+    let segment = seedcrust::ringbuffer::auto_segment_bytes(size);
+    let dir = scratch();
+    let path = dir.path().join("ring");
+    let mut rb = RingBuffer::open_with_segment_bytes(&path, size, segment).unwrap();
+    let records = size / SLOT - segment / SLOT;
+    let t = Instant::now();
+    for i in 0..records {
+        rb.append(&rec(i % STREAMS, i / STREAMS)).unwrap();
+        if i % 250_000 == 249_999 {
+            let synced: Vec<u64> = rb
+                .take_writeback()
+                .into_iter()
+                .filter_map(|w| w.flush().unwrap())
+                .collect();
+            rb.mark_synced(&synced);
+        }
+    }
+    println!(
+        "{gib} GiB, {} MiB segments: {records} records in {:.0} s, RssAnon {:.0} MiB",
+        segment >> 20,
+        t.elapsed().as_secs_f64(),
+        rss_anon_mib()
+    );
+    let t = Instant::now();
+    rb.graceful_shutdown().unwrap();
+    println!(
+        "shutdown right after the fill: {:.2} s",
+        t.elapsed().as_secs_f64()
+    );
+    drop(rb);
+    let t = Instant::now();
+    let rb = RingBuffer::open_with_segment_bytes(&path, size, segment).unwrap();
+    println!(
+        "restart (page cache warm): {:.2} s, {} records, RssAnon {:.0} MiB",
+        t.elapsed().as_secs_f64(),
+        rb.len(),
+        rss_anon_mib()
+    );
+}

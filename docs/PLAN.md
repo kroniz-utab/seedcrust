@@ -42,7 +42,7 @@ seedcrust/
 
 ### 3.1 Co-Located Acquisition vs. Distributed Processing-Only Nodes
 
-- **Acquisition Node**: Installs `crustcomp` + `seedcrust` (plus optionally `crustarc` and `crust-watcher`, or `--bundle acquisition@seedcrust`). `seedcrust` persists incoming records in `$CRUSTCOMP_ROOT/var/data/seedcrust/ring.bin`, publishes lock-free `WaveformEnvelope` frames over `$CRUSTCOMP_ROOT/var/run/seedcrust-waveforms.shm` (`crust-ipc` `TOPIC_WAVEFORM`), and serves SeedLink v3.1/v4.0 on TCP `18000` (plus opt-in TLS `18500`).
+- **Acquisition Node**: Installs `crustcomp` + `seedcrust` (plus optionally `crustarc` and `crust-watcher`, or `--bundle acquisition@seedcrust`). `seedcrust` persists incoming records in the segmented Ringbuffer directory `$CRUSTCOMP_ROOT/var/data/seedcrust/ring/`, publishes lock-free `WaveformEnvelope` frames over `$CRUSTCOMP_ROOT/var/run/seedcrust-waveforms.shm` (`crust-ipc` `TOPIC_WAVEFORM`), and serves SeedLink v3.1/v4.0 on TCP `18000` (plus opt-in TLS `18500`).
 - **Processing-Only Node (No `seedcrust` Required)**: Installs only `crustcomp` + processing Plugins (or standalone `crustarc`/`crust-watcher`). Consumers import `crust-recordstream` and pull waveforms remotely from the Acquisition Node's `seedcrust` over `slink://acq-host:18000` or `slinks://acq-host:18500` (with optional `AUTH USERPASS`/`JWT` and `ScopeFilter`).
 - **All-in-One Node**: Consumers using `crust-recordstream` with `source = "auto"` automatically attach to local `shm://` for zero-copy reads (falling back to local SeedLink `FETCH`/`DATA` backfill on `ReadOutcome::OverrunGap`), or switch to remote `slinks://` with zero code changes.
 
@@ -80,7 +80,7 @@ All active implementation happens on `development`, promoting to `nightly` (beta
 - Implement `crates/crust-recordstream`: canonical `TOPIC_WAVEFORM` `WaveformEnvelope` framing, unified async `RecordStream` client (`shm://` + `OverrunGap` SeedLink backfill, `slink://`, `slinks://`, `auto`), reconnect backoff, and legacy + `#V2` State File reader/writer.
 
 ### Wave S3 — `plugins/seedcrust` ([Issue #12](https://github.com/kroniz-utab/seedcrust/issues/12), blocked by #11)
-- Unified persistent `mmap` Ringbuffer (`var/data/seedcrust/ring.bin`, 64-bit monotonic `Sequence`, crash-safe index rebuild) and non-blocking SPMC `ShmRingWriter` egress (`var/run/seedcrust-waveforms.shm`).
+- Unified persistent segmented Ringbuffer (a directory of segment files under `var/data/seedcrust/ring/`, appended with plain writes and evicted a segment at a time, 64-bit monotonic `Sequence`, crash-safe index rebuild; [ADR-0014](adr/0014-segmented-ringbuffer-storage.md)) and non-blocking SPMC `ShmRingWriter` egress (`var/run/seedcrust-waveforms.shm`).
 - Dual-version TCP `18000` + opt-in `tokio-rustls` TLS `18500` server with `AUTH USERPASS|JWT`, v3->v2 repacking, and strict `ScopeFilter`/`AssignStations` live enforcement.
 - Native `Driver` trait (`chain`, `mseedscan`, `mseedfifo`) + opt-in clean-room `fd 63` `legacy_pipe` Driver (`PluginMSEEDPacket`/`PluginLogPacket`, verified against `reference/seedlink/libs/plugin/plugin.c`).
 
