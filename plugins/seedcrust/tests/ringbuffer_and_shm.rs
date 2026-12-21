@@ -419,7 +419,7 @@ fn flush(rb: &mut RingBuffer) -> usize {
     let writebacks = rb.take_writeback();
     let count = writebacks.len();
     for writeback in writebacks {
-        writeback.start().unwrap();
+        writeback.flush().unwrap();
     }
     count
 }

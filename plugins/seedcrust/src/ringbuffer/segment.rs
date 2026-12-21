@@ -188,6 +188,8 @@ pub(super) struct Segment {
     pub count: u64,
     pub last_seq: u64,
     pub streams: Vec<SegStream>,
+    /// Known to be on disk, as of an `fdatasync` after its last write.
+    pub synced: bool,
     /// `(seq - first_seq, offset)`.
     checkpoints: Vec<(u32, u32)>,
 }
@@ -200,6 +202,7 @@ impl Segment {
             count: 0,
             last_seq: 0,
             streams: Vec::new(),
+            synced: false,
             checkpoints: Vec::new(),
         }
     }

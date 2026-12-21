@@ -26,7 +26,7 @@ use tokio::task::JoinHandle;
 
 use crate::config::SeedcrustConfig;
 use crate::drivers::DriverManager;
-use crate::ringbuffer::{RingBuffer, Writeback};
+use crate::ringbuffer::RingBuffer;
 use crate::scope::ScopeState;
 use crate::server::{
     SeedcrustRuntimeSnapshot, ServerState, build_tls_acceptor, current_utc_iso, run_listener,
@@ -201,16 +201,29 @@ impl SeedcrustService {
                                 .map(|mut guard| guard.take_writeback())
                                 .unwrap_or_default();
                             // Outside the ring lock: it can block while the disk queue is full.
-                            if !writebacks.is_empty()
-                                && let Ok(Err(err)) = tokio::task::spawn_blocking(move || {
-                                    writebacks
-                                        .into_iter()
-                                        .map(Writeback::start)
-                                        .fold(Ok(()), Result::and)
-                                })
-                                .await
-                            {
+                            if writebacks.is_empty() {
+                                continue;
+                            }
+                            // A sealed segment is synced here, once, so shutdown has little left.
+                            let Ok((synced, res)) = tokio::task::spawn_blocking(move || {
+                                let (mut synced, mut res) = (Vec::new(), Ok(()));
+                                for w in writebacks {
+                                    match w.flush() {
+                                        Ok(first_seq) => synced.extend(first_seq),
+                                        Err(err) => res = Err(err),
+                                    }
+                                }
+                                (synced, res)
+                            })
+                            .await
+                            else {
+                                continue;
+                            };
+                            if let Err(err) = res {
                                 log_structured("WARN", "seedcrust", &format!("ringbuffer flush error: {err}"));
+                            }
+                            if let Ok(mut guard) = ring_flush.write() {
+                                guard.mark_synced(&synced);
                             }
                         }
                     }

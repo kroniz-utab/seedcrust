@@ -905,3 +905,44 @@ fn stream_stats_survive_eviction_with_out_of_order_and_vanishing_streams() {
         assert_eq!(got, want, "after reopen, round {i}");
     }
 }
+
+/// The flush task syncs each sealed segment once, outside the ring lock; shutdown then has only
+/// what it left, and the open segment, to sync.
+#[test]
+fn shutdown_syncs_only_the_segments_the_flush_task_left() {
+    let dir = TempDir::new().unwrap();
+    let mut rb = open(&dir.path().join("ring"), 8);
+    for _ in 0..10 {
+        rb.append(&rec("SEG")).unwrap();
+    }
+    let tick = |rb: &mut RingBuffer| {
+        let synced: Vec<u64> = rb
+            .take_writeback()
+            .into_iter()
+            .filter_map(|w| w.flush().unwrap())
+            .collect();
+        rb.mark_synced(&synced);
+        synced
+    };
+    // Segments 1 and 5 are sealed; the open one is never done before shutdown.
+    assert_eq!(tick(&mut rb), [1, 5]);
+    assert!(tick(&mut rb).is_empty(), "each sealed segment once");
+    let err = rb
+        .graceful_shutdown_before(Instant::now())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("1 segments"), "{err}");
+    drop(rb);
+
+    // A start after an unclean stop cannot know that, a start after a clean one does.
+    let left = |path: &Path| {
+        open(path, 8)
+            .graceful_shutdown_before(Instant::now())
+            .unwrap_err()
+            .to_string()
+    };
+    let path = dir.path().join("ring");
+    assert!(left(&path).contains("3 segments"));
+    open(&path, 8).graceful_shutdown().unwrap();
+    assert!(left(&path).contains("1 segments"));
+}

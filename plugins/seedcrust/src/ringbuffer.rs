@@ -148,18 +148,31 @@ pub struct StationRingStats {
     pub streams: BTreeMap<(String, String, char), StreamRingStats>,
 }
 
-/// Writeback of the open segment's new bytes, started outside the ring lock.
+/// Writeback of a segment's new bytes, started outside the ring lock.
 pub struct Writeback {
     file: Arc<File>,
     offset: u64,
     len: u64,
+    /// First Sequence of the segment, when it is sealed: nothing is written to it any more.
+    sealed: Option<u64>,
 }
 
 impl Writeback {
-    /// Ask the kernel to start writing the range back, without waiting for it.
-    pub fn start(self) -> io::Result<()> {
+    /// Ask the kernel to start writing the range back, without waiting for it; for a sealed
+    /// segment also wait until all of it is on disk, and return its first Sequence for
+    /// [`RingBuffer::mark_synced`].
+    pub fn flush(self) -> io::Result<Option<u64>> {
+        self.start()?;
+        let Some(first_seq) = self.sealed else {
+            return Ok(None);
+        };
+        self.file.sync_data()?;
+        Ok(Some(first_seq))
+    }
+
+    fn start(&self) -> io::Result<()> {
         #[cfg(target_os = "linux")]
-        {
+        if self.len > 0 {
             use std::os::fd::AsRawFd;
             // SAFETY: the descriptor stays open for the call, which touches no user memory.
             let rc = unsafe {
@@ -174,8 +187,6 @@ impl Writeback {
                 return Err(io::Error::last_os_error());
             }
         }
-        #[cfg(not(target_os = "linux"))]
-        let _ = (self.file, self.offset, self.len);
         Ok(())
     }
 }
@@ -193,8 +204,8 @@ pub struct RingBuffer {
     open_slots: StreamSlots,
     /// Bytes of the open segment already handed to writeback.
     flushed: u64,
-    /// Unsubmitted tails of sealed segments, each with its segment's first Sequence.
-    sealed_writebacks: Vec<(u64, Writeback)>,
+    /// The tail of every sealed segment not yet taken by the flush task.
+    sealed_writebacks: Vec<Writeback>,
     total_bytes: u64,
     len: u64,
     next_seq: u64,
@@ -369,6 +380,9 @@ impl RingBuffer {
         let fresh = meta.is_none() && self.segments.is_empty();
         let clean_next_seq = meta.as_ref().map_or(0, |m| m.clean_next_seq);
         self.recovered_from_scan = !fresh && clean_next_seq != self.next_seq;
+        // After an unclean stop the earlier run's pages may still be dirty.
+        let on_disk = !self.recovered_from_scan;
+        self.segments.iter_mut().for_each(|s| s.synced = on_disk);
         let boot_id = current_boot_id();
         self.epoch = match meta {
             // The ring is new (or emptied), or Sequences already handed out may be reused:
@@ -548,9 +562,10 @@ impl RingBuffer {
         let _ = fs::remove_file(sidecar_path(&self.path, self.next_seq));
         // Left for the flush task: starting it here would hold the ring lock on a full disk queue.
         if let Some(first_seq) = self.segments.back().map(|s| s.first_seq)
-            && let Some(tail) = self.take_open_writeback()
+            && let Some(mut tail) = self.take_open_writeback()
         {
-            self.sealed_writebacks.push((first_seq, tail));
+            tail.sealed = Some(first_seq);
+            self.sealed_writebacks.push(tail);
         }
         if let Some(mut seg) = self.segments.pop_back() {
             seg.seal();
@@ -587,7 +602,7 @@ impl RingBuffer {
         self.total_bytes -= old.bytes;
         self.len -= old.count;
         self.sealed_writebacks
-            .retain(|&(seq, _)| seq != old.first_seq);
+            .retain(|w| w.sealed != Some(old.first_seq));
 
         self.unordered.retain(|_, &mut seq| seq > old.last_seq);
         // A stream whose segments follow each other in time has its earliest record in the first
@@ -812,22 +827,27 @@ impl RingBuffer {
     /// Every byte appended and not yet handed to writeback. Start these after releasing the ring
     /// lock: `sync_file_range` can block while the disk queue is full.
     pub fn take_writeback(&mut self) -> Vec<Writeback> {
-        let open = self.take_open_writeback();
-        self.sealed_writebacks
-            .drain(..)
-            .map(|(_, w)| w)
-            .chain(open)
-            .collect()
+        let open = self.take_open_writeback().filter(|w| w.len > 0);
+        self.sealed_writebacks.drain(..).chain(open).collect()
     }
 
+    /// Record that the flush task has synced these sealed segments, so shutdown skips them.
+    pub fn mark_synced(&mut self, first_seqs: &[u64]) {
+        for seg in &mut self.segments {
+            seg.synced |= first_seqs.contains(&seg.first_seq);
+        }
+    }
+
+    /// The bytes of the open segment not yet handed out (maybe none), with its descriptor.
     fn take_open_writeback(&mut self) -> Option<Writeback> {
         let file = Arc::clone(self.open_file.as_ref()?);
         let bytes = self.segments.back()?.bytes;
         let offset = std::mem::replace(&mut self.flushed, bytes);
-        (bytes > offset).then(|| Writeback {
+        Some(Writeback {
             file,
             offset,
             len: bytes - offset,
+            sealed: None,
         })
     }
 
@@ -873,11 +893,16 @@ impl RingBuffer {
     }
 
     fn sync_for_shutdown(&mut self, deadline: Option<Instant>) -> Result<(), RingError> {
-        // A sealed segment may still have dirty pages; on the clean ones this costs about nothing.
-        // Newest first: that is where they are.
-        for (i, seg) in self.segments.iter().enumerate().rev() {
-            if deadline.is_some_and(|d| Instant::now() >= d) {
-                return Err(RingError::SyncDeadline { left: i + 1 });
+        // Only the open segment and the sealed ones the flush task has not synced (yet) can have
+        // dirty pages. Newest first: that is where they are.
+        let n = self.segments.len();
+        for i in (0..n).rev() {
+            let seg = &self.segments[i];
+            let left = (0..=i)
+                .filter(|&j| j + 1 == n || !self.segments[j].synced)
+                .count();
+            if left > 0 && deadline.is_some_and(|d| Instant::now() >= d) {
+                return Err(RingError::SyncDeadline { left });
             }
             let path = segment_path(&self.path, seg.first_seq);
             let seg_err = |source| RingError::Io {
@@ -894,12 +919,16 @@ impl RingBuffer {
                     "segment is not the indexed file",
                 )));
             }
+            if i + 1 != n && seg.synced {
+                continue;
+            }
             // Its held descriptor is the one that has seen every writeback error.
             let file = match &self.open_file {
-                Some(open) if i + 1 == self.segments.len() => open.as_ref(),
+                Some(file) if i + 1 == n => file.as_ref(),
                 _ => &by_path,
             };
             file.sync_data().map_err(seg_err)?;
+            self.segments[i].synced = true;
         }
         self.sealed_writebacks.clear();
         // The last sync may have returned after the deadline: the stop budget is spent.
