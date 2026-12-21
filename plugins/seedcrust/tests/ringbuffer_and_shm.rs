@@ -78,7 +78,7 @@ fn ringbuffer_wraparound_graceful_reload_and_crash_recovery() {
         for i in 46..=55i32 {
             rb.append(&build_ms2("XX", "TEST", "BHZ", i)).unwrap();
         }
-        rb.flush().unwrap();
+        flush(&mut rb);
     }
 
     // 2. Reopen after ungraceful crash: scan rebuilds sequence and station indices cleanly.
@@ -414,6 +414,16 @@ fn ring_files(path: &std::path::Path) -> std::collections::BTreeMap<std::ffi::Os
         .collect()
 }
 
+/// What the flush task does on a tick; returns how many ranges it submitted.
+fn flush(rb: &mut RingBuffer) -> usize {
+    let writebacks = rb.take_writeback();
+    let count = writebacks.len();
+    for writeback in writebacks {
+        writeback.start().unwrap();
+    }
+    count
+}
+
 #[test]
 fn flush_never_rewrites_ring_files() {
     let dir = TempDir::new().unwrap();
@@ -421,18 +431,16 @@ fn flush_never_rewrites_ring_files() {
 
     let mut rb = RingBuffer::open_or_create(&ring_path, 32 * 1024).unwrap();
     let initial = ring_files(&ring_path);
-    assert!(!rb.has_pending_flush());
-    rb.flush().unwrap();
+    assert_eq!(flush(&mut rb), 0);
     assert_eq!(ring_files(&ring_path), initial);
 
     for i in 1..=3 {
         rb.append(&build_ms2("XX", "IDLE", "BHZ", i)).unwrap();
     }
-    assert!(rb.has_pending_flush());
     let appended = ring_files(&ring_path);
-    for _ in 0..5 {
-        rb.flush().unwrap();
-        assert!(!rb.has_pending_flush());
+    assert_eq!(flush(&mut rb), 1);
+    for _ in 0..4 {
+        assert_eq!(flush(&mut rb), 0);
     }
     assert_eq!(ring_files(&ring_path), appended);
 
@@ -441,9 +449,8 @@ fn flush_never_rewrites_ring_files() {
 
     let mut reopened = RingBuffer::open_or_create(&ring_path, 32 * 1024).unwrap();
     assert!(!reopened.recovered_from_scan());
-    assert!(!reopened.has_pending_flush());
     let clean = ring_files(&ring_path);
-    reopened.flush().unwrap();
+    assert_eq!(flush(&mut reopened), 0);
     assert_eq!(ring_files(&ring_path), clean);
 }
 
@@ -469,10 +476,10 @@ fn crash_recovery_after_periodic_flush_recovers_all_records() {
         for i in 16..=45 {
             rb.append(&build_ms2("XX", "CRSH", "BHZ", i)).unwrap();
             if i % 7 == 0 {
-                rb.flush().unwrap();
+                flush(&mut rb);
             }
         }
-        rb.flush().unwrap();
+        flush(&mut rb);
         // Drop without graceful_shutdown() to simulate crash after periodic flushes.
     }
 
@@ -515,7 +522,7 @@ fn graceful_shutdown_marks_the_ring_clean() {
         for i in 1..=5 {
             rb.append(&build_ms2("XX", "GRAC", "BHZ", i)).unwrap();
         }
-        rb.flush().unwrap();
+        flush(&mut rb);
         let before = ring_files(&ring_path)["meta".as_ref() as &std::ffi::OsStr].clone();
         rb.graceful_shutdown().unwrap();
         assert_ne!(
@@ -580,7 +587,7 @@ async fn concurrent_ingest_record_latency_does_not_stall_during_periodic_flush()
 
     // The periodic task hands every appended byte to writeback.
     tokio::time::sleep(Duration::from_millis(260)).await;
-    assert!(!svc.ring.read().unwrap().has_pending_flush());
+    assert!(svc.ring.write().unwrap().take_writeback().is_empty());
 
     svc.shutdown().await;
     assert!(

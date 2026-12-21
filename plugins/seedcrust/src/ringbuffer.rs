@@ -182,8 +182,8 @@ pub struct RingBuffer {
     open_slots: StreamSlots,
     /// Bytes of the open segment already handed to writeback.
     flushed: u64,
-    /// Unsubmitted tail of the segment sealed by the last rotation.
-    sealed_writeback: Option<Writeback>,
+    /// Unsubmitted tails of sealed segments, each with its segment's first Sequence.
+    sealed_writebacks: Vec<(u64, Writeback)>,
     total_bytes: u64,
     len: u64,
     next_seq: u64,
@@ -261,7 +261,7 @@ impl RingBuffer {
             open_file: None,
             open_slots: StreamSlots::new(),
             flushed: 0,
-            sealed_writeback: None,
+            sealed_writebacks: Vec::new(),
             total_bytes: 0,
             len: 0,
             next_seq: 1,
@@ -415,10 +415,6 @@ impl RingBuffer {
         self.recovered_from_scan
     }
 
-    pub fn has_pending_flush(&self) -> bool {
-        self.segments.back().is_some_and(|s| s.bytes > self.flushed)
-    }
-
     pub fn next_seq(&self) -> u64 {
         self.next_seq
     }
@@ -532,8 +528,11 @@ impl RingBuffer {
             .map_err(|source| RingError::Io { path, source })?;
         let _ = fs::remove_file(sidecar_path(&self.path, self.next_seq));
         // Left for the flush task: starting it here would hold the ring lock on a full disk queue.
-        // shortcut: a second rotation within one flush tick drops the first range to kernel writeback.
-        self.sealed_writeback = self.take_writeback();
+        if let Some(first_seq) = self.segments.back().map(|s| s.first_seq)
+            && let Some(tail) = self.take_open_writeback()
+        {
+            self.sealed_writebacks.push((first_seq, tail));
+        }
         if let Some(mut seg) = self.segments.pop_back() {
             seg.seal();
             self.save_sidecar(&seg);
@@ -566,6 +565,8 @@ impl RingBuffer {
         };
         self.total_bytes -= old.bytes;
         self.len -= old.count;
+        self.sealed_writebacks
+            .retain(|&(seq, _)| seq != old.first_seq);
 
         let mut left: HashMap<(StreamId, char), Option<Remaining>> = old
             .streams
@@ -787,12 +788,18 @@ impl RingBuffer {
         self.streams.len()
     }
 
-    /// The open segment's bytes not yet handed to writeback, if any. Start it after releasing
-    /// the ring lock: `sync_file_range` can block while the disk queue is full.
-    pub fn take_writeback(&mut self) -> Option<Writeback> {
-        if let Some(sealed) = self.sealed_writeback.take() {
-            return Some(sealed);
-        }
+    /// Every byte appended and not yet handed to writeback. Start these after releasing the ring
+    /// lock: `sync_file_range` can block while the disk queue is full.
+    pub fn take_writeback(&mut self) -> Vec<Writeback> {
+        let open = self.take_open_writeback();
+        self.sealed_writebacks
+            .drain(..)
+            .map(|(_, w)| w)
+            .chain(open)
+            .collect()
+    }
+
+    fn take_open_writeback(&mut self) -> Option<Writeback> {
         let file = Arc::clone(self.open_file.as_ref()?);
         let bytes = self.segments.back()?.bytes;
         let offset = std::mem::replace(&mut self.flushed, bytes);
@@ -803,17 +810,6 @@ impl RingBuffer {
         })
     }
 
-    /// Start writeback of what was appended since the last flush, without waiting for it.
-    pub fn flush(&mut self) -> Result<(), RingError> {
-        match self.take_writeback() {
-            Some(writeback) => writeback.start().map_err(|source| RingError::Io {
-                path: self.path.clone(),
-                source,
-            }),
-            None => Ok(()),
-        }
-    }
-
     /// Sync the open segment and record the clean shutdown.
     pub fn graceful_shutdown(&mut self) -> Result<(), RingError> {
         self.closed = true;
@@ -821,7 +817,7 @@ impl RingBuffer {
             path: self.path.clone(),
             source,
         };
-        if let Some(sealed) = self.sealed_writeback.take() {
+        for (_, sealed) in self.sealed_writebacks.drain(..) {
             sealed.file.sync_data().map_err(io_err)?;
         }
         if let Some(file) = &self.open_file {
@@ -1168,23 +1164,34 @@ mod tests {
     }
 
     #[test]
-    fn sealed_segment_writeback_is_left_for_the_flush_task() {
+    fn every_sealed_writeback_is_left_for_the_flush_task() {
         let dir = TempDir::new().unwrap();
         let rec = epoch_test_record();
         let slot = aligned_len_of(rec.len()) as u64;
         let seg = 16 * 1024;
         let per_seg = seg as u64 / slot;
         let mut rb =
-            RingBuffer::open_with_segment_bytes(dir.path().join("wb"), 4 * seg, seg).unwrap();
-        for _ in 0..=per_seg {
+            RingBuffer::open_with_segment_bytes(dir.path().join("wb"), 3 * seg, seg).unwrap();
+        let ranges = |rb: &mut RingBuffer| -> Vec<(u64, u64)> {
+            rb.take_writeback()
+                .iter()
+                .map(|w| (w.offset, w.len))
+                .collect()
+        };
+        // Two rotations between flush ticks; the rotations must not start writeback themselves
+        // (they hold the ring lock).
+        for _ in 0..=2 * per_seg {
             rb.append(&rec).unwrap();
         }
-        // The rotation must not start writeback itself (it holds the ring lock).
-        let sealed = rb.take_writeback().expect("sealed tail pending");
-        assert_eq!((sealed.offset, sealed.len), (0, per_seg * slot));
-        let open = rb.take_writeback().expect("open segment pending");
-        assert_eq!((open.offset, open.len), (0, slot));
-        assert!(rb.take_writeback().is_none());
+        let sealed = (0, per_seg * slot);
+        assert_eq!(ranges(&mut rb), [sealed, sealed, (0, slot)]);
+        assert!(ranges(&mut rb).is_empty());
+
+        // Ranges of segments evicted before the next tick are dropped with their file handles.
+        for _ in 0..8 * per_seg {
+            rb.append(&rec).unwrap();
+        }
+        assert_eq!(rb.take_writeback().len(), rb.segments.len());
     }
 
     #[test]

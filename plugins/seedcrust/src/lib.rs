@@ -26,7 +26,7 @@ use tokio::task::JoinHandle;
 
 use crate::config::SeedcrustConfig;
 use crate::drivers::DriverManager;
-use crate::ringbuffer::RingBuffer;
+use crate::ringbuffer::{RingBuffer, Writeback};
 use crate::scope::ScopeState;
 use crate::server::{
     SeedcrustRuntimeSnapshot, ServerState, build_tls_acceptor, current_utc_iso, run_listener,
@@ -192,14 +192,19 @@ impl SeedcrustService {
                             }
                         }
                         _ = tokio::time::sleep(interval) => {
-                            let writeback = ring_flush
+                            let writebacks = ring_flush
                                 .write()
-                                .ok()
-                                .and_then(|mut guard| guard.take_writeback());
+                                .map(|mut guard| guard.take_writeback())
+                                .unwrap_or_default();
                             // Outside the ring lock: it can block while the disk queue is full.
-                            if let Some(writeback) = writeback
-                                && let Ok(Err(err)) =
-                                    tokio::task::spawn_blocking(move || writeback.start()).await
+                            if !writebacks.is_empty()
+                                && let Ok(Err(err)) = tokio::task::spawn_blocking(move || {
+                                    writebacks
+                                        .into_iter()
+                                        .map(Writeback::start)
+                                        .fold(Ok(()), Result::and)
+                                })
+                                .await
                             {
                                 log_structured("WARN", "seedcrust", &format!("ringbuffer flush error: {err}"));
                             }
