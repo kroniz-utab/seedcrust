@@ -830,6 +830,14 @@ impl RingBuffer {
             };
             // Also for the open segment: a missing file must not be marked clean.
             let by_path = File::open(&path).map_err(seg_err)?;
+            // Not the file the index describes (replaced or cut short): its records are gone.
+            let on_disk = by_path.metadata().map_err(seg_err)?;
+            if !on_disk.is_file() || on_disk.len() < seg.bytes {
+                return Err(seg_err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "segment is not the indexed file",
+                )));
+            }
             // Its held descriptor is the one that has seen every writeback error.
             let file = match &self.open_file {
                 Some(open) if i + 1 == self.segments.len() => open.as_ref(),
@@ -838,6 +846,10 @@ impl RingBuffer {
             file.sync_data().map_err(seg_err)?;
         }
         self.sealed_writebacks.clear();
+        // The last sync may have returned after the deadline: the stop budget is spent.
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(RingError::SyncDeadline { left: 0 });
+        }
         let meta = Meta {
             epoch: self.epoch,
             clean_next_seq: self.next_seq,

@@ -646,3 +646,27 @@ fn a_resumed_read_keeps_its_segment_open() {
         vec![5, 6, 7]
     );
 }
+
+#[test]
+fn shutdown_refuses_a_sealed_segment_that_is_not_the_indexed_file() {
+    for replace_with_dir in [true, false] {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("ring");
+        let mut rb = open(&path, 8);
+        for _ in 0..6 {
+            rb.append(&rec("SEG")).unwrap();
+        }
+        let sealed = files(&path, "seg")[0].clone();
+        if replace_with_dir {
+            fs::remove_file(&sealed).unwrap();
+            fs::create_dir(&sealed).unwrap();
+        } else {
+            let f = fs::OpenOptions::new().write(true).open(&sealed).unwrap();
+            f.set_len(SLOT as u64).unwrap();
+        }
+        assert!(
+            rb.graceful_shutdown().is_err(),
+            "replace_with_dir={replace_with_dir}"
+        );
+    }
+}
