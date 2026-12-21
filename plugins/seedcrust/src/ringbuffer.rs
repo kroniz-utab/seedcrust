@@ -690,7 +690,7 @@ impl RingBuffer {
         keep: impl FnMut(&RingEntryView<'_>) -> bool,
     ) -> ReadResult {
         self.plan_read(start_seq, scan_limit, wants)
-            .read(limit, scan_limit, keep)
+            .read(limit, scan_limit, &mut None, keep)
     }
 
     /// Decide, without touching the disk, what a read from `start_seq` has to look at. The plan
@@ -839,6 +839,16 @@ pub struct ReadPlan {
     cursor: u64,
 }
 
+/// Where a reader stopped, so its next batch goes on from there instead of opening the segment
+/// again and walking up from a checkpoint.
+pub struct ReadResume {
+    first_seq: u64,
+    /// Sequence of the first record at or after `offset`, at the latest.
+    next_seq: u64,
+    offset: u64,
+    file: Arc<File>,
+}
+
 enum Step {
     /// A sealed segment without a wanted stream.
     Skip { cost: usize, next: u64 },
@@ -857,11 +867,12 @@ impl ReadPlan {
     /// Do the disk reads: up to `limit` packets that `keep` accepts, scanning at most
     /// `scan_limit` records. Returns them with the Sequence to go on from, which can be short of
     /// the head. A segment evicted since planning ends the read before it, so the next plan sees
-    /// that the reader was lapped.
+    /// that the reader was lapped. A reader keeps `resume` between its batches (`None` to start).
     pub fn read(
         self,
         limit: usize,
         scan_limit: usize,
+        resume: &mut Option<ReadResume>,
         mut keep: impl FnMut(&RingEntryView<'_>) -> bool,
     ) -> ReadResult {
         let mut out = Vec::new();
@@ -871,7 +882,7 @@ impl ReadPlan {
             if out.len() >= limit || scanned >= scan_limit {
                 break;
             }
-            let (first_seq, open, from, bytes, seek, next) = match step {
+            let (first_seq, open, mut from, bytes, seek, next) = match step {
                 Step::Skip { cost, next } => {
                     scanned += cost;
                     cursor = next;
@@ -890,7 +901,14 @@ impl ReadPlan {
                 path: segment_path(&self.dir, first_seq),
                 source,
             };
-            let file = match open {
+            let resumed = resume.as_ref().filter(|r| r.first_seq == first_seq);
+            // Only forwards: a position past `seek` would skip records.
+            if let Some(r) = resumed
+                && r.next_seq <= seek
+            {
+                from = from.max(r.offset);
+            }
+            let file = match open.or_else(|| resumed.map(|r| Arc::clone(&r.file))) {
                 Some(file) => file,
                 None => match File::open(segment_path(&self.dir, first_seq)) {
                     Ok(file) => Arc::new(file),
@@ -906,8 +924,9 @@ impl ReadPlan {
                     Err(err) => return Err(read_err(err)),
                 },
             };
+            let mut stopped = None;
             let mut full = false;
-            walk_slots(&file, from, bytes, first_seq, |_, slot, record| {
+            walk_slots(&file, from, bytes, first_seq, |offset, slot, record| {
                 if slot.seq < seek {
                     return true;
                 }
@@ -917,6 +936,7 @@ impl ReadPlan {
                 }
                 scanned += 1;
                 cursor = slot.seq + 1;
+                stopped = Some((cursor, offset + aligned_len_of(record.len()) as u64));
                 let Some(hdr) = parse_stored(record) else {
                     return true;
                 };
@@ -947,6 +967,14 @@ impl ReadPlan {
                 true
             })
             .map_err(read_err)?;
+            if let Some((next_seq, offset)) = stopped {
+                *resume = Some(ReadResume {
+                    first_seq,
+                    next_seq,
+                    offset,
+                    file,
+                });
+            }
             if full {
                 break;
             }

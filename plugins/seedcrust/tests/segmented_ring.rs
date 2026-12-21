@@ -482,7 +482,9 @@ fn a_planned_read_needs_no_ring_lock_and_survives_eviction() {
     }
     // The planned segments are gone: nothing is read and the cursor stays, so the next read
     // sees that it was lapped.
-    let (pkts, cursor) = stale.read(usize::MAX, usize::MAX, |_| true).unwrap();
+    let (pkts, cursor) = stale
+        .read(usize::MAX, usize::MAX, &mut None, |_| true)
+        .unwrap();
     assert!(pkts.is_empty());
     assert_eq!(cursor, 1);
     assert_eq!(seqs(&rb).first(), Some(&9));
@@ -490,7 +492,9 @@ fn a_planned_read_needs_no_ring_lock_and_survives_eviction() {
     for _ in 0..8 {
         rb.append(&rec("SEG")).unwrap();
     }
-    let (pkts, cursor) = live.read(usize::MAX, usize::MAX, |_| true).unwrap();
+    let (pkts, cursor) = live
+        .read(usize::MAX, usize::MAX, &mut None, |_| true)
+        .unwrap();
     assert_eq!(
         pkts.iter().map(|p| p.seq).collect::<Vec<_>>(),
         vec![9, 10, 11, 12]
@@ -509,4 +513,41 @@ fn a_segment_deleted_behind_the_ring_is_skipped() {
     }
     fs::remove_file(&files(&path, "seg")[0]).unwrap();
     assert_eq!(seqs(&rb), (5..=10).collect::<Vec<u64>>());
+}
+
+/// A backfill goes on from where the last batch stopped, on the descriptor it already has.
+#[test]
+fn a_resumed_read_keeps_its_segment_open() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("ring");
+    let mut rb = open(&path, 8);
+    for _ in 0..10 {
+        rb.append(&rec("SEG")).unwrap();
+    }
+    let all = |_: &str, _: &SourceId, _: char| true;
+    let mut resume = None;
+    let mut got = Vec::new();
+    let mut cursor = 1;
+    while cursor < rb.next_seq() {
+        let (pkts, next) = rb
+            .plan_read(cursor, 3, all)
+            .read(3, 3, &mut resume, |_| true)
+            .unwrap();
+        got.extend(pkts.iter().map(|p| p.seq));
+        cursor = next;
+        if got.len() == 3 {
+            // Would fail any new `open` of the first segment.
+            make_unopenable(&files(&path, "seg")[0]);
+        }
+    }
+    assert_eq!(got, (1..=10).collect::<Vec<u64>>());
+    // A read that goes back does not use the position left further on.
+    let (pkts, _) = rb
+        .plan_read(5, 3, all)
+        .read(3, 3, &mut resume, |_| true)
+        .unwrap();
+    assert_eq!(
+        pkts.iter().map(|p| p.seq).collect::<Vec<_>>(),
+        vec![5, 6, 7]
+    );
 }

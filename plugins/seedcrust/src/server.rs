@@ -26,7 +26,7 @@ use crate::config::{AuthConfig, SeedcrustConfig};
 use crate::info::{
     ConnectionInfo, ServerMetadata, build_cat_response, build_v3_info_xml, build_v4_info_json,
 };
-use crate::ringbuffer::RingBuffer;
+use crate::ringbuffer::{ReadResume, RingBuffer};
 use crate::scope::ScopeState;
 
 const STREAM_BATCH_LIMIT: usize = 64;
@@ -460,6 +460,7 @@ async fn handle_client_stream<S>(
 
     let mut active_slots: Vec<ActiveSlotRuntime> = Vec::new();
     let mut slot_claims: HashMap<String, Option<usize>> = HashMap::new();
+    let mut resume = None;
     let mut fetch_only_mode = false;
     let mut fetch_snapshot_end: u64 = 0;
     let mut transfer_finished = false;
@@ -738,6 +739,7 @@ async fn handle_client_stream<S>(
                 &session,
                 &mut active_slots,
                 &mut slot_claims,
+                &mut resume,
                 &state.ring,
                 peer,
                 &state.scope,
@@ -1034,6 +1036,7 @@ async fn drain_matching_packets<S>(
     session: &ServerSession,
     slots: &mut Vec<ActiveSlotRuntime>,
     slot_claims: &mut HashMap<String, Option<usize>>,
+    resume: &mut Option<ReadResume>,
     ring: &Arc<RwLock<RingBuffer>>,
     peer: SocketAddr,
     scope: &ScopeState,
@@ -1088,10 +1091,11 @@ where
     // Lent to the blocking thread and taken back after the read.
     let lent_slots = std::mem::take(slots);
     let mut claims = std::mem::take(slot_claims);
-    let (read, lent_slots, claims) = tokio::task::spawn_blocking(move || {
+    let mut position = resume.take();
+    let (read, lent_slots, claims, position) = tokio::task::spawn_blocking(move || {
         // Conservative superset of the post-loop below: it runs on pre-batch slot state and never
         // rejects a packet the post-loop would deliver or use to change state.
-        let read = plan.read(STREAM_BATCH_LIMIT, STREAM_SCAN_LIMIT, |e| {
+        let read = plan.read(STREAM_BATCH_LIMIT, STREAM_SCAN_LIMIT, &mut position, |e| {
             if fetch_only && e.seq >= fetch_snapshot_end {
                 return true;
             }
@@ -1120,12 +1124,13 @@ where
             }
             true
         });
-        (read, lent_slots, claims)
+        (read, lent_slots, claims, position)
     })
     .await
     .map_err(|_| ())?;
     *slots = lent_slots;
     *slot_claims = claims;
+    *resume = position;
     // An unreadable ring must close the session: going on, or sending END, would hide a gap.
     let (packets, next_cursor) =
         read.map_err(|err| tracing::warn!(%err, peer = %peer, "ringbuffer read failed"))?;
