@@ -5,6 +5,7 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use crust_mseed::{NsTime, ParseOptions, SourceId, parse_header, parse_header_with_options};
 use crust_slink_proto::v3_wire_seq;
@@ -40,6 +41,8 @@ pub enum RingError {
     RecordTooLarge { len: usize, cap: usize },
     #[error("ringbuffer is closed")]
     Closed,
+    #[error("ringbuffer sync deadline passed with {left} segments left to sync")]
+    SyncDeadline { left: usize },
 }
 
 #[derive(Debug, Clone)]
@@ -797,6 +800,17 @@ impl RingBuffer {
 
     /// Sync every retained segment, record the clean shutdown and close the ring to appends.
     pub fn graceful_shutdown(&mut self) -> Result<(), RingError> {
+        self.shut_down(None)
+    }
+
+    /// [`Self::graceful_shutdown`] that gives up, leaving no clean marker, when segments remain to
+    /// be synced at `deadline`.
+    /// shortcut: checked between segments, so one `fdatasync` hung on a dead disk can overrun it.
+    pub fn graceful_shutdown_before(&mut self, deadline: Instant) -> Result<(), RingError> {
+        self.shut_down(Some(deadline))
+    }
+
+    fn shut_down(&mut self, deadline: Option<Instant>) -> Result<(), RingError> {
         self.closed = true;
         let io_err = |source| RingError::Io {
             path: self.path.clone(),
@@ -805,6 +819,9 @@ impl RingBuffer {
         // A sealed segment may still have dirty pages; on the clean ones this costs about nothing.
         // Newest first: that is where they are.
         for (i, seg) in self.segments.iter().enumerate().rev() {
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return Err(RingError::SyncDeadline { left: i + 1 });
+            }
             let path = segment_path(&self.path, seg.first_seq);
             let seg_err = |source| RingError::Io {
                 path: path.clone(),

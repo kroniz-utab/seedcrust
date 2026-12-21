@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use crust_mseed::{Encoding, NsTime, PackOptions, SampleSlice, SourceId, pack_v2};
 use seedcrust::SeedcrustService;
@@ -459,6 +460,31 @@ fn shutdown_with_a_missing_segment_leaves_no_clean_marker() {
         drop(rb);
         assert!(open(&path, 8).recovered_from_scan(), "victim={victim}");
     }
+}
+
+#[test]
+fn a_shutdown_past_its_deadline_leaves_no_clean_marker() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("ring");
+    let mut rb = open(&path, 8);
+    for _ in 0..10 {
+        rb.append(&rec("SEG")).unwrap();
+    }
+    let epoch = rb.epoch();
+    let err = rb
+        .graceful_shutdown_before(Instant::now())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("3 segments"), "{err}");
+    drop(rb);
+
+    let mut rb = open(&path, 8);
+    assert!(rb.recovered_from_scan(), "no clean marker");
+    assert_eq!(rb.epoch(), epoch, "unclean in the same boot");
+    rb.graceful_shutdown_before(Instant::now() + Duration::from_secs(60))
+        .unwrap();
+    drop(rb);
+    assert!(!open(&path, 8).recovered_from_scan());
 }
 
 #[test]

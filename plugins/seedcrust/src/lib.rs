@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crust_config::CrustRoot;
 use crust_plugin_sdk::{PluginContext, log_structured};
@@ -32,6 +32,10 @@ use crate::server::{
     SeedcrustRuntimeSnapshot, ServerState, build_tls_acceptor, current_utc_iso, run_listener,
 };
 use crate::shm::{IngestPipeline, ShmEgress};
+
+/// Time from the start of a stop until the ringbuffer sync gives up, below the Supervisor's 15 s
+/// stop grace (#126) with room for the exit.
+const RING_SYNC_BUDGET: Duration = Duration::from_secs(8);
 
 /// Running `seedcrust` service instance exposing TCP/TLS addresses, Ringbuffer, `ScopeState`,
 /// `IngestPipeline`, and clean shutdown.
@@ -246,6 +250,7 @@ impl SeedcrustService {
 
     /// Gracefully stop Drivers and TCP/TLS listeners, then sync the Ringbuffer and mark it clean.
     pub async fn shutdown(mut self) {
+        let deadline = Instant::now() + RING_SYNC_BUDGET;
         let _ = self.shutdown_tx.send(true);
         {
             let mut drv = self.driver_manager.lock().await;
@@ -257,7 +262,7 @@ impl SeedcrustService {
         let ring = Arc::clone(&self.ring);
         let shutdown_res = tokio::task::spawn_blocking(move || {
             if let Ok(mut guard) = ring.write() {
-                guard.graceful_shutdown()
+                guard.graceful_shutdown_before(deadline)
             } else {
                 Ok(())
             }
