@@ -635,12 +635,24 @@ impl RingBuffer {
         if req_v3_seq > 0x00FF_FFFF {
             return oldest;
         }
-        // The newest Sequence with that wire value, so a recent wrap matches first.
+        // The newest retained Sequence with that wire value, so a recent wrap matches first.
         let back = newest.wrapping_sub(u64::from(req_v3_seq)) & 0x00FF_FFFF;
-        newest
-            .checked_sub(back)
-            .filter(|&seq| seq >= oldest)
+        [back, back + 0x0100_0000]
+            .into_iter()
+            .filter_map(|back| newest.checked_sub(back))
+            .find(|&seq| self.retains(seq))
             .unwrap_or(oldest)
+    }
+
+    /// Whether a segment's Sequence range covers `seq`.
+    /// shortcut: a hole inside one segment (slots lost in a crash) is not seen; reading then
+    /// starts at the next record, which is what a client resuming there would get anyway.
+    fn retains(&self, seq: u64) -> bool {
+        let at = self.segments.partition_point(|s| s.first_seq <= seq);
+        at.checked_sub(1).is_some_and(|i| {
+            let s = &self.segments[i];
+            s.first_record_seq().is_some_and(|first| first <= seq) && seq <= s.last_seq
+        })
     }
 
     /// Read up to `limit` packets starting at `start_seq`, returning `(packets, next_cursor_seq)`.
@@ -1060,6 +1072,25 @@ mod tests {
             pkts.iter().map(|p| p.seq).collect::<Vec<_>>(),
             (0x00FF_FFFF..=0x0100_0003).collect::<Vec<u64>>()
         );
+    }
+
+    #[test]
+    fn v3_resume_tries_the_previous_wrap_when_the_newest_candidate_is_not_retained() {
+        let dir = TempDir::new().unwrap();
+        let mut rb =
+            RingBuffer::open_with_segment_bytes(dir.path().join("v3gap"), 8 * 1104, 1104).unwrap();
+        let rec = epoch_test_record();
+        // Two segments, [5, 6] and [0x100000A, 0x100000B], with a hole between them.
+        for seq in [5, 0x0100_000A] {
+            rb.set_next_seq(seq);
+            rb.append(&rec).unwrap();
+            rb.append(&rec).unwrap();
+        }
+        assert_eq!(rb.resolve_v3_start_seq(0x00_000B), 0x0100_000B);
+        // 0x1000005 is not retained; the record with that wire value one wrap earlier is.
+        assert_eq!(rb.resolve_v3_start_seq(0x00_0006), 6);
+        // Neither wrap holds it.
+        assert_eq!(rb.resolve_v3_start_seq(0x00_0008), 5);
     }
 
     fn epoch_test_record() -> Vec<u8> {
