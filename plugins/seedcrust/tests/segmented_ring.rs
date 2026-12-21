@@ -445,6 +445,23 @@ fn shutdown_syncs_sealed_segments_before_marking_the_ring_clean() {
 }
 
 #[test]
+fn shutdown_with_a_missing_segment_leaves_no_clean_marker() {
+    // A sealed one, and the open one whose descriptor the ring still holds.
+    for victim in [0, 1] {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("ring");
+        let mut rb = open(&path, 8);
+        for _ in 0..6 {
+            rb.append(&rec("SEG")).unwrap();
+        }
+        fs::remove_file(&files(&path, "seg")[victim]).unwrap();
+        rb.graceful_shutdown().unwrap_err();
+        drop(rb);
+        assert!(open(&path, 8).recovered_from_scan(), "victim={victim}");
+    }
+}
+
+#[test]
 fn an_unreadable_sealed_segment_fails_the_read() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("ring");

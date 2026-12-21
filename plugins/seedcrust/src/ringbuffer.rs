@@ -803,16 +803,21 @@ impl RingBuffer {
             source,
         };
         // A sealed segment may still have dirty pages; on the clean ones this costs about nothing.
-        for seg in self.segments.iter().rev().skip(1).rev() {
-            match File::open(segment_path(&self.path, seg.first_seq)) {
-                Ok(file) => file.sync_data().map_err(io_err)?,
-                // Deleted behind our back: nothing left to make durable.
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                Err(err) => return Err(io_err(err)),
-            }
-        }
-        if let Some(file) = &self.open_file {
-            file.sync_data().map_err(io_err)?;
+        // Newest first: that is where they are.
+        for (i, seg) in self.segments.iter().enumerate().rev() {
+            let path = segment_path(&self.path, seg.first_seq);
+            let seg_err = |source| RingError::Io {
+                path: path.clone(),
+                source,
+            };
+            // Also for the open segment: a missing file must not be marked clean.
+            let by_path = File::open(&path).map_err(seg_err)?;
+            // Its held descriptor is the one that has seen every writeback error.
+            let file = match &self.open_file {
+                Some(open) if i + 1 == self.segments.len() => open.as_ref(),
+                _ => &by_path,
+            };
+            file.sync_data().map_err(seg_err)?;
         }
         self.sealed_writebacks.clear();
         let meta = Meta {
