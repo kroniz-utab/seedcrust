@@ -574,6 +574,8 @@ impl RingBuffer {
         }
         if let Some(mut seg) = self.segments.pop_back() {
             seg.seal();
+            // Appended to since load or the last sync: only the flush task may mark it again.
+            seg.synced = false;
             self.save_sidecar(&seg);
             self.segments.push_back(seg);
         }
@@ -1051,6 +1053,8 @@ impl ReadPlan {
                     next,
                 } => (first_seq, open, from, bytes, seek, next),
             };
+            // The plan jumped over records of unwanted streams the summary vouches for: not lost.
+            expected = expected.max(seek);
             let read_err = |source| RingError::Io {
                 path: segment_path(&self.dir, first_seq),
                 source,

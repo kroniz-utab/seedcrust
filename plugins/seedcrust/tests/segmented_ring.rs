@@ -946,3 +946,48 @@ fn shutdown_syncs_only_the_segments_the_flush_task_left() {
     open(&path, 8).graceful_shutdown().unwrap();
     assert!(left(&path).contains("1 segments"));
 }
+
+#[test]
+fn a_filtered_read_that_seeks_past_a_checkpoint_reports_no_loss() {
+    let dir = TempDir::new().unwrap();
+    let seg = 2000 * SLOT;
+    let mut rb =
+        RingBuffer::open_with_segment_bytes(dir.path().join("ring"), 8 * seg, seg).unwrap();
+    for seq in 1..=4000u64 {
+        let sta = if seq == 1500 || seq == 3500 {
+            "QUIET"
+        } else {
+            "BUSY"
+        };
+        rb.append(&rec(sta)).unwrap();
+    }
+    let (pkts, _, lost) = rb
+        .plan_read(1, 10_000, |station, _, _| station == "XX_QUIET")
+        .read(64, 10_000, &mut None, |e| e.station_id == "XX_QUIET")
+        .unwrap();
+    assert_eq!(pkts.iter().map(|p| p.seq).collect::<Vec<_>>(), [1500, 3500]);
+    assert_eq!(lost, 0, "an undamaged ring lost nothing");
+}
+
+#[test]
+fn a_segment_sealed_after_a_clean_reopen_still_needs_a_sync() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("ring");
+    {
+        let mut rb = open(&path, 8);
+        for _ in 0..2 {
+            rb.append(&rec("SEG")).unwrap();
+        }
+        rb.graceful_shutdown().unwrap();
+    }
+    // Clean reopen, then the open segment fills and is sealed; the flush task never ran.
+    let mut rb = open(&path, 8);
+    for _ in 0..4 {
+        rb.append(&rec("SEG")).unwrap();
+    }
+    let err = rb
+        .graceful_shutdown_before(Instant::now())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("2 segments"), "{err}");
+}

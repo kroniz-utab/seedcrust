@@ -42,7 +42,7 @@ See `crates/crust-auth` for `users`, `restricted_stations` and the JWT keys (`jw
 | :--- | :--- | :---: | :--- |
 | `ringbuffer.path` | `string` | `""` | **Directory** holding the ring's segment files. Empty resolves to `$CRUSTCOMP_ROOT/var/data/seedcrust/ring/`. Startup fails if it is a file. |
 | `ringbuffer.size_bytes` | `integer` (`usize`) | `268435456` | Total budget across segments, in bytes. |
-| `ringbuffer.segment_bytes` | `integer` (`usize`) | `0` | Size of one segment file. `0` = `size_bytes / 64` within 64–256 MiB (so a ring never has more than 64–256 segments), or `size_bytes / 4` when that is smaller. An explicit value must be at least 16 KiB, at most 1 GiB, and at most `size_bytes / 2`. A record that does not fit in a segment is rejected. |
+| `ringbuffer.segment_bytes` | `integer` (`usize`) | `0` | Size of one segment file. `0` = `size_bytes / 64` within 64–256 MiB (so at most 64 segments up to a 16 GiB ring, then one per 256 MiB), or `size_bytes / 4` when that is smaller. An explicit value must be at least 16 KiB, at most 1 GiB, and at most `size_bytes / 2`. A record that does not fit in a segment is rejected. |
 | `ringbuffer.flush_interval_ms` | `integer` (`u64`) | `1000` | How often Linux is asked to start writing new records back (`sync_file_range`, non-blocking; minimum 100). |
 | `shm.enabled` | `bool` | `true` | Publishes waveforms to the `shm://` egress. |
 | `shm.path` | `string` | `""` | `shm://` path or logical name; empty resolves under the configured shm dir. |

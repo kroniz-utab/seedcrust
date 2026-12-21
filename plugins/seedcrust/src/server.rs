@@ -975,6 +975,7 @@ fn init_active_slots(
     let oldest_seq = guard.oldest_seq().unwrap_or(next_seq);
 
     let mut slots = Vec::with_capacity(session.slots.len());
+    let mut v3_ambiguous = 0usize;
     for slot in &session.slots {
         let start_time = parse_window_time(slot.start_time.as_ref());
         let end_time = parse_window_time(slot.end_time.as_ref());
@@ -1016,15 +1017,7 @@ fn init_active_slots(
                 ProtocolVersion::V3_1 => {
                     let seq = guard.resolve_v3_start_seq(n as u32);
                     if v3_resume_ambiguous(seq, oldest_seq) {
-                        tracing::warn!(
-                            kind = "v3_resume_ambiguous",
-                            peer = %peer,
-                            station = %slot.station_pattern,
-                            wire_seq = n,
-                            resumed_seq = seq,
-                            oldest_seq,
-                            "ring_loss"
-                        );
+                        v3_ambiguous += 1;
                     }
                     seq
                 }
@@ -1046,6 +1039,16 @@ fn init_active_slots(
             finished: false,
             fresh: true,
         });
+    }
+    // Once per session: a ring deeper than 2^24 records makes every v3 resume ambiguous.
+    if v3_ambiguous > 0 {
+        tracing::warn!(
+            kind = "v3_resume_ambiguous",
+            peer = %peer,
+            slots = v3_ambiguous,
+            oldest_seq,
+            "ring_loss"
+        );
     }
     (slots, next_seq)
 }
