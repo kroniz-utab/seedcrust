@@ -78,7 +78,8 @@ fn le_u32(b: &[u8]) -> u32 {
     u32::from_le_bytes(a)
 }
 
-/// Make `buf` hold `want` bytes at file offset `pos`. `false` when the file ends before that.
+/// Make `buf` hold `want` bytes at file offset `pos`; `UnexpectedEof` when the file, shorter than
+/// the indexed `end`, ends before that.
 fn fill(
     file: &File,
     buf: &mut Vec<u8>,
@@ -86,9 +87,9 @@ fn fill(
     pos: u64,
     want: usize,
     end: u64,
-) -> io::Result<bool> {
+) -> io::Result<()> {
     if pos >= *base && pos + want as u64 <= *base + buf.len() as u64 {
-        return Ok(true);
+        return Ok(());
     }
     let len = (want.max(CHUNK) as u64).min(end - pos) as usize;
     buf.resize(len, 0);
@@ -103,7 +104,13 @@ fn fill(
     }
     buf.truncate(got);
     *base = pos;
-    Ok(got >= want)
+    if got < want {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!("segment ends before its indexed {end} bytes"),
+        ));
+    }
+    Ok(())
 }
 
 /// Call `visit(offset, header, record)` for each intact slot in `from..end` whose Sequence is at
@@ -118,9 +125,7 @@ pub(super) fn walk_slots(
 ) -> io::Result<()> {
     let (mut buf, mut base, mut pos) = (Vec::new(), from, from);
     while pos + SLOT_HEADER_SIZE as u64 <= end {
-        if !fill(file, &mut buf, &mut base, pos, SLOT_HEADER_SIZE, end)? {
-            break;
-        }
+        fill(file, &mut buf, &mut base, pos, SLOT_HEADER_SIZE, end)?;
         let h = &buf[(pos - base) as usize..][..SLOT_HEADER_SIZE];
         let record_len = le_u32(&h[4..]) as usize;
         let seq = le_u64(&h[8..]);
@@ -130,11 +135,11 @@ pub(super) fn walk_slots(
             || seq < min_seq.max(1)
             || seq >= SL_ALL_DATA_SEQUENCE
             || pos + aligned > end
-            || !fill(file, &mut buf, &mut base, pos, aligned as usize, end)?
         {
             pos += 8;
             continue;
         }
+        fill(file, &mut buf, &mut base, pos, aligned as usize, end)?;
         let slot = &buf[(pos - base) as usize..][..aligned as usize];
         let (header, rest) = slot.split_at(SLOT_HEADER_SIZE);
         let record = &rest[..record_len];

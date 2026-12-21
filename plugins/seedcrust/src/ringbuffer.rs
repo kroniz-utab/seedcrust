@@ -912,14 +912,12 @@ impl ReadPlan {
                 Some(file) => file,
                 None => match File::open(segment_path(&self.dir, first_seq)) {
                     Ok(file) => Arc::new(file),
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                        if first_seq <= self.evicted_upto.load(Ordering::Acquire) {
-                            break;
-                        }
-                        // Deleted behind our back: its records are gone.
-                        tracing::warn!(segment = first_seq, "ringbuffer segment is missing");
-                        cursor = next;
-                        continue;
+                    // Evicted since planning. One still indexed has lost records: an error.
+                    Err(err)
+                        if err.kind() == io::ErrorKind::NotFound
+                            && first_seq <= self.evicted_upto.load(Ordering::Acquire) =>
+                    {
+                        break;
                     }
                     Err(err) => return Err(read_err(err)),
                 },

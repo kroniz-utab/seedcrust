@@ -502,9 +502,10 @@ fn a_planned_read_needs_no_ring_lock_and_survives_eviction() {
     assert_eq!(cursor, 13);
 }
 
-/// Deleted by hand, not evicted: the ring still lists it, so the read must move past it.
+/// Deleted by hand, not evicted: the ring still lists it, so reading past it would report success
+/// for lost records.
 #[test]
-fn a_segment_deleted_behind_the_ring_is_skipped() {
+fn a_segment_deleted_behind_the_ring_fails_the_read() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("ring");
     let mut rb = open(&path, 8);
@@ -512,7 +513,27 @@ fn a_segment_deleted_behind_the_ring_is_skipped() {
         rb.append(&rec("SEG")).unwrap();
     }
     fs::remove_file(&files(&path, "seg")[0]).unwrap();
-    assert_eq!(seqs(&rb), (5..=10).collect::<Vec<u64>>());
+    let err = rb.read_from(1, usize::MAX).unwrap_err().to_string();
+    assert!(err.contains("0000000000000001.seg"), "{err}");
+}
+
+#[test]
+fn a_segment_truncated_after_indexing_fails_the_read() {
+    // At a slot boundary and inside a record.
+    for keep in [2 * SLOT, 2 * SLOT + 100] {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("ring");
+        let mut rb = open(&path, 8);
+        for _ in 0..10 {
+            rb.append(&rec("SEG")).unwrap();
+        }
+        let sealed = files(&path, "seg").remove(0);
+        let f = fs::OpenOptions::new().write(true).open(&sealed).unwrap();
+        f.set_len(keep as u64).unwrap();
+        let err = rb.read_from(1, usize::MAX).unwrap_err().to_string();
+        assert!(err.contains("0000000000000001.seg"), "{keep}: {err}");
+        assert!(err.contains("ends before"), "{keep}: {err}");
+    }
 }
 
 /// A backfill goes on from where the last batch stopped, on the descriptor it already has.
