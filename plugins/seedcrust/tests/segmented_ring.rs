@@ -409,3 +409,31 @@ fn a_failed_unlink_is_not_counted_as_an_eviction() {
     assert_eq!(files(&path, "seg").len(), 3);
     assert_eq!(rb.evicted_since("XX_SEG", 1), Some(12));
 }
+
+/// Replace a file with a symlink to itself: `open` then fails with ELOOP, not `NotFound`.
+fn make_unopenable(path: &Path) {
+    fs::remove_file(path).unwrap();
+    std::os::unix::fs::symlink(path, path).unwrap();
+}
+
+#[test]
+fn shutdown_syncs_sealed_segments_before_marking_the_ring_clean() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("ring");
+    let mut rb = open(&path, 8);
+    for _ in 0..6 {
+        rb.append(&rec("SEG")).unwrap();
+    }
+    let sealed = files(&path, "seg").remove(0);
+    let saved = dir.path().join("saved");
+    fs::copy(&sealed, &saved).unwrap();
+    // Forget the pending writeback range, as after an earlier flush tick.
+    let _ = rb.take_writeback();
+    make_unopenable(&sealed);
+    rb.graceful_shutdown().unwrap_err();
+    drop(rb);
+
+    fs::remove_file(&sealed).unwrap();
+    fs::copy(&saved, &sealed).unwrap();
+    assert!(open(&path, 8).recovered_from_scan(), "no clean marker");
+}

@@ -810,19 +810,26 @@ impl RingBuffer {
         })
     }
 
-    /// Sync the open segment and record the clean shutdown.
+    /// Sync every retained segment, record the clean shutdown and close the ring to appends.
     pub fn graceful_shutdown(&mut self) -> Result<(), RingError> {
         self.closed = true;
         let io_err = |source| RingError::Io {
             path: self.path.clone(),
             source,
         };
-        for (_, sealed) in self.sealed_writebacks.drain(..) {
-            sealed.file.sync_data().map_err(io_err)?;
+        // A sealed segment may still have dirty pages; on the clean ones this costs about nothing.
+        for seg in self.segments.iter().rev().skip(1).rev() {
+            match File::open(segment_path(&self.path, seg.first_seq)) {
+                Ok(file) => file.sync_data().map_err(io_err)?,
+                // Deleted behind our back: nothing left to make durable.
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(io_err(err)),
+            }
         }
         if let Some(file) = &self.open_file {
             file.sync_data().map_err(io_err)?;
         }
+        self.sealed_writebacks.clear();
         let meta = Meta {
             epoch: self.epoch,
             clean_next_seq: self.next_seq,
