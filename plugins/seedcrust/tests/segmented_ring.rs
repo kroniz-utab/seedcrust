@@ -463,6 +463,31 @@ fn shutdown_with_a_missing_segment_leaves_no_clean_marker() {
     }
 }
 
+/// After a failed sync the page cache cannot be trusted, so Sequences already handed out may not
+/// be on disk: a restart in the same boot must not keep the epoch (a deadline, by contrast, can).
+#[test]
+fn a_shutdown_that_fails_to_sync_makes_the_next_start_a_new_epoch() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("ring");
+    let mut rb = open(&path, 8);
+    for _ in 0..6 {
+        rb.append(&rec("SEG")).unwrap();
+    }
+    let epoch = rb.epoch();
+    let sealed = files(&path, "seg").remove(0);
+    let saved = dir.path().join("saved");
+    fs::copy(&sealed, &saved).unwrap();
+    make_unopenable(&sealed);
+    rb.graceful_shutdown().unwrap_err();
+    drop(rb);
+    fs::remove_file(&sealed).unwrap();
+    fs::copy(&saved, &sealed).unwrap();
+
+    let rb = open(&path, 8);
+    assert!(rb.recovered_from_scan());
+    assert_ne!(rb.epoch(), epoch);
+}
+
 #[test]
 fn a_shutdown_past_its_deadline_leaves_no_clean_marker() {
     let dir = TempDir::new().unwrap();

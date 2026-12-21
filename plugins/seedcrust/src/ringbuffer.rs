@@ -821,10 +821,34 @@ impl RingBuffer {
 
     fn shut_down(&mut self, deadline: Option<Instant>) -> Result<(), RingError> {
         self.closed = true;
+        if let Err(err) = self.sync_for_shutdown(deadline) {
+            if !matches!(err, RingError::SyncDeadline { .. }) {
+                // The page cache can no longer be trusted: the next start must not keep this
+                // epoch, whatever the boot. Best effort, the disk is failing.
+                let meta = Meta {
+                    epoch: self.epoch,
+                    clean_next_seq: 0,
+                    boot_id: String::new(),
+                };
+                let _ = write_meta(&self.path, &meta, false);
+            }
+            return Err(err);
+        }
         let io_err = |source| RingError::Io {
             path: self.path.clone(),
             source,
         };
+        let meta = Meta {
+            epoch: self.epoch,
+            clean_next_seq: self.next_seq,
+            boot_id: current_boot_id(),
+        };
+        write_meta(&self.path, &meta, true).map_err(io_err)?;
+        self.flushed = self.segments.back().map_or(0, |s| s.bytes);
+        Ok(())
+    }
+
+    fn sync_for_shutdown(&mut self, deadline: Option<Instant>) -> Result<(), RingError> {
         // A sealed segment may still have dirty pages; on the clean ones this costs about nothing.
         // Newest first: that is where they are.
         for (i, seg) in self.segments.iter().enumerate().rev() {
@@ -858,13 +882,6 @@ impl RingBuffer {
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return Err(RingError::SyncDeadline { left: 0 });
         }
-        let meta = Meta {
-            epoch: self.epoch,
-            clean_next_seq: self.next_seq,
-            boot_id: current_boot_id(),
-        };
-        write_meta(&self.path, &meta, true).map_err(io_err)?;
-        self.flushed = self.segments.back().map_or(0, |s| s.bytes);
         Ok(())
     }
 }
