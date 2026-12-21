@@ -323,3 +323,42 @@ fn leftover_files_are_never_taken_for_current_ones() {
     assert_eq!(open(&path, 8).len(), 1);
     assert!(files(&path, "idx").is_empty(), "the open segment has none");
 }
+
+#[test]
+fn resume_inside_a_sealed_segment_skips_it_when_no_wanted_stream_is_left() {
+    let dir = TempDir::new().unwrap();
+    let mut rb = open(&dir.path().join("ring"), 16);
+    for sta in ["BUSY", "BUSY", "BUSY", "BUSY", "QUIET"] {
+        rb.append(&rec(sta)).unwrap();
+    }
+    let mut looked = 0;
+    let (pkts, next) = rb.read_from_selected(
+        3,
+        8,
+        8,
+        |station, _, _| station == "XX_QUIET",
+        |e| {
+            looked += 1;
+            e.station_id == "XX_QUIET"
+        },
+    );
+    assert_eq!(pkts.iter().map(|p| p.seq).collect::<Vec<_>>(), vec![5]);
+    assert_eq!(next, 6);
+    assert_eq!(looked, 1, "the BUSY tail of the sealed segment was read");
+}
+
+#[test]
+fn a_smaller_budget_is_enforced_at_startup() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("ring");
+    {
+        let mut rb = open(&path, 8);
+        for _ in 0..20 {
+            rb.append(&rec("SEG")).unwrap();
+        }
+        rb.graceful_shutdown().unwrap();
+    }
+    let rb = open(&path, 3);
+    assert_eq!(files(&path, "seg").len(), 3);
+    assert_eq!(rb.oldest_seq(), Some(9));
+}

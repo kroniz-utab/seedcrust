@@ -61,9 +61,14 @@ impl SeedcrustService {
         ctx: Option<&PluginContext>,
     ) -> Result<Self, String> {
         let rb_path = cfg.ringbuffer_path(root);
-        let ring = Arc::new(RwLock::new(
-            cfg.ringbuffer.open(&rb_path).map_err(|e| e.to_string())?,
-        ));
+        // Startup reads sidecars and scans the open segment: keep it off the async workers.
+        let ring_cfg = cfg.ringbuffer.clone();
+        let open_path = rb_path.clone();
+        let ring = tokio::task::spawn_blocking(move || ring_cfg.open(&open_path))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        let ring = Arc::new(RwLock::new(ring));
         let legacy_ring = root.var_data_dir().join("seedcrust").join("ring.bin");
         if legacy_ring.is_file() {
             log_structured(

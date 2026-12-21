@@ -339,6 +339,11 @@ impl RingBuffer {
             self.segments.push_back(seg);
         }
 
+        // A budget lowered since the last run is applied now, not at the next append.
+        while self.total_bytes > self.size_bytes && self.segments.len() > 1 {
+            self.evict_oldest();
+        }
+
         let meta = read_meta(&self.path);
         let fresh = meta.is_none() && self.segments.is_empty();
         let clean_next_seq = meta.as_ref().map_or(0, |m| m.clean_next_seq);
@@ -680,11 +685,11 @@ impl RingBuffer {
                 continue;
             }
             let mut seek = cursor;
-            // Checked once, on entering a sealed segment; the open one is always read.
-            if i != open && seg.first_record_seq().is_some_and(|first| cursor <= first) {
+            // Checked on entering a sealed segment, also mid-way; the open one is always read.
+            if i != open {
                 let wanted = seg.streams.iter().filter(|s| {
                     let meta = self.streams.get(s.id);
-                    wants(&meta.station_id, &meta.source_id, s.data_type)
+                    s.last_seq >= cursor && wants(&meta.station_id, &meta.source_id, s.data_type)
                 });
                 let Some(first) = wanted.map(|s| s.first_seq).min() else {
                     cursor = seg.last_seq + 1;
