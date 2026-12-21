@@ -303,3 +303,23 @@ async fn default_path_is_a_directory_and_legacy_ring_bin_is_kept() {
     assert_eq!(files(&data.join("ring"), "seg").len(), 1);
     assert_eq!(fs::read(data.join("ring.bin")).unwrap(), b"legacy");
 }
+
+/// A sidecar left behind (segments deleted by hand, lost directory entry) could otherwise describe
+/// a later segment of the same name and length.
+#[test]
+fn leftover_files_are_never_taken_for_current_ones() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("ring");
+    fs::create_dir(&path).unwrap();
+    fs::write(path.join("0000000000000001.idx"), b"stale").unwrap();
+    fs::write(path.join("1.seg"), b"not ours").unwrap();
+
+    let mut rb = open(&path, 8);
+    rb.append(&rec("SEG")).unwrap();
+    assert!(files(&path, "idx").is_empty(), "new segment, no sidecar");
+    drop(rb);
+
+    fs::write(path.join("0000000000000001.idx"), b"stale").unwrap();
+    assert_eq!(open(&path, 8).len(), 1);
+    assert!(files(&path, "idx").is_empty(), "the open segment has none");
+}

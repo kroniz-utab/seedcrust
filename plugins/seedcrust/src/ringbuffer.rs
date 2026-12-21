@@ -275,6 +275,7 @@ impl RingBuffer {
         for entry in fs::read_dir(&self.path)? {
             let name = entry?.file_name();
             if let Some(hex) = name.to_str().and_then(|n| n.strip_suffix(".seg"))
+                && hex.len() == 16
                 && let Ok(first_seq) = u64::from_str_radix(hex, 16)
             {
                 firsts.push(first_seq);
@@ -289,6 +290,10 @@ impl RingBuffer {
                 .write(open)
                 .open(segment_path(&self.path, first_seq))?;
             let file_len = file.metadata()?.len();
+            if open {
+                // Written again when it is sealed.
+                let _ = fs::remove_file(sidecar_path(&self.path, first_seq));
+            }
             let streams = &mut self.streams;
             let sidecar = (!open)
                 .then(|| {
@@ -507,6 +512,7 @@ impl RingBuffer {
             .truncate(true)
             .open(&path)
             .map_err(|source| RingError::Io { path, source })?;
+        let _ = fs::remove_file(sidecar_path(&self.path, self.next_seq));
         if let Err(err) = self.flush() {
             tracing::warn!(%err, "ringbuffer writeback of the sealed segment failed");
         }
