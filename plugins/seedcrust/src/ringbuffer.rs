@@ -345,8 +345,7 @@ impl RingBuffer {
         }
 
         // A budget lowered since the last run is applied now, not at the next append.
-        while self.total_bytes > self.size_bytes && self.segments.len() > 1 {
-            self.evict_oldest();
+        while self.total_bytes > self.size_bytes && self.segments.len() > 1 && self.evict_oldest() {
         }
 
         let meta = read_meta(&self.path);
@@ -474,9 +473,10 @@ impl RingBuffer {
         {
             self.rotate()?;
         }
-        while self.total_bytes + aligned > self.size_bytes && self.segments.len() > 1 {
-            self.evict_oldest();
-        }
+        while self.total_bytes + aligned > self.size_bytes
+            && self.segments.len() > 1
+            && self.evict_oldest()
+        {}
 
         let slot = SlotHeader {
             seq: self.next_seq,
@@ -546,21 +546,24 @@ impl RingBuffer {
         Ok(())
     }
 
-    /// Delete the oldest segment and take its records out of the stats.
-    fn evict_oldest(&mut self) {
-        let Some(old) = self.segments.pop_front() else {
-            return;
+    /// Delete the oldest segment and take its records out of the stats. `false` when the file could
+    /// not be deleted: its records stay counted and the next append tries again.
+    fn evict_oldest(&mut self) -> bool {
+        let Some(first_seq) = self.segments.front().map(|s| s.first_seq) else {
+            return false;
         };
-        for path in [
-            segment_path(&self.path, old.first_seq),
-            sidecar_path(&self.path, old.first_seq),
-        ] {
-            if let Err(err) = fs::remove_file(&path)
-                && err.kind() != io::ErrorKind::NotFound
-            {
-                tracing::warn!(path = %path.display(), %err, "ringbuffer eviction failed");
-            }
+        let path = segment_path(&self.path, first_seq);
+        if let Err(err) = fs::remove_file(&path)
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            tracing::warn!(path = %path.display(), %err, "ringbuffer eviction failed");
+            return false;
         }
+        // A leftover sidecar is never read without its segment.
+        let _ = fs::remove_file(sidecar_path(&self.path, first_seq));
+        let Some(old) = self.segments.pop_front() else {
+            return false;
+        };
         self.total_bytes -= old.bytes;
         self.len -= old.count;
 
@@ -611,6 +614,7 @@ impl RingBuffer {
                 }
             }
         }
+        true
     }
 
     #[cfg(test)]

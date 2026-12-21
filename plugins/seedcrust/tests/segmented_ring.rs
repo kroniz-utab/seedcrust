@@ -379,3 +379,33 @@ fn a_shut_down_ring_refuses_appends() {
     drop(rb);
     assert!(!open(&path, 8).recovered_from_scan());
 }
+
+/// A directory in the segment's place makes `unlink` fail, without needing permissions games.
+#[test]
+fn a_failed_unlink_is_not_counted_as_an_eviction() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("ring");
+    let mut rb = open(&path, 3);
+    for _ in 0..12 {
+        rb.append(&rec("SEG")).unwrap();
+    }
+    let oldest = files(&path, "seg").remove(0);
+    fs::remove_file(&oldest).unwrap();
+    fs::create_dir(&oldest).unwrap();
+
+    for _ in 0..5 {
+        rb.append(&rec("SEG")).unwrap();
+    }
+    assert_eq!((rb.len(), rb.oldest_seq()), (17, Some(1)));
+    assert_eq!(rb.evicted_since("XX_SEG", 1), None);
+    assert_eq!(rb.station_stats()["XX_SEG"].begin_seq, 1);
+
+    // Once it can be removed (or is gone), the ring gets back under budget.
+    fs::remove_dir(&oldest).unwrap();
+    rb.append(&rec("SEG")).unwrap();
+    for _ in 0..3 {
+        rb.append(&rec("SEG")).unwrap();
+    }
+    assert_eq!(files(&path, "seg").len(), 3);
+    assert_eq!(rb.evicted_since("XX_SEG", 1), Some(12));
+}
