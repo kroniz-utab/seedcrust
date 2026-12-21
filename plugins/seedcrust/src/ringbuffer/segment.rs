@@ -314,11 +314,22 @@ struct Sidecar {
 #[derive(Serialize, Deserialize)]
 struct SidecarStream(String, char, u8, u64, u64, u64, i64, i64);
 
-/// Ring identity and the `next_seq` of the last clean shutdown (`0`: none yet).
+/// Ring identity and the `next_seq` of the last clean shutdown (`0`: running or never stopped cleanly).
 #[derive(Serialize, Deserialize)]
 pub(super) struct Meta {
     pub epoch: u64,
     pub clean_next_seq: u64,
+    /// Host boot that last opened the ring: after an unclean stop in another boot the page cache,
+    /// and with it Sequences already handed out, may be lost.
+    #[serde(default)]
+    pub boot_id: String,
+}
+
+/// The kernel's id of the current boot; empty where unknown.
+pub(super) fn current_boot_id() -> String {
+    fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default()
 }
 
 /// `magic, body length, crc32c(body), JSON body`.

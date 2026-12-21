@@ -12,8 +12,8 @@ use thiserror::Error;
 mod segment;
 
 use segment::{
-    Meta, SegStream, Segment, SlotHeader, StreamSlots, aligned_len_of, encode_slot, read_meta,
-    segment_path, sidecar_path, walk_slots, write_meta,
+    Meta, SegStream, Segment, SlotHeader, StreamSlots, aligned_len_of, current_boot_id,
+    encode_slot, read_meta, segment_path, sidecar_path, walk_slots, write_meta,
 };
 
 /// Segment size of a ring whose budget allows at least four of them.
@@ -180,6 +180,8 @@ pub struct RingBuffer {
     open_slots: StreamSlots,
     /// Bytes of the open segment already handed to writeback.
     flushed: u64,
+    /// Unsubmitted tail of the segment sealed by the last rotation.
+    sealed_writeback: Option<Writeback>,
     total_bytes: u64,
     len: u64,
     next_seq: u64,
@@ -255,6 +257,7 @@ impl RingBuffer {
             open_file: None,
             open_slots: StreamSlots::new(),
             flushed: 0,
+            sealed_writeback: None,
             total_bytes: 0,
             len: 0,
             next_seq: 1,
@@ -340,25 +343,29 @@ impl RingBuffer {
         let fresh = meta.is_none() && self.segments.is_empty();
         let clean_next_seq = meta.as_ref().map_or(0, |m| m.clean_next_seq);
         self.recovered_from_scan = !fresh && clean_next_seq != self.next_seq;
-        match meta {
-            // The ring is new (or emptied), or Sequences already handed out would be reused:
+        let boot_id = current_boot_id();
+        self.epoch = match meta {
+            // The ring is new (or emptied), or Sequences already handed out may be reused:
             // clients must not trust old watermarks.
             Some(m)
                 if m.epoch != 0
                     && self.next_seq >= m.clean_next_seq
-                    && !(self.recovered_from_scan && self.next_seq == 1) =>
+                    && !(self.recovered_from_scan && self.next_seq == 1)
+                    && !(self.recovered_from_scan
+                        && !boot_id.is_empty()
+                        && m.boot_id != boot_id) =>
             {
-                self.epoch = m.epoch;
+                m.epoch
             }
-            _ => {
-                self.epoch = new_epoch();
-                let meta = Meta {
-                    epoch: self.epoch,
-                    clean_next_seq: 0,
-                };
-                write_meta(&self.path, &meta, false)?;
-            }
-        }
+            _ => new_epoch(),
+        };
+        // Durable "running" marker, so any unclean stop is seen as one at the next start.
+        let meta = Meta {
+            epoch: self.epoch,
+            clean_next_seq: 0,
+            boot_id,
+        };
+        write_meta(&self.path, &meta, true)?;
         Ok(())
     }
 
@@ -513,9 +520,9 @@ impl RingBuffer {
             .open(&path)
             .map_err(|source| RingError::Io { path, source })?;
         let _ = fs::remove_file(sidecar_path(&self.path, self.next_seq));
-        if let Err(err) = self.flush() {
-            tracing::warn!(%err, "ringbuffer writeback of the sealed segment failed");
-        }
+        // Left for the flush task: starting it here would hold the ring lock on a full disk queue.
+        // shortcut: a second rotation within one flush tick drops the first range to kernel writeback.
+        self.sealed_writeback = self.take_writeback();
         if let Some(mut seg) = self.segments.pop_back() {
             seg.seal();
             self.save_sidecar(&seg);
@@ -768,6 +775,9 @@ impl RingBuffer {
     /// The open segment's bytes not yet handed to writeback, if any. Start it after releasing
     /// the ring lock: `sync_file_range` can block while the disk queue is full.
     pub fn take_writeback(&mut self) -> Option<Writeback> {
+        if let Some(sealed) = self.sealed_writeback.take() {
+            return Some(sealed);
+        }
         let file = Arc::clone(self.open_file.as_ref()?);
         let bytes = self.segments.back()?.bytes;
         let offset = std::mem::replace(&mut self.flushed, bytes);
@@ -795,12 +805,16 @@ impl RingBuffer {
             path: self.path.clone(),
             source,
         };
+        if let Some(sealed) = self.sealed_writeback.take() {
+            sealed.file.sync_data().map_err(io_err)?;
+        }
         if let Some(file) = &self.open_file {
             file.sync_data().map_err(io_err)?;
         }
         let meta = Meta {
             epoch: self.epoch,
             clean_next_seq: self.next_seq,
+            boot_id: current_boot_id(),
         };
         write_meta(&self.path, &meta, true).map_err(io_err)?;
         self.flushed = self.segments.back().map_or(0, |s| s.bytes);
@@ -1051,6 +1065,79 @@ mod tests {
         assert!(rb.recovered_from_scan());
         assert_eq!(rb.epoch(), epoch);
         assert_eq!(rb.len(), 2);
+    }
+
+    #[test]
+    fn unclean_stop_across_a_reboot_changes_the_epoch() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("epoch_reboot");
+        let rec = epoch_test_record();
+        let epoch = {
+            let mut rb = RingBuffer::open_or_create(&path, 32 * 1024).unwrap();
+            rb.append(&rec).unwrap();
+            rb.append(&rec).unwrap();
+            rb.epoch()
+        };
+        // A host crash: page cache lost (the last record never reached disk) and a new boot.
+        let seg = segment_path(&path, 1);
+        let one_slot = aligned_len_of(rec.len()) as u64;
+        File::options()
+            .write(true)
+            .open(&seg)
+            .unwrap()
+            .set_len(one_slot)
+            .unwrap();
+        let mut meta = read_meta(&path).unwrap();
+        meta.boot_id = "an-earlier-boot".into();
+        write_meta(&path, &meta, false).unwrap();
+
+        let rb = RingBuffer::open_or_create(&path, 32 * 1024).unwrap();
+        assert!(rb.recovered_from_scan());
+        assert_eq!(rb.next_seq(), 2, "Sequence 2 was already handed out");
+        assert_ne!(
+            rb.epoch(),
+            epoch,
+            "reused Sequences must come with a new epoch"
+        );
+    }
+
+    #[test]
+    fn unclean_stop_right_after_a_clean_reopen_is_detected() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("epoch_marker");
+        let rec = epoch_test_record();
+        {
+            let mut rb = RingBuffer::open_or_create(&path, 32 * 1024).unwrap();
+            rb.append(&rec).unwrap();
+            rb.graceful_shutdown().unwrap();
+        }
+        // Reopened and stopped uncleanly without appending: next_seq equals the clean value.
+        drop(RingBuffer::open_or_create(&path, 32 * 1024).unwrap());
+        assert!(
+            RingBuffer::open_or_create(&path, 32 * 1024)
+                .unwrap()
+                .recovered_from_scan()
+        );
+    }
+
+    #[test]
+    fn sealed_segment_writeback_is_left_for_the_flush_task() {
+        let dir = TempDir::new().unwrap();
+        let rec = epoch_test_record();
+        let slot = aligned_len_of(rec.len()) as u64;
+        let seg = 16 * 1024;
+        let per_seg = seg as u64 / slot;
+        let mut rb =
+            RingBuffer::open_with_segment_bytes(dir.path().join("wb"), 4 * seg, seg).unwrap();
+        for _ in 0..=per_seg {
+            rb.append(&rec).unwrap();
+        }
+        // The rotation must not start writeback itself (it holds the ring lock).
+        let sealed = rb.take_writeback().expect("sealed tail pending");
+        assert_eq!((sealed.offset, sealed.len), (0, per_seg * slot));
+        let open = rb.take_writeback().expect("open segment pending");
+        assert_eq!((open.offset, open.len), (0, slot));
+        assert!(rb.take_writeback().is_none());
     }
 
     #[test]

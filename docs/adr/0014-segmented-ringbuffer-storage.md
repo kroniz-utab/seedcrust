@@ -14,7 +14,7 @@ Amends the storage section of [ADR-0004](0004-seedcrust-ringbuffer-shm-egress-an
 
 ## Decision Details
 
-- **Layout**: `ringbuffer.path` is a directory of `<first_seq:016x>.seg` files (`segment_bytes`, default 64 MiB) in the existing 40 B slot format. A slot never straddles segments. `meta` holds the epoch and the `next_seq` of the last clean shutdown; `lock` enforces the single writer.
+- **Layout**: `ringbuffer.path` is a directory of `<first_seq:016x>.seg` files (`segment_bytes`, default 64 MiB) in the existing 40 B slot format. A slot never straddles segments. `meta` holds the epoch, the `next_seq` of the last clean shutdown (`0` while running) and the boot id: an unclean stop across a reboot may have lost Sequences already handed out, so it gets a new epoch; `lock` enforces the single writer.
 - **Sealing**: A full segment gets a checksummed `.idx` sidecar with its per-stream summary and one record offset every 512 records. A missing or damaged sidecar, or one that does not match the segment's length, means that segment is rescanned.
 - **Durability**: No `msync` or `fsync` while ingesting. `sync_file_range(WRITE)` starts writeback every `flush_interval_ms`; graceful shutdown `fdatasync`s the open segment. After power loss, slots that fail their checksum are skipped.
 - **Index**: Per segment only, plus one offset per record of the open segment so live readers seek straight to the head.
