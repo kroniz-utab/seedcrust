@@ -819,3 +819,89 @@ async fn fetch_over_a_lost_tail_ends() {
     // Two `OK\r\n` replies, 28 records of 8 + 512 bytes, `END`.
     assert_eq!(out.len(), 2 * 4 + 28 * 520 + 3);
 }
+
+fn rec_at(sta: &str, cha: &str, sec: u8) -> Vec<u8> {
+    let sid = SourceId::from_nslc("XX", sta, "00", cha).unwrap();
+    let t = NsTime::from_ymd_hms_ns(2024, 6, 1, 0, 0, sec, 0).unwrap();
+    let mut opts = PackOptions::new(sid, t, 100.0);
+    opts.encoding = Encoding::Steim2;
+    opts.record_len = 512;
+    pack_v2(&opts, SampleSlice::I32(&[1, 2, 3]))
+        .unwrap()
+        .0
+        .pop()
+        .unwrap()
+}
+
+/// What the retained records say about each stream, from the records themselves.
+fn recount(rb: &RingBuffer) -> Vec<(String, String, u64, u64, NsTime, NsTime)> {
+    let mut by_stream = std::collections::BTreeMap::new();
+    for p in rb.read_from(1, usize::MAX).unwrap().0 {
+        let e = by_stream
+            .entry((p.station_id.clone(), p.source_id.channel_code()))
+            .or_insert((u64::MAX, 0, p.start_time, p.end_time));
+        e.0 = e.0.min(p.seq);
+        e.1 += 1;
+        e.2 = e.2.min(p.start_time);
+        e.3 = e.3.max(p.end_time);
+    }
+    by_stream
+        .into_iter()
+        .map(|((sta, cha), (seq, n, b, e))| (sta, cha, seq, n, b, e))
+        .collect()
+}
+
+fn from_stats(rb: &RingBuffer) -> Vec<(String, String, u64, u64, NsTime, NsTime)> {
+    rb.station_stats()
+        .values()
+        .flat_map(|st| {
+            st.streams.values().map(|s| {
+                (
+                    st.station_id.clone(),
+                    s.channel.clone(),
+                    s.begin_seq,
+                    s.packet_count,
+                    s.begin_time,
+                    s.end_time,
+                )
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn stream_stats_survive_eviction_with_out_of_order_and_vanishing_streams() {
+    let dir = TempDir::new().unwrap();
+    let mut rb = open(&dir.path().join("ring"), 3);
+    // `A` runs in order, `B` goes back in time now and then, `C` stops after a while, `D` shows
+    // up late. Four slots per segment, so every few records one is evicted.
+    for i in 0..60u8 {
+        let t = i % 50;
+        rb.append(&rec_at("A", "BHZ", t)).unwrap();
+        let tb = if i % 7 == 3 { t.saturating_sub(30) } else { t };
+        rb.append(&rec_at("B", "BHZ", tb)).unwrap();
+        if i < 17 {
+            rb.append(&rec_at("C", "BHZ", t)).unwrap();
+        }
+        if i > 30 {
+            rb.append(&rec_at("D", "BHZ", t)).unwrap();
+        }
+        let (mut got, mut want) = (from_stats(&rb), recount(&rb));
+        got.sort();
+        want.sort();
+        assert_eq!(got, want, "after round {i}");
+    }
+    assert!(rb.oldest_seq().unwrap() > 100, "evicted a lot");
+    // The same stats, rebuilt from the sidecars, keep up through further evictions.
+    rb.graceful_shutdown().unwrap();
+    drop(rb);
+    let mut rb = open(&dir.path().join("ring"), 3);
+    for i in 0..20u8 {
+        rb.append(&rec_at("A", "BHZ", i)).unwrap();
+        rb.append(&rec_at("B", "BHZ", 40 + i)).unwrap();
+        let (mut got, mut want) = (from_stats(&rb), recount(&rb));
+        got.sort();
+        want.sort();
+        assert_eq!(got, want, "after reopen, round {i}");
+    }
+}

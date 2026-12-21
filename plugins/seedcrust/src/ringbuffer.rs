@@ -24,7 +24,9 @@ const MIB: usize = 1024 * 1024;
 /// RAM and the cost of an eviction) stays bounded, within 64..=256 MiB, and at most a quarter of
 /// the budget for a small ring.
 pub fn auto_segment_bytes(size_bytes: usize) -> usize {
-    (size_bytes / 64).clamp(64 * MIB, 256 * MIB).min(size_bytes / 4)
+    (size_bytes / 64)
+        .clamp(64 * MIB, 256 * MIB)
+        .min(size_bytes / 4)
 }
 /// Offsets within a segment are kept as `u32`.
 const MAX_SEGMENT_BYTES: usize = 1 << 30;
@@ -106,7 +108,6 @@ impl StreamInterner {
         &self.metas[id.0 as usize]
     }
 
-    #[cfg(test)]
     fn len(&self) -> usize {
         self.metas.len()
     }
@@ -204,6 +205,9 @@ pub struct RingBuffer {
     stations: BTreeMap<String, StationRingStats>,
     /// Per station: (last evicted seq, packets evicted since start). One entry per station; feeds ring-loss reporting only.
     evicted: HashMap<String, (u64, u64)>,
+    /// Streams that went back in time, with the Sequence of the last such record: until it is
+    /// evicted, their oldest segment is not known to hold their earliest time.
+    unordered: HashMap<StreamId, u64>,
     recovered_from_scan: bool,
     /// Set by [`Self::graceful_shutdown`]: an append would invalidate the clean marker.
     closed: bool,
@@ -278,6 +282,7 @@ impl RingBuffer {
             evicted_upto: Arc::default(),
             stations: BTreeMap::new(),
             evicted: HashMap::new(),
+            unordered: HashMap::new(),
             recovered_from_scan: false,
             closed: false,
             epoch: 0,
@@ -339,7 +344,9 @@ impl RingBuffer {
                 }
             };
             for s in &seg.streams {
-                add_station_stats(&mut self.stations, self.streams.get(s.id), s);
+                if add_station_stats(&mut self.stations, self.streams.get(s.id), s) {
+                    self.unordered.insert(s.id, seg.last_seq);
+                }
             }
             self.total_bytes += seg.bytes;
             self.len += seg.count;
@@ -508,7 +515,9 @@ impl RingBuffer {
         let id = intern(&mut self.streams, &hdr.source_id);
         let entry = seg_stream(id, &slot);
         seg.add(&mut self.open_slots, offset, raw.len(), entry);
-        add_station_stats(&mut self.stations, self.streams.get(id), &entry);
+        if add_station_stats(&mut self.stations, self.streams.get(id), &entry) {
+            self.unordered.insert(id, slot.seq);
+        }
         self.total_bytes += aligned;
         self.len += 1;
         self.next_seq = slot.seq + 1;
@@ -580,29 +589,35 @@ impl RingBuffer {
         self.sealed_writebacks
             .retain(|&(seq, _)| seq != old.first_seq);
 
-        let mut left: HashMap<(StreamId, char), Option<Remaining>> = old
+        self.unordered.retain(|_, &mut seq| seq > old.last_seq);
+        // A stream whose segments follow each other in time has its earliest record in the first
+        // of them: stop at the first segment of each, and keep its end time. Otherwise every
+        // segment is looked at, which at 256 segments of 3,900 streams costs milliseconds.
+        let in_order = !old
             .streams
             .iter()
-            .map(|s| ((s.id, s.data_type), None))
-            .collect();
-        for s in self.segments.iter().flat_map(|seg| &seg.streams) {
-            if let Some(acc) = left.get_mut(&(s.id, s.data_type)) {
-                let (_, begin, end) = acc.get_or_insert((s.first_seq, s.min_start, s.max_end));
-                *begin = (*begin).min(s.min_start);
-                *end = (*end).max(s.max_end);
+            .any(|s| self.unordered.contains_key(&s.id));
+        let mut left = Left::new(self.streams.len(), &old.streams);
+        for seg in &self.segments {
+            seg.streams.iter().for_each(|s| left.merge(s));
+            if in_order && left.unresolved == 0 {
+                break;
             }
         }
 
         for s in &old.streams {
             let meta = self.streams.get(s.id);
-            let lost = self.evicted.entry(meta.station_id.clone()).or_default();
+            let lost = match self.evicted.get_mut(&meta.station_id) {
+                Some(lost) => lost,
+                None => self.evicted.entry(meta.station_id.clone()).or_default(),
+            };
             *lost = (lost.0.max(s.last_seq), lost.1 + s.count);
 
             let Some(station) = self.stations.get_mut(&meta.station_id) else {
                 continue;
             };
             let key = stream_key(meta, s.data_type);
-            match left.get(&(s.id, s.data_type)).copied().flatten() {
+            match left.get(s.id, s.data_type) {
                 None => {
                     station.streams.remove(&key);
                 }
@@ -610,14 +625,21 @@ impl RingBuffer {
                     if let Some(stream) = station.streams.get_mut(&key) {
                         stream.begin_seq = begin_seq;
                         stream.begin_time = begin_time;
-                        stream.end_time = end_time;
+                        if !in_order {
+                            stream.end_time = end_time;
+                        }
                         stream.packet_count -= s.count;
                     }
                 }
             }
         }
+        let mut done = None;
         for s in &old.streams {
             let id = &self.streams.get(s.id).station_id;
+            // A station's streams usually sit together.
+            if done.replace(id) == Some(id) {
+                continue;
+            }
             if let Some(station) = self.stations.get_mut(id) {
                 match station.streams.values().map(|s| s.begin_seq).min() {
                     Some(begin_seq) => station.begin_seq = begin_seq,
@@ -1104,6 +1126,66 @@ fn intern(streams: &mut Arc<StreamInterner>, sid: &SourceId) -> StreamId {
 /// What the retained segments hold of a stream: (begin_seq, begin_time, end_time).
 type Remaining = (u64, NsTime, NsTime);
 
+/// [`Remaining`] of the streams of an evicted segment, found by walking every retained one. A
+/// table indexed by [`StreamId`] with no hashing, since this runs under the write lock for up to
+/// a million entries. A stream with a second data type (rare) goes to `more`.
+struct Left {
+    /// The data type each stream is tracked for; `'\0'`: not in the evicted segment.
+    data_type: Vec<char>,
+    /// `begin_seq == u64::MAX`: nothing retained yet.
+    acc: Vec<Remaining>,
+    more: HashMap<(StreamId, char), Remaining>,
+    /// Streams of the evicted segment not seen in a retained one yet.
+    unresolved: usize,
+}
+
+const NOTHING: Remaining = (u64::MAX, NsTime(i64::MAX), NsTime(i64::MIN));
+
+impl Left {
+    fn new(ids: usize, evicted: &[SegStream]) -> Self {
+        let mut left = Self {
+            data_type: vec!['\0'; ids],
+            acc: vec![NOTHING; ids],
+            more: HashMap::new(),
+            unresolved: evicted.len(),
+        };
+        for s in evicted {
+            let slot = &mut left.data_type[s.id.0 as usize];
+            if *slot == '\0' {
+                *slot = s.data_type;
+            } else if *slot != s.data_type {
+                left.more.insert((s.id, s.data_type), NOTHING);
+            }
+        }
+        left
+    }
+
+    fn merge(&mut self, s: &SegStream) {
+        let id = s.id.0 as usize;
+        let acc = if self.data_type[id] == s.data_type {
+            &mut self.acc[id]
+        } else if let Some(acc) = self.more.get_mut(&(s.id, s.data_type)) {
+            acc
+        } else {
+            return;
+        };
+        self.unresolved -= usize::from(acc.0 == u64::MAX);
+        acc.0 = acc.0.min(s.first_seq);
+        acc.1 = acc.1.min(s.min_start);
+        acc.2 = acc.2.max(s.max_end);
+    }
+
+    /// `None`: no retained segment holds the stream any more.
+    fn get(&self, id: StreamId, data_type: char) -> Option<Remaining> {
+        let acc = if self.data_type[id.0 as usize] == data_type {
+            self.acc[id.0 as usize]
+        } else {
+            self.more[&(id, data_type)]
+        };
+        (acc.0 != u64::MAX).then_some(acc)
+    }
+}
+
 /// An unknown (empty) boot id on either side proves nothing.
 fn same_boot(stored: &str, current: &str) -> bool {
     !current.is_empty() && stored == current
@@ -1140,12 +1222,13 @@ fn stream_key(meta: &StreamMeta, data_type: char) -> (String, String, char) {
     )
 }
 
-/// Merge records newer than those already counted into the station stats.
+/// Merge records newer than those already counted into the station stats. `true` when `s` starts
+/// before the stream's newest record ends.
 fn add_station_stats(
     stations: &mut BTreeMap<String, StationRingStats>,
     meta: &StreamMeta,
     s: &SegStream,
-) {
+) -> bool {
     let st = stations
         .entry(meta.station_id.clone())
         .or_insert_with(|| StationRingStats {
@@ -1174,12 +1257,14 @@ fn add_station_stats(
             end_seq: s.last_seq,
             packet_count: 0,
         });
+    let out_of_order = stream.packet_count > 0 && s.min_start < stream.end_time;
     stream.mseed_version = s.mseed_version;
     stream.begin_time = stream.begin_time.min(s.min_start);
     stream.end_time = stream.end_time.max(s.max_end);
     stream.begin_seq = stream.begin_seq.min(s.first_seq);
     stream.end_seq = stream.end_seq.max(s.last_seq);
     stream.packet_count = stream.packet_count.saturating_add(s.count);
+    out_of_order
 }
 
 /// Random non-zero ring identity. `RandomState` is seeded from the OS, so no RNG dependency is needed;
