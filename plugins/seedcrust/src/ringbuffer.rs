@@ -714,6 +714,7 @@ impl RingBuffer {
             streams: Arc::clone(&self.streams),
             evicted_upto: Arc::clone(&self.evicted_upto),
             cursor: self.next_seq,
+            end: u64::MAX,
         };
         let Some(oldest) = self.oldest_seq() else {
             return plan;
@@ -859,6 +860,8 @@ pub struct ReadPlan {
     evicted_upto: Arc<AtomicU64>,
     /// Where the read starts.
     cursor: u64,
+    /// Exclusive: see [`Self::until`].
+    end: u64,
 }
 
 /// Where a reader stopped, so its next batch goes on from there instead of opening the segment
@@ -886,6 +889,13 @@ enum Step {
 }
 
 impl ReadPlan {
+    /// Stop before the Sequence `end`: no record at or after it is returned, and no segment that
+    /// starts there is opened. The cursor of a read that got that far is at least `end`.
+    pub fn until(mut self, end: u64) -> Self {
+        self.end = end;
+        self
+    }
+
     /// Do the disk reads: up to `limit` packets that `keep` accepts, scanning at most
     /// `scan_limit` records. Returns them with the Sequence to go on from, which can be short of
     /// the head. A segment evicted since planning ends the read before it, so the next plan sees
@@ -909,6 +919,10 @@ impl ReadPlan {
                     scanned += cost;
                     cursor = next;
                     continue;
+                }
+                Step::Read { first_seq, .. } if first_seq >= self.end => {
+                    cursor = cursor.max(self.end);
+                    break;
                 }
                 Step::Read {
                     first_seq,
@@ -947,6 +961,9 @@ impl ReadPlan {
             let mut stopped = None;
             let mut full = false;
             walk_slots(&file, from, bytes, first_seq, |offset, slot, record| {
+                if slot.seq >= self.end {
+                    return false;
+                }
                 if slot.seq < seek {
                     return true;
                 }

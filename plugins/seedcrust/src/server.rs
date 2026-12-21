@@ -1073,6 +1073,17 @@ where
         return Ok(DrainResult::Finished);
     };
 
+    // Finite fetches end at their snapshot: what was rotated in since must not fail their read.
+    let end = if slots
+        .iter()
+        .filter(|s| !s.finished)
+        .all(|s| fetch_only || s.slot.fetch_mode)
+    {
+        fetch_snapshot_end
+    } else {
+        u64::MAX
+    };
+
     // Only the plan is made under the ring lock; the disk reads run on a blocking thread.
     let (plan, current_head, oldest) = {
         let guard = ring.read().map_err(|_| ())?;
@@ -1086,7 +1097,7 @@ where
                 })
             },
         );
-        (plan, guard.next_seq(), guard.oldest_seq())
+        (plan.until(end), guard.next_seq(), guard.oldest_seq())
     };
     // Lent to the blocking thread and taken back after the read.
     let lent_slots = std::mem::take(slots);
@@ -1096,9 +1107,6 @@ where
         // Conservative superset of the post-loop below: it runs on pre-batch slot state and never
         // rejects a packet the post-loop would deliver or use to change state.
         let read = plan.read(STREAM_BATCH_LIMIT, STREAM_SCAN_LIMIT, &mut position, |e| {
-            if fetch_only && e.seq >= fetch_snapshot_end {
-                return true;
-            }
             let Some(idx) = claiming_slot(&mut claims, &lent_slots, e.station_id) else {
                 return false;
             };
@@ -1179,13 +1187,6 @@ where
     }
 
     for pkt in &packets {
-        if fetch_only && pkt.seq >= fetch_snapshot_end {
-            for s in slots.iter_mut() {
-                s.finished = true;
-            }
-            return Ok(DrainResult::Finished);
-        }
-
         // Prior-match exclusion: the first slot whose pattern matches claims the station (even
         // if finished or its selectors reject), so only that slot may deliver this packet.
         let Some(idx) = claiming_slot(slot_claims, slots, &pkt.station_id) else {
@@ -1938,6 +1939,58 @@ mod info_connections_tests {
         .expect("session closes")
         .unwrap();
         assert_eq!(String::from_utf8_lossy(&rest), "");
+        handle.await.unwrap();
+    }
+
+    /// Segments rotated in after the FETCH snapshot hold nothing it needs, so one that cannot be
+    /// read must not cost the records up to the snapshot.
+    #[tokio::test]
+    async fn a_fetch_reads_nothing_past_its_snapshot() {
+        let fx = fixture(&SeedcrustConfig::default(), &["OPEN"]).await;
+        let rec = fx.state.ring.read().unwrap().read_from(1, 1).unwrap().0[0]
+            .raw
+            .clone();
+        let append = |n| {
+            for _ in 0..n {
+                fx.state.ring.write().unwrap().append(&rec).unwrap();
+            }
+        };
+        // 118 records fit a segment: the snapshot ends 6 short of the second one's end.
+        append(229);
+
+        // A pipe smaller than a frame holds the session inside its first batch.
+        let (mut client, server) = duplex(256);
+        let state = fx.state.clone();
+        let connections = Arc::clone(&fx.state.connections);
+        let shutdown_rx = fx.shutdown_rx.clone();
+        let peer = "127.0.0.1:4000".parse().unwrap();
+        let handle = tokio::spawn(async move {
+            handle_client_stream(server, peer, state, shutdown_rx, connections, 1).await;
+        });
+        client
+            .write_all(b"STATION OPEN XX\r\nFETCH 000001\r\nEND\r\n")
+            .await
+            .unwrap();
+        read_ok(&mut client, 2).await;
+        let mut got = vec![0u8; 8];
+        client.read_exact(&mut got).await.unwrap();
+
+        // Two more rotations; then break the first segment started after the snapshot.
+        append(130);
+        let ring_dir = fx.state.ring.read().unwrap().path().to_path_buf();
+        let after = ring_dir.join(format!("{:016x}.seg", 237));
+        std::fs::remove_file(&after).unwrap();
+        std::fs::create_dir(&after).unwrap();
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.read_to_end(&mut got),
+        )
+        .await
+        .expect("session closes")
+        .unwrap();
+        assert_eq!(got.len(), 230 * 520 + 3);
+        assert!(got.ends_with(b"END"));
         handle.await.unwrap();
     }
 

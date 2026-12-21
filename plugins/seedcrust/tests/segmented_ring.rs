@@ -579,6 +579,37 @@ fn a_segment_truncated_after_indexing_fails_the_read() {
     }
 }
 
+#[test]
+fn a_bounded_read_opens_nothing_past_its_end() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("ring");
+    {
+        let mut rb = open(&path, 8);
+        for _ in 0..10 {
+            rb.append(&rec("SEG")).unwrap();
+        }
+    }
+    // Slot 4 lost, as after a crash: a hole right before the bound.
+    let first = files(&path, "seg").remove(0);
+    let mut bytes = fs::read(&first).unwrap();
+    bytes[3 * SLOT..].fill(0);
+    fs::write(&first, bytes).unwrap();
+    fs::remove_file(files(&path, "idx").remove(0)).unwrap();
+    let rb = open(&path, 8);
+    make_unopenable(&files(&path, "seg")[1]);
+
+    let (pkts, cursor) = rb
+        .plan_read(1, usize::MAX, |_, _, _| true)
+        .until(5)
+        .read(usize::MAX, usize::MAX, &mut None, |_| true)
+        .unwrap();
+    assert_eq!(
+        pkts.iter().map(|p| p.seq).collect::<Vec<_>>(),
+        vec![1, 2, 3]
+    );
+    assert_eq!(cursor, 5, "or the reader asks again for ever");
+}
+
 /// A backfill goes on from where the last batch stopped, on the descriptor it already has.
 #[test]
 fn a_resumed_read_keeps_its_segment_open() {
