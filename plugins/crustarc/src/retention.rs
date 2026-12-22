@@ -5,11 +5,20 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use tracing::{debug, info, warn};
 
 use crate::archive::ArchiveLayout;
+
+// Unlinking a fragmented file on a rotational disk can take seconds, and an expired day holds
+// thousands. Resting 4x each delete keeps the purge at about 20% of the disk's time; the cap keeps
+// a whole day's purge well under 24 h.
+const PAUSE_PER_DELETE_FACTOR: u32 = 4;
+const MAX_PAUSE: Duration = Duration::from_secs(10);
+const MIN_PAUSE: Duration = Duration::from_millis(1);
+// Shutdown and reload wait for the sweep, so a resting sweep re-checks `cancel` this often.
+const CANCEL_POLL: Duration = Duration::from_millis(100);
 
 const SECS_PER_DAY: u64 = 86_400;
 const CIVIL_EPOCH_SHIFT: i128 = 719_468;
@@ -344,6 +353,28 @@ fn is_cancelled(cancel: &AtomicBool, report: &mut PurgeReport) -> bool {
     }
 }
 
+/// How long the sweep rests after a delete that took `took`.
+fn pause_after_delete(took: Duration) -> Duration {
+    let pause = took.saturating_mul(PAUSE_PER_DELETE_FACTOR).min(MAX_PAUSE);
+    if pause < MIN_PAUSE {
+        Duration::ZERO
+    } else {
+        pause
+    }
+}
+
+/// Sleeps for `wait`, returning early once `cancel` is set.
+fn wait_unless_cancelled(wait: Duration, cancel: &AtomicBool) {
+    let started = Instant::now();
+    while !cancel.load(Ordering::Relaxed) {
+        let left = wait.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            break;
+        }
+        std::thread::sleep(left.min(CANCEL_POLL));
+    }
+}
+
 fn should_skip_sds_year_dir(
     target: &PurgeTarget,
     depth: usize,
@@ -393,6 +424,8 @@ struct SweepCtx<'a> {
     open_matcher: &'a OpenPathMatcher,
     cancel: &'a AtomicBool,
     report: &'a mut PurgeReport,
+    pause: fn(Duration) -> Duration,
+    pause_logged: bool,
 }
 
 fn sweep_dir(ctx: &mut SweepCtx<'_>, dir: &Path, depth: usize) -> bool {
@@ -521,10 +554,27 @@ fn sweep_dir(ctx: &mut SweepCtx<'_>, dir: &Path, depth: usize) -> bool {
             if is_cancelled(ctx.cancel, ctx.report) {
                 return false;
             }
+            let delete_started = Instant::now();
             match fs::remove_file(&entry_path) {
                 Ok(()) => {
+                    let pause = (ctx.pause)(delete_started.elapsed());
                     ctx.report.files_removed += 1;
                     ctx.report.bytes_freed += meta.len();
+                    if !pause.is_zero() {
+                        // The summary log can be hours away: say once why space returns slowly.
+                        if !ctx.pause_logged {
+                            ctx.pause_logged = true;
+                            info!(
+                                archive_path = %ctx.target.base_dir.display(),
+                                cutoff_date = ?ctx.report.cutoff_date,
+                                "archive retention sweep is pausing between deletes to limit disk load; freed space returns gradually"
+                            );
+                        }
+                        wait_unless_cancelled(pause, ctx.cancel);
+                        if is_cancelled(ctx.cancel, ctx.report) {
+                            return false;
+                        }
+                    }
                 }
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                 Err(err) => {
@@ -578,13 +628,25 @@ fn emit_summary_log(report: &PurgeReport) {
 
 /// Sweeps `target.base_dir` and removes files strictly older than the configured UTC-date cutoff.
 ///
-/// Never follows symlinks, never deletes paths present in `open_paths`, and aborts immediately
-/// when `cancel` is set.
+/// Never follows symlinks, never deletes paths present in `open_paths`, and aborts promptly
+/// when `cancel` is set. Rests between deletes so the disk stays usable, so a large sweep can
+/// take hours.
 pub fn purge_archive_target(
     target: &PurgeTarget,
     today_utc: (i32, u16),
     open_paths: &HashSet<PathBuf>,
     cancel: &AtomicBool,
+) -> PurgeReport {
+    purge_paced(target, today_utc, open_paths, cancel, pause_after_delete)
+}
+
+/// [`purge_archive_target`] with the pause rule as a test seam.
+fn purge_paced(
+    target: &PurgeTarget,
+    today_utc: (i32, u16),
+    open_paths: &HashSet<PathBuf>,
+    cancel: &AtomicBool,
+    pause: fn(Duration) -> Duration,
 ) -> PurgeReport {
     let started = Instant::now();
     let cutoff_date = cutoff_yday(today_utc, target.policy.default_days);
@@ -624,10 +686,111 @@ pub fn purge_archive_target(
         open_matcher: &open_matcher,
         cancel,
         report: &mut report,
+        pause,
+        pause_logged: false,
     };
     sweep_dir(&mut ctx, &target.base_dir, 0);
 
     report.duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     emit_summary_log(&report);
     report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pause_is_four_times_the_delete_capped_and_skips_tiny_waits() {
+        let ms = Duration::from_millis;
+        assert_eq!(pause_after_delete(ms(500)), ms(2_000));
+        assert_eq!(pause_after_delete(ms(2_300)), ms(9_200));
+        assert_eq!(pause_after_delete(ms(3_000)), ms(10_000));
+        assert_eq!(pause_after_delete(Duration::MAX), ms(10_000));
+        assert_eq!(pause_after_delete(Duration::from_micros(250)), ms(1));
+        assert_eq!(
+            pause_after_delete(Duration::from_micros(200)),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn wait_lasts_its_full_length_unless_cancelled() {
+        let cancel = AtomicBool::new(false);
+        let started = Instant::now();
+        wait_unless_cancelled(Duration::from_millis(250), &cancel);
+        assert!(started.elapsed() >= Duration::from_millis(250));
+    }
+
+    #[test]
+    fn wait_returns_promptly_once_cancelled() {
+        let cancel = AtomicBool::new(false);
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            scope.spawn(|| wait_unless_cancelled(Duration::from_secs(60), &cancel));
+            std::thread::sleep(Duration::from_millis(50));
+            cancel.store(true, Ordering::Relaxed);
+        });
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    /// Three expired `SDS` files and one more that is held open.
+    fn expired_archive() -> (tempfile::TempDir, PurgeTarget, HashSet<PathBuf>) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let leaf = dir.path().join("2025/IU/ANMO/BHZ.D");
+        fs::create_dir_all(&leaf).unwrap();
+        for yday in 1..=4 {
+            fs::write(leaf.join(format!("IU.ANMO.00.BHZ.D.2025.{yday:03}")), b"x").unwrap();
+        }
+        let open = HashSet::from([leaf.join("IU.ANMO.00.BHZ.D.2025.004")]);
+        let target = PurgeTarget {
+            layout: ArchiveLayout::Sds,
+            base_dir: dir.path().to_path_buf(),
+            policy: RetentionPolicy::new(7),
+        };
+        (dir, target, open)
+    }
+
+    #[test]
+    fn paced_sweep_rests_after_each_delete_and_still_skips_the_open_file() {
+        let (_dir, target, open) = expired_archive();
+        let cancel = AtomicBool::new(false);
+        let started = Instant::now();
+
+        let report = purge_paced(&target, (2026, 100), &open, &cancel, |_| {
+            Duration::from_millis(50)
+        });
+
+        assert!(started.elapsed() >= Duration::from_millis(150));
+        assert!(report.duration_ms >= 150);
+        assert_eq!(report.files_removed, 3);
+        assert!(!report.cancelled);
+        assert!(open.iter().all(|p| p.exists()));
+    }
+
+    #[test]
+    fn cancel_during_a_pause_ends_the_sweep_promptly() {
+        let (dir, target, open) = expired_archive();
+        let cancel = AtomicBool::new(false);
+        let leaf = dir.path().join("2025/IU/ANMO/BHZ.D");
+        let files = || fs::read_dir(&leaf).unwrap().count();
+        let started = Instant::now();
+
+        let report = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while files() == 4 && started.elapsed() < Duration::from_secs(30) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                cancel.store(true, Ordering::Relaxed);
+            });
+            purge_paced(&target, (2026, 100), &open, &cancel, |_| {
+                Duration::from_secs(60)
+            })
+        });
+
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(report.cancelled);
+        assert_eq!(report.files_removed, 1);
+        assert_eq!(files(), 3);
+    }
 }
