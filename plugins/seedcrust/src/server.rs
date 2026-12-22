@@ -636,9 +636,8 @@ async fn handle_client_stream<S>(
                         let cur_snap = current_snapshot(&state, &snapshot);
                         let (scope, auth, who) =
                             (state.scope.clone(), cur_snap.auth.clone(), identity.clone());
-                        let Ok(cat_bytes) = with_ring(&state.ring, move |ring| match ring {
-                            Some(ring) => build_cat_response(ring, &scope, &auth, who.as_ref()),
-                            None => b"END".to_vec(),
+                        let Some(cat_bytes) = with_ring(&state.ring, move |ring| {
+                            build_cat_response(ring, &scope, &auth, who.as_ref())
                         })
                         .await
                         else {
@@ -672,8 +671,7 @@ async fn handle_client_stream<S>(
                         let (scope, auth, who) =
                             (state.scope.clone(), cur_snap.auth.clone(), identity.clone());
                         let protocol = session.protocol;
-                        let Ok(Some(info_bytes)) = with_ring(&state.ring, move |ring| {
-                            let ring = ring?;
+                        let Some(Some(info_bytes)) = with_ring(&state.ring, move |ring| {
                             Some(match protocol {
                                 ProtocolVersion::V3_1 => {
                                     let xml = build_v3_info_xml(
@@ -730,12 +728,10 @@ async fn handle_client_stream<S>(
                             return;
                         }
                         let request = session.clone();
-                        let Ok((slots, snap_end)) =
-                            with_ring(&state.ring, move |ring| match ring {
-                                Some(ring) => init_active_slots(&request, ring, peer),
-                                None => (Vec::new(), 1),
-                            })
-                            .await
+                        let Some((slots, snap_end)) = with_ring(&state.ring, move |ring| {
+                            init_active_slots(&request, ring, peer)
+                        })
+                        .await
                         else {
                             return;
                         };
@@ -867,14 +863,18 @@ async fn handle_client_stream<S>(
     }
 }
 
-/// Runs `f` on the ring (`None` if the lock is poisoned) on a blocking thread: the lock can be held
-/// across a stalled disk write, which must not freeze a Tokio worker. `Err` if `f` panicked.
+/// Runs `f` on the ring on a blocking thread: the lock can be held across a stalled disk write,
+/// which must not freeze a Tokio worker. `None` if the lock is poisoned or `f` panicked: close the
+/// session, an answer would hide missing records.
 async fn with_ring<T: Send + 'static>(
     ring: &Arc<RwLock<RingBuffer>>,
-    f: impl FnOnce(Option<&RingBuffer>) -> T + Send + 'static,
-) -> Result<T, tokio::task::JoinError> {
+    f: impl FnOnce(&RingBuffer) -> T + Send + 'static,
+) -> Option<T> {
     let ring = Arc::clone(ring);
-    tokio::task::spawn_blocking(move || f(ring.read().ok().as_deref())).await
+    tokio::task::spawn_blocking(move || Some(f(&*ring.read().ok()?)))
+        .await
+        .ok()
+        .flatten()
 }
 
 fn current_snapshot(
@@ -2025,6 +2025,37 @@ mod info_connections_tests {
         .unwrap();
         assert_eq!(String::from_utf8_lossy(&rest), "");
         handle.await.unwrap();
+    }
+
+    /// A panic under the write lock poisons it. Answering END then would hide the missing records.
+    #[tokio::test]
+    async fn a_poisoned_ring_closes_the_session_without_end() {
+        for request in ["STATION OPEN XX\r\nFETCH 000001\r\nEND\r\n", "CAT\r\n"] {
+            let fx = fixture(&SeedcrustConfig::default(), &["OPEN"]).await;
+            let ring = Arc::clone(&fx.state.ring);
+            std::thread::spawn(move || {
+                let _guard = ring.write().unwrap();
+                panic!("poison the ring lock");
+            })
+            .join()
+            .unwrap_err();
+
+            let (mut client, handle) = spawn_session(&fx, "127.0.0.1:4000".parse().unwrap(), 1);
+            client.write_all(request.as_bytes()).await.unwrap();
+            if request.starts_with("STATION") {
+                read_ok(&mut client, 2).await;
+            }
+            let mut rest = Vec::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                client.read_to_end(&mut rest),
+            )
+            .await
+            .expect("session closes")
+            .unwrap();
+            assert_eq!(String::from_utf8_lossy(&rest), "", "{request}");
+            handle.await.unwrap();
+        }
     }
 
     /// Segments rotated in after the FETCH snapshot hold nothing it needs, so one that cannot be

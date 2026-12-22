@@ -257,11 +257,13 @@ mod tests {
         for _ in 0..10 {
             tx.send(packet()).await.unwrap();
         }
-        queued_tx.send(()).unwrap();
 
-        tokio::time::timeout(std::time::Duration::from_secs(5), mgr.stop())
-            .await
-            .expect("stop hung");
+        // stop() is polled first, so it is under way before the consumer can empty the channel.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(biased; mgr.stop(), async { queued_tx.send(()).unwrap() })
+        })
+        .await
+        .expect("stop hung");
         holder.join().unwrap();
         assert_eq!(pipeline.ring().read().unwrap().len(), 10);
         assert!(tx.send(packet()).await.is_err(), "consumer still running");

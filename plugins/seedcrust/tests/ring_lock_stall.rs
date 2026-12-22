@@ -119,7 +119,7 @@ async fn assert_no_stall(request: &str) {
                 read_until(&mut client, |got| got.len() >= 520).await;
             }
             // Nothing to send: the flush tick is the only one after the lock.
-            "flush" => tokio::time::sleep(HOLD).await,
+            "flush" => tokio::time::sleep(HOLD * 2).await,
             other => panic!("unknown request {other}"),
         }
         Instant::now()
