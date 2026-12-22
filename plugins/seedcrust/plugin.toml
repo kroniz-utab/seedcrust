@@ -1,5 +1,5 @@
 name = "seedcrust"
-version = "0.1.3-dev"
+version = "0.1.4-dev"
 description = "Unified persistent segmented Ringbuffer, shm:// waveform egress, and dual-version SeedLink v3.1/v4.0 TCP/TLS server"
 entrypoint = "seedcrust"
 crustcomp_api = "^0.1.0"
