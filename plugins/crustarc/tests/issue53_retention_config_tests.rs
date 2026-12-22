@@ -379,3 +379,40 @@ retention_days = 7
         "expected Config error for per-archive retention with purge_interval_secs = 0, got {err_per_archive:?}"
     );
 }
+
+#[test]
+fn retention_days_one_is_rejected_globally_and_per_archive_while_zero_and_two_load() {
+    let dir = TempDir::new().unwrap();
+    let root = setup_crust_root(&dir);
+    let load = |toml: String| {
+        fs::write(root.plugin_override_path("crustarc"), toml).unwrap();
+        let ctx = PluginContext::load_with_root(root.clone(), "crustarc").unwrap();
+        ArchiverRunConfig::from_plugin_context(&ctx)
+    };
+    let global = |days: u64| format!("retention_days = {days}\n");
+    let per_archive = |days: u64| {
+        format!(
+            "[[archives]]\nlayout = \"sds\"\npath = \"var/data/sds\"\nretention_days = {days}\n"
+        )
+    };
+
+    for days in [0, 2] {
+        assert_eq!(load(global(days)).unwrap().retention_days, days);
+        let cfg = load(per_archive(days)).unwrap();
+        assert_eq!(cfg.archives[0].retention_days, Some(days));
+    }
+
+    // Also rejected when every target overrides the global value: the file still says 1.
+    let overridden = global(1) + &per_archive(7);
+    for (toml, key) in [
+        (global(1), "retention_days"),
+        (per_archive(1), "[[archives]] retention_days"),
+        (overridden, "retention_days"),
+    ] {
+        let err = load(toml).unwrap_err();
+        assert!(
+            matches!(err, CrustArcError::Config(ref msg) if msg.starts_with(key) && msg.contains("at least 2")),
+            "expected Config error naming {key}, got {err:?}"
+        );
+    }
+}

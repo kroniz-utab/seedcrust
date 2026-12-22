@@ -222,6 +222,18 @@ impl ArchiverRunConfig {
             return Err(CrustArcError::Config("queue_records must be >= 1".into()));
         }
         let _ = SignatureMode::parse(&cfg.signature_mode)?;
+        let too_short = if cfg.retention_days == 1 {
+            Some("retention_days")
+        } else if cfg.archives.iter().any(|a| a.retention_days == Some(1)) {
+            Some("[[archives]] retention_days")
+        } else {
+            None
+        };
+        if let Some(key) = too_short {
+            return Err(CrustArcError::Config(format!(
+                "{key} = 1 is not supported: use 0 (unlimited) or at least 2 days"
+            )));
+        }
 
         let tls_options = build_tls_options(
             cfg.tls_ca_file.as_deref().map(|p| resolve_rel(root, p)),
