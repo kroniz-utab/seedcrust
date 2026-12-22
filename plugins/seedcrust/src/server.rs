@@ -669,21 +669,25 @@ async fn handle_client_stream<S>(
                             } else {
                                 Vec::new()
                             };
-                        let info_bytes = match state.ring.read() {
-                            Ok(guard) => match session.protocol {
+                        let (scope, auth, who) =
+                            (state.scope.clone(), cur_snap.auth.clone(), identity.clone());
+                        let protocol = session.protocol;
+                        let Ok(Some(info_bytes)) = with_ring(&state.ring, move |ring| {
+                            let ring = ring?;
+                            Some(match protocol {
                                 ProtocolVersion::V3_1 => {
                                     let xml = build_v3_info_xml(
                                         &meta,
-                                        &guard,
-                                        &state.scope,
-                                        &cur_snap.auth,
-                                        identity.as_ref(),
+                                        ring,
+                                        &scope,
+                                        &auth,
+                                        who.as_ref(),
                                         &conns_snapshot,
                                         level,
                                     );
                                     let frames = match chunk_v3_info_xml(xml.as_bytes()) {
                                         Ok(f) => f,
-                                        Err(_) => return,
+                                        Err(_) => return None,
                                     };
                                     let mut out = Vec::new();
                                     for f in frames {
@@ -696,10 +700,10 @@ async fn handle_client_stream<S>(
                                 ProtocolVersion::V4_0 => {
                                     let json_body = build_v4_info_json(
                                         &meta,
-                                        &guard,
-                                        &state.scope,
-                                        &cur_snap.auth,
-                                        identity.as_ref(),
+                                        ring,
+                                        &scope,
+                                        &auth,
+                                        who.as_ref(),
                                         &conns_snapshot,
                                         level,
                                         filter.as_deref(),
@@ -708,8 +712,11 @@ async fn handle_client_stream<S>(
                                         .encode()
                                         .unwrap_or_default()
                                 }
-                            },
-                            Err(_) => return,
+                            })
+                        })
+                        .await
+                        else {
+                            return;
                         };
                         if write_all_timed(&mut stream, &info_bytes, cur_snap.io_timeout)
                             .await

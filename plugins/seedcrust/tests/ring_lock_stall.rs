@@ -87,6 +87,10 @@ async fn assert_no_stall(request: &str) {
                 client.write_all(b"CAT\r\n").await.unwrap();
                 read_until(&mut client, |got| got.ends_with(b"END")).await;
             }
+            "info" => {
+                client.write_all(b"INFO STATIONS\r\n").await.unwrap();
+                read_until(&mut client, |got| got.len() >= 520).await;
+            }
             other => panic!("unknown request {other}"),
         }
         Instant::now()
@@ -119,4 +123,9 @@ async fn a_stalled_ring_lock_does_not_freeze_ingest() {
 #[tokio::test]
 async fn a_stalled_ring_lock_does_not_freeze_cat() {
     assert_no_stall("cat").await;
+}
+
+#[tokio::test]
+async fn a_stalled_ring_lock_does_not_freeze_info() {
+    assert_no_stall("info").await;
 }
