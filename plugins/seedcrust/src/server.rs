@@ -26,11 +26,14 @@ use crate::config::{AuthConfig, SeedcrustConfig};
 use crate::info::{
     ConnectionInfo, ServerMetadata, build_cat_response, build_v3_info_xml, build_v4_info_json,
 };
-use crate::ringbuffer::{RingBuffer, RingPacket};
+use crate::ringbuffer::{ReadResume, RingBuffer};
 use crate::scope::ScopeState;
 
 const STREAM_BATCH_LIMIT: usize = 64;
-// 16 batches of index-only checks ≈ one 64-packet copy, measured ~60-90 ns vs ~1.5 µs per entry.
+// Records scanned per batch. A scanned record is read and its header parsed (about 2 µs) even
+// when the filter rejects it, so a batch costs at most ~2 ms of disk-thread time, and the 1024
+// bounds how long a client whose streams are rare can hold a blocking thread. A sealed segment
+// without a wanted stream costs only its stream count.
 const STREAM_SCAN_LIMIT: usize = 1024;
 
 pub type ConnectionRegistry = Arc<RwLock<BTreeMap<u64, ConnectionInfo>>>;
@@ -398,14 +401,23 @@ fn claiming_slot(
     c
 }
 
+/// A v3 wire sequence number repeats every 2^24 records. When the ring holds an older record with
+/// the number a resume resolved to, a client stalled that long was resumed at the wrong one.
+fn v3_resume_ambiguous(resolved: u64, oldest: u64) -> bool {
+    resolved
+        .checked_sub(1 << 24)
+        .is_some_and(|older| older >= oldest)
+}
+
 /// Add `skipped` to the process-wide counter for `kind`; returns the new total.
 fn record_ring_loss(kind: &'static str, skipped: u64) -> u64 {
     static REQUEST_OLDER: AtomicU64 = AtomicU64::new(0);
     static LAPPED: AtomicU64 = AtomicU64::new(0);
-    let c = if kind == "client_lapped" {
-        &LAPPED
-    } else {
-        &REQUEST_OLDER
+    static STORE_GAP: AtomicU64 = AtomicU64::new(0);
+    let c = match kind {
+        "client_lapped" => &LAPPED,
+        "store_gap" => &STORE_GAP,
+        _ => &REQUEST_OLDER,
     };
     c.fetch_add(skipped, Ordering::Relaxed) + skipped
 }
@@ -460,6 +472,7 @@ async fn handle_client_stream<S>(
 
     let mut active_slots: Vec<ActiveSlotRuntime> = Vec::new();
     let mut slot_claims: HashMap<String, Option<usize>> = HashMap::new();
+    let mut resume = None;
     let mut fetch_only_mode = false;
     let mut fetch_snapshot_end: u64 = 0;
     let mut transfer_finished = false;
@@ -621,14 +634,14 @@ async fn handle_client_stream<S>(
                     }
                     ServerAction::SendCat => {
                         let cur_snap = current_snapshot(&state, &snapshot);
-                        let cat_bytes = match state.ring.read() {
-                            Ok(guard) => build_cat_response(
-                                &guard,
-                                &state.scope,
-                                &cur_snap.auth,
-                                identity.as_ref(),
-                            ),
-                            Err(_) => b"END".to_vec(),
+                        let (scope, auth, who) =
+                            (state.scope.clone(), cur_snap.auth.clone(), identity.clone());
+                        let Some(cat_bytes) = with_ring(&state.ring, move |ring| {
+                            build_cat_response(ring, &scope, &auth, who.as_ref())
+                        })
+                        .await
+                        else {
+                            return;
                         };
                         if write_all_timed(&mut stream, &cat_bytes, cur_snap.io_timeout)
                             .await
@@ -655,21 +668,24 @@ async fn handle_client_stream<S>(
                             } else {
                                 Vec::new()
                             };
-                        let info_bytes = match state.ring.read() {
-                            Ok(guard) => match session.protocol {
+                        let (scope, auth, who) =
+                            (state.scope.clone(), cur_snap.auth.clone(), identity.clone());
+                        let protocol = session.protocol;
+                        let Some(Some(info_bytes)) = with_ring(&state.ring, move |ring| {
+                            Some(match protocol {
                                 ProtocolVersion::V3_1 => {
                                     let xml = build_v3_info_xml(
                                         &meta,
-                                        &guard,
-                                        &state.scope,
-                                        &cur_snap.auth,
-                                        identity.as_ref(),
+                                        ring,
+                                        &scope,
+                                        &auth,
+                                        who.as_ref(),
                                         &conns_snapshot,
                                         level,
                                     );
                                     let frames = match chunk_v3_info_xml(xml.as_bytes()) {
                                         Ok(f) => f,
-                                        Err(_) => return,
+                                        Err(_) => return None,
                                     };
                                     let mut out = Vec::new();
                                     for f in frames {
@@ -682,10 +698,10 @@ async fn handle_client_stream<S>(
                                 ProtocolVersion::V4_0 => {
                                     let json_body = build_v4_info_json(
                                         &meta,
-                                        &guard,
-                                        &state.scope,
-                                        &cur_snap.auth,
-                                        identity.as_ref(),
+                                        ring,
+                                        &scope,
+                                        &auth,
+                                        who.as_ref(),
                                         &conns_snapshot,
                                         level,
                                         filter.as_deref(),
@@ -694,8 +710,11 @@ async fn handle_client_stream<S>(
                                         .encode()
                                         .unwrap_or_default()
                                 }
-                            },
-                            Err(_) => return,
+                            })
+                        })
+                        .await
+                        else {
+                            return;
                         };
                         if write_all_timed(&mut stream, &info_bytes, cur_snap.io_timeout)
                             .await
@@ -708,7 +727,14 @@ async fn handle_client_stream<S>(
                         if session_sole_station_revoked(&session, &state.scope) {
                             return;
                         }
-                        let (slots, snap_end) = init_active_slots(&session, &state.ring, peer);
+                        let request = session.clone();
+                        let Some((slots, snap_end)) = with_ring(&state.ring, move |ring| {
+                            init_active_slots(&request, ring, peer)
+                        })
+                        .await
+                        else {
+                            return;
+                        };
                         active_slots = slots;
                         slot_claims.clear();
                         fetch_only_mode = fetch_only;
@@ -738,6 +764,7 @@ async fn handle_client_stream<S>(
                 &session,
                 &mut active_slots,
                 &mut slot_claims,
+                &mut resume,
                 &state.ring,
                 peer,
                 &state.scope,
@@ -834,6 +861,20 @@ async fn handle_client_stream<S>(
             }
         }
     }
+}
+
+/// Runs `f` on the ring on a blocking thread: the lock can be held across a stalled disk write,
+/// which must not freeze a Tokio worker. `None` if the lock is poisoned or `f` panicked: close the
+/// session, an answer would hide missing records.
+async fn with_ring<T: Send + 'static>(
+    ring: &Arc<RwLock<RingBuffer>>,
+    f: impl FnOnce(&RingBuffer) -> T + Send + 'static,
+) -> Option<T> {
+    let ring = Arc::clone(ring);
+    tokio::task::spawn_blocking(move || Some(f(&*ring.read().ok()?)))
+        .await
+        .ok()
+        .flatten()
 }
 
 fn current_snapshot(
@@ -950,17 +991,14 @@ fn parse_window_time(raw: Option<&String>) -> Option<NsTime> {
 
 fn init_active_slots(
     session: &ServerSession,
-    ring: &Arc<RwLock<RingBuffer>>,
+    guard: &RingBuffer,
     peer: SocketAddr,
 ) -> (Vec<ActiveSlotRuntime>, u64) {
-    let guard = match ring.read() {
-        Ok(g) => g,
-        Err(_) => return (Vec::new(), 1),
-    };
     let next_seq = guard.next_seq();
     let oldest_seq = guard.oldest_seq().unwrap_or(next_seq);
 
     let mut slots = Vec::with_capacity(session.slots.len());
+    let mut v3_ambiguous = 0usize;
     for slot in &session.slots {
         let start_time = parse_window_time(slot.start_time.as_ref());
         let end_time = parse_window_time(slot.end_time.as_ref());
@@ -999,7 +1037,13 @@ fn init_active_slots(
                 // A time window filters for itself: skipping to the wrap point would drop older data.
                 ProtocolVersion::V3_1 if n == 0 && start_time.is_some() => oldest_seq,
                 // v3 sequence numbers wrap, so a miss is ambiguous: no loss event there.
-                ProtocolVersion::V3_1 => guard.resolve_v3_start_seq(n as u32),
+                ProtocolVersion::V3_1 => {
+                    let seq = guard.resolve_v3_start_seq(n as u32);
+                    if v3_resume_ambiguous(seq, oldest_seq) {
+                        v3_ambiguous += 1;
+                    }
+                    seq
+                }
             },
             None => {
                 if start_time.is_some() || slot.fetch_mode {
@@ -1019,6 +1063,16 @@ fn init_active_slots(
             fresh: true,
         });
     }
+    // Once per session: a ring deeper than 2^24 records makes every v3 resume ambiguous.
+    if v3_ambiguous > 0 {
+        tracing::warn!(
+            kind = "v3_resume_ambiguous",
+            peer = %peer,
+            slots = v3_ambiguous,
+            oldest_seq,
+            "ring_loss"
+        );
+    }
     (slots, next_seq)
 }
 
@@ -1032,8 +1086,9 @@ enum DrainResult {
 async fn drain_matching_packets<S>(
     stream: &mut S,
     session: &ServerSession,
-    slots: &mut [ActiveSlotRuntime],
+    slots: &mut Vec<ActiveSlotRuntime>,
     slot_claims: &mut HashMap<String, Option<usize>>,
+    resume: &mut Option<ReadResume>,
     ring: &Arc<RwLock<RingBuffer>>,
     peer: SocketAddr,
     scope: &ScopeState,
@@ -1070,21 +1125,46 @@ where
         return Ok(DrainResult::Finished);
     };
 
-    let (packets, next_cursor, current_head, oldest): (Vec<RingPacket>, u64, u64, Option<u64>) = {
-        let guard = ring.read().map_err(|_| ())?;
-        let head = guard.next_seq();
-        let oldest = guard.oldest_seq();
-        // Conservative superset of the post-loop below: it runs on pre-batch slot state and never
-        // rejects a packet the post-loop would deliver or use to change state.
-        let (pkts, next_c) =
-            guard.read_from_filtered(min_cursor, STREAM_BATCH_LIMIT, STREAM_SCAN_LIMIT, |e| {
-                if fetch_only && e.seq >= fetch_snapshot_end {
-                    return true;
-                }
-                let Some(idx) = claiming_slot(slot_claims, slots, e.station_id) else {
+    // Finite fetches end at their snapshot: what was rotated in since must not fail their read.
+    let end = if slots
+        .iter()
+        .filter(|s| !s.finished)
+        .all(|s| fetch_only || s.slot.fetch_mode)
+    {
+        fetch_snapshot_end
+    } else {
+        u64::MAX
+    };
+
+    // Lent to the blocking thread and taken back after the read.
+    let ring = Arc::clone(ring);
+    let lent_slots = std::mem::take(slots);
+    let mut claims = std::mem::take(slot_claims);
+    let mut position = resume.take();
+    let (read, current_head, oldest, lent_slots, claims, position) =
+        tokio::task::spawn_blocking(move || {
+            // Only the plan is made under the ring lock; the disk reads run after it is released.
+            let (plan, current_head, oldest) = {
+                let guard = ring.read().ok()?;
+                let plan = guard.plan_read(
+                    min_cursor,
+                    STREAM_SCAN_LIMIT,
+                    |station_id, source_id, data_type| {
+                        claiming_slot(&mut claims, &lent_slots, station_id).is_some_and(|idx| {
+                            let s = &lent_slots[idx];
+                            !s.finished && s.slot.matches(station_id, source_id, data_type)
+                        })
+                    },
+                );
+                (plan.until(end), guard.next_seq(), guard.oldest_seq())
+            };
+            // Conservative superset of the post-loop below: it runs on pre-batch slot state and never
+            // rejects a packet the post-loop would deliver or use to change state.
+            let read = plan.read(STREAM_BATCH_LIMIT, STREAM_SCAN_LIMIT, &mut position, |e| {
+                let Some(idx) = claiming_slot(&mut claims, &lent_slots, e.station_id) else {
                     return false;
                 };
-                let s = &slots[idx];
+                let s = &lent_slots[idx];
                 if s.finished {
                     return false;
                 }
@@ -1106,8 +1186,31 @@ where
                 }
                 true
             });
-        (pkts, next_c, head, oldest)
-    };
+            Some((read, current_head, oldest, lent_slots, claims, position))
+        })
+        .await
+        .ok()
+        .flatten()
+        .ok_or(())?;
+    *slots = lent_slots;
+    *slot_claims = claims;
+    *resume = position;
+    // An unreadable ring must close the session: going on, or sending END, would hide a gap.
+    let (packets, next_cursor, lost) =
+        read.map_err(|err| tracing::warn!(%err, peer = %peer, "ringbuffer read failed"))?;
+    // Not an error: failing the read would block the backfill until the segment is evicted.
+    if lost > 0 {
+        let total = record_ring_loss("store_gap", lost);
+        tracing::warn!(
+            kind = "store_gap",
+            skipped = lost,
+            total,
+            peer = %peer,
+            cursor_seq = min_cursor,
+            next_cursor,
+            "ring_loss"
+        );
+    }
 
     // One event per session per lap (keyed on the shared min cursor, not per slot, so a
     // 1,000-station session doesn't log or count the same gap 1,000 times). read_from moves
@@ -1153,13 +1256,6 @@ where
     }
 
     for pkt in &packets {
-        if fetch_only && pkt.seq >= fetch_snapshot_end {
-            for s in slots.iter_mut() {
-                s.finished = true;
-            }
-            return Ok(DrainResult::Finished);
-        }
-
         // Prior-match exclusion: the first slot whose pattern matches claims the station (even
         // if finished or its selectors reject), so only that slot may deliver this packet.
         let Some(idx) = claiming_slot(slot_claims, slots, &pkt.station_id) else {
@@ -1520,7 +1616,7 @@ mod ring_loss_tests {
             RingBuffer::open_or_create(dir.path().join("c.bin"), 32 * 1024).unwrap(),
         ));
         let peer: SocketAddr = "127.0.0.1:1".parse().unwrap();
-        let (mut slots, _) = init_active_slots(&session, &ring, peer);
+        let (mut slots, _) = init_active_slots(&session, &ring.read().unwrap(), peer);
         assert_eq!(slots.len(), 3);
         let mut claims = HashMap::new();
 
@@ -1559,7 +1655,7 @@ mod ring_loss_tests {
             session.handle_command("STATION WRAP XX");
             session.handle_command(data);
             session.handle_command("END");
-            init_active_slots(&session, &ring, peer).0[0].cursor_seq
+            init_active_slots(&session, &ring.read().unwrap(), peer).0[0].cursor_seq
         };
         assert_eq!(start("DATA 000000"), 0x0100_0000);
         assert_eq!(start("DATA 000000 2024,01,01,00,00,00"), 0x00FF_FFFF);
@@ -1582,9 +1678,25 @@ mod ring_loss_tests {
     }
 
     #[test]
+    fn v3_resume_is_ambiguous_only_when_the_ring_holds_a_record_2_pow_24_older() {
+        let wrap = 1 << 24;
+        assert!(!v3_resume_ambiguous(wrap + 4, 5));
+        assert!(v3_resume_ambiguous(wrap + 5, 5));
+        assert!(v3_resume_ambiguous(3 * wrap, 5));
+        assert!(!v3_resume_ambiguous(100, 1));
+    }
+
+    #[test]
     fn record_ring_loss_accumulates_per_kind() {
         let a = record_ring_loss("client_lapped", 3);
         assert_eq!(record_ring_loss("client_lapped", 4), a + 4);
+        let g = record_ring_loss("store_gap", 2);
+        assert_eq!(record_ring_loss("store_gap", 1), g + 1);
+        assert_eq!(
+            record_ring_loss("client_lapped", 0),
+            a + 4,
+            "kinds are separate"
+        );
     }
 }
 
@@ -1880,6 +1992,160 @@ mod info_connections_tests {
             handle_client_stream(server, peer, state, shutdown_rx, connections, conn_id).await;
         });
         (client, handle)
+    }
+
+    #[tokio::test]
+    async fn a_fetch_that_cannot_read_the_ring_closes_without_end() {
+        let fx = fixture(&SeedcrustConfig::default(), &["OPEN"]).await;
+        // Fill enough segments that the first record lives in a sealed one, then break it.
+        let rec = fx.state.ring.read().unwrap().read_from(1, 1).unwrap().0[0]
+            .raw
+            .clone();
+        for _ in 0..200 {
+            fx.state.ring.write().unwrap().append(&rec).unwrap();
+        }
+        let ring_dir = fx.state.ring.read().unwrap().path().to_path_buf();
+        let sealed = ring_dir.join("0000000000000001.seg");
+        std::fs::remove_file(&sealed).unwrap();
+        std::fs::create_dir(&sealed).unwrap();
+
+        let (mut client, handle) = spawn_session(&fx, "127.0.0.1:4000".parse().unwrap(), 1);
+        client
+            .write_all(b"STATION OPEN XX\r\nFETCH 000001\r\nEND\r\n")
+            .await
+            .unwrap();
+        read_ok(&mut client, 2).await;
+        let mut rest = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.read_to_end(&mut rest),
+        )
+        .await
+        .expect("session closes")
+        .unwrap();
+        assert_eq!(String::from_utf8_lossy(&rest), "");
+        handle.await.unwrap();
+    }
+
+    /// A panic under the write lock poisons it. Answering END then would hide the missing records.
+    #[tokio::test]
+    async fn a_poisoned_ring_closes_the_session_without_end() {
+        for request in ["STATION OPEN XX\r\nFETCH 000001\r\nEND\r\n", "CAT\r\n"] {
+            let fx = fixture(&SeedcrustConfig::default(), &["OPEN"]).await;
+            let ring = Arc::clone(&fx.state.ring);
+            std::thread::spawn(move || {
+                let _guard = ring.write().unwrap();
+                panic!("poison the ring lock");
+            })
+            .join()
+            .unwrap_err();
+
+            let (mut client, handle) = spawn_session(&fx, "127.0.0.1:4000".parse().unwrap(), 1);
+            client.write_all(request.as_bytes()).await.unwrap();
+            if request.starts_with("STATION") {
+                read_ok(&mut client, 2).await;
+            }
+            let mut rest = Vec::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                client.read_to_end(&mut rest),
+            )
+            .await
+            .expect("session closes")
+            .unwrap();
+            assert_eq!(String::from_utf8_lossy(&rest), "", "{request}");
+            handle.await.unwrap();
+        }
+    }
+
+    /// Segments rotated in after the FETCH snapshot hold nothing it needs, so one that cannot be
+    /// read must not cost the records up to the snapshot.
+    #[tokio::test]
+    async fn a_fetch_reads_nothing_past_its_snapshot() {
+        let fx = fixture(&SeedcrustConfig::default(), &["OPEN"]).await;
+        let rec = fx.state.ring.read().unwrap().read_from(1, 1).unwrap().0[0]
+            .raw
+            .clone();
+        let append = |n| {
+            for _ in 0..n {
+                fx.state.ring.write().unwrap().append(&rec).unwrap();
+            }
+        };
+        // 118 records fit a segment: the snapshot ends 6 short of the second one's end.
+        append(229);
+
+        // A pipe smaller than a frame holds the session inside its first batch.
+        let (mut client, server) = duplex(256);
+        let state = fx.state.clone();
+        let connections = Arc::clone(&fx.state.connections);
+        let shutdown_rx = fx.shutdown_rx.clone();
+        let peer = "127.0.0.1:4000".parse().unwrap();
+        let handle = tokio::spawn(async move {
+            handle_client_stream(server, peer, state, shutdown_rx, connections, 1).await;
+        });
+        client
+            .write_all(b"STATION OPEN XX\r\nFETCH 000001\r\nEND\r\n")
+            .await
+            .unwrap();
+        read_ok(&mut client, 2).await;
+        let mut got = vec![0u8; 8];
+        client.read_exact(&mut got).await.unwrap();
+
+        // Two more rotations; then break the first segment started after the snapshot.
+        append(130);
+        let ring_dir = fx.state.ring.read().unwrap().path().to_path_buf();
+        let after = ring_dir.join(format!("{:016x}.seg", 237));
+        std::fs::remove_file(&after).unwrap();
+        std::fs::create_dir(&after).unwrap();
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.read_to_end(&mut got),
+        )
+        .await
+        .expect("session closes")
+        .unwrap();
+        assert_eq!(got.len(), 230 * 520 + 3);
+        assert!(got.ends_with(b"END"));
+        handle.await.unwrap();
+    }
+
+    /// A FIFO in a sealed segment's place makes `open` block, as a slow disk would.
+    #[tokio::test]
+    async fn a_cold_read_blocks_neither_ingest_nor_the_runtime() {
+        let fx = fixture(&SeedcrustConfig::default(), &["OPEN"]).await;
+        let rec = fx.state.ring.read().unwrap().read_from(1, 1).unwrap().0[0]
+            .raw
+            .clone();
+        for _ in 0..200 {
+            fx.state.ring.write().unwrap().append(&rec).unwrap();
+        }
+        let ring_dir = fx.state.ring.read().unwrap().path().to_path_buf();
+        let sealed = ring_dir.join("0000000000000001.seg");
+        std::fs::remove_file(&sealed).unwrap();
+        let fifo = std::ffi::CString::new(sealed.to_str().unwrap()).unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let unstick = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            std::fs::File::options().write(true).open(sealed).unwrap()
+        });
+
+        let started = std::time::Instant::now();
+        let (mut client, handle) = spawn_session(&fx, "127.0.0.1:4000".parse().unwrap(), 1);
+        client
+            .write_all(b"STATION OPEN XX\r\nFETCH 000001\r\nEND\r\n")
+            .await
+            .unwrap();
+        read_ok(&mut client, 2).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        fx.state.ring.try_write().unwrap().append(&rec).unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "the read ran on the async worker"
+        );
+        let _writer = unstick.join().unwrap();
+        handle.await.unwrap();
     }
 
     /// Read `count` `OK\r\n` replies straight from the client end.

@@ -59,8 +59,12 @@ _Avoid_: Offset, packet ID, cursor
 ### Acquisition & Archiving
 
 **Ringbuffer**:
-The unified persistent circular packet store maintained by `seedcrust` to serve real-time streaming, `FETCH`, and `TIME` recovery across restarts.
+The unified persistent circular packet store maintained by `seedcrust` to serve real-time streaming, `FETCH`, and `TIME` recovery across restarts: a directory of Segments holding one global log.
 _Avoid_: Segment store, filebase, queue
+
+**Segment**:
+One fixed-size file (`<first_seq:016x>.seg`) of the Ringbuffer, appended until full and then sealed. The oldest Segment is deleted whole when the size budget is exceeded, so eviction, restart cost and index RAM scale with Segments and streams, not packets.
+_Avoid_: Chunk, block, shard, ring file
 
 **Legacy Shim**:
 The opt-in `fd 63` child-process Driver inside `seedcrust` that ingests pre-formatted miniSEED and log packets from legacy SeisComP external plugins.
@@ -81,6 +85,14 @@ _Avoid_: Dedup cache, time gate
 **RecordStream**:
 The transport-transparent waveform consumer abstraction (`crates/crust-recordstream`) supporting local zero-copy `shm://` (with automatic SeedLink backfill on `OverrunGap`), remote `slink://` / `slinks://`, and `auto` local-first fallback across co-located and processing-only nodes.
 _Avoid_: Waveform client, data pipe, stream adapter
+
+**Retention**:
+The number of full UTC days before today that `crustarc` keeps in an archive, judged by the date in each file name; 0 keeps everything, otherwise at least 2.
+_Avoid_: TTL, expiry window, keep time
+
+**Purge Sweep**:
+The paced `crustarc` pass that deletes files older than the Retention, once per UTC day at 00:00 UTC and on startup and reload.
+_Avoid_: Cleanup job, cron purge, garbage collection
 
 ### Monitoring & Latency
 

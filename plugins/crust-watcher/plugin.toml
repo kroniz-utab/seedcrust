@@ -1,5 +1,5 @@
 name = "crust-watcher"
-version = "0.1.3-nightly"
+version = "0.1.4-nightly"
 description = "Real-time seismic stream latency monitor with JSON API and opt-in Prometheus metrics"
 entrypoint = "crust-watcher"
 crustcomp_api = "^0.1.0"

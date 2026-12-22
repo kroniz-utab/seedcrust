@@ -120,7 +120,7 @@ impl IngestPipeline {
         self.notify_tx.subscribe()
     }
 
-    /// Persist a raw miniSEED record into `ring.bin`, publish to `shm://` in sequence order,
+    /// Persist a raw miniSEED record into the Ringbuffer, publish to `shm://` in sequence order,
     /// and wake waiting SeedLink streaming tasks.
     pub fn ingest_record(&self, raw: &[u8]) -> Result<RingPacket, RingError> {
         let _order_guard = self

@@ -1,6 +1,6 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-//! `seedcrust` CrustComP Plugin: persistent `mmap` Ringbuffer, `shm://` waveform egress,
+//! `seedcrust` CrustComP Plugin: persistent segmented Ringbuffer, `shm://` waveform egress,
 //! dual-version SeedLink v3.1 / FDSN v4.0 TCP/TLS server, native Drivers, and `fd 63` Legacy Shim.
 
 pub mod auth;
@@ -16,8 +16,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
-#[cfg(not(target_os = "linux"))]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crust_config::CrustRoot;
 use crust_plugin_sdk::{PluginContext, log_structured};
@@ -33,6 +32,42 @@ use crate::server::{
     SeedcrustRuntimeSnapshot, ServerState, build_tls_acceptor, current_utc_iso, run_listener,
 };
 use crate::shm::{IngestPipeline, ShmEgress};
+
+/// Time from the start of a stop until the ringbuffer sync gives up, below the Supervisor's 15 s
+/// stop grace (#126) with room for the exit.
+const RING_SYNC_BUDGET: Duration = Duration::from_secs(8);
+
+/// One flush tick. Blocking: it takes the ring lock, which an append can hold across a stalled
+/// disk write.
+fn flush_new_records(ring: &RwLock<RingBuffer>) {
+    let writebacks = ring
+        .write()
+        .map(|mut guard| guard.take_writeback())
+        .unwrap_or_default();
+    if writebacks.is_empty() {
+        return;
+    }
+    // Flushed outside the ring lock: it can block while the disk queue is full.
+    // A sealed segment is synced here, once, so shutdown has little left.
+    let mut synced = Vec::new();
+    let mut res = Ok(());
+    for w in writebacks {
+        match w.flush() {
+            Ok(first_seq) => synced.extend(first_seq),
+            Err(err) => res = Err(err),
+        }
+    }
+    if let Err(err) = res {
+        log_structured(
+            "WARN",
+            "seedcrust",
+            &format!("ringbuffer flush error: {err}"),
+        );
+    }
+    if let Ok(mut guard) = ring.write() {
+        guard.mark_synced(&synced);
+    }
+}
 
 /// Running `seedcrust` service instance exposing TCP/TLS addresses, Ringbuffer, `ScopeState`,
 /// `IngestPipeline`, and clean shutdown.
@@ -62,10 +97,25 @@ impl SeedcrustService {
         ctx: Option<&PluginContext>,
     ) -> Result<Self, String> {
         let rb_path = cfg.ringbuffer_path(root);
-        let ring = Arc::new(RwLock::new(
-            RingBuffer::open_or_create(&rb_path, cfg.ringbuffer.size_bytes)
-                .map_err(|e| e.to_string())?,
-        ));
+        // Startup reads sidecars and scans the open segment: keep it off the async workers.
+        let ring_cfg = cfg.ringbuffer.clone();
+        let open_path = rb_path.clone();
+        let ring = tokio::task::spawn_blocking(move || ring_cfg.open(&open_path))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        let ring = Arc::new(RwLock::new(ring));
+        let legacy_ring = root.var_data_dir().join("seedcrust").join("ring.bin");
+        if legacy_ring.is_file() {
+            log_structured(
+                "WARN",
+                "seedcrust",
+                &format!(
+                    "{} is no longer used (the ringbuffer is now a directory) and can be deleted",
+                    legacy_ring.display()
+                ),
+            );
+        }
 
         let shm_egress = if cfg.shm.enabled {
             let shm_path = cfg.ensure_shm_path(root)?;
@@ -160,10 +210,8 @@ impl SeedcrustService {
                 .map_err(|e| e.to_string())?,
         ));
 
-        // On non-Linux targets, keep periodic msync(MS_ASYNC) flush ticks. On Linux >= 2.6.19,
-        // msync(MS_ASYNC) is a kernel no-op, so avoid acquiring exclusive `ring.write()` every
-        // second and let the kernel VM handle dirty-page writeback until `graceful_shutdown()`.
-        #[cfg(not(target_os = "linux"))]
+        // Start writeback of new records in small steps, instead of leaving the kernel to dump
+        // them all when they expire.
         {
             let flush_ms = cfg.ringbuffer.flush_interval_ms.max(100);
             let ring_flush = Arc::clone(&ring);
@@ -173,31 +221,20 @@ impl SeedcrustService {
                 loop {
                     tokio::select! {
                         biased;
-                        _ = flush_sd.changed() => {
-                            if *flush_sd.borrow() {
+                        changed = flush_sd.changed() => {
+                            // An error means `start` failed after spawning: stop, don't spin.
+                            if changed.is_err() || *flush_sd.borrow() {
                                 break;
                             }
                         }
                         _ = tokio::time::sleep(interval) => {
-                            let needs_flush = ring_flush
-                                .read()
-                                .map(|g| g.has_pending_flush())
-                                .unwrap_or(false);
-                            if !needs_flush {
-                                continue;
-                            }
-                            if let Ok(mut guard) = ring_flush.write()
-                                && let Err(err) = guard.flush()
-                            {
-                                log_structured("WARN", "seedcrust", &format!("ringbuffer flush error: {err}"));
-                            }
+                            let ring = Arc::clone(&ring_flush);
+                            let _ = tokio::task::spawn_blocking(move || flush_new_records(&ring)).await;
                         }
                     }
                 }
             }));
         }
-        #[cfg(target_os = "linux")]
-        drop(shutdown_rx);
 
         Ok(Self {
             tcp_addr,
@@ -229,8 +266,9 @@ impl SeedcrustService {
         drv.reload(cfg).await.map_err(|e| e.to_string())
     }
 
-    /// Gracefully stop Drivers, TCP/TLS listeners, and flush `ring.bin` clean-shutdown header.
+    /// Gracefully stop Drivers and TCP/TLS listeners, then sync the Ringbuffer and mark it clean.
     pub async fn shutdown(mut self) {
+        let deadline = Instant::now() + RING_SYNC_BUDGET;
         let _ = self.shutdown_tx.send(true);
         {
             let mut drv = self.driver_manager.lock().await;
@@ -242,7 +280,7 @@ impl SeedcrustService {
         let ring = Arc::clone(&self.ring);
         let shutdown_res = tokio::task::spawn_blocking(move || {
             if let Ok(mut guard) = ring.write() {
-                guard.graceful_shutdown()
+                guard.graceful_shutdown_before(deadline)
             } else {
                 Ok(())
             }

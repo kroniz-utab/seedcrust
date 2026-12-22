@@ -115,7 +115,7 @@ struct InFlightPurge {
 #[derive(Default)]
 struct PurgeScheduler {
     in_flight: Option<InFlightPurge>,
-    next_sweep_at: Option<TokioInstant>,
+    last_sweep_day: Option<(i32, u16)>,
     pending_immediate_sweep: bool,
     warned_custom_targets: HashSet<PathBuf>,
 }
@@ -125,14 +125,13 @@ impl PurgeScheduler {
         &mut self,
         config: &ArchiverRunConfig,
         archives: &ArchiveSet,
-        now: TokioInstant,
+        today: (i32, u16),
     ) {
         if self.in_flight.is_some() || !config.has_retention_enabled() {
             return;
         }
 
-        let interval = Duration::from_secs(config.purge_interval_secs.max(1));
-        self.next_sweep_at = now.checked_add(interval);
+        self.last_sweep_day = Some(today);
 
         let mut targets = Vec::new();
         for target in config.purge_targets() {
@@ -153,7 +152,6 @@ impl PurgeScheduler {
         }
 
         let open_paths = archives.open_file_paths();
-        let today_utc = utc_today_yday();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_worker = Arc::clone(&cancel);
 
@@ -165,7 +163,7 @@ impl PurgeScheduler {
                 }
                 reports.push(purge_archive_target(
                     target,
-                    today_utc,
+                    today,
                     &open_paths,
                     &cancel_worker,
                 ));
@@ -181,7 +179,7 @@ impl PurgeScheduler {
         join_res: Result<Vec<PurgeReport>, tokio::task::JoinError>,
         config: &ArchiverRunConfig,
         archives: &ArchiveSet,
-        now: TokioInstant,
+        today: (i32, u16),
     ) {
         self.in_flight = None;
         if let Err(err) = join_res {
@@ -190,7 +188,7 @@ impl PurgeScheduler {
         if self.pending_immediate_sweep {
             self.pending_immediate_sweep = false;
             if config.has_retention_enabled() {
-                self.spawn_sweep(config, archives, now);
+                self.spawn_sweep(config, archives, today);
             }
         }
     }
@@ -199,20 +197,20 @@ impl PurgeScheduler {
         &mut self,
         config: &ArchiverRunConfig,
         archives: &ArchiveSet,
-        now: TokioInstant,
+        today: (i32, u16),
     ) {
+        // The clock was corrected backwards: the running sweep's cutoff may cover valid days.
+        if self.last_sweep_day.is_some_and(|last| today < last) {
+            self.cancel_in_flight();
+        }
         if !config.has_retention_enabled() || self.in_flight.is_some() {
             return;
         }
-        if self.pending_immediate_sweep {
+        // Any other date, not only a later one: a clock corrected backwards must not stop the
+        // daily sweep, and an extra sweep with an earlier date deletes nothing more.
+        if self.pending_immediate_sweep || self.last_sweep_day != Some(today) {
             self.pending_immediate_sweep = false;
-            self.spawn_sweep(config, archives, now);
-            return;
-        }
-        if let Some(due_at) = self.next_sweep_at
-            && now >= due_at
-        {
-            self.spawn_sweep(config, archives, now);
+            self.spawn_sweep(config, archives, today);
         }
     }
 
@@ -227,7 +225,7 @@ impl PurgeScheduler {
         writer_targets_changed: bool,
         new_cfg: &ArchiverRunConfig,
         archives: &ArchiveSet,
-        now: TokioInstant,
+        today: (i32, u16),
     ) {
         self.cancel_in_flight();
         if writer_targets_changed {
@@ -246,14 +244,12 @@ impl PurgeScheduler {
         if new_cfg.has_retention_enabled() {
             if self.in_flight.is_some() {
                 self.pending_immediate_sweep = true;
-                self.next_sweep_at = None;
             } else {
                 self.pending_immediate_sweep = false;
-                self.spawn_sweep(new_cfg, archives, now);
+                self.spawn_sweep(new_cfg, archives, today);
             }
         } else {
             self.pending_immediate_sweep = false;
-            self.next_sweep_at = None;
         }
     }
 
@@ -599,7 +595,7 @@ pub async fn run_archiver_with_stop_budget(
 
     let mut purge_scheduler = PurgeScheduler::default();
     if config.has_retention_enabled() {
-        purge_scheduler.spawn_sweep(&config, &archives, start_now);
+        purge_scheduler.spawn_sweep(&config, &archives, utc_today_yday());
     }
 
     loop {
@@ -707,7 +703,7 @@ pub async fn run_archiver_with_stop_budget(
                             writer_targets_changed,
                             &config,
                             &archives,
-                            TokioInstant::now(),
+                            utc_today_yday(),
                         );
                         log_structured("INFO", "crustarc", "reloaded configuration");
                     }
@@ -718,7 +714,7 @@ pub async fn run_archiver_with_stop_budget(
                     join_res,
                     &config,
                     &archives,
-                    TokioInstant::now(),
+                    utc_today_yday(),
                 );
             }
             _ = maintenance_tick.tick() => {
@@ -759,7 +755,7 @@ pub async fn run_archiver_with_stop_budget(
                     has_uncheckpointed_data = false;
                     last_checkpoint_at = now;
                 }
-                purge_scheduler.on_maintenance_tick(&config, &archives, now);
+                purge_scheduler.on_maintenance_tick(&config, &archives, utc_today_yday());
             }
             next_res = reader.rx.recv() => {
                 match next_res {
@@ -1120,5 +1116,110 @@ mod tests {
             .await
             .expect("archiver not woken");
         assert!(stop.load(Ordering::SeqCst));
+    }
+
+    struct Sweeps {
+        config: ArchiverRunConfig,
+        archives: ArchiveSet,
+        scheduler: PurgeScheduler,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Sweeps {
+        fn new(retention_days: u64) -> Self {
+            let dir = tempfile::TempDir::new().unwrap();
+            let sds = dir.path().to_string_lossy().into_owned();
+            let mode = crate::cli::parse_args(["crustarc", "-SDS", &sds, "localhost:18000"]);
+            let Ok(crate::cli::CliMode::Standalone(mut config)) = mode else {
+                panic!("expected a standalone config");
+            };
+            config.retention_days = retention_days;
+            let archives = ArchiveSet::new(config.archives.clone(), 0, 300, config.overlap);
+            Self {
+                config: *config,
+                archives,
+                scheduler: PurgeScheduler::default(),
+                _dir: dir,
+            }
+        }
+
+        /// One maintenance tick on the given UTC date; `true` if it started a sweep.
+        fn tick(&mut self, today: (i32, u16)) -> bool {
+            let idle = self.scheduler.in_flight.is_none();
+            self.scheduler
+                .on_maintenance_tick(&self.config, &self.archives, today);
+            idle && self.scheduler.in_flight.is_some()
+        }
+
+        async fn finish(&mut self, today: (i32, u16)) {
+            let res = wait_in_flight_purge(&mut self.scheduler.in_flight).await;
+            self.scheduler
+                .on_in_flight_finished(res, &self.config, &self.archives, today);
+        }
+    }
+
+    #[tokio::test]
+    async fn sweeps_once_per_utc_day() {
+        let mut s = Sweeps::new(2);
+        assert!(s.tick((2026, 365)), "no sweep yet: catch up");
+        s.finish((2026, 365)).await;
+        assert!(!s.tick((2026, 365)), "same date");
+        assert!(s.tick((2027, 1)), "new date");
+        s.finish((2027, 1)).await;
+        assert!(!s.tick((2027, 1)), "same date");
+    }
+
+    #[tokio::test]
+    async fn a_corrected_clock_stops_the_wrong_sweep_and_restores_the_daily_one() {
+        let mut s = Sweeps::new(2);
+        assert!(s.tick((2027, 100)), "clock a year ahead");
+        s.tick((2026, 100));
+        let running = s.scheduler.in_flight.as_ref().unwrap();
+        assert!(
+            running.cancel.load(Ordering::Relaxed),
+            "it deletes by a cutoff in the future"
+        );
+        s.finish((2026, 100)).await;
+        assert!(s.tick((2026, 100)));
+        s.finish((2026, 100)).await;
+        assert!(!s.tick((2026, 100)), "same date");
+        assert!(s.tick((2026, 101)), "daily again");
+    }
+
+    #[tokio::test]
+    async fn a_reload_during_a_sweep_restarts_it_unless_retention_is_off() {
+        for (days, restarts) in [(3, true), (0, false)] {
+            let mut s = Sweeps::new(2);
+            assert!(s.tick((2026, 100)));
+            s.config.retention_days = days;
+            s.scheduler
+                .on_reload(false, &s.config, &s.archives, (2026, 100));
+            let running = s.scheduler.in_flight.as_ref().unwrap();
+            assert!(running.cancel.load(Ordering::Relaxed));
+            s.finish((2026, 100)).await;
+            assert_eq!(s.scheduler.in_flight.is_some(), restarts, "days={days}");
+        }
+    }
+
+    #[tokio::test]
+    async fn sweep_still_running_at_midnight_is_followed_by_the_next_one() {
+        let mut s = Sweeps::new(2);
+        assert!(s.tick((2026, 100)));
+        assert!(!s.tick((2026, 101)), "never two sweeps at once");
+        s.finish((2026, 101)).await;
+        assert!(s.tick((2026, 101)), "overdue sweep starts");
+    }
+
+    #[tokio::test]
+    async fn disabled_retention_never_sweeps() {
+        let mut s = Sweeps::new(0);
+        assert!(!s.tick((2026, 100)));
+        assert!(!s.tick((2026, 101)));
+
+        let mut s = Sweeps::new(2);
+        assert!(s.tick((2026, 100)));
+        s.finish((2026, 100)).await;
+        s.config.retention_days = 0;
+        assert!(!s.tick((2026, 101)), "disabled by a reload");
     }
 }

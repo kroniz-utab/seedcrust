@@ -13,10 +13,9 @@ use crate::archive::{
 };
 use crate::config::{
     ArchiverRunConfig, DEFAULT_IDLE_FLUSH_SECS, DEFAULT_NETWORK_TIMEOUT_SECS,
-    DEFAULT_PURGE_INTERVAL_SECS, DEFAULT_RECONNECT_DELAY_SECS, DEFAULT_RETENTION_DAYS,
-    DEFAULT_SYNC_INTERVAL_SECS, SignatureMode, SyncMode, build_tls_options, parse_auth_string,
-    parse_slarchive_host_port, parse_state_format, parse_stream_list_file, parse_stream_list_str,
-    split_selectors,
+    DEFAULT_RECONNECT_DELAY_SECS, DEFAULT_RETENTION_DAYS, DEFAULT_SYNC_INTERVAL_SECS,
+    SignatureMode, SyncMode, build_tls_options, parse_auth_string, parse_slarchive_host_port,
+    parse_state_format, parse_stream_list_file, parse_stream_list_str, split_selectors,
 };
 use crate::error::CrustArcError;
 
@@ -388,7 +387,6 @@ fn parse_standalone_args(args: &[String]) -> Result<CliMode, CrustArcError> {
         stream_config,
         archives,
         retention_days: DEFAULT_RETENTION_DAYS,
-        purge_interval_secs: DEFAULT_PURGE_INTERVAL_SECS,
         buffer_blocks,
         idle_timeout_secs,
         max_open_files,
