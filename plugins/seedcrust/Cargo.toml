@@ -1,6 +1,6 @@
 [package]
 name = "seedcrust"
-description = "CrustComP SeedLink v3.1/v4.0 server plugin with persistent mmap ringbuffer, shm:// egress, and native acquisition drivers"
+description = "CrustComP SeedLink v3.1/v4.0 server plugin with persistent segmented ringbuffer, shm:// egress, and native acquisition drivers"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -21,7 +21,6 @@ crust-plugin-sdk = { workspace = true }
 crust-recordstream = { path = "../../crates/crust-recordstream" }
 crust-slink-proto = { path = "../../crates/crust-slink-proto" }
 libc = { workspace = true }
-memmap2 = { workspace = true }
 rustls = { workspace = true, default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"
 rustls-pki-types = "1"
