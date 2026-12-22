@@ -23,10 +23,13 @@ status: accepted
   - Only files strictly matching `SDS` (`NET.STA.LOC.CHA.T.YYYY.DDD`), `BUD` (`STA.NET.LOC.CHA.YYYY.DDD`), or `DLOG` (`STA.NET.CHA.T.YYYY.DDD.HHMM`) are eligible; unrecognized files are untouched, symlinks are never traversed (`symlink_metadata`), `ArchiveLayout::Custom` targets are skipped with a one-time `WARN`, and empty subdirectories are removed bottom-up strictly inside `archive_base_dir()`.
 - **Non-blocking sweep, open-FD protection, and reload safety**:
   - Sweeps run on a single non-overlapping `tokio::task::spawn_blocking` worker triggered immediately on startup (and on `DaemonControlEvent::Reload` when retention is enabled), then every `purge_interval_secs`.
-  - Each sweep snapshots all open paths across `ArchiveSet` (`ArchiveDataStream::groups`) to skip active FDs and checks an `Arc<AtomicBool>` cancellation flag per entry so `Reload` or `Shutdown` aborts in-flight deletions immediately. Retention-only reloads update purge scheduling without closing open archive FDs.
+  - Each sweep snapshots all open paths across `ArchiveSet` (`ArchiveDataStream::groups`) to skip active FDs and checks an `Arc<AtomicBool>` cancellation flag per entry so `Reload` or `Shutdown` aborts in-flight deletions promptly. Retention-only reloads update purge scheduling without closing open archive FDs.
+  - The sweep is paced: after each removed file it waits 4x as long as that delete took (at most 10 s; waits under 1 ms are skipped), checking the cancellation flag every 100 ms. Deleting a whole expired day back to back kept a rotational disk at 99% for up to two hours; paced, the purge takes at most about 20% of the disk's time. On a fast filesystem it barely waits.
 
 ## Consequences
 
 - Existing `crustarc` deployments experience zero behavioral change unless `retention_days > 0` is explicitly configured in TOML.
 - Historical files backfilled with a `YYYY.DDD` date older than `today_utc - N` are preserved while open in `ArchiveSet`, then pruned on a subsequent sweep once closed — a deliberate deviation from SeisComP's `mtime`-based `purge_datafiles`.
 - `crust-fdsnws` availability reflects purged files within ~200 ms–1 s under `notify` (on fallback, by the end of the first sweep that starts after the removal: at most one `sweep_interval_secs` plus that sweep's duration) without cross-Plugin coordination.
+- A sweep can run for hours. Freed space comes back gradually and expired data stays queryable meanwhile, so size the disk for one extra day of data. One `INFO` line marks the first wait; the summary (`duration_ms` is wall time) follows at the end.
+- The open-path snapshot and UTC day are those of the sweep's start. A day that expires meanwhile waits for the next sweep; an already expired file opened mid-sweep (late backfill) can be removed while still open.
