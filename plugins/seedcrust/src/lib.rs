@@ -37,6 +37,38 @@ use crate::shm::{IngestPipeline, ShmEgress};
 /// stop grace (#126) with room for the exit.
 const RING_SYNC_BUDGET: Duration = Duration::from_secs(8);
 
+/// One flush tick. Blocking: it takes the ring lock, which an append can hold across a stalled
+/// disk write.
+fn flush_new_records(ring: &RwLock<RingBuffer>) {
+    let writebacks = ring
+        .write()
+        .map(|mut guard| guard.take_writeback())
+        .unwrap_or_default();
+    if writebacks.is_empty() {
+        return;
+    }
+    // Flushed outside the ring lock: it can block while the disk queue is full.
+    // A sealed segment is synced here, once, so shutdown has little left.
+    let mut synced = Vec::new();
+    let mut res = Ok(());
+    for w in writebacks {
+        match w.flush() {
+            Ok(first_seq) => synced.extend(first_seq),
+            Err(err) => res = Err(err),
+        }
+    }
+    if let Err(err) = res {
+        log_structured(
+            "WARN",
+            "seedcrust",
+            &format!("ringbuffer flush error: {err}"),
+        );
+    }
+    if let Ok(mut guard) = ring.write() {
+        guard.mark_synced(&synced);
+    }
+}
+
 /// Running `seedcrust` service instance exposing TCP/TLS addresses, Ringbuffer, `ScopeState`,
 /// `IngestPipeline`, and clean shutdown.
 pub struct SeedcrustService {
@@ -196,35 +228,8 @@ impl SeedcrustService {
                             }
                         }
                         _ = tokio::time::sleep(interval) => {
-                            let writebacks = ring_flush
-                                .write()
-                                .map(|mut guard| guard.take_writeback())
-                                .unwrap_or_default();
-                            // Outside the ring lock: it can block while the disk queue is full.
-                            if writebacks.is_empty() {
-                                continue;
-                            }
-                            // A sealed segment is synced here, once, so shutdown has little left.
-                            let Ok((synced, res)) = tokio::task::spawn_blocking(move || {
-                                let (mut synced, mut res) = (Vec::new(), Ok(()));
-                                for w in writebacks {
-                                    match w.flush() {
-                                        Ok(first_seq) => synced.extend(first_seq),
-                                        Err(err) => res = Err(err),
-                                    }
-                                }
-                                (synced, res)
-                            })
-                            .await
-                            else {
-                                continue;
-                            };
-                            if let Err(err) = res {
-                                log_structured("WARN", "seedcrust", &format!("ringbuffer flush error: {err}"));
-                            }
-                            if let Ok(mut guard) = ring_flush.write() {
-                                guard.mark_synced(&synced);
-                            }
+                            let ring = Arc::clone(&ring_flush);
+                            let _ = tokio::task::spawn_blocking(move || flush_new_records(&ring)).await;
                         }
                     }
                 }

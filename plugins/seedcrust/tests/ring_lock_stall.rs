@@ -50,7 +50,8 @@ async fn assert_no_stall(request: &str) {
     cfg.server.port = 0;
     cfg.shm.enabled = false;
     cfg.ringbuffer.size_bytes = 1 << 20;
-    cfg.ringbuffer.flush_interval_ms = 60_000;
+    // Only the flush case wants a tick (the service clamps the interval to 100 ms) under the lock.
+    cfg.ringbuffer.flush_interval_ms = if request == "flush" { 100 } else { 60_000 };
     let fifo = dir.path().join("fifo");
     cfg.drivers.mseedfifo.push(
         serde_json::from_value(serde_json::json!({ "enabled": true, "fifo_path": fifo })).unwrap(),
@@ -117,6 +118,8 @@ async fn assert_no_stall(request: &str) {
                 client.write_all(b"x").await.unwrap();
                 read_until(&mut client, |got| got.len() >= 520).await;
             }
+            // Nothing to send: the flush tick is the only one after the lock.
+            "flush" => tokio::time::sleep(HOLD).await,
             other => panic!("unknown request {other}"),
         }
         Instant::now()
@@ -164,4 +167,9 @@ async fn a_stalled_ring_lock_does_not_freeze_data() {
 #[tokio::test]
 async fn a_stalled_ring_lock_does_not_freeze_a_live_stream() {
     assert_no_stall("stream").await;
+}
+
+#[tokio::test]
+async fn a_stalled_ring_lock_does_not_freeze_the_flush_tick() {
+    assert_no_stall("flush").await;
 }
