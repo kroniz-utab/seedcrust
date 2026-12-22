@@ -139,7 +139,7 @@ crustcomp config show crust-watcher
 Default ports and endpoints:
 
 - **`seedcrust`**: SeedLink TCP on `0.0.0.0:18000`, opt-in TLS on `0.0.0.0:18500`, shared-memory egress at `var/run/seedcrust-waveforms.shm`, persistent Ringbuffer at `var/data/seedcrust/ring.bin`.
-- **`crustarc`**: Archives to `var/data/archive` (`layout = "sds"`), persists **State File** at `var/data/crustarc/crustarc.state` (`state_interval = 2000`, `sync_interval_secs = 10`, `idle_flush_secs = 2`). With `retention_days` set, expired files are purged slowly to keep the disk usable, so freed space comes back over hours: size the disk for one extra day of data.
+- **`crustarc`**: Archives to `var/data/archive` (`layout = "sds"`), persists **State File** at `var/data/crustarc/crustarc.state` (`state_interval = 2000`, `sync_interval_secs = 10`, `idle_flush_secs = 2`). With `retention_days` set (at least 2; 0 = keep everything), expired files are purged once per day at 00:00 UTC, and on startup and reload. The purge is paced to keep the disk usable, so freed space comes back over hours: size the disk for one extra day of data. The former `purge_interval_secs` key is ignored.
 - **`crust-watcher`**: HTTP API on `127.0.0.1:18080` exposing `/healthz`, `/api/v1/summary`, `/api/v1/stations`, `/api/v1/stations/{net}_{sta}`, `/api/v1/streams`, `/api/v1/gaps`, and opt-in `/metrics` (`[metrics] prometheus_enabled = true`).
 
 ---

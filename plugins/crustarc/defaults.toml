@@ -65,13 +65,13 @@ streams = []
 # B2000 ECDSA signature verification mode ("ignore" only in v0.1)
 signature_mode = "ignore"
 
-# UTC calendar-day archive retention; 0 = unlimited/disabled by default.
+# UTC calendar-day archive retention; 0 = unlimited/disabled by default, otherwise at least 2
+# (today plus that many previous full UTC days). Expired files are purged once per UTC day at
+# 00:00 UTC, and on startup/reload. The purge is paced, so freed space returns over hours.
+# The former purge_interval_secs key is ignored.
 # Optional per-[[archives]] retention_days overrides this global setting;
 # per-station SeisComP slarchive `keep` Station Binding mapping is tracked separately.
 retention_days = 0
-
-# Periodic purge sweep cadence in seconds when retention is enabled (must be >= 1 when enabled)
-purge_interval_secs = 3600
 
 [logging]
 level = "info"
