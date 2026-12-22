@@ -236,22 +236,19 @@ async fn startup_sweep_prunes_expired_files_and_empty_dirs_while_archiving_live_
     let shutdown = Arc::new(Notify::new());
     let arch_task = tokio::spawn(run_archiver(cfg, Some(rx), Arc::clone(&shutdown)));
 
-    // Wait for startup sweep to prune expired files and empty parent dirs.
+    // Wait for startup sweep to prune expired files and empty parent dirs (a pause apart).
+    let expired_far_dir = sds_dir.join(format!("{:04}/XX/EXP1", expired_far.0));
     assert!(
         poll_until(Duration::from_secs(2), || {
-            !expired_far_file.exists() && !expired_boundary_file.exists()
+            !expired_far_file.exists()
+                && !expired_boundary_file.exists()
+                && !expired_far_dir.exists()
         })
         .await,
-        "startup sweep should prune expired files"
+        "startup sweep should prune expired files and their empty directories"
     );
 
-    // Empty parent directories for EXP1/EXP2 should also be removed, while sds_dir remains.
     assert!(sds_dir.exists());
-    assert!(
-        !sds_dir
-            .join(format!("{:04}/XX/EXP1", expired_far.0))
-            .exists()
-    );
     assert!(kept_boundary_file.exists());
     assert!(kept_today_file.exists());
 
@@ -301,16 +298,18 @@ async fn later_sweep_prunes_newly_created_expired_files_and_protects_open_fds() 
     );
 
     let old_date = days_ago_yday(30);
-    let canary = write_seed_file(&sds_dir, &sds_rel("XX", "BOOT", old_date), b"dead");
+    write_seed_file(&sds_dir, &sds_rel("XX", "BOOT", old_date), b"dead");
 
     let (tx, rx) = mpsc::unbounded_channel();
     let shutdown = Arc::new(Notify::new());
     let arch_task = tokio::spawn(run_archiver(cfg.clone(), Some(rx), Arc::clone(&shutdown)));
 
+    // The canary's year directory is the last thing the sweep removes.
+    let canary_year_dir = sds_dir.join(format!("{:04}", old_date.0));
     // Let the startup sweep finish first: it only protects FDs that were open when it started,
     // so it could delete the expired-dated file this test is about to open.
     assert!(
-        poll_until(Duration::from_secs(3), || !canary.exists()).await,
+        poll_until(Duration::from_secs(3), || !canary_year_dir.exists()).await,
         "startup sweep should prune the canary"
     );
 
@@ -338,7 +337,12 @@ async fn later_sweep_prunes_newly_created_expired_files_and_protects_open_fds() 
         poll_until(Duration::from_secs(3), || !dead_file.exists()).await,
         "later sweep should prune newly created expired file"
     );
-    assert!(!sds_dir.join(format!("{:04}/XX/DEAD", old_date.0)).exists());
+    // The sweep pauses after the delete, so the emptied directory goes a moment later.
+    let dead_dir = sds_dir.join(format!("{:04}/XX/DEAD", old_date.0));
+    assert!(
+        poll_until(Duration::from_secs(3), || !dead_dir.exists()).await,
+        "later sweep should remove the emptied directory"
+    );
 
     // Open FD for OPEN must remain protected and accept subsequent writes.
     assert!(open_file.exists());
