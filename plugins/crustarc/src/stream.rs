@@ -121,13 +121,6 @@ struct PurgeScheduler {
 }
 
 impl PurgeScheduler {
-    /// Strictly later than the last started sweep's UTC date, so a clock stepping back never
-    /// re-sweeps. shortcut: after a clock far ahead is corrected, the next daily sweep waits for
-    /// the real date to pass it, or for a reload/restart.
-    fn sweep_due(&self, today: (i32, u16)) -> bool {
-        self.last_sweep_day.is_none_or(|last| today > last)
-    }
-
     fn spawn_sweep(
         &mut self,
         config: &ArchiverRunConfig,
@@ -206,10 +199,16 @@ impl PurgeScheduler {
         archives: &ArchiveSet,
         today: (i32, u16),
     ) {
+        // The clock was corrected backwards: the running sweep's cutoff may cover valid days.
+        if self.last_sweep_day.is_some_and(|last| today < last) {
+            self.cancel_in_flight();
+        }
         if !config.has_retention_enabled() || self.in_flight.is_some() {
             return;
         }
-        if self.pending_immediate_sweep || self.sweep_due(today) {
+        // Any other date, not only a later one: a clock corrected backwards must not stop the
+        // daily sweep, and an extra sweep with an earlier date deletes nothing more.
+        if self.pending_immediate_sweep || self.last_sweep_day != Some(today) {
             self.pending_immediate_sweep = false;
             self.spawn_sweep(config, archives, today);
         }
@@ -1160,16 +1159,46 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sweeps_once_per_utc_day_and_not_again_after_a_clock_step_backwards() {
+    async fn sweeps_once_per_utc_day() {
         let mut s = Sweeps::new(2);
         assert!(s.tick((2026, 365)), "no sweep yet: catch up");
         s.finish((2026, 365)).await;
         assert!(!s.tick((2026, 365)), "same date");
         assert!(s.tick((2027, 1)), "new date");
         s.finish((2027, 1)).await;
-        assert!(!s.tick((2026, 365)), "clock stepped back over midnight");
-        assert!(!s.tick((2027, 1)), "and forward again");
-        assert!(!s.tick((2020, 1)), "clock stepped back years");
+        assert!(!s.tick((2027, 1)), "same date");
+    }
+
+    #[tokio::test]
+    async fn a_corrected_clock_stops_the_wrong_sweep_and_restores_the_daily_one() {
+        let mut s = Sweeps::new(2);
+        assert!(s.tick((2027, 100)), "clock a year ahead");
+        s.tick((2026, 100));
+        let running = s.scheduler.in_flight.as_ref().unwrap();
+        assert!(
+            running.cancel.load(Ordering::Relaxed),
+            "it deletes by a cutoff in the future"
+        );
+        s.finish((2026, 100)).await;
+        assert!(s.tick((2026, 100)));
+        s.finish((2026, 100)).await;
+        assert!(!s.tick((2026, 100)), "same date");
+        assert!(s.tick((2026, 101)), "daily again");
+    }
+
+    #[tokio::test]
+    async fn a_reload_during_a_sweep_restarts_it_unless_retention_is_off() {
+        for (days, restarts) in [(3, true), (0, false)] {
+            let mut s = Sweeps::new(2);
+            assert!(s.tick((2026, 100)));
+            s.config.retention_days = days;
+            s.scheduler
+                .on_reload(false, &s.config, &s.archives, (2026, 100));
+            let running = s.scheduler.in_flight.as_ref().unwrap();
+            assert!(running.cancel.load(Ordering::Relaxed));
+            s.finish((2026, 100)).await;
+            assert_eq!(s.scheduler.in_flight.is_some(), restarts, "days={days}");
+        }
     }
 
     #[tokio::test]

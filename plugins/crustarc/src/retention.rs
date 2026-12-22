@@ -571,9 +571,6 @@ fn sweep_dir(ctx: &mut SweepCtx<'_>, dir: &Path, depth: usize) -> bool {
                             );
                         }
                         wait_unless_cancelled(pause, ctx.cancel);
-                        if is_cancelled(ctx.cancel, ctx.report) {
-                            return false;
-                        }
                     }
                 }
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {}
