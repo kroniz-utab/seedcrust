@@ -634,14 +634,15 @@ async fn handle_client_stream<S>(
                     }
                     ServerAction::SendCat => {
                         let cur_snap = current_snapshot(&state, &snapshot);
-                        let cat_bytes = match state.ring.read() {
-                            Ok(guard) => build_cat_response(
-                                &guard,
-                                &state.scope,
-                                &cur_snap.auth,
-                                identity.as_ref(),
-                            ),
-                            Err(_) => b"END".to_vec(),
+                        let (scope, auth, who) =
+                            (state.scope.clone(), cur_snap.auth.clone(), identity.clone());
+                        let Ok(cat_bytes) = with_ring(&state.ring, move |ring| match ring {
+                            Some(ring) => build_cat_response(ring, &scope, &auth, who.as_ref()),
+                            None => b"END".to_vec(),
+                        })
+                        .await
+                        else {
+                            return;
                         };
                         if write_all_timed(&mut stream, &cat_bytes, cur_snap.io_timeout)
                             .await
@@ -848,6 +849,16 @@ async fn handle_client_stream<S>(
             }
         }
     }
+}
+
+/// Runs `f` on the ring (`None` if the lock is poisoned) on a blocking thread: the lock can be held
+/// across a stalled disk write, which must not freeze a Tokio worker. `Err` if `f` panicked.
+async fn with_ring<T: Send + 'static>(
+    ring: &Arc<RwLock<RingBuffer>>,
+    f: impl FnOnce(Option<&RingBuffer>) -> T + Send + 'static,
+) -> Result<T, tokio::task::JoinError> {
+    let ring = Arc::clone(ring);
+    tokio::task::spawn_blocking(move || f(ring.read().ok().as_deref())).await
 }
 
 fn current_snapshot(
