@@ -729,7 +729,16 @@ async fn handle_client_stream<S>(
                         if session_sole_station_revoked(&session, &state.scope) {
                             return;
                         }
-                        let (slots, snap_end) = init_active_slots(&session, &state.ring, peer);
+                        let request = session.clone();
+                        let Ok((slots, snap_end)) =
+                            with_ring(&state.ring, move |ring| match ring {
+                                Some(ring) => init_active_slots(&request, ring, peer),
+                                None => (Vec::new(), 1),
+                            })
+                            .await
+                        else {
+                            return;
+                        };
                         active_slots = slots;
                         slot_claims.clear();
                         fetch_only_mode = fetch_only;
@@ -982,13 +991,9 @@ fn parse_window_time(raw: Option<&String>) -> Option<NsTime> {
 
 fn init_active_slots(
     session: &ServerSession,
-    ring: &Arc<RwLock<RingBuffer>>,
+    guard: &RingBuffer,
     peer: SocketAddr,
 ) -> (Vec<ActiveSlotRuntime>, u64) {
-    let guard = match ring.read() {
-        Ok(g) => g,
-        Err(_) => return (Vec::new(), 1),
-    };
     let next_seq = guard.next_seq();
     let oldest_seq = guard.oldest_seq().unwrap_or(next_seq);
 
@@ -1131,58 +1136,62 @@ where
         u64::MAX
     };
 
-    // Only the plan is made under the ring lock; the disk reads run on a blocking thread.
-    let (plan, current_head, oldest) = {
-        let guard = ring.read().map_err(|_| ())?;
-        let plan = guard.plan_read(
-            min_cursor,
-            STREAM_SCAN_LIMIT,
-            |station_id, source_id, data_type| {
-                claiming_slot(slot_claims, slots, station_id).is_some_and(|idx| {
-                    let s = &slots[idx];
-                    !s.finished && s.slot.matches(station_id, source_id, data_type)
-                })
-            },
-        );
-        (plan.until(end), guard.next_seq(), guard.oldest_seq())
-    };
     // Lent to the blocking thread and taken back after the read.
+    let ring = Arc::clone(ring);
     let lent_slots = std::mem::take(slots);
     let mut claims = std::mem::take(slot_claims);
     let mut position = resume.take();
-    let (read, lent_slots, claims, position) = tokio::task::spawn_blocking(move || {
-        // Conservative superset of the post-loop below: it runs on pre-batch slot state and never
-        // rejects a packet the post-loop would deliver or use to change state.
-        let read = plan.read(STREAM_BATCH_LIMIT, STREAM_SCAN_LIMIT, &mut position, |e| {
-            let Some(idx) = claiming_slot(&mut claims, &lent_slots, e.station_id) else {
-                return false;
+    let (read, current_head, oldest, lent_slots, claims, position) =
+        tokio::task::spawn_blocking(move || {
+            // Only the plan is made under the ring lock; the disk reads run after it is released.
+            let (plan, current_head, oldest) = {
+                let guard = ring.read().ok()?;
+                let plan = guard.plan_read(
+                    min_cursor,
+                    STREAM_SCAN_LIMIT,
+                    |station_id, source_id, data_type| {
+                        claiming_slot(&mut claims, &lent_slots, station_id).is_some_and(|idx| {
+                            let s = &lent_slots[idx];
+                            !s.finished && s.slot.matches(station_id, source_id, data_type)
+                        })
+                    },
+                );
+                (plan.until(end), guard.next_seq(), guard.oldest_seq())
             };
-            let s = &lent_slots[idx];
-            if s.finished {
-                return false;
-            }
-            let slot_is_fetch = fetch_only || s.slot.fetch_mode;
-            if slot_is_fetch && e.seq >= fetch_snapshot_end {
-                return true;
-            }
-            if e.seq < s.cursor_seq {
-                return false;
-            }
-            if !s.slot.matches(e.station_id, e.source_id, e.data_type) {
-                return false;
-            }
-            if s.start_time.is_some_and(|t0| e.end_time < t0) {
-                return false;
-            }
-            if s.end_time.is_some_and(|t1| e.start_time > t1) {
-                return !slot_is_fetch && !s.saw_past_end;
-            }
-            true
-        });
-        (read, lent_slots, claims, position)
-    })
-    .await
-    .map_err(|_| ())?;
+            // Conservative superset of the post-loop below: it runs on pre-batch slot state and never
+            // rejects a packet the post-loop would deliver or use to change state.
+            let read = plan.read(STREAM_BATCH_LIMIT, STREAM_SCAN_LIMIT, &mut position, |e| {
+                let Some(idx) = claiming_slot(&mut claims, &lent_slots, e.station_id) else {
+                    return false;
+                };
+                let s = &lent_slots[idx];
+                if s.finished {
+                    return false;
+                }
+                let slot_is_fetch = fetch_only || s.slot.fetch_mode;
+                if slot_is_fetch && e.seq >= fetch_snapshot_end {
+                    return true;
+                }
+                if e.seq < s.cursor_seq {
+                    return false;
+                }
+                if !s.slot.matches(e.station_id, e.source_id, e.data_type) {
+                    return false;
+                }
+                if s.start_time.is_some_and(|t0| e.end_time < t0) {
+                    return false;
+                }
+                if s.end_time.is_some_and(|t1| e.start_time > t1) {
+                    return !slot_is_fetch && !s.saw_past_end;
+                }
+                true
+            });
+            Some((read, current_head, oldest, lent_slots, claims, position))
+        })
+        .await
+        .ok()
+        .flatten()
+        .ok_or(())?;
     *slots = lent_slots;
     *slot_claims = claims;
     *resume = position;
@@ -1607,7 +1616,7 @@ mod ring_loss_tests {
             RingBuffer::open_or_create(dir.path().join("c.bin"), 32 * 1024).unwrap(),
         ));
         let peer: SocketAddr = "127.0.0.1:1".parse().unwrap();
-        let (mut slots, _) = init_active_slots(&session, &ring, peer);
+        let (mut slots, _) = init_active_slots(&session, &ring.read().unwrap(), peer);
         assert_eq!(slots.len(), 3);
         let mut claims = HashMap::new();
 
@@ -1646,7 +1655,7 @@ mod ring_loss_tests {
             session.handle_command("STATION WRAP XX");
             session.handle_command(data);
             session.handle_command("END");
-            init_active_slots(&session, &ring, peer).0[0].cursor_seq
+            init_active_slots(&session, &ring.read().unwrap(), peer).0[0].cursor_seq
         };
         assert_eq!(start("DATA 000000"), 0x0100_0000);
         assert_eq!(start("DATA 000000 2024,01,01,00,00,00"), 0x00FF_FFFF);

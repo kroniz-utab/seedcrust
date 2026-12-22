@@ -61,14 +61,30 @@ async fn assert_no_stall(request: &str) {
     let mut client = TcpStream::connect(service.tcp_addr).await.unwrap();
     client.write_all(b"HELLO\r\n").await.unwrap();
     read_until(&mut client, lines(2)).await;
+    if request == "data" || request == "stream" {
+        client
+            .write_all(b"STATION AAA XX\r\nDATA 000001\r\n")
+            .await
+            .unwrap();
+        read_until(&mut client, lines(2)).await;
+    }
+    if request == "stream" {
+        client.write_all(b"END\r\n").await.unwrap();
+        read_until(&mut client, |got| got.len() >= 520).await;
+    }
 
     let mut seq_rx = service.pipeline.subscribe_seq();
     let ring = service.pipeline.ring().clone();
+    let appended = (request == "stream").then(record);
     let (locked_tx, locked_rx) = std::sync::mpsc::channel();
     let holder = std::thread::spawn(move || {
-        let guard = ring.write().unwrap();
+        let mut guard = ring.write().unwrap();
         locked_tx.send(()).unwrap();
         std::thread::sleep(HOLD);
+        // No notify: the live session finds it with the read it planned while the lock was held.
+        if let Some(raw) = appended {
+            guard.append(&raw).unwrap();
+        }
         let released = Instant::now();
         drop(guard);
         released
@@ -89,6 +105,16 @@ async fn assert_no_stall(request: &str) {
             }
             "info" => {
                 client.write_all(b"INFO STATIONS\r\n").await.unwrap();
+                read_until(&mut client, |got| got.len() >= 520).await;
+            }
+            // END resolves the cursor and then plans the first read, both on the ring.
+            "data" => {
+                client.write_all(b"END\r\n").await.unwrap();
+                read_until(&mut client, |got| got.len() >= 520).await;
+            }
+            // Any bytes from a streaming client make its session plan a read.
+            "stream" => {
+                client.write_all(b"x").await.unwrap();
                 read_until(&mut client, |got| got.len() >= 520).await;
             }
             other => panic!("unknown request {other}"),
@@ -128,4 +154,14 @@ async fn a_stalled_ring_lock_does_not_freeze_cat() {
 #[tokio::test]
 async fn a_stalled_ring_lock_does_not_freeze_info() {
     assert_no_stall("info").await;
+}
+
+#[tokio::test]
+async fn a_stalled_ring_lock_does_not_freeze_data() {
+    assert_no_stall("data").await;
+}
+
+#[tokio::test]
+async fn a_stalled_ring_lock_does_not_freeze_a_live_stream() {
+    assert_no_stall("stream").await;
 }
