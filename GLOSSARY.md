@@ -59,8 +59,12 @@ _Avoid_: Offset, packet ID, cursor
 ### Acquisition & Archiving
 
 **Ringbuffer**:
-The unified persistent circular packet store maintained by `seedcrust` to serve real-time streaming, `FETCH`, and `TIME` recovery across restarts.
+The unified persistent circular packet store maintained by `seedcrust` to serve real-time streaming, `FETCH`, and `TIME` recovery across restarts: a directory of Segments holding one global log.
 _Avoid_: Segment store, filebase, queue
+
+**Segment**:
+One fixed-size file (`<first_seq:016x>.seg`) of the Ringbuffer, appended until full and then sealed. The oldest Segment is deleted whole when the size budget is exceeded, so eviction, restart cost and index RAM scale with Segments and streams, not packets.
+_Avoid_: Chunk, block, shard, ring file
 
 **Legacy Shim**:
 The opt-in `fd 63` child-process Driver inside `seedcrust` that ingests pre-formatted miniSEED and log packets from legacy SeisComP external plugins.

@@ -2240,7 +2240,6 @@ dependencies = [
  "crust-recordstream",
  "crust-slink-proto",
  "libc",
- "memmap2",
  "rcgen",
  "ring",
  "rustls",
