@@ -34,8 +34,6 @@ pub const DEFAULT_SYNC_INTERVAL_SECS: u64 = 10;
 pub const DEFAULT_IDLE_FLUSH_SECS: u64 = 2;
 /// Default UTC calendar-day archive retention (`0` = unlimited/disabled).
 pub const DEFAULT_RETENTION_DAYS: u64 = 0;
-/// Default periodic purge sweep cadence in seconds when retention is enabled.
-pub const DEFAULT_PURGE_INTERVAL_SECS: u64 = 3600;
 
 /// Archive write-sync durability mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -129,7 +127,6 @@ pub struct CrustArcTomlConfig {
     pub streams: Vec<String>,
     pub signature_mode: String,
     pub retention_days: u64,
-    pub purge_interval_secs: u64,
     pub archives: Vec<ArchiveEntryToml>,
 }
 
@@ -164,7 +161,6 @@ impl Default for CrustArcTomlConfig {
             streams: Vec::new(),
             signature_mode: "ignore".to_string(),
             retention_days: DEFAULT_RETENTION_DAYS,
-            purge_interval_secs: DEFAULT_PURGE_INTERVAL_SECS,
             archives: vec![ArchiveEntryToml {
                 layout: ArchiveLayout::Sds,
                 path: "var/data/archive".to_string(),
@@ -180,7 +176,6 @@ pub struct ArchiverRunConfig {
     pub stream_config: RecordStreamConfig,
     pub archives: Vec<ArchiveTarget>,
     pub retention_days: u64,
-    pub purge_interval_secs: u64,
     pub buffer_blocks: usize,
     pub idle_timeout_secs: i64,
     pub max_open_files: Option<usize>,
@@ -222,6 +217,18 @@ impl ArchiverRunConfig {
             return Err(CrustArcError::Config("queue_records must be >= 1".into()));
         }
         let _ = SignatureMode::parse(&cfg.signature_mode)?;
+        let too_short = if cfg.retention_days == 1 {
+            Some("retention_days")
+        } else if cfg.archives.iter().any(|a| a.retention_days == Some(1)) {
+            Some("[[archives]] retention_days")
+        } else {
+            None
+        };
+        if let Some(key) = too_short {
+            return Err(CrustArcError::Config(format!(
+                "{key} = 1 is not supported: use 0 (unlimited) or at least 2 days"
+            )));
+        }
 
         let tls_options = build_tls_options(
             cfg.tls_ca_file.as_deref().map(|p| resolve_rel(root, p)),
@@ -309,7 +316,6 @@ impl ArchiverRunConfig {
             stream_config,
             archives,
             retention_days: cfg.retention_days,
-            purge_interval_secs: cfg.purge_interval_secs,
             buffer_blocks: cfg.buffer_blocks,
             idle_timeout_secs: cfg.idle_timeout_secs,
             max_open_files: cfg.max_open_files,
@@ -329,12 +335,6 @@ impl ArchiverRunConfig {
             station_tags,
             default_tags: resolved_cfg.tags().to_vec(),
         };
-
-        if run_cfg.has_retention_enabled() && run_cfg.purge_interval_secs == 0 {
-            return Err(CrustArcError::Config(
-                "purge_interval_secs must be >= 1 when retention is enabled".into(),
-            ));
-        }
 
         Ok(run_cfg)
     }

@@ -197,6 +197,30 @@ mod tests {
         (h, rx, shutdown, stop)
     }
 
+    /// A rejected reload must send nothing, so the archiver keeps its running config.
+    #[test]
+    fn on_reload_with_one_day_of_retention_is_rejected_and_sends_nothing() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = CrustRoot::from_path(dir.path()).unwrap();
+        crust_config::init_root(&root).unwrap();
+        std::fs::create_dir_all(root.plugins_dir().join("crustarc")).unwrap();
+        std::fs::write(
+            root.plugin_defaults_path("crustarc"),
+            include_str!("../defaults.toml"),
+        )
+        .unwrap();
+        std::fs::write(
+            root.plugin_override_path("crustarc"),
+            "retention_days = 1\n",
+        )
+        .unwrap();
+        let ctx = PluginContext::load_with_root(root, "crustarc").unwrap();
+
+        let (mut h, mut rx, _, _) = hooks();
+        assert!(h.on_reload(&ctx).unwrap_err().contains("retention_days"));
+        assert!(rx.try_recv().is_err());
+    }
+
     /// A supervisor stop reaches the archiver only through this hook; without the flag a
     /// checkpoint already running keeps syncing one file at a time (#126).
     #[tokio::test]

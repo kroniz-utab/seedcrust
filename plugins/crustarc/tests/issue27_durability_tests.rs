@@ -21,8 +21,8 @@ use crustarc::archive::{
 };
 use crustarc::cli::{CliMode, parse_args};
 use crustarc::config::{
-    ArchiverRunConfig, CrustArcTomlConfig, DEFAULT_IDLE_FLUSH_SECS, DEFAULT_PURGE_INTERVAL_SECS,
-    DEFAULT_RETENTION_DAYS, DEFAULT_STATE_INTERVAL, DEFAULT_SYNC_INTERVAL_SECS, SyncMode,
+    ArchiverRunConfig, CrustArcTomlConfig, DEFAULT_IDLE_FLUSH_SECS, DEFAULT_RETENTION_DAYS,
+    DEFAULT_STATE_INTERVAL, DEFAULT_SYNC_INTERVAL_SECS, SyncMode,
 };
 use crustarc::stream::{DaemonControlEvent, run_archiver};
 
@@ -364,7 +364,6 @@ async fn regression_wall_clock_sync_interval_bounds_durability_under_trickle() {
             retention_days: None,
         }],
         retention_days: DEFAULT_RETENTION_DAYS,
-        purge_interval_secs: DEFAULT_PURGE_INTERVAL_SECS,
         buffer_blocks: 100,
         idle_timeout_secs: 300,
         max_open_files: None,
@@ -479,7 +478,6 @@ async fn regression_wall_clock_close_idle_evicts_fds_without_100_packets() {
             retention_days: None,
         }],
         retention_days: DEFAULT_RETENTION_DAYS,
-        purge_interval_secs: DEFAULT_PURGE_INTERVAL_SECS,
         buffer_blocks: 100,
         idle_timeout_secs: 1,
         max_open_files: None,
@@ -567,7 +565,6 @@ async fn regression_stream_error_exit_flushes_buffers_and_saves_state() {
             retention_days: None,
         }],
         retention_days: DEFAULT_RETENTION_DAYS,
-        purge_interval_secs: DEFAULT_PURGE_INTERVAL_SECS,
         buffer_blocks: 100,
         idle_timeout_secs: 300,
         max_open_files: None,
@@ -669,7 +666,6 @@ async fn regression_biased_shutdown_not_starved_by_continuous_packets() {
             retention_days: None,
         }],
         retention_days: DEFAULT_RETENTION_DAYS,
-        purge_interval_secs: DEFAULT_PURGE_INTERVAL_SECS,
         buffer_blocks: 100,
         idle_timeout_secs: 300,
         max_open_files: None,
