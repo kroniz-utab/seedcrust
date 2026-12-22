@@ -9,9 +9,7 @@ use crustarc::archive::{
     ArchiveDataStream, ArchiveLayout, ArchiveSet, ArchiveTarget, OverlapFilterConfig,
     same_writer_targets,
 };
-use crustarc::config::{
-    ArchiverRunConfig, CrustArcTomlConfig, DEFAULT_PURGE_INTERVAL_SECS, DEFAULT_RETENTION_DAYS,
-};
+use crustarc::config::{ArchiverRunConfig, CrustArcTomlConfig, DEFAULT_RETENTION_DAYS};
 use crustarc::error::CrustArcError;
 use crustarc::retention::{PurgeTarget, RetentionPolicy};
 use tempfile::TempDir;
@@ -184,13 +182,11 @@ fn archive_set_open_file_paths_tracks_multi_target_open_fds_and_drops_on_close()
 }
 
 #[test]
-fn defaults_toml_loads_with_retention_disabled_and_default_purge_interval() {
+fn defaults_toml_loads_with_retention_disabled() {
     assert_eq!(DEFAULT_RETENTION_DAYS, 0);
-    assert_eq!(DEFAULT_PURGE_INTERVAL_SECS, 3600);
 
     let toml_default = CrustArcTomlConfig::default();
     assert_eq!(toml_default.retention_days, 0);
-    assert_eq!(toml_default.purge_interval_secs, 3600);
 
     let dir = TempDir::new().unwrap();
     let root = setup_crust_root(&dir);
@@ -198,7 +194,6 @@ fn defaults_toml_loads_with_retention_disabled_and_default_purge_interval() {
     let cfg = ArchiverRunConfig::from_plugin_context(&ctx).unwrap();
 
     assert_eq!(cfg.retention_days, 0);
-    assert_eq!(cfg.purge_interval_secs, 3600);
     assert!(!cfg.has_retention_enabled());
     assert!(cfg.purge_targets().is_empty());
     assert_eq!(cfg.archives.len(), 1);
@@ -214,7 +209,6 @@ fn global_retention_days_is_inherited_and_produces_matching_purge_targets() {
         root.plugin_override_path("crustarc"),
         r#"
 retention_days = 30
-purge_interval_secs = 900
 
 [[archives]]
 layout = "sds"
@@ -231,7 +225,6 @@ path = "var/data/bud"
     let cfg = ArchiverRunConfig::from_plugin_context(&ctx).unwrap();
 
     assert_eq!(cfg.retention_days, 30);
-    assert_eq!(cfg.purge_interval_secs, 900);
     assert!(cfg.has_retention_enabled());
     assert_eq!(cfg.archives.len(), 2);
     assert_eq!(cfg.effective_retention_days(&cfg.archives[0]), 30);
@@ -310,74 +303,19 @@ retention_days = 7
     );
 }
 
+/// Deployed TOML files may still carry the removed key; they must keep loading.
 #[test]
-fn purge_interval_zero_allowed_when_disabled_and_rejected_when_enabled() {
+fn removed_purge_interval_secs_key_is_ignored() {
     let dir = TempDir::new().unwrap();
     let root = setup_crust_root(&dir);
-
-    // 1. Disabled globally -> purge_interval_secs = 0 is allowed.
-    fs::write(
-        root.plugin_override_path("crustarc"),
-        "retention_days = 0\npurge_interval_secs = 0\n",
-    )
-    .unwrap();
-    let ctx_disabled = PluginContext::load_with_root(root.clone(), "crustarc").unwrap();
-    let cfg_disabled = ArchiverRunConfig::from_plugin_context(&ctx_disabled).unwrap();
-    assert_eq!(cfg_disabled.purge_interval_secs, 0);
-    assert!(!cfg_disabled.has_retention_enabled());
-
-    // 2. Global retention_days > 0, but all [[archives]] override retention_days = 0 -> allowed.
-    fs::write(
-        root.plugin_override_path("crustarc"),
-        r#"
-retention_days = 30
-purge_interval_secs = 0
-
-[[archives]]
-layout = "sds"
-path = "var/data/sds"
-retention_days = 0
-"#,
-    )
-    .unwrap();
-    let ctx_all_off = PluginContext::load_with_root(root.clone(), "crustarc").unwrap();
-    let cfg_all_off = ArchiverRunConfig::from_plugin_context(&ctx_all_off).unwrap();
-    assert_eq!(cfg_all_off.purge_interval_secs, 0);
-    assert!(!cfg_all_off.has_retention_enabled());
-
-    // 3. Global retention_days > 0 (inherited) with purge_interval_secs = 0 -> rejected.
     fs::write(
         root.plugin_override_path("crustarc"),
         "retention_days = 14\npurge_interval_secs = 0\n",
     )
     .unwrap();
-    let ctx_global = PluginContext::load_with_root(root.clone(), "crustarc").unwrap();
-    let err_global = ArchiverRunConfig::from_plugin_context(&ctx_global).unwrap_err();
-    assert!(
-        matches!(err_global, CrustArcError::Config(ref msg) if msg.contains("purge_interval_secs")),
-        "expected Config error for global retention with purge_interval_secs = 0, got {err_global:?}"
-    );
-
-    // 4. Global retention_days = 0, per-archive retention_days > 0 with purge_interval_secs = 0 -> rejected.
-    fs::write(
-        root.plugin_override_path("crustarc"),
-        r#"
-retention_days = 0
-purge_interval_secs = 0
-
-[[archives]]
-layout = "sds"
-path = "var/data/sds"
-retention_days = 7
-"#,
-    )
-    .unwrap();
-    let ctx_per_archive = PluginContext::load_with_root(root, "crustarc").unwrap();
-    let err_per_archive = ArchiverRunConfig::from_plugin_context(&ctx_per_archive).unwrap_err();
-    assert!(
-        matches!(err_per_archive, CrustArcError::Config(ref msg) if msg.contains("purge_interval_secs")),
-        "expected Config error for per-archive retention with purge_interval_secs = 0, got {err_per_archive:?}"
-    );
+    let ctx = PluginContext::load_with_root(root, "crustarc").unwrap();
+    let cfg = ArchiverRunConfig::from_plugin_context(&ctx).unwrap();
+    assert_eq!(cfg.retention_days, 14);
 }
 
 #[test]

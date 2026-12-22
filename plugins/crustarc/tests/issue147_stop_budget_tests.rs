@@ -15,9 +15,7 @@ use crust_recordstream::{
 };
 use crust_slink_proto::StreamConfig;
 use crustarc::archive::{ArchiveLayout, ArchiveSet, ArchiveTarget, OverlapFilterConfig};
-use crustarc::config::{
-    ArchiverRunConfig, DEFAULT_PURGE_INTERVAL_SECS, DEFAULT_RETENTION_DAYS, SyncMode,
-};
+use crustarc::config::{ArchiverRunConfig, DEFAULT_RETENTION_DAYS, SyncMode};
 use crustarc::error::CrustArcError;
 use crustarc::stream::run_archiver_with_stop_budget;
 use tempfile::TempDir;
@@ -148,7 +146,6 @@ fn run_config(
             retention_days: None,
         }],
         retention_days: DEFAULT_RETENTION_DAYS,
-        purge_interval_secs: DEFAULT_PURGE_INTERVAL_SECS,
         buffer_blocks: 100,
         idle_timeout_secs: 300,
         max_open_files: None,

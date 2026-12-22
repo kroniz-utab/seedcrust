@@ -11,9 +11,7 @@ use crust_recordstream::{
 };
 use crust_slink_proto::StreamConfig;
 use crustarc::archive::{ArchiveLayout, ArchiveTarget, OverlapFilterConfig};
-use crustarc::config::{
-    ArchiverRunConfig, DEFAULT_PURGE_INTERVAL_SECS, DEFAULT_RETENTION_DAYS, SyncMode,
-};
+use crustarc::config::{ArchiverRunConfig, DEFAULT_RETENTION_DAYS, SyncMode};
 use crustarc::retention::{epoch_day_to_yday, utc_today_yday, yday_to_epoch_day};
 use crustarc::stream::{DaemonControlEvent, run_archiver};
 use tempfile::TempDir;
@@ -70,7 +68,6 @@ fn build_shm_config(
     shm_path: &Path,
     archives: Vec<ArchiveTarget>,
     retention_days: u64,
-    purge_interval_secs: u64,
     state_file: Option<PathBuf>,
 ) -> ArchiverRunConfig {
     let mut sc = RecordStreamConfig::new(
@@ -91,7 +88,6 @@ fn build_shm_config(
         stream_config: sc,
         archives,
         retention_days,
-        purge_interval_secs,
         buffer_blocks: 0,
         idle_timeout_secs: 300,
         max_open_files: None,
@@ -158,7 +154,6 @@ async fn default_unlimited_retention_preserves_old_files_while_archiving_live_re
             },
         ],
         DEFAULT_RETENTION_DAYS,
-        DEFAULT_PURGE_INTERVAL_SECS,
         None,
     );
     assert!(!cfg.has_retention_enabled());
@@ -234,7 +229,6 @@ async fn startup_sweep_prunes_expired_files_and_empty_dirs_while_archiving_live_
             retention_days: None,
         }],
         7,
-        3600,
         None,
     );
 
@@ -289,7 +283,7 @@ async fn startup_sweep_prunes_expired_files_and_empty_dirs_while_archiving_live_
 }
 
 #[tokio::test]
-async fn periodic_sweep_prunes_newly_created_expired_files_and_protects_open_fds() {
+async fn later_sweep_prunes_newly_created_expired_files_and_protects_open_fds() {
     let dir = TempDir::new().unwrap();
     let shm_path = dir.path().join("periodic.shm");
     let sds_dir = dir.path().join("sds");
@@ -303,7 +297,6 @@ async fn periodic_sweep_prunes_newly_created_expired_files_and_protects_open_fds
             retention_days: None,
         }],
         7,
-        1,
         None,
     );
 
@@ -312,7 +305,7 @@ async fn periodic_sweep_prunes_newly_created_expired_files_and_protects_open_fds
 
     let (tx, rx) = mpsc::unbounded_channel();
     let shutdown = Arc::new(Notify::new());
-    let arch_task = tokio::spawn(run_archiver(cfg, Some(rx), Arc::clone(&shutdown)));
+    let arch_task = tokio::spawn(run_archiver(cfg.clone(), Some(rx), Arc::clone(&shutdown)));
 
     // Let the startup sweep finish first: it only protects FDs that were open when it started,
     // so it could delete the expired-dated file this test is about to open.
@@ -338,11 +331,12 @@ async fn periodic_sweep_prunes_newly_created_expired_files_and_protects_open_fds
         "initial record for OPEN should be archived"
     );
 
-    // Drop an unopened expired file after startup; the 1s periodic sweep must prune it.
+    // Drop an unopened expired file after startup; the next sweep (here: on reload) must prune it.
     let dead_file = write_seed_file(&sds_dir, &sds_rel("XX", "DEAD", old_date), b"dead");
+    tx.send(DaemonControlEvent::Reload(Box::new(cfg))).unwrap();
     assert!(
         poll_until(Duration::from_secs(3), || !dead_file.exists()).await,
-        "periodic sweep should prune newly created expired file"
+        "later sweep should prune newly created expired file"
     );
     assert!(!sds_dir.join(format!("{:04}/XX/DEAD", old_date.0)).exists());
 
@@ -360,7 +354,7 @@ async fn periodic_sweep_prunes_newly_created_expired_files_and_protects_open_fds
             fs::metadata(&open_file).is_ok_and(|m| m.len() == 1024)
         })
         .await,
-        "open old-dated file should remain writable across periodic purge"
+        "open old-dated file should remain writable across a later purge"
     );
 
     let _ = tx.send(DaemonControlEvent::Shutdown);
@@ -409,7 +403,7 @@ async fn reload_enables_and_disables_retention_while_preserving_open_fds() {
         path: sds_dir.to_string_lossy().into_owned(),
         retention_days: None,
     };
-    let cfg_disabled = build_shm_config(&shm_path, vec![archive_target.clone()], 0, 1, None);
+    let cfg_disabled = build_shm_config(&shm_path, vec![archive_target.clone()], 0, None);
 
     let (tx, rx) = mpsc::unbounded_channel();
     let shutdown = Arc::new(Notify::new());
@@ -449,7 +443,7 @@ async fn reload_enables_and_disables_retention_while_preserving_open_fds() {
     );
 
     // Retention-only reload: enable retention_days = 30 on the same archive target.
-    let cfg_enabled = build_shm_config(&shm_path, vec![archive_target.clone()], 30, 1, None);
+    let cfg_enabled = build_shm_config(&shm_path, vec![archive_target.clone()], 30, None);
     tx.send(DaemonControlEvent::Reload(Box::new(cfg_enabled)))
         .unwrap();
 
@@ -491,8 +485,8 @@ async fn reload_enables_and_disables_retention_while_preserving_open_fds() {
     );
 
     // Reload back to retention_days = 0 -> further pruning must stop.
-    let cfg_redisabled = build_shm_config(&shm_path, vec![archive_target], 0, 1, None);
-    tx.send(DaemonControlEvent::Reload(Box::new(cfg_redisabled)))
+    let cfg_redisabled = build_shm_config(&shm_path, vec![archive_target], 0, None);
+    tx.send(DaemonControlEvent::Reload(Box::new(cfg_redisabled.clone())))
         .unwrap();
 
     // Send a marker packet and wait for it to flush so we know the reload has been processed.
@@ -509,10 +503,12 @@ async fn reload_enables_and_disables_retention_while_preserving_open_fds() {
     );
 
     let exp2 = write_seed_file(&sds_dir, &sds_rel("XX", "EXP2", old_date), b"exp2");
+    tx.send(DaemonControlEvent::Reload(Box::new(cfg_redisabled)))
+        .unwrap();
     tokio::time::sleep(Duration::from_millis(1200)).await;
     assert!(
         exp2.exists(),
-        "reload disabling retention must stop periodic pruning"
+        "reload disabling retention must stop pruning"
     );
 
     let _ = tx.send(DaemonControlEvent::Shutdown);
@@ -553,7 +549,6 @@ async fn shutdown_cancels_and_awaits_in_flight_purge_and_persists_state_cleanly(
             retention_days: None,
         }],
         7,
-        1,
         Some(state_path.clone()),
     );
     // Keep buffered until shutdown flush so we also verify clean buffer flush + state save.
@@ -607,7 +602,7 @@ async fn shutdown_cancels_and_awaits_in_flight_purge_and_persists_state_cleanly(
 }
 
 #[tokio::test]
-async fn custom_layout_target_is_skipped_and_preserves_files_across_ticks() {
+async fn custom_layout_target_is_skipped_and_preserves_files_across_sweeps() {
     let dir = TempDir::new().unwrap();
     let shm_path = dir.path().join("custom.shm");
     let custom_dir = dir.path().join("custom");
@@ -631,13 +626,12 @@ async fn custom_layout_target_is_skipped_and_preserves_files_across_ticks() {
             retention_days: Some(7),
         }],
         7,
-        1,
         None,
     );
 
     let (tx, rx) = mpsc::unbounded_channel();
     let shutdown = Arc::new(Notify::new());
-    let arch_task = tokio::spawn(run_archiver(cfg, Some(rx), Arc::clone(&shutdown)));
+    let arch_task = tokio::spawn(run_archiver(cfg.clone(), Some(rx), Arc::clone(&shutdown)));
 
     let today = utc_today_yday();
     let raw = build_ms2_yday("XX", "CUST", today, 1, 1);
@@ -659,7 +653,8 @@ async fn custom_layout_target_is_skipped_and_preserves_files_across_ticks() {
         "custom layout live record should be archived"
     );
 
-    // Wait across a periodic purge tick; custom target must stay untouched.
+    // A second sweep (on reload) must leave the custom target untouched too.
+    tx.send(DaemonControlEvent::Reload(Box::new(cfg))).unwrap();
     tokio::time::sleep(Duration::from_millis(1200)).await;
     assert!(old_custom.exists());
 
