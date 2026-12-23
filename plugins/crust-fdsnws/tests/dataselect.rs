@@ -178,7 +178,12 @@ fn build_digest_auth_header(
         _ => DigestAlgorithm::Sha256,
     };
     let cnonce = "deadbeefcafebabe";
-    let nc = "00000001";
+    // A real client counts up; the server accepts each (nonce, nc) once.
+    static NC: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    let nc = format!(
+        "{:08x}",
+        NC.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
     let ha1 = crust_auth::compute_digest_ha1(alg, username, realm, password);
     let response = compute_digest_response(
         alg,
@@ -188,7 +193,7 @@ fn build_digest_auth_header(
         nonce,
         Some(DigestQop {
             qop: "auth",
-            nc,
+            nc: &nc,
             cnonce,
         }),
     );
@@ -1952,6 +1957,25 @@ async fn dataselect_post_queryauth_and_accept_negotiation_and_format_explicit() 
         "application/vnd.fdsn.mseed"
     );
 
+    // Replaying that header with another body is refused, and the client is told to retry with
+    // the fresh nonce.
+    let replay = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(uri)
+                .header(AUTHORIZATION, bob_hdr)
+                .body(Body::from("XX * * * 1970-01-01 2100-01-01\n"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
+    let retry = replay.headers().get(WWW_AUTHENTICATE).unwrap();
+    assert!(retry.to_str().unwrap().ends_with("stale=true"));
+
+    let bob_hdr = build_digest_auth_header(&www, "bob", "bob-pw", "POST", uri);
     // Higher Q on mseed3 across multiple Accept headers -> mseed3
     let resp_v3 = app
         .clone()
@@ -1959,7 +1983,7 @@ async fn dataselect_post_queryauth_and_accept_negotiation_and_format_explicit() 
             Request::builder()
                 .method(Method::POST)
                 .uri(uri)
-                .header(AUTHORIZATION, bob_hdr.clone())
+                .header(AUTHORIZATION, bob_hdr)
                 .header(ACCEPT, "application/vnd.fdsn.mseed;q=0.5")
                 .header(ACCEPT, "application/vnd.fdsn.mseed3;Q=0.8")
                 .body(Body::from(post_body))

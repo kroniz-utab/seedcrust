@@ -741,3 +741,65 @@ fn remote_jwt_keys_require_an_audience() {
         ));
     }
 }
+
+/// Digest header for user `bob` / `pw`; `nc = None` is a legacy client without `qop`.
+fn bob_header(nonce: &str, nc: Option<&str>) -> String {
+    let uri = "/fdsnws/dataselect/1/queryauth";
+    let ha1 = compute_digest_ha1(DigestAlgorithm::Sha256, "bob", "fdsnws", "pw");
+    let qop = nc.map(|nc| DigestQop {
+        qop: "auth",
+        nc,
+        cnonce: "c",
+    });
+    let response = compute_digest_response(DigestAlgorithm::Sha256, &ha1, "POST", uri, nonce, qop);
+    let qop = nc.map_or(String::new(), |nc| {
+        format!(", qop=auth, nc={nc}, cnonce=\"c\"")
+    });
+    format!(
+        "Digest username=\"bob\", realm=\"fdsnws\", nonce=\"{nonce}\", uri=\"{uri}\", \
+         algorithm=SHA-256, response=\"{response}\"{qop}"
+    )
+}
+
+#[test]
+fn digest_nonce_count_is_accepted_once_in_any_order_and_across_a_reload() {
+    let cfg = AuthConfig {
+        users: vec![UserPassEntry {
+            username: "bob".into(),
+            password_hash: format_digest_ha1_entry(DigestAlgorithm::Sha256, "bob", "fdsnws", "pw"),
+            allow_stations: vec![],
+        }],
+        digest_nonce_secret: "fixed-nonce-signing-secret".into(),
+        ..Default::default()
+    };
+    let t0 = 1_700_000_000u64;
+    let auth = Authenticator::from_config(false, &cfg).unwrap();
+    let nonce = auth.digest_challenge_at(None, false, t0).unwrap().nonce;
+    let verify = |auth: &Authenticator, nonce: &str, nc, now| {
+        auth.verify_digest_at(
+            &bob_header(nonce, nc),
+            "POST",
+            "/fdsnws/dataselect/1/queryauth",
+            now,
+        )
+    };
+    let stale = |res| matches!(res, Err(AuthError::StaleNonce(_)));
+
+    // Parallel requests of one client may arrive out of order.
+    verify(&auth, &nonce, Some("00000002"), t0).unwrap();
+    verify(&auth, &nonce, Some("00000001"), t0).unwrap();
+    assert!(stale(verify(&auth, &nonce, Some("00000001"), t0 + 299)));
+    assert!(stale(verify(&auth, &nonce, Some("00000002"), t0 + 299)));
+
+    // Without qop there is no nc: the nonce works once.
+    let legacy = auth.digest_challenge_at(None, false, t0).unwrap().nonce;
+    verify(&auth, &legacy, None, t0).unwrap();
+    assert!(stale(verify(&auth, &legacy, None, t0 + 1)));
+
+    // The nonce secret survives a reload, so the record of used nonces must too.
+    let reloaded = Authenticator::from_config(false, &cfg)
+        .unwrap()
+        .with_nonce_uses_of(&auth);
+    assert!(stale(verify(&reloaded, &nonce, Some("00000001"), t0 + 1)));
+    verify(&reloaded, &nonce, Some("00000003"), t0 + 1).unwrap();
+}

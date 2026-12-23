@@ -1,4 +1,5 @@
 use std::fs;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ring::digest::SHA256;
@@ -10,7 +11,8 @@ use crate::config::{
     parse_htdigest, parse_password_credential, resolve_secret_bytes,
 };
 use crate::digest::{
-    DigestAuthorization, DigestChallenge, DigestNonceSigner, verify_digest_response_with_ha1,
+    DigestAuthorization, DigestChallenge, DigestNonceSigner, NonceUses,
+    verify_digest_response_with_ha1,
 };
 use crate::eida::{
     EidaCredentials, derive_eida_digest_ha1, mint_eida_digest_credentials, verify_eida_digest_ha1,
@@ -70,6 +72,7 @@ pub struct Authenticator {
     digest_algorithm: DigestAlgorithm,
     digest_nonce_ttl_secs: u64,
     nonce_signer: DigestNonceSigner,
+    nonce_uses: Arc<Mutex<NonceUses>>,
     pub(crate) jwt: JwtVerifier,
     eida_secret: Option<Vec<u8>>,
     eida_token_ttl_secs: u64,
@@ -155,10 +158,19 @@ impl Authenticator {
             digest_algorithm: cfg.digest_algorithm,
             digest_nonce_ttl_secs: cfg.digest_nonce_ttl_secs.max(1),
             nonce_signer,
+            nonce_uses: Arc::default(),
             jwt,
             eida_secret,
             eida_token_ttl_secs: cfg.eida_token_ttl_secs,
         })
+    }
+
+    /// Keep `previous`'s record of used Digest nonces. Call this on a config reload: with a
+    /// configured nonce secret, nonces issued before the reload stay valid.
+    #[must_use]
+    pub fn with_nonce_uses_of(mut self, previous: &Self) -> Self {
+        self.nonce_uses = Arc::clone(&previous.nonce_uses);
+        self
     }
 
     pub fn require_auth(&self) -> bool {
@@ -305,6 +317,8 @@ impl Authenticator {
     }
 
     /// Verify an HTTP `Authorization: Digest ...` header for `method` and `request_uri`.
+    ///
+    /// Each `(nonce, nc)` is accepted once, so call this once per request.
     pub fn verify_digest(
         &self,
         authorization_header: &str,
@@ -350,7 +364,7 @@ impl Authenticator {
             }
         }
 
-        self.nonce_signer.verify_nonce(
+        let issued_at = self.nonce_signer.verify_nonce(
             &parsed.nonce,
             &self.digest_realm,
             parsed.algorithm,
@@ -378,6 +392,7 @@ impl Authenticator {
 
         if let Some((user, ha1_hex)) = matched_static {
             verify_digest_response_with_ha1(&parsed, method, ha1_hex)?;
+            self.claim_nonce(&parsed, issued_at, now_secs)?;
             return Ok(AuthIdentity::new(
                 user.username.clone(),
                 user.allow_stations.clone(),
@@ -394,12 +409,25 @@ impl Authenticator {
                 now_secs,
             )?;
             verify_digest_response_with_ha1(&parsed, method, &expected_ha1)?;
+            self.claim_nonce(&parsed, issued_at, now_secs)?;
             return Ok(identity);
         }
 
         Err(AuthError::InvalidCredentials(
             "unknown HTTP Digest username or credentials".to_string(),
         ))
+    }
+
+    fn claim_nonce(
+        &self,
+        auth: &DigestAuthorization,
+        issued_at: u64,
+        now_secs: u64,
+    ) -> Result<(), AuthError> {
+        self.nonce_uses
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .claim(auth, issued_at, now_secs, self.digest_nonce_ttl_secs)
     }
 
     /// Mint short-lived stateless HMAC EIDA Auth Bridge Digest credentials.

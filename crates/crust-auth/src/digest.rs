@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use ring::hmac;
 use ring::rand::{SecureRandom, SystemRandom};
 use subtle::ConstantTimeEq;
@@ -8,6 +10,8 @@ use crate::error::AuthError;
 const NONCE_DOMAIN: &str = "crust-auth-digest-nonce-v1";
 const OPAQUE_DOMAIN: &str = "crust-auth-digest-opaque-v1";
 const MAX_FUTURE_SKEW_SECS: u64 = 60;
+/// Accepted Digest responses remembered at once (roughly 20 MB when full).
+const MAX_NONCE_USES: usize = 100_000;
 
 /// RFC 7616 / RFC 2617 HTTP Digest `WWW-Authenticate` challenge parameters.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,6 +138,59 @@ impl DigestAuthorization {
     }
 }
 
+/// Accepted `(nonce, nc)` pairs, so that a captured `Authorization` header works only once.
+///
+/// Bounded: when full, the oldest entry is forgotten and every nonce issued up to that second
+/// becomes stale, so forgetting never makes a replay possible.
+#[derive(Debug, Default)]
+pub(crate) struct NonceUses {
+    /// `(issued_at, nonce, nc)`, oldest first.
+    used: BTreeSet<(u64, String, u32)>,
+    /// Nonces issued at or before this second are stale.
+    stale_up_to: u64,
+}
+
+impl NonceUses {
+    /// Record one use of a response that already verified. A response without `qop` has no `nc`
+    /// and counts as `nc = 0`, which makes its nonce single-use.
+    pub(crate) fn claim(
+        &mut self,
+        auth: &DigestAuthorization,
+        issued_at: u64,
+        now_secs: u64,
+        ttl_secs: u64,
+    ) -> Result<(), AuthError> {
+        self.claim_capped(auth, issued_at, now_secs, ttl_secs, MAX_NONCE_USES)
+    }
+
+    fn claim_capped(
+        &mut self,
+        auth: &DigestAuthorization,
+        issued_at: u64,
+        now_secs: u64,
+        ttl_secs: u64,
+        cap: usize,
+    ) -> Result<(), AuthError> {
+        let nc = match (&auth.qop, &auth.nc) {
+            (Some(_), Some(nc)) => u32::from_str_radix(nc, 16)
+                .map_err(|_| AuthError::Malformed("Digest 'nc' is not 8 hex digits".to_string()))?,
+            _ => 0,
+        };
+        while let Some(oldest) = self.used.first().map(|u| u.0)
+            && (self.used.len() >= cap || now_secs.saturating_sub(oldest) > ttl_secs)
+        {
+            self.used.pop_first();
+            self.stale_up_to = self.stale_up_to.max(oldest);
+        }
+        if issued_at <= self.stale_up_to || !self.used.insert((issued_at, auth.nonce.clone(), nc)) {
+            return Err(AuthError::StaleNonce(
+                "digest nonce already used".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Stateless HMAC-SHA256 Digest nonce minter and validator.
 #[derive(Debug, Clone)]
 pub(crate) struct DigestNonceSigner {
@@ -201,6 +258,7 @@ impl DigestNonceSigner {
     }
 
     /// Verify that `nonce` has a valid HMAC for `(realm, algorithm)` and has not expired.
+    /// Returns the second it was issued.
     pub(crate) fn verify_nonce(
         &self,
         nonce: &str,
@@ -208,7 +266,7 @@ impl DigestNonceSigner {
         algorithm: DigestAlgorithm,
         now_secs: u64,
         ttl_secs: u64,
-    ) -> Result<(), AuthError> {
+    ) -> Result<u64, AuthError> {
         let mut parts = nonce.split('.');
         let Some(ts_hex) = parts.next() else {
             return Err(AuthError::Malformed("malformed digest nonce".to_string()));
@@ -249,7 +307,7 @@ impl DigestNonceSigner {
             return Err(AuthError::StaleNonce("digest nonce expired".to_string()));
         }
 
-        Ok(())
+        Ok(issued_at)
     }
 
     fn sign_nonce_parts(
@@ -464,4 +522,39 @@ fn escape_quoted(s: &str) -> String {
         out.push(ch);
     }
     out
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn used(nonce: &str, nc: &str) -> DigestAuthorization {
+        DigestAuthorization::parse(&format!(
+            "Digest username=\"u\", realm=\"r\", nonce=\"{nonce}\", uri=\"/\", response=\"00\", \
+             qop=auth, nc={nc}, cnonce=\"c\""
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_forgotten_nonce_is_stale_not_reusable() {
+        let mut uses = NonceUses::default();
+        for (nonce, issued_at) in [("a", 10), ("b", 11), ("c", 12)] {
+            uses.claim_capped(&used(nonce, "00000001"), issued_at, 12, 300, 2)
+                .unwrap();
+        }
+        assert_eq!(uses.used.len(), 2);
+        for nc in ["00000001", "00000002"] {
+            assert!(matches!(
+                uses.claim_capped(&used("a", nc), 10, 12, 300, 3),
+                Err(AuthError::StaleNonce(_))
+            ));
+        }
+        // Expired entries go too, and stay unusable if the lifetime is raised later.
+        uses.claim_capped(&used("d", "00000001"), 400, 400, 300, 9)
+            .unwrap();
+        assert_eq!(uses.used.len(), 1);
+        assert!(uses.claim(&used("c", "00000001"), 12, 400, 9_000).is_err());
+    }
 }

@@ -329,7 +329,8 @@ impl FdsnwsState {
     /// `hot_cache_secs` transitions.
     pub fn update_config(&self, config: FdsnwsConfig) -> Result<(), String> {
         let authenticator = Authenticator::from_config(false, &config.auth)
-            .map_err(|e| format!("invalid [auth] configuration: {e}"))?;
+            .map_err(|e| format!("invalid [auth] configuration: {e}"))?
+            .with_nonce_uses_of(&self.snapshot().authenticator);
         let disable_hot_cache = !config.realtime.enabled || config.realtime.hot_cache_secs == 0;
         let new_retention_secs = config.realtime.hot_cache_secs;
         self.update_snapshot(|current| {
