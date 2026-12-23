@@ -124,6 +124,7 @@ async fn remote_jwks_skips_oct_keys() {
 
     let cfg = AuthConfig {
         jwt_jwks_urls: vec![format!("{base_url}/jwks")],
+        jwt_audience: "fdsnws-api".into(),
         ..Default::default()
     };
     let auth = trusting(&cfg, root);
@@ -152,6 +153,7 @@ async fn oidc_discovery_requires_https_jwks_uri() {
 
     let cfg = AuthConfig {
         jwt_oidc_issuers: vec![base_url],
+        jwt_audience: "fdsnws-api".into(),
         ..Default::default()
     };
     let result = trusting(&cfg, root).refresh_jwks().await;
@@ -174,6 +176,7 @@ async fn jwks_refresh_rejects_http_redirect() {
 
     let cfg = AuthConfig {
         jwt_jwks_urls: vec![format!("{base_url}/jwks")],
+        jwt_audience: "fdsnws-api".into(),
         ..Default::default()
     };
     let result = trusting(&cfg, root).refresh_jwks().await;
@@ -359,6 +362,17 @@ async fn async_oidc_discovery_and_jwks_refresh_with_kid_routing() {
     let id_ed1 = auth.verify_jwt(&ed_token_1).unwrap();
     assert_eq!(id_ed1.subject, "ed-oidc-subject");
     assert_eq!(id_ed1.groups, vec!["eida-users", "geofon"]);
+
+    // A JWKS-verified token must name its issuer (#105).
+    let no_iss = sign_eddsa_jwt(
+        &ed_kp_1,
+        json!({"alg": "EdDSA", "kid": "ed-k1", "typ": "JWT"}),
+        json!({"aud": "fdsnws-api", "sub": "no-iss", "exp": now + 300}),
+    );
+    assert!(matches!(
+        auth.verify_jwt(&no_iss),
+        Err(AuthError::InvalidCredentials(msg)) if msg.contains("iss")
+    ));
 
     // Token signed with un-rotated key kid="ed-k2" fails before key rotation.
     let ed_token_2 = sign_eddsa_jwt(

@@ -863,8 +863,8 @@ async fn ensure_sqlite_schema(pool: &SqlitePool) -> Result<(), IndexError> {
             ON spans(network, station, location, channel, start_ns, end_ns)",
         "CREATE INDEX IF NOT EXISTS idx_spans_section
             ON spans(section_id)",
-        "CREATE INDEX IF NOT EXISTS idx_spans_updated
-            ON spans(updated_ns)",
+        // Older releases created this index; no query uses it (#135).
+        "DROP INDEX IF EXISTS idx_spans_updated",
     ];
 
     for stmt in STATEMENTS {
@@ -923,8 +923,8 @@ async fn ensure_postgres_schema(pool: &PgPool) -> Result<(), IndexError> {
             ON spans(network, station, location, channel, start_ns, end_ns)",
         "CREATE INDEX IF NOT EXISTS idx_spans_section
             ON spans(section_id)",
-        "CREATE INDEX IF NOT EXISTS idx_spans_updated
-            ON spans(updated_ns)",
+        // Older releases created this index; no query uses it (#135).
+        "DROP INDEX IF EXISTS idx_spans_updated",
     ];
 
     for stmt in STATEMENTS {
@@ -993,13 +993,27 @@ async fn ensure_mysql_schema(pool: &MySqlPool) -> Result<(), IndexError> {
             updated_ns  BIGINT NOT NULL,
             KEY idx_spans_nslc_time (network, station, location, channel, start_ns, end_ns),
             KEY idx_spans_section (section_id),
-            KEY idx_spans_updated (updated_ns),
             CONSTRAINT fk_spans_section FOREIGN KEY (section_id) REFERENCES sections(section_id) ON DELETE CASCADE
         ) ENGINE=InnoDB",
     ];
 
     for stmt in TABLE_STATEMENTS {
         sqlx::query(stmt).execute(pool).await?;
+    }
+
+    // Older releases created this index; no query uses it (#135). MySQL has no
+    // `DROP INDEX IF EXISTS`, so error 1091 (no such index) means there is nothing to do.
+    const ER_CANT_DROP_FIELD_OR_KEY: u16 = 1091;
+    match sqlx::query("ALTER TABLE spans DROP INDEX idx_spans_updated")
+        .execute(pool)
+        .await
+    {
+        Err(sqlx::Error::Database(e))
+            if e.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>()
+                .is_some_and(|e| e.number() == ER_CANT_DROP_FIELD_OR_KEY) => {}
+        res => {
+            res?;
+        }
     }
     Ok(())
 }

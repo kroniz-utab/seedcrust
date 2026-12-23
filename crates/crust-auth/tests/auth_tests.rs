@@ -478,7 +478,10 @@ fn static_hs256_eddsa_rs256_jwt_and_claims_mapping() {
 fn configured_jwks_and_oidc_urls_require_https() {
     let with = |field: &str, urls: &[&str]| {
         let urls: Vec<String> = urls.iter().map(|u| u.to_string()).collect();
-        let mut cfg = AuthConfig::default();
+        let mut cfg = AuthConfig {
+            jwt_audience: "fdsnws".into(),
+            ..Default::default()
+        };
         match field {
             "jwt_jwks_urls" => cfg.jwt_jwks_urls = urls,
             _ => cfg.jwt_oidc_issuers = urls,
@@ -700,4 +703,103 @@ fn public_glob_match_preserves_seedlink_semantics() {
 
     // A malformed (unterminated) class matches nothing.
     assert!(!glob_match("a", "[abc"));
+}
+
+#[test]
+fn jwt_without_exp_is_rejected() {
+    let cfg = AuthConfig {
+        jwt_hs256_secret: "hs256-super-secret".into(),
+        ..Default::default()
+    };
+    let auth = Authenticator::from_config(false, &cfg).unwrap();
+    let token = sign_hs256_jwt(
+        b"hs256-super-secret",
+        json!({"alg": "HS256"}),
+        json!({"sub": "x"}),
+    );
+    assert!(matches!(
+        auth.verify_jwt_at(&token, 1_700_000_000),
+        Err(AuthError::InvalidCredentials(msg)) if msg.contains("exp")
+    ));
+}
+
+#[test]
+fn remote_jwt_keys_require_an_audience() {
+    let issuers = AuthConfig {
+        jwt_oidc_issuers: vec!["https://idp.example.org".into()],
+        ..Default::default()
+    };
+    let urls = AuthConfig {
+        jwt_jwks_urls: vec!["https://idp.example.org/keys".into()],
+        jwt_audience: "  ".into(),
+        ..Default::default()
+    };
+    for cfg in [issuers, urls] {
+        assert!(matches!(
+            Authenticator::from_config(false, &cfg),
+            Err(AuthError::InvalidConfig(msg)) if msg.contains("auth.jwt_audience")
+        ));
+    }
+}
+
+/// Digest header for user `bob` / `pw`; `nc = None` is a legacy client without `qop`.
+fn bob_header(nonce: &str, nc: Option<&str>) -> String {
+    let uri = "/fdsnws/dataselect/1/queryauth";
+    let ha1 = compute_digest_ha1(DigestAlgorithm::Sha256, "bob", "fdsnws", "pw");
+    let qop = nc.map(|nc| DigestQop {
+        qop: "auth",
+        nc,
+        cnonce: "c",
+    });
+    let response = compute_digest_response(DigestAlgorithm::Sha256, &ha1, "POST", uri, nonce, qop);
+    let qop = nc.map_or(String::new(), |nc| {
+        format!(", qop=auth, nc={nc}, cnonce=\"c\"")
+    });
+    format!(
+        "Digest username=\"bob\", realm=\"fdsnws\", nonce=\"{nonce}\", uri=\"{uri}\", \
+         algorithm=SHA-256, response=\"{response}\"{qop}"
+    )
+}
+
+#[test]
+fn digest_nonce_count_is_accepted_once_in_any_order_and_across_a_reload() {
+    let cfg = AuthConfig {
+        users: vec![UserPassEntry {
+            username: "bob".into(),
+            password_hash: format_digest_ha1_entry(DigestAlgorithm::Sha256, "bob", "fdsnws", "pw"),
+            allow_stations: vec![],
+        }],
+        digest_nonce_secret: "fixed-nonce-signing-secret".into(),
+        ..Default::default()
+    };
+    let t0 = 1_700_000_000u64;
+    let auth = Authenticator::from_config(false, &cfg).unwrap();
+    let nonce = auth.digest_challenge_at(None, false, t0).unwrap().nonce;
+    let verify = |auth: &Authenticator, nonce: &str, nc, now| {
+        auth.verify_digest_at(
+            &bob_header(nonce, nc),
+            "POST",
+            "/fdsnws/dataselect/1/queryauth",
+            now,
+        )
+    };
+    let stale = |res| matches!(res, Err(AuthError::StaleNonce(_)));
+
+    // Parallel requests of one client may arrive out of order.
+    verify(&auth, &nonce, Some("00000002"), t0).unwrap();
+    verify(&auth, &nonce, Some("00000001"), t0).unwrap();
+    assert!(stale(verify(&auth, &nonce, Some("00000001"), t0 + 299)));
+    assert!(stale(verify(&auth, &nonce, Some("00000002"), t0 + 299)));
+
+    // Without qop there is no nc: the nonce works once.
+    let legacy = auth.digest_challenge_at(None, false, t0).unwrap().nonce;
+    verify(&auth, &legacy, None, t0).unwrap();
+    assert!(stale(verify(&auth, &legacy, None, t0 + 1)));
+
+    // The nonce secret survives a reload, so the record of used nonces must too.
+    let reloaded = Authenticator::from_config(false, &cfg)
+        .unwrap()
+        .with_nonce_uses_of(&auth);
+    assert!(stale(verify(&reloaded, &nonce, Some("00000001"), t0 + 1)));
+    verify(&reloaded, &nonce, Some("00000003"), t0 + 1).unwrap();
 }

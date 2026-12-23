@@ -1,7 +1,8 @@
 [package]
 name = "crust-fdsnws"
 description = "FDSN Web Services v1.x (dataselect, station, event, availability) CrustComP Plugin with HTTP/1.1+HTTP/2 TLS, ObsPy-hardened WADL, OpenAPI 3.1, and FDSN Commonalities v1.2 compliance"
-version.workspace = true
+# Cargo needs semver: this is plugin version 0.1.4b-nightly.
+version = "0.1.4-nightly.b"
 edition.workspace = true
 license.workspace = true
 

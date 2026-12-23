@@ -1900,3 +1900,73 @@ fn wal_autocheckpoint_pages_fit_sqlite_pragma_integer() {
         assert!(cfg.validate().is_err(), "accepted WAL pages {pages}");
     }
 }
+
+/// Run `create` when given, then count the `idx_spans_updated` indexes in the database.
+async fn legacy_index_count(backend: support::Backend, url: &str, create: Option<&str>) -> i64 {
+    macro_rules! run {
+        ($pool:ty, $count:literal) => {{
+            let pool = <$pool>::connect(url).await.unwrap();
+            if let Some(sql) = create {
+                sqlx::query(sql).execute(&pool).await.unwrap();
+            }
+            let n: i64 = sqlx::query_scalar($count).fetch_one(&pool).await.unwrap();
+            pool.close().await;
+            n
+        }};
+    }
+    match backend {
+        support::Backend::Sqlite => run!(
+            sqlx::SqlitePool,
+            "SELECT COUNT(*) FROM sqlite_master WHERE name = 'idx_spans_updated'"
+        ),
+        support::Backend::Postgres => run!(
+            sqlx::PgPool,
+            "SELECT COUNT(*) FROM pg_indexes WHERE indexname = 'idx_spans_updated'"
+        ),
+        support::Backend::Mysql | support::Backend::Mariadb => run!(
+            sqlx::MySqlPool,
+            "SELECT COUNT(*) FROM information_schema.statistics
+             WHERE table_schema = DATABASE() AND index_name = 'idx_spans_updated'"
+        ),
+    }
+}
+
+/// #135: no query uses `idx_spans_updated`. A new database lacks it, and a database written by an
+/// older release loses it on the next start without losing rows.
+#[tokio::test]
+async fn unused_spans_updated_index_is_absent_and_dropped_from_older_databases() {
+    let db = TestDatabase::new().await;
+    let dir = TempDir::new().unwrap();
+    let mut cfg = db.index_config();
+    if db.backend().is_sqlite() {
+        // The in-memory fixture does not survive a reconnect.
+        cfg.database_url = format!("sqlite://{}?mode=rwc", dir.path().join("a.db").display());
+    }
+    let url = cfg.database_url.clone();
+
+    let driver = SqlAvailabilityIndexDriver::connect(&cfg, None)
+        .await
+        .unwrap();
+    driver
+        .replace_file_index(archive_file(1, "a/f"), Vec::new())
+        .await
+        .unwrap();
+    drop(driver);
+    assert_eq!(legacy_index_count(db.backend(), &url, None).await, 0);
+
+    let create = "CREATE INDEX idx_spans_updated ON spans(updated_ns)";
+    assert_eq!(
+        legacy_index_count(db.backend(), &url, Some(create)).await,
+        1
+    );
+
+    // The second start drops it, the third finds nothing to drop.
+    for _ in 0..2 {
+        let driver = SqlAvailabilityIndexDriver::connect(&cfg, None)
+            .await
+            .unwrap();
+        assert_eq!(driver.list_files_for_root(1).await.unwrap().len(), 1);
+        drop(driver);
+        assert_eq!(legacy_index_count(db.backend(), &url, None).await, 0);
+    }
+}
