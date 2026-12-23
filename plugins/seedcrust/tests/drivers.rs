@@ -789,7 +789,7 @@ async fn reload_with_remote_auth_source_keeps_active_snapshot_and_drivers() {
         svc.runtime_snapshot
             .read()
             .unwrap()
-            .metadata("2024-01-01T00:00:00Z")
+            .metadata("2024-01-01T00:00:00Z", true)
             .capabilities
     };
     assert!(caps(&svc).iter().any(|c| c == "AUTH:JWT"));

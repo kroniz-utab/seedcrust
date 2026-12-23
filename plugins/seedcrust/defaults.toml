@@ -30,6 +30,9 @@ max_auth_failures = 3
 auth_failure_delay_ms = 1000
 # Max AUTH line length in bytes for SeedLink v4 (255..=65536).
 max_auth_line_bytes = 8192
+# Accept AUTH from remote clients without TLS: passwords and tokens then travel in clear text.
+# Loopback clients can always log in.
+allow_plaintext_auth = false
 
 [auth]
 users = []

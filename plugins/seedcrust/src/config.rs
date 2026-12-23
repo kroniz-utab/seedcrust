@@ -113,6 +113,8 @@ pub struct ServerConfig {
     pub auth_failure_delay_ms: u64,
     /// Max `AUTH` line length in bytes for v4 sessions (255..=65536).
     pub max_auth_line_bytes: usize,
+    /// Accept `AUTH` from remote peers without TLS, sending credentials in clear text.
+    pub allow_plaintext_auth: bool,
 }
 
 impl Default for ServerConfig {
@@ -136,6 +138,7 @@ impl Default for ServerConfig {
             max_auth_failures: 3,
             auth_failure_delay_ms: 1000,
             max_auth_line_bytes: 8192,
+            allow_plaintext_auth: false,
         }
     }
 }
