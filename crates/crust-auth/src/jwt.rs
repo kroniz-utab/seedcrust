@@ -274,6 +274,15 @@ impl JwtVerifier {
             .map(|s| s.trim_end_matches('/').to_string())
             .collect();
 
+        let audience = non_empty(&cfg.jwt_audience);
+        if audience.is_none() && !(jwks_urls.is_empty() && oidc_issuers.is_empty()) {
+            return Err(AuthError::InvalidConfig(
+                "auth.jwt_audience is required with auth.jwt_jwks_urls or auth.jwt_oidc_issuers: \
+                 without it, tokens issued for other applications are accepted"
+                    .to_string(),
+            ));
+        }
+
         let jwks = Arc::new(JwksCache::new(
             jwks_urls,
             oidc_issuers.clone(),
@@ -287,7 +296,7 @@ impl JwtVerifier {
             rs256_pubkey_der,
             issuer: non_empty(&cfg.jwt_issuer),
             oidc_issuers,
-            audience: non_empty(&cfg.jwt_audience),
+            audience,
             jwks,
         })
     }
@@ -353,9 +362,10 @@ impl JwtVerifier {
         let claims: JwtClaims = serde_json::from_slice(&payload_bytes)
             .map_err(|_| AuthError::Malformed("invalid JWT claims JSON".to_string()))?;
 
-        if let Some(exp) = claims.exp
-            && now_secs >= exp
-        {
+        let exp = claims
+            .exp
+            .ok_or_else(|| AuthError::InvalidCredentials("JWT has no exp claim".to_string()))?;
+        if now_secs >= exp {
             return Err(AuthError::Expired("JWT token expired".to_string()));
         }
         if let Some(nbf) = claims.nbf
@@ -372,12 +382,15 @@ impl JwtVerifier {
                     "JWT issuer mismatch".to_string(),
                 ));
             }
-        } else if verified_by_jwks
-            && !self.oidc_issuers.is_empty()
-            && let Some(actual_iss) = claims.iss.as_deref()
-        {
+        } else if verified_by_jwks {
+            let actual_iss =
+                claims.iss.as_deref().and_then(non_empty).ok_or_else(|| {
+                    AuthError::InvalidCredentials("JWT has no iss claim".to_string())
+                })?;
             let normalized = actual_iss.trim_end_matches('/');
-            if !self.oidc_issuers.iter().any(|iss| iss == normalized) {
+            if !self.oidc_issuers.is_empty()
+                && !self.oidc_issuers.iter().any(|iss| iss == normalized)
+            {
                 return Err(AuthError::InvalidCredentials(
                     "JWT issuer is not in configured OIDC issuers".to_string(),
                 ));

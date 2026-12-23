@@ -32,7 +32,7 @@ Peer addresses are canonicalized before the per-IP check, so an IPv4 client seen
 
 ## `[auth]`
 
-See `crates/crust-auth` for `users`, `restricted_stations` and the JWT keys (`jwt_hs256_secret`, `jwt_eddsa_public_key_pem`, `jwt_rs256_public_key_pem`, `jwt_issuer`, `jwt_audience`).
+See `crates/crust-auth` for `users`, `restricted_stations` and the JWT keys (`jwt_hs256_secret`, `jwt_eddsa_public_key_pem`, `jwt_rs256_public_key_pem`, `jwt_issuer`, `jwt_audience`). A JWT without an `exp` claim is rejected.
 
 ---
 

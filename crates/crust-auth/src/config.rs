@@ -100,6 +100,7 @@ pub struct AuthConfig {
     pub jwt_rs256_public_key_pem: String,
     pub jwt_rs256_public_key_path: String,
     pub jwt_issuer: String,
+    /// Expected `aud`. Required with `jwt_jwks_urls` or `jwt_oidc_issuers`.
     pub jwt_audience: String,
     /// Direct JWKS endpoint URLs (`https://.../.well-known/jwks.json`). `https` is required;
     /// symmetric (`oct`) keys served by them are ignored.

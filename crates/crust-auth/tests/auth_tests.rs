@@ -478,7 +478,10 @@ fn static_hs256_eddsa_rs256_jwt_and_claims_mapping() {
 fn configured_jwks_and_oidc_urls_require_https() {
     let with = |field: &str, urls: &[&str]| {
         let urls: Vec<String> = urls.iter().map(|u| u.to_string()).collect();
-        let mut cfg = AuthConfig::default();
+        let mut cfg = AuthConfig {
+            jwt_audience: "fdsnws".into(),
+            ..Default::default()
+        };
         match field {
             "jwt_jwks_urls" => cfg.jwt_jwks_urls = urls,
             _ => cfg.jwt_oidc_issuers = urls,
@@ -700,4 +703,41 @@ fn public_glob_match_preserves_seedlink_semantics() {
 
     // A malformed (unterminated) class matches nothing.
     assert!(!glob_match("a", "[abc"));
+}
+
+#[test]
+fn jwt_without_exp_is_rejected() {
+    let cfg = AuthConfig {
+        jwt_hs256_secret: "hs256-super-secret".into(),
+        ..Default::default()
+    };
+    let auth = Authenticator::from_config(false, &cfg).unwrap();
+    let token = sign_hs256_jwt(
+        b"hs256-super-secret",
+        json!({"alg": "HS256"}),
+        json!({"sub": "x"}),
+    );
+    assert!(matches!(
+        auth.verify_jwt_at(&token, 1_700_000_000),
+        Err(AuthError::InvalidCredentials(msg)) if msg.contains("exp")
+    ));
+}
+
+#[test]
+fn remote_jwt_keys_require_an_audience() {
+    let issuers = AuthConfig {
+        jwt_oidc_issuers: vec!["https://idp.example.org".into()],
+        ..Default::default()
+    };
+    let urls = AuthConfig {
+        jwt_jwks_urls: vec!["https://idp.example.org/keys".into()],
+        jwt_audience: "  ".into(),
+        ..Default::default()
+    };
+    for cfg in [issuers, urls] {
+        assert!(matches!(
+            Authenticator::from_config(false, &cfg),
+            Err(AuthError::InvalidConfig(msg)) if msg.contains("auth.jwt_audience")
+        ));
+    }
 }
