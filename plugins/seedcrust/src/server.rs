@@ -120,6 +120,7 @@ pub struct SeedcrustRuntimeSnapshot {
     pub max_auth_failures: u32,
     pub auth_failure_delay: Duration,
     pub max_auth_line_bytes: usize,
+    pub allow_plaintext_auth: bool,
     pub auth: Authenticator,
 }
 
@@ -156,11 +157,18 @@ impl SeedcrustRuntimeSnapshot {
             max_auth_failures: cfg.server.max_auth_failures,
             auth_failure_delay: Duration::from_millis(cfg.server.auth_failure_delay_ms),
             max_auth_line_bytes,
+            allow_plaintext_auth: cfg.server.allow_plaintext_auth,
             auth,
         })
     }
 
-    pub fn metadata(&self, started_iso: &str) -> ServerMetadata {
+    /// Whether a client may log in: over TLS, from loopback, or when plaintext logins are allowed.
+    fn login_allowed(&self, tls: bool, peer: SocketAddr) -> bool {
+        tls || self.allow_plaintext_auth || peer.ip().to_canonical().is_loopback()
+    }
+
+    /// `login_allowed = false` leaves out the `AUTH:*` capabilities.
+    pub fn metadata(&self, started_iso: &str, login_allowed: bool) -> ServerMetadata {
         let mut caps = vec![
             "SLPROTO:3.1".to_string(),
             "SLPROTO:4.0".to_string(),
@@ -169,10 +177,10 @@ impl SeedcrustRuntimeSnapshot {
             "TIME".to_string(),
             "SEQWILDCARD".to_string(),
         ];
-        if self.auth.supports_userpass() {
+        if login_allowed && self.auth.supports_userpass() {
             caps.push("AUTH:USERPASS".to_string());
         }
-        if self.auth.supports_jwt() {
+        if login_allowed && self.auth.supports_jwt() {
             caps.push("AUTH:JWT".to_string());
         }
         ServerMetadata {
@@ -298,7 +306,7 @@ pub async fn run_listener(
                             let _ = tcp.set_nodelay(true);
                             match acc {
                                 None => {
-                                    handle_client_stream(tcp, peer, st, sd, reg, conn_id).await;
+                                    handle_client_stream(tcp, peer, false, st, sd, reg, conn_id).await;
                                 }
                                 Some(acc) => {
                                     let io_timeout = st
@@ -308,7 +316,7 @@ pub async fn run_listener(
                                         .unwrap_or(Duration::from_secs(30));
                                     match timeout(io_timeout, acc.accept(tcp)).await {
                                         Ok(Ok(tls_stream)) => {
-                                            handle_client_stream(tls_stream, peer, st, sd, reg, conn_id).await;
+                                            handle_client_stream(tls_stream, peer, true, st, sd, reg, conn_id).await;
                                         }
                                         Ok(Err(err)) => {
                                             log_structured(
@@ -437,6 +445,7 @@ struct ActiveSlotRuntime {
 async fn handle_client_stream<S>(
     mut stream: S,
     peer: SocketAddr,
+    tls: bool,
     state: ServerState,
     mut shutdown_rx: watch::Receiver<bool>,
     connections: ConnectionRegistry,
@@ -563,7 +572,8 @@ async fn handle_client_stream<S>(
                 match action {
                     ServerAction::SendHello => {
                         let cur_snap = current_snapshot(&state, &snapshot);
-                        let meta = cur_snap.metadata(&state.started_iso);
+                        let meta = cur_snap
+                            .metadata(&state.started_iso, cur_snap.login_allowed(tls, peer));
                         let hello = HelloResponse {
                             software: meta.software,
                             organization: meta.organization,
@@ -594,13 +604,24 @@ async fn handle_client_stream<S>(
                     }
                     ServerAction::VerifyAuth(creds) => {
                         let cur_snap = current_snapshot(&state, &snapshot);
-                        identity = cur_snap.auth.verify(&creds).ok();
-                        let (rep, close) = session
+                        let login_allowed = cur_snap.login_allowed(tls, peer);
+                        identity = login_allowed
+                            .then(|| cur_snap.auth.verify(&creds).ok())
+                            .flatten();
+                        let (mut rep, close) = session
                             .record_auth_result(identity.is_some(), snapshot.max_auth_failures);
+                        if !login_allowed {
+                            rep = ServerReply::Error {
+                                code: Some(V4ErrorCode::Auth),
+                                message: Some("login requires TLS".into()),
+                                extended: None,
+                            };
+                        }
                         if identity.is_none() {
                             tracing::warn!(
                                 peer = %peer,
                                 attempt = session.auth_failures,
+                                refused_without_tls = !login_allowed,
                                 "AUTH failed"
                             );
                             // Delays only this session's task; shutdown cancels the wait.
@@ -652,7 +673,8 @@ async fn handle_client_stream<S>(
                     }
                     ServerAction::SendInfo { level, filter } => {
                         let cur_snap = current_snapshot(&state, &snapshot);
-                        let meta = cur_snap.metadata(&state.started_iso);
+                        let meta = cur_snap
+                            .metadata(&state.started_iso, cur_snap.login_allowed(tls, peer));
                         // CONNECTIONS rows carry transport host, port and user agent: only a
                         // loopback peer gets them, so a remote caller cannot fingerprint other
                         // clients. Other INFO levels are unchanged, hence the level check keeps
@@ -1392,7 +1414,7 @@ mod auth_config_tests {
         assert!(cfg.auth.jwt_jwks_urls.is_empty());
         assert!(cfg.auth.jwt_oidc_issuers.is_empty());
         let snap = SeedcrustRuntimeSnapshot::from_config(&cfg).expect("local HS256 is supported");
-        let meta = snap.metadata("2024-01-01T00:00:00Z");
+        let meta = snap.metadata("2024-01-01T00:00:00Z", true);
         assert!(meta.capabilities.iter().any(|c| c == "AUTH:JWT"));
     }
 }
@@ -1439,7 +1461,7 @@ mod auth_line_tests {
         let connections = Arc::clone(&state.connections);
         let shutdown_rx = shutdown_tx.subscribe();
         tokio::spawn(async move {
-            handle_client_stream(server, peer, state, shutdown_rx, connections, 1).await;
+            handle_client_stream(server, peer, true, state, shutdown_rx, connections, 1).await;
         });
         client
     }
@@ -1753,11 +1775,16 @@ mod auth_failure_tests {
     impl Server {
         /// Spawn the real handler and negotiate v4.
         async fn connect(&self) -> (DuplexStream, JoinHandle<()>) {
+            self.connect_from("192.0.2.7:4321", true).await
+        }
+
+        async fn connect_from(&self, peer: &str, tls: bool) -> (DuplexStream, JoinHandle<()>) {
             let (mut client, stream) = tokio::io::duplex(4096);
             let id = self.state.next_conn_id.fetch_add(1, Ordering::Relaxed);
             let task = tokio::spawn(handle_client_stream(
                 stream,
-                "192.0.2.7:4321".parse().unwrap(),
+                peer.parse().unwrap(),
+                tls,
                 self.state.clone(),
                 self.shutdown.subscribe(),
                 Arc::clone(&self.state.connections),
@@ -1797,6 +1824,44 @@ mod auth_failure_tests {
             waited >= delay && waited < delay + Duration::from_millis(100),
             "reply after {waited:?}, expected {delay:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn login_without_tls_needs_loopback_or_the_flag() {
+        const REMOTE: &str = "192.0.2.7:4321";
+        for (peer, tls, flag, allowed) in [
+            (REMOTE, false, false, false),
+            (REMOTE, true, false, true),
+            (REMOTE, false, true, true),
+            ("127.0.0.1:4321", false, false, true),
+            ("[::ffff:127.0.0.1]:4321", false, false, true),
+        ] {
+            let srv = server(|cfg| {
+                cfg.server.allow_plaintext_auth = flag;
+                cfg.server.auth_failure_delay_ms = 0;
+                cfg.auth.jwt_hs256_secret = "secret".into();
+            });
+            let (mut client, _task) = srv.connect_from(peer, tls).await;
+
+            send(&mut client, "HELLO\r\n").await;
+            let hello = read_line(&mut client).await;
+            read_line(&mut client).await;
+            for cap in ["AUTH:USERPASS", "AUTH:JWT"] {
+                assert_eq!(hello.contains(cap), allowed, "{peer} tls={tls}: {hello}");
+            }
+
+            // Correct credentials: the reply must not reveal that they are correct.
+            send(&mut client, GOOD).await;
+            let (userpass, jwt) = if allowed {
+                ("OK\r\n", REJECTED)
+            } else {
+                let refused = "ERROR AUTH login requires TLS\r\n";
+                (refused, refused)
+            };
+            assert_eq!(read_line(&mut client).await, userpass, "{peer} tls={tls}");
+            send(&mut client, "AUTH JWT a.b.c\r\n").await;
+            assert_eq!(read_line(&mut client).await, jwt, "{peer} tls={tls}");
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -1989,7 +2054,8 @@ mod info_connections_tests {
         let connections = Arc::clone(&fx.state.connections);
         let shutdown_rx = fx.shutdown_rx.clone();
         let handle = tokio::spawn(async move {
-            handle_client_stream(server, peer, state, shutdown_rx, connections, conn_id).await;
+            handle_client_stream(server, peer, true, state, shutdown_rx, connections, conn_id)
+                .await;
         });
         (client, handle)
     }
@@ -2081,7 +2147,7 @@ mod info_connections_tests {
         let shutdown_rx = fx.shutdown_rx.clone();
         let peer = "127.0.0.1:4000".parse().unwrap();
         let handle = tokio::spawn(async move {
-            handle_client_stream(server, peer, state, shutdown_rx, connections, 1).await;
+            handle_client_stream(server, peer, true, state, shutdown_rx, connections, 1).await;
         });
         client
             .write_all(b"STATION OPEN XX\r\nFETCH 000001\r\nEND\r\n")

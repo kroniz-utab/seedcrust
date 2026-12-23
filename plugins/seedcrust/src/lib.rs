@@ -144,6 +144,16 @@ impl SeedcrustService {
         let pipeline = IngestPipeline::new(Arc::clone(&ring), shm_egress);
         let scope = ScopeState::new(ctx);
         let snapshot = SeedcrustRuntimeSnapshot::from_config(&cfg)?;
+        if (snapshot.auth.supports_userpass() || snapshot.auth.supports_jwt())
+            && !cfg.server.tls_enabled
+            && !cfg.server.allow_plaintext_auth
+        {
+            log_structured(
+                "WARN",
+                "seedcrust",
+                "auth is configured without TLS: only loopback clients can log in; set server.tls_enabled, or server.allow_plaintext_auth to accept clear-text logins",
+            );
+        }
         let runtime_snapshot = Arc::new(RwLock::new(snapshot));
         let started_iso = current_utc_iso();
 

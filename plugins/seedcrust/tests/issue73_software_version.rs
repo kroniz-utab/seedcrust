@@ -22,7 +22,7 @@ fn empty_and_whitespace_software_falls_back_to_package_version() {
     ] {
         let cfg: SeedcrustConfig = toml::from_str(raw).expect("parse SeedcrustConfig TOML");
         let snapshot = SeedcrustRuntimeSnapshot::from_config(&cfg).expect("build runtime snapshot");
-        let meta = snapshot.metadata("2026-01-01T00:00:00Z");
+        let meta = snapshot.metadata("2026-01-01T00:00:00Z", true);
         assert_eq!(meta.software, expected);
     }
 }
@@ -52,7 +52,7 @@ fn layer1_defaults_toml_resolves_to_package_version() {
     );
 
     let snapshot = SeedcrustRuntimeSnapshot::from_config(&cfg).expect("build runtime snapshot");
-    let meta = snapshot.metadata("2026-01-01T00:00:00Z");
+    let meta = snapshot.metadata("2026-01-01T00:00:00Z", true);
     assert_eq!(
         meta.software,
         format!("SeedLink v4.0 (seedcrust/{})", env!("CARGO_PKG_VERSION"))
