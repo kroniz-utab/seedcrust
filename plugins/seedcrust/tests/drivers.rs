@@ -18,7 +18,7 @@ use seedcrust::drivers::legacy_pipe::{
 };
 use seedcrust::drivers::mseedscan::MseedScanDriver;
 use tempfile::TempDir;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 static FD_LOCK: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
@@ -311,6 +311,160 @@ async fn chain_driver_backs_off_exponentially_when_no_station_is_accepted() {
         gaps.iter().any(|g| *g >= Duration::from_millis(400)),
         "no exponential growth: {gaps:?}"
     );
+}
+
+/// One connection to [`spawn_ending_seedlink`]: when it came and which `DATA` it sent.
+struct EndingConn {
+    at: Instant,
+    data_cmd: String,
+}
+
+/// SeedLink v3 server for `XX_UP` that sends the records of its n-th connection, then `END`, and
+/// closes. The connection after the last entry of `per_conn` stays open.
+async fn spawn_ending_seedlink(
+    per_conn: Vec<std::ops::RangeInclusive<i32>>,
+) -> (u16, Arc<std::sync::Mutex<Vec<EndingConn>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let conns: Arc<std::sync::Mutex<Vec<EndingConn>>> = Arc::default();
+    let log = Arc::clone(&conns);
+    tokio::spawn(async move {
+        let mut open = Vec::new();
+        let mut scripts = per_conn.into_iter();
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            let at = Instant::now();
+            let mut socket = tokio::io::BufReader::new(socket);
+            // Port scanners on a developer machine must not use up a scripted connection.
+            let mut hello = String::new();
+            if socket.read_line(&mut hello).await.is_err() || !hello.starts_with("HELLO") {
+                continue;
+            }
+            socket
+                .write_all(b"SeedLink v3.3 (mock)\r\nmock\r\n")
+                .await
+                .unwrap();
+            let mut data_cmd = String::new();
+            loop {
+                let mut line = String::new();
+                if socket.read_line(&mut line).await.unwrap() == 0 {
+                    break;
+                }
+                let reply = match line.trim_end() {
+                    "END" => break,
+                    l => {
+                        if l.starts_with("DATA") {
+                            data_cmd = l.to_string();
+                        }
+                        "OK\r\n"
+                    }
+                };
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+            log.lock().unwrap().push(EndingConn { at, data_cmd });
+            let Some(tags) = scripts.next() else {
+                open.push(socket);
+                continue;
+            };
+            for tag in tags {
+                let mut frame = format!("SL{tag:06X}").into_bytes();
+                frame.extend(make_ms2("XX", "UP", "BHZ", tag));
+                socket.write_all(&frame).await.unwrap();
+            }
+            socket.write_all(b"END").await.unwrap();
+        }
+    });
+    (port, conns)
+}
+
+fn ending_chain_config(port: u16) -> ChainDriverConfig {
+    ChainDriverConfig {
+        name: "ending".into(),
+        enabled: true,
+        endpoint: format!("slink://127.0.0.1:{port}"),
+        protocol: "v3".into(),
+        stations: vec!["XX_UP".into()],
+        backoff_initial_ms: 50,
+        backoff_max_ms: 2000,
+        ..Default::default()
+    }
+}
+
+/// #162: `END` used to end the driver task silently. No `state_file`, so the resume position must
+/// come from memory.
+#[tokio::test]
+async fn chain_driver_reconnects_after_end_without_gap_or_duplicate() {
+    let (port, conns) = spawn_ending_seedlink(vec![1..=3, 4..=5]).await;
+    let mut driver = ChainDriver::new(ending_chain_config(port));
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    driver.start(tx).await.unwrap();
+
+    for tag in 1..=5 {
+        let pkt = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap_or_else(|_| panic!("record {tag} never arrived"))
+            .expect("driver task ended");
+        assert_eq!(pkt.raw_mseed, make_ms2("XX", "UP", "BHZ", tag));
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while conns.lock().unwrap().len() < 3 {
+        assert!(Instant::now() < deadline, "no reconnect after second END");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(driver.is_running());
+    tokio::time::timeout(Duration::from_secs(2), driver.stop())
+        .await
+        .expect("stop hung")
+        .unwrap();
+    assert!(rx.recv().await.is_none(), "unexpected extra record");
+
+    let resumed: Vec<String> = conns
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|c| c.data_cmd.split(' ').take(2).collect::<Vec<_>>().join(" "))
+        .collect();
+    assert_eq!(resumed, ["DATA", "DATA 000004", "DATA 000006"]);
+}
+
+#[tokio::test]
+async fn chain_driver_backs_off_when_upstream_keeps_sending_end() {
+    #[allow(clippy::reversed_empty_ranges)]
+    let (port, conns) = spawn_ending_seedlink(vec![1..=0; 100]).await;
+    let mut driver = ChainDriver::new(ending_chain_config(port));
+    let (tx, _rx) = tokio::sync::mpsc::channel(4);
+    driver.start(tx).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    // Mid-backoff: stop must not wait for the delay (800 ms by now) to pass.
+    let stopping = Instant::now();
+    driver.stop().await.unwrap();
+    assert!(stopping.elapsed() < Duration::from_millis(300));
+
+    let times: Vec<Instant> = conns.lock().unwrap().iter().map(|c| c.at).collect();
+    let gaps: Vec<Duration> = times.windows(2).map(|w| w[1] - w[0]).collect();
+    assert!(
+        gaps.iter().any(|g| *g >= Duration::from_millis(400)),
+        "no exponential growth: {gaps:?}"
+    );
+}
+
+/// `log_structured` writes to the process stdout, so the reconnect test runs in a child process.
+#[test]
+fn chain_driver_warns_with_its_name_on_every_end() {
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "chain_driver_reconnects_after_end_without_gap_or_duplicate",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let warnings = stdout
+        .lines()
+        .filter(|l| l.contains("WARN") && l.contains("'ending'") && l.contains("END"))
+        .count();
+    assert_eq!(warnings, 2, "{stdout}");
 }
 
 #[tokio::test]

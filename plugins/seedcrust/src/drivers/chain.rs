@@ -3,8 +3,8 @@ use std::time::{Duration, Instant};
 
 use crust_plugin_sdk::log_structured;
 use crust_recordstream::{
-    BackoffPolicy, BackoffState, ProtocolPreference, RecordStream, RecordStreamConfig, StateFile,
-    StateFileFormat, StreamEndpoint, TlsClientOptions, parse_stream_uri,
+    BackoffPolicy, BackoffState, ProtocolPreference, RecordStream, RecordStreamConfig, StateEntry,
+    StateFile, StateFileFormat, StreamEndpoint, TlsClientOptions, parse_stream_uri,
 };
 use crust_slink_proto::{AuthCredentials, StreamConfig};
 use tokio::sync::{mpsc, watch};
@@ -61,81 +61,110 @@ impl Driver for ChainDriver {
                     sf.apply_to_streams(&mut rs_cfg.streams);
                 }
 
-                let mut connect_backoff = BackoffState::new(rs_cfg.backoff);
-                let mut stream = loop {
-                    if *stop_rx.borrow() {
-                        return;
-                    }
-                    match tokio::select! {
-                        res = RecordStream::connect(rs_cfg.clone()) => Some(res),
-                        _ = stop_rx.changed() => None,
-                    } {
-                        Some(Ok(rs)) => break rs,
-                        Some(Err(err)) => {
-                            let delay = connect_backoff.next_delay();
-                            log_structured(
-                                "WARN",
-                                "seedcrust",
-                                &format!(
-                                    "chain driver '{driver_name}' connect error: {err}; retrying in {} ms",
-                                    delay.as_millis()
-                                ),
-                            );
-                            tokio::select! {
-                                _ = tokio::time::sleep(delay) => {}
-                                _ = stop_rx.changed() => return,
-                            }
-                        }
-                        None => return,
-                    }
-                };
-
+                let mut backoff = BackoffState::new(rs_cfg.backoff);
                 let mut last_save = Instant::now();
                 let save_interval = Duration::from_secs(30);
 
+                // One pass per `RecordStream`: it reconnects by itself, but not after `END`.
                 loop {
-                    tokio::select! {
-                        changed = stop_rx.changed() => {
-                            if changed.is_err() || *stop_rx.borrow() {
-                                break;
-                            }
+                    let mut stream = loop {
+                        if *stop_rx.borrow() {
+                            return;
                         }
-                        rec_res = stream.next_record() => {
-                            match rec_res {
-                                Ok(Some(rec)) => {
-                                    let pkt = IngestedPacket {
-                                        raw_mseed: rec.envelope.record,
-                                        driver_name: driver_name.clone(),
-                                    };
-                                    if tx.send(pkt).await.is_err() {
-                                        break;
-                                    }
-                                    if let Some(sp) = &state_path
-                                        && last_save.elapsed() >= save_interval
-                                    {
-                                        let _ = stream.save_state(sp, state_fmt);
-                                        last_save = Instant::now();
-                                    }
-                                }
-                                Ok(None) => break,
-                                Err(err) => {
-                                    log_structured(
-                                        "WARN",
-                                        "seedcrust",
-                                        &format!("chain driver '{driver_name}' stream error: {err}"),
-                                    );
-                                    tokio::select! {
-                                        _ = tokio::time::sleep(Duration::from_millis(cfg.backoff_initial_ms.max(100))) => {}
-                                        _ = stop_rx.changed() => break,
-                                    }
+                        match tokio::select! {
+                            res = RecordStream::connect(rs_cfg.clone()) => Some(res),
+                            _ = stop_rx.changed() => None,
+                        } {
+                            Some(Ok(rs)) => break rs,
+                            Some(Err(err)) => {
+                                let delay = backoff.next_delay();
+                                log_structured(
+                                    "WARN",
+                                    "seedcrust",
+                                    &format!(
+                                        "chain driver '{driver_name}' connect error: {err}; retrying in {} ms",
+                                        delay.as_millis()
+                                    ),
+                                );
+                                tokio::select! {
+                                    _ = tokio::time::sleep(delay) => {}
+                                    _ = stop_rx.changed() => return,
                                 }
                             }
+                            None => return,
                         }
-                    }
-                }
+                    };
 
-                if let Some(sp) = &state_path {
-                    let _ = stream.save_state(sp, state_fmt);
+                    let ended = loop {
+                        tokio::select! {
+                            changed = stop_rx.changed() => {
+                                if changed.is_err() || *stop_rx.borrow() {
+                                    break false;
+                                }
+                            }
+                            rec_res = stream.next_record() => {
+                                match rec_res {
+                                    Ok(Some(rec)) => {
+                                        backoff.reset();
+                                        let pkt = IngestedPacket {
+                                            raw_mseed: rec.envelope.record,
+                                            driver_name: driver_name.clone(),
+                                        };
+                                        if tx.send(pkt).await.is_err() {
+                                            break false;
+                                        }
+                                        if let Some(sp) = &state_path
+                                            && last_save.elapsed() >= save_interval
+                                        {
+                                            let _ = stream.save_state(sp, state_fmt);
+                                            last_save = Instant::now();
+                                        }
+                                    }
+                                    Ok(None) => break true,
+                                    Err(err) => {
+                                        log_structured(
+                                            "WARN",
+                                            "seedcrust",
+                                            &format!("chain driver '{driver_name}' stream error: {err}"),
+                                        );
+                                        tokio::select! {
+                                            _ = tokio::time::sleep(Duration::from_millis(cfg.backoff_initial_ms.max(100))) => {}
+                                            _ = stop_rx.changed() => break false,
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    };
+
+                    if let Some(sp) = &state_path {
+                        let _ = stream.save_state(sp, state_fmt);
+                    }
+                    if !ended {
+                        return;
+                    }
+
+                    // Resume from memory: `state_file` is optional.
+                    let progress = stream.stream_progress().into_iter().map(|p| StateEntry {
+                        station_id: p.station_id,
+                        sequence: Some(p.last_seq),
+                        timestamp: p.last_timestamp,
+                    });
+                    StateFile::new(progress.collect()).apply_to_streams(&mut rs_cfg.streams);
+
+                    let delay = backoff.next_delay();
+                    log_structured(
+                        "WARN",
+                        "seedcrust",
+                        &format!(
+                            "chain driver '{driver_name}' received END from upstream; reconnecting in {} ms",
+                            delay.as_millis()
+                        ),
+                    );
+                    tokio::select! {
+                        _ = tokio::time::sleep(delay) => {}
+                        _ = stop_rx.changed() => return,
+                    }
                 }
             });
 
