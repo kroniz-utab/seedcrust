@@ -151,7 +151,7 @@ impl PluginHooks for WatcherHooks {
     }
 }
 
-/// Run the full `crust-watcher` daemon using `$CRUSTCOMP_ROOT` (or `$HOME/.crustcomp`).
+/// Run the full `crust-watcher` daemon using the root found by [`CrustRoot::resolve`].
 pub fn run_watcher() -> Result<(), RuntimeError> {
     let root = CrustRoot::resolve(None)?;
     run_watcher_with_root(root)

@@ -14,7 +14,7 @@
 Under normal operation `crustcompd` launches `crust-fdsnws` automatically as an out-of-process static binary bound to `$CRUSTCOMP_ROOT/var/run/crust-fdsnws.sock` (`PluginRuntime` on a dedicated SDK thread). Running the `crust-fdsnws` binary directly without `crustcompd` also works (it binds only its own control UDS), **but still requires an initialized `$CRUSTCOMP_ROOT` layout** (`plugins/crust-fdsnws/defaults.toml`, `etc/`, `var/`) for 6-layer TOML config resolution.
 
 **Global CLI Flags (`plugins/crust-fdsnws/src/main.rs`):**
-- `--root <PATH>` — Override `$CRUSTCOMP_ROOT` (resolved before `CRUSTCOMP_ROOT` env var or `~/.crustcomp`).
+- `--root <PATH>` — Override `$CRUSTCOMP_ROOT` (resolved before `CRUSTCOMP_ROOT` env var or the default root).
 - `--set <KEY=VALUE>` — Repeatable startup configuration override (Layer 6). Applies to both daemon startup and `event import`.
 - `-V`, `--version` / `-h`, `--help` — Print version or usage.
 
@@ -23,7 +23,7 @@ Under normal operation `crustcompd` launches `crust-fdsnws` automatically as an 
   `imported <N> event(s) from <M> file(s) (scanned <S>, failed <F>)`.
 
 **Environment Variables:**
-- `CRUSTCOMP_ROOT` — Base directory when `--root` is omitted (default `~/.crustcomp`).
+- `CRUSTCOMP_ROOT` — Base directory when `--root` is omitted (default: an existing `~/.crustcomp`, then an existing `/var/lib/crustcomp`, else `~/.crustcomp`).
 - `CRUSTCOMP_PLUGIN_NAME` — Override Plugin identity (default `"crust-fdsnws"`).
 - `RUST_LOG` — Overrides `[logging].level` for `stderr` JSON logging when set to a valid `EnvFilter` directive.
 - Custom variable named by `[auth].eida_hmac_secret_env` — Checked when `[auth].eida_hmac_secret` is empty and `eida_auth_enabled = true`; accepts `hex:<hex>` or raw trimmed UTF-8 secret bytes.
