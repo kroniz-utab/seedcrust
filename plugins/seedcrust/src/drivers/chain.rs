@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime};
 
@@ -146,6 +146,11 @@ impl Driver for ChainDriver {
             let secret = configured_secret(&cfg);
 
             let mut rs_cfg = build_recordstream_config(&cfg)?;
+            if cfg.state_file.trim().is_empty() {
+                warn(&format!(
+                    "chain driver '{driver_name}' has no state_file: the resume position is lost on a restart"
+                ));
+            }
             let state_path =
                 (!cfg.state_file.trim().is_empty()).then(|| PathBuf::from(cfg.state_file.trim()));
             let state_fmt = if cfg.state_format.eq_ignore_ascii_case("legacy") {
@@ -155,14 +160,13 @@ impl Driver for ChainDriver {
             };
 
             let task = tokio::spawn(async move {
-                if let Some(sp) = &state_path
-                    && let Ok(Some((sf, _))) = StateFile::load(sp)
-                {
-                    sf.apply_to_streams(&mut rs_cfg.streams);
+                if let Some(sp) = &state_path {
+                    restore_state(&driver_name, sp, &mut rs_cfg.streams);
                 }
 
                 let mut backoff = BackoffState::new(rs_cfg.backoff);
-                let mut saver = state_path.map(|path| StateSaver::new(path, state_fmt));
+                let mut saver =
+                    state_path.map(|path| StateSaver::new(&driver_name, path, state_fmt));
                 let mut last_save = Instant::now();
                 let mut connect_gate = WarnGate::new(REPEAT_WARN);
                 let mut stream_gate = WarnGate::new(REPEAT_WARN);
@@ -327,19 +331,51 @@ impl Driver for ChainDriver {
     }
 }
 
+fn warn(msg: &str) {
+    log_structured("WARN", "seedcrust", msg);
+}
+
+/// Resume from the State File; a missing file is normal, anything else is worth a warning.
+fn restore_state(driver: &str, path: &Path, streams: &mut Vec<StreamConfig>) {
+    match StateFile::load(path) {
+        Ok(Some((state, warnings))) => {
+            if let Some(first) = warnings.first() {
+                warn(&format!(
+                    "chain driver '{driver}' state file {} has {} malformed line(s), first at line {}: {}",
+                    path.display(),
+                    warnings.len(),
+                    first.line_number,
+                    first.message
+                ));
+            }
+            state.apply_to_streams(streams);
+        }
+        Ok(None) => {}
+        Err(err) => warn(&format!(
+            "chain driver '{driver}' cannot load state file {}: {err}; starting without a resume position",
+            path.display()
+        )),
+    }
+}
+
 /// Writes the State File on the blocking pool, one write at a time.
 struct StateSaver {
+    driver: String,
     path: PathBuf,
     format: StateFileFormat,
     running: Option<JoinHandle<()>>,
+    /// Shared with the blocking writes, which log their own result.
+    gate: Arc<StdMutex<WarnGate>>,
 }
 
 impl StateSaver {
-    fn new(path: PathBuf, format: StateFileFormat) -> Self {
+    fn new(driver: &str, path: PathBuf, format: StateFileFormat) -> Self {
         Self {
+            driver: driver.to_string(),
             path,
             format,
             running: None,
+            gate: Arc::new(StdMutex::new(WarnGate::new(REPEAT_WARN))),
         }
     }
 
@@ -347,11 +383,28 @@ impl StateSaver {
         self.running.as_ref().is_some_and(|h| !h.is_finished())
     }
 
-    /// Start a write; the caller checked `is_busy`. Errors stay ignored until #164.
+    /// Start a write; the caller checked `is_busy`.
     fn spawn(&mut self, state: StateFile) {
         let (path, format) = (self.path.clone(), self.format);
+        let (driver, gate) = (self.driver.clone(), Arc::clone(&self.gate));
         self.running = Some(tokio::task::spawn_blocking(move || {
-            let _ = state.write_atomic(path, format);
+            let result = state.write_atomic(&path, format);
+            let Ok(mut gate) = gate.lock() else { return };
+            match result {
+                Err(err) if gate.due() => warn(&format!(
+                    "chain driver '{driver}' cannot save state file {}: {err}",
+                    path.display()
+                )),
+                Ok(()) if gate.reset() => log_structured(
+                    "INFO",
+                    "seedcrust",
+                    &format!(
+                        "chain driver '{driver}' saved state file {} again",
+                        path.display()
+                    ),
+                ),
+                _ => {}
+            }
         }));
     }
 
@@ -365,6 +418,11 @@ impl StateSaver {
             let _ = running.await;
         }
     }
+}
+
+/// Checks the entry the way `start` would, without starting or touching anything.
+pub(super) fn validate(cfg: &ChainDriverConfig) -> Result<(), DriverError> {
+    build_recordstream_config(cfg).map(|_| ())
 }
 
 fn build_recordstream_config(cfg: &ChainDriverConfig) -> Result<RecordStreamConfig, DriverError> {
@@ -422,6 +480,9 @@ fn build_recordstream_config(cfg: &ChainDriverConfig) -> Result<RecordStreamConf
 
     let mut rs_cfg = RecordStreamConfig::new(StreamEndpoint::SeedLink(sl_ep), streams);
     rs_cfg.io_timeout = Duration::from_secs(cfg.io_timeout_secs.max(1));
+    // The client probes only if the interval is not above `io_timeout`.
+    rs_cfg.keepalive_interval = (cfg.keepalive_secs > 0)
+        .then(|| Duration::from_secs(cfg.keepalive_secs).min(rs_cfg.io_timeout));
     rs_cfg.backoff = BackoffPolicy {
         initial: Duration::from_millis(cfg.backoff_initial_ms.max(50)),
         max: Duration::from_millis(cfg.backoff_max_ms.max(cfg.backoff_initial_ms.max(50))),
@@ -462,6 +523,22 @@ mod tests {
             "bad token ***!"
         );
         assert_eq!(redact("plain".into(), ""), "plain");
+    }
+
+    #[test]
+    fn keepalive_is_off_by_default_and_capped_at_the_io_timeout() {
+        let mut cfg = ChainDriverConfig {
+            endpoint: "slink://127.0.0.1:18000".into(),
+            io_timeout_secs: 10,
+            ..Default::default()
+        };
+        let keepalive =
+            |cfg: &ChainDriverConfig| build_recordstream_config(cfg).unwrap().keepalive_interval;
+        assert_eq!(keepalive(&cfg), None);
+        cfg.keepalive_secs = 4;
+        assert_eq!(keepalive(&cfg), Some(Duration::from_secs(4)));
+        cfg.keepalive_secs = 60;
+        assert_eq!(keepalive(&cfg), Some(Duration::from_secs(10)));
     }
 
     #[test]

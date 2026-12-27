@@ -244,6 +244,8 @@ pub struct ChainDriverConfig {
     pub ca_cert_dir: String,
     pub protocol: String,
     pub io_timeout_secs: u64,
+    /// Probe a quiet upstream every this many seconds (`0` = off; capped at `io_timeout_secs`).
+    pub keepalive_secs: u64,
     pub backoff_initial_ms: u64,
     pub backoff_max_ms: u64,
 }
@@ -265,6 +267,7 @@ impl Default for ChainDriverConfig {
             ca_cert_dir: String::new(),
             protocol: "auto".to_string(),
             io_timeout_secs: 30,
+            keepalive_secs: 0,
             backoff_initial_ms: 500,
             backoff_max_ms: 30_000,
         }

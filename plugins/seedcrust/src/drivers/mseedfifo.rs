@@ -85,25 +85,41 @@ impl Driver for MseedFifoDriver {
     }
 }
 
+/// Checks the path the way `start` would, without creating anything.
+pub(super) fn validate(cfg: &MseedFifoDriverConfig) -> Result<(), DriverError> {
+    let path = Path::new(cfg.fifo_path.trim());
+    fifo_c_path(path)?;
+    match fs::metadata(path) {
+        Ok(meta) => check_is_fifo(path, &meta),
+        Err(_) => Ok(()),
+    }
+}
+
+fn check_is_fifo(path: &Path, meta: &fs::Metadata) -> Result<(), DriverError> {
+    if meta.file_type().is_fifo() {
+        return Ok(());
+    }
+    Err(DriverError::InvalidConfig(format!(
+        "{} exists but is not a FIFO",
+        path.display()
+    )))
+}
+
+fn fifo_c_path(path: &Path) -> Result<CString, DriverError> {
+    CString::new(path.as_os_str().as_encoded_bytes())
+        .map_err(|_| DriverError::InvalidConfig("FIFO path contains NUL byte".into()))
+}
+
 fn ensure_fifo(path: &Path, create_fifo: bool) -> Result<(), DriverError> {
     match fs::metadata(path) {
-        Ok(meta) => {
-            if !meta.file_type().is_fifo() {
-                return Err(DriverError::InvalidConfig(format!(
-                    "{} exists but is not a FIFO",
-                    path.display()
-                )));
-            }
-            Ok(())
-        }
+        Ok(meta) => check_is_fifo(path, &meta),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && create_fifo => {
             if let Some(parent) = path.parent()
                 && !parent.as_os_str().is_empty()
             {
                 fs::create_dir_all(parent)?;
             }
-            let c_path = CString::new(path.as_os_str().as_encoded_bytes())
-                .map_err(|_| DriverError::InvalidConfig("FIFO path contains NUL byte".into()))?;
+            let c_path = fifo_c_path(path)?;
             // SAFETY: `c_path` is a valid NUL-terminated path passed to POSIX `mkfifo`.
             let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o644) };
             if rc != 0 {

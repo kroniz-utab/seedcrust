@@ -97,3 +97,20 @@ Every driver has a `quiet_warn_secs` field: how many seconds without a record be
 A driver that is not running (its task ended), or is quiet, logs one `WARN` when the problem starts and one `INFO` when it ends. While any driver has a problem the plugin reports `degraded` with the reason in `crustcomp status`. A SeedLink v4 `INFO CONNECTIONS` or `INFO ALL` request from a loopback client also returns a `drivers` array (`name`, `running`, `last_record`, `reconnects`, `last_error`, `problem`); other clients do not get the key.
 
 Two entries with the same `name` get a suffix (`chain`, `chain#2`, ...) so that each has its own status. A `chain` driver logs a repeated connect or stream error at most once per 10 minutes, and credentials are removed from the logged and reported errors.
+
+### The `chain` driver
+
+`keepalive_secs` (default `0` = off) makes the driver probe a quiet upstream with an `INFO ID` request every that many seconds, so that a link without records is not dropped after `io_timeout_secs` (default `30`) and reconnected over and over. The upstream must answer the probe. A value above `io_timeout_secs` is lowered to it, because the client never probes otherwise; no existing config becomes invalid.
+
+State File warnings (each names the driver and the path, and is logged at `WARN`):
+
+- At every start with an empty `state_file`: the resume position is lost on a restart.
+- When the State File cannot be read, and once when it has malformed lines (the count and the first one). A missing file is normal and not reported.
+- When a save fails. A repeated failure is logged at most once per 10 minutes, and an `INFO` follows when a later save works.
+- At every start or reload when two enabled `chain` entries use the same `state_file`: they overwrite each other's position. The config is still accepted.
+
+### Reloading driver changes
+
+Before a reload changes anything, every enabled driver entry is checked (a `chain` entry's endpoint and options, the path of an `mseedfifo` entry). If one is invalid, the reload fails with an error that names the driver, and auth and all running drivers stay as they were.
+
+A driver that passes the check but fails to start during a reload (for example when its FIFO cannot be created) does not stop the later ones. It is listed as `not running` in the driver health, the next reload tries it again, and the first start error is returned and logged. At plugin startup a start error still stops the plugin.

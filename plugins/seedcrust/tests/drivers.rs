@@ -3,10 +3,12 @@ use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::symlink;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crust_mseed::{Encoding, NsTime, PackOptions, SampleSlice, SourceId, pack_v2, pack_v3};
 use crust_recordstream::StateFile;
+use crust_slink_proto::chunk_v3_info_xml;
 use seedcrust::SeedcrustService;
 use seedcrust::config::{
     ChainDriverConfig, LegacyPipeDriverConfig, MseedFifoDriverConfig, MseedScanDriverConfig,
@@ -1311,5 +1313,262 @@ async fn disabled_shm_removes_the_ring_of_an_earlier_run() {
     cfg.shm.enabled = false;
     let svc = SeedcrustService::start(cfg, &root, None).await.unwrap();
     assert!(!dir.path().join("stale.shm").exists());
+    svc.shutdown().await;
+}
+
+/// SeedLink v3 server for `XX_UP`: with `records` it sends one every 100 ms on each connection, else
+/// it only answers `INFO` probes. Returns the port, the connection count and the probe count.
+async fn spawn_streaming_seedlink(records: bool) -> (u16, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let conns: Arc<AtomicUsize> = Arc::default();
+    let probes: Arc<AtomicUsize> = Arc::default();
+    let (conns_bg, probes_bg) = (Arc::clone(&conns), Arc::clone(&probes));
+    tokio::spawn(async move {
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (conns, probes) = (Arc::clone(&conns_bg), Arc::clone(&probes_bg));
+            tokio::spawn(async move {
+                let mut socket = tokio::io::BufReader::new(socket);
+                let mut line = String::new();
+                while socket.read_line(&mut line).await.unwrap_or(0) > 0 {
+                    let mut reply = b"OK\r\n".to_vec();
+                    if line.starts_with("HELLO") {
+                        conns.fetch_add(1, Ordering::SeqCst);
+                        reply = b"SeedLink v3.3 (mock)\r\nmock\r\n".to_vec();
+                    } else if line.starts_with("INFO") {
+                        probes.fetch_add(1, Ordering::SeqCst);
+                        reply.clear();
+                        for frame in chunk_v3_info_xml(b"<seedlink/>").unwrap().iter() {
+                            reply.extend(frame.encode().unwrap());
+                        }
+                    } else if line == "END\r\n" {
+                        if records {
+                            break;
+                        }
+                        reply.clear(); // quiet: keep answering probes, send no record
+                    }
+                    line.clear();
+                    if socket.write_all(&reply).await.is_err() {
+                        return;
+                    }
+                }
+                if !records {
+                    return;
+                }
+                for tag in 1.. {
+                    let mut frame = format!("SL{tag:06X}").into_bytes();
+                    frame.extend(make_ms2("XX", "UP", "BHZ", tag));
+                    if socket.write_all(&frame).await.is_err() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            });
+        }
+    });
+    (port, conns, probes)
+}
+
+/// #164: how many connections a quiet upstream sees over 2.5 s with `io_timeout_secs = 1`.
+async fn connections_to_quiet_upstream(keepalive_secs: u64) -> (usize, usize) {
+    let (port, conns, probes) = spawn_streaming_seedlink(false).await;
+    let mut driver = ChainDriver::new(ChainDriverConfig {
+        io_timeout_secs: 1,
+        keepalive_secs,
+        ..ending_chain_config(port)
+    });
+    let (tx, _rx) = tokio::sync::mpsc::channel(4);
+    driver.start(tx).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    driver.stop().await.unwrap();
+    (conns.load(Ordering::SeqCst), probes.load(Ordering::SeqCst))
+}
+
+#[tokio::test]
+async fn a_quiet_upstream_that_answers_keepalives_keeps_one_connection() {
+    let (conns, probes) = connections_to_quiet_upstream(1).await;
+    assert_eq!(conns, 1, "reconnected despite keepalives");
+    assert!(probes >= 1, "no keepalive probe was sent");
+}
+
+#[tokio::test]
+async fn a_quiet_upstream_without_keepalive_is_reconnected() {
+    let (conns, probes) = connections_to_quiet_upstream(0).await;
+    assert!(conns >= 2, "{conns} connection(s)");
+    assert_eq!(probes, 0);
+}
+
+/// Child of [`state_file_problems_are_logged_once`].
+#[tokio::test]
+async fn child_state_file_problems() {
+    let dir = TempDir::new().unwrap();
+    let blocker = dir.path().join("blocker");
+    fs::write(&blocker, "x").unwrap();
+    let garbage = dir.path().join("garbage.state");
+    fs::write(&garbage, "not a state line\n").unwrap();
+    let closed = ChainDriverConfig {
+        endpoint: "slink://127.0.0.1:1".into(),
+        ..ending_chain_config(1)
+    };
+    for cfg in [
+        ChainDriverConfig {
+            name: "nostate".into(),
+            ..closed.clone()
+        },
+        ChainDriverConfig {
+            name: "garbage".into(),
+            state_file: garbage.to_string_lossy().into_owned(),
+            ..closed.clone()
+        },
+        ChainDriverConfig {
+            name: "unreadable".into(),
+            state_file: dir.path().to_string_lossy().into_owned(),
+            ..closed
+        },
+    ] {
+        let mut driver = ChainDriver::new(cfg);
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        driver.start(tx).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        driver.stop().await.unwrap();
+    }
+
+    // Each END ends in a save, and the parent of the State File is a regular file.
+    let (port, conns) = spawn_ending_seedlink(vec![1..=1, 2..=2, 3..=3]).await;
+    let mut driver = ChainDriver::new(ChainDriverConfig {
+        name: "unsaved".into(),
+        state_file: blocker.join("state").to_string_lossy().into_owned(),
+        ..ending_chain_config(port)
+    });
+    let (tx, _rx) = tokio::sync::mpsc::channel(16);
+    driver.start(tx).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while conns.lock().unwrap().len() < 4 {
+        assert!(Instant::now() < deadline, "no third END");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    driver.stop().await.unwrap();
+}
+
+#[test]
+fn state_file_problems_are_logged_once() {
+    let stdout = run_in_child("child_state_file_problems");
+    let count = |name: &str, text: &str| {
+        stdout
+            .lines()
+            .filter(|l| l.contains("WARN") && l.contains(&format!("'{name}'")) && l.contains(text))
+            .count()
+    };
+    assert_eq!(count("nostate", "no state_file"), 1, "{stdout}");
+    assert_eq!(count("garbage", "malformed"), 1, "{stdout}");
+    assert_eq!(count("unreadable", "cannot load"), 1, "{stdout}");
+    assert_eq!(count("unsaved", "cannot save"), 1, "{stdout}");
+    assert!(stdout.contains("blocker/state"), "{stdout}");
+}
+
+async fn start_empty_service(dir: &TempDir) -> SeedcrustService {
+    let root = crust_config::CrustRoot::from_path(dir.path()).unwrap();
+    crust_config::init_root(&root).unwrap();
+    let mut cfg = SeedcrustConfig::default();
+    cfg.server.bind_addr = "127.0.0.1".into();
+    cfg.server.port = 0;
+    cfg.ringbuffer.size_bytes = 64 * 1024;
+    cfg.shm.enabled = false;
+    SeedcrustService::start(cfg, &root, None).await.unwrap()
+}
+
+fn config_with(drivers: seedcrust::config::DriversConfig) -> SeedcrustConfig {
+    SeedcrustConfig {
+        drivers,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn reload_with_an_invalid_driver_entry_leaves_the_running_driver_alone() {
+    let _fd_guard = FD_LOCK.read().await;
+    let (port, conns, _) = spawn_streaming_seedlink(true).await;
+    let dir = TempDir::new().unwrap();
+    let svc = start_empty_service(&dir).await;
+    let good = ending_chain_config(port);
+    let mut cfg = config_with(seedcrust::config::DriversConfig {
+        chain: vec![good.clone()],
+        ..Default::default()
+    });
+    svc.reload(&cfg, None).await.unwrap();
+    wait_for_ring_len(&svc, 2).await;
+
+    cfg.auth.jwt_hs256_secret = "new-secret".into();
+    cfg.drivers.chain.push(ChainDriverConfig {
+        name: "bad".into(),
+        endpoint: "http://127.0.0.1:1".into(),
+        ..good
+    });
+    let err = svc.reload(&cfg, None).await.expect_err("invalid entry");
+    assert!(err.contains("'bad'"), "{err}");
+
+    let before = svc.ring.read().unwrap().len();
+    wait_for_ring_len(&svc, before + 3).await;
+    assert_eq!(conns.load(Ordering::SeqCst), 1, "driver was restarted");
+    let caps = svc
+        .runtime_snapshot
+        .read()
+        .unwrap()
+        .metadata("2024-01-01T00:00:00Z", true)
+        .capabilities;
+    assert!(!caps.iter().any(|c| c == "AUTH:JWT"), "auth was replaced");
+    svc.shutdown().await;
+}
+
+#[tokio::test]
+async fn reload_starts_the_later_drivers_when_one_fails_to_start() {
+    let _fd_guard = FD_LOCK.read().await;
+    let dir = TempDir::new().unwrap();
+    let svc = start_empty_service(&dir).await;
+    let blocker = dir.path().join("blocker");
+    fs::write(&blocker, "x").unwrap();
+    let pid_file = dir.path().join("driver.pid");
+    let drivers = seedcrust::config::DriversConfig {
+        mseedfifo: vec![MseedFifoDriverConfig {
+            name: "fifo".into(),
+            fifo_path: blocker.join("sub/fifo").to_string_lossy().into_owned(),
+            ..Default::default()
+        }],
+        legacy_pipe: vec![pid_driver_config(&pid_file, 600)],
+        ..Default::default()
+    };
+
+    let cfg = config_with(drivers);
+    let err = svc
+        .reload(&cfg, None)
+        .await
+        .expect_err("the FIFO cannot be created");
+    assert!(err.contains("I/O"), "{err}");
+    let pid = read_pid(&pid_file).await;
+    assert!(pid_alive(pid), "later driver was not started");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let fifo = svc
+            .driver_status
+            .read()
+            .unwrap()
+            .iter()
+            .find(|s| s.name == "fifo")
+            .cloned();
+        if let Some(s) = fifo {
+            assert!(!s.running);
+            assert_eq!(s.problem.as_deref(), Some("not running"));
+            break;
+        }
+        assert!(Instant::now() < deadline, "failed driver is not reported");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // The same config again: the failed driver is retried.
+    fs::remove_file(&blocker).unwrap();
+    svc.reload(&cfg, None).await.unwrap();
+    assert!(blocker.join("sub/fifo").exists());
     svc.shutdown().await;
 }
