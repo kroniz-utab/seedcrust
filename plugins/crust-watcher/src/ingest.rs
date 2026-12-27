@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use crust_ipc::resolve_shm_uri;
@@ -494,15 +495,21 @@ pub async fn run_persistence_loop(
         tokio::select! {
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
-                    flush_if_dirty(&state_path, &store);
+                    flush_off_worker(&state_path, &store).await;
                     break;
                 }
             }
             _ = ticker.tick() => {
-                flush_if_dirty(&state_path, &store);
+                flush_off_worker(&state_path, &store).await;
             }
         }
     }
+}
+
+/// Runs the blocking flush on the blocking pool; awaiting it keeps flushes from overlapping.
+async fn flush_off_worker(state_path: &Path, store: &SharedStore) {
+    let (path, store) = (state_path.to_path_buf(), Arc::clone(store));
+    let _ = tokio::task::spawn_blocking(move || flush_if_dirty(&path, &store)).await;
 }
 
 pub fn flush_if_dirty(state_path: &Path, store: &SharedStore) {
