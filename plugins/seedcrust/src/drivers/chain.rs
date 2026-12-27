@@ -1,14 +1,15 @@
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crust_plugin_sdk::log_structured;
 use crust_recordstream::{
-    BackoffPolicy, BackoffState, ProtocolPreference, RecordStream, RecordStreamConfig, StateEntry,
-    StateFile, StateFileFormat, StreamEndpoint, TlsClientOptions, parse_stream_uri,
+    BackoffPolicy, BackoffState, ProtocolPreference, RecordStream, RecordStreamConfig, StateFile,
+    StateFileFormat, StreamEndpoint, TlsClientOptions, parse_stream_uri,
 };
 use crust_slink_proto::{AuthCredentials, StreamConfig};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 use crate::config::ChainDriverConfig;
 use crate::drivers::{Driver, DriverError, DriverFuture, IngestedPacket};
@@ -62,6 +63,7 @@ impl Driver for ChainDriver {
                 }
 
                 let mut backoff = BackoffState::new(rs_cfg.backoff);
+                let mut saver = state_path.map(|path| StateSaver::new(path, state_fmt));
                 let mut last_save = Instant::now();
                 let save_interval = Duration::from_secs(30);
 
@@ -113,10 +115,11 @@ impl Driver for ChainDriver {
                                         if tx.send(pkt).await.is_err() {
                                             break false;
                                         }
-                                        if let Some(sp) = &state_path
+                                        if let Some(sv) = &mut saver
                                             && last_save.elapsed() >= save_interval
+                                            && !sv.is_busy()
                                         {
-                                            let _ = stream.save_state(sp, state_fmt);
+                                            sv.spawn(stream.state_file());
                                             last_save = Instant::now();
                                         }
                                     }
@@ -137,20 +140,17 @@ impl Driver for ChainDriver {
                         }
                     };
 
-                    if let Some(sp) = &state_path {
-                        let _ = stream.save_state(sp, state_fmt);
+                    // One snapshot serves the final save and the resume from memory.
+                    let state = stream.state_file();
+                    if ended {
+                        state.apply_to_streams(&mut rs_cfg.streams);
+                    }
+                    if let Some(sv) = &mut saver {
+                        sv.save_final(state).await;
                     }
                     if !ended {
                         return;
                     }
-
-                    // Resume from memory: `state_file` is optional.
-                    let progress = stream.stream_progress().into_iter().map(|p| StateEntry {
-                        station_id: p.station_id,
-                        sequence: Some(p.last_seq),
-                        timestamp: p.last_timestamp,
-                    });
-                    StateFile::new(progress.collect()).apply_to_streams(&mut rs_cfg.streams);
 
                     let delay = backoff.next_delay();
                     log_structured(
@@ -188,6 +188,46 @@ impl Driver for ChainDriver {
             }
             Ok(())
         })
+    }
+}
+
+/// Writes the State File on the blocking pool, one write at a time.
+struct StateSaver {
+    path: PathBuf,
+    format: StateFileFormat,
+    running: Option<JoinHandle<()>>,
+}
+
+impl StateSaver {
+    fn new(path: PathBuf, format: StateFileFormat) -> Self {
+        Self {
+            path,
+            format,
+            running: None,
+        }
+    }
+
+    fn is_busy(&self) -> bool {
+        self.running.as_ref().is_some_and(|h| !h.is_finished())
+    }
+
+    /// Start a write; the caller checked `is_busy`. Errors stay ignored until #164.
+    fn spawn(&mut self, state: StateFile) {
+        let (path, format) = (self.path.clone(), self.format);
+        self.running = Some(tokio::task::spawn_blocking(move || {
+            let _ = state.write_atomic(path, format);
+        }));
+    }
+
+    /// Wait for the running write, then write `state` last so no older save can overwrite it.
+    async fn save_final(&mut self, state: StateFile) {
+        if let Some(running) = self.running.take() {
+            let _ = running.await;
+        }
+        self.spawn(state);
+        if let Some(running) = self.running.take() {
+            let _ = running.await;
+        }
     }
 }
 

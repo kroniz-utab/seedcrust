@@ -15,7 +15,7 @@ use crust_slink_proto::{
 };
 use crust_watcher::config::{PollingConfig, TargetConfig, WatcherConfig};
 use crust_watcher::http::{SharedStore, build_router};
-use crust_watcher::ingest::{poll_seedlink_once, run_target_loop};
+use crust_watcher::ingest::{poll_seedlink_once, run_persistence_loop, run_target_loop};
 use crust_watcher::persistence::{load_state, save_state_atomic, state_file_path};
 use crust_watcher::runtime::WatcherHooks;
 use crust_watcher::state::{InventoryLookup, WatcherStore};
@@ -1419,4 +1419,44 @@ async fn issue69_poll_seedlink_once_uses_info_only_and_skips_v4_info_gaps() {
 
     v4_srv.abort();
     v3_srv.abort();
+}
+
+/// #168: a blocked flush must not stall the async worker. A std thread holds the store lock, so
+/// `flush_if_dirty` blocks on it; the thread lets go after 2 s so a failing run ends.
+#[tokio::test]
+async fn persistence_loop_blocked_flush_does_not_stall_other_tasks() {
+    let dir = TempDir::new().unwrap();
+    let store: SharedStore = Arc::new(RwLock::new(WatcherStore::new(
+        WatcherConfig::default(),
+        InventoryLookup::default(),
+    )));
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let holder_store = Arc::clone(&store);
+    let holder = std::thread::spawn(move || {
+        let _guard = holder_store.read().unwrap();
+        held_tx.send(()).unwrap();
+        let _ = release_rx.recv_timeout(Duration::from_secs(2));
+    });
+    held_rx.recv().unwrap();
+
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let loop_handle = tokio::spawn(run_persistence_loop(
+        dir.path().join("state.json"),
+        1,
+        Arc::clone(&store),
+        stop_rx,
+    ));
+    let started = std::time::Instant::now();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let waited = started.elapsed();
+
+    let _ = release_tx.send(());
+    stop_tx.send(true).unwrap();
+    loop_handle.await.unwrap();
+    holder.join().unwrap();
+    assert!(
+        waited < Duration::from_secs(1),
+        "worker stalled: {waited:?}"
+    );
 }

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crust_mseed::{Encoding, NsTime, PackOptions, SampleSlice, SourceId, pack_v2, pack_v3};
+use crust_recordstream::StateFile;
 use seedcrust::SeedcrustService;
 use seedcrust::config::{
     ChainDriverConfig, LegacyPipeDriverConfig, MseedFifoDriverConfig, MseedScanDriverConfig,
@@ -425,6 +426,105 @@ async fn chain_driver_reconnects_after_end_without_gap_or_duplicate() {
         .map(|c| c.data_cmd.split(' ').take(2).collect::<Vec<_>>().join(" "))
         .collect();
     assert_eq!(resumed, ["DATA", "DATA 000004", "DATA 000006"]);
+}
+
+/// Opens the read end of `fifo` without blocking, so a writer blocked in `File::create` goes on.
+fn release_fifo(fifo: &std::path::Path) -> Option<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(fifo)
+        .ok()
+}
+
+/// A chain driver whose first periodic save blocks, because `<state>.tmp` is a FIFO with no
+/// reader. Records 1..=3 are received after the save started; returns the wall time that took.
+/// A std thread frees the FIFO after 2 s, so a blocked runtime fails the caller's assertion
+/// instead of hanging.
+async fn chain_with_blocked_periodic_save(
+    dir: &std::path::Path,
+) -> (ChainDriver, std::path::PathBuf, Duration) {
+    let state = dir.join("chain.state");
+    let fifo = dir.join("chain.state.tmp");
+    let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+    // SAFETY: `c_fifo` is a valid NUL-terminated path passed to POSIX `mkfifo`.
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+    #[allow(clippy::single_range_in_vec_init)]
+    let (port, _conns) = spawn_ending_seedlink(vec![1..=3]).await;
+    let mut cfg = ending_chain_config(port);
+    cfg.state_file = state.to_str().unwrap().to_string();
+    // Large, so that advancing the clock does not time out the upstream read.
+    cfg.io_timeout_secs = 3600;
+    let mut driver = ChainDriver::new(cfg);
+    // Capacity 1: the driver stays at record 2 until the test reads, so the clock can move first.
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    driver.start(tx).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let safety_fifo = fifo.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(2));
+        let _reader = release_fifo(&safety_fifo);
+        std::thread::sleep(Duration::from_secs(3));
+    });
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::time::resume();
+    let started = Instant::now();
+    for tag in 1..=3 {
+        let pkt = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap_or_else(|_| panic!("record {tag} never arrived"))
+            .expect("driver task ended");
+        assert_eq!(pkt.raw_mseed, make_ms2("XX", "UP", "BHZ", tag));
+    }
+    let elapsed = started.elapsed();
+    (driver, fifo, elapsed)
+}
+
+/// #168: a slow State File write must not stall the async worker, nor the records behind it.
+#[tokio::test]
+async fn chain_driver_slow_periodic_save_does_not_block_records() {
+    let dir = TempDir::new().unwrap();
+    let (mut driver, fifo, elapsed) = chain_with_blocked_periodic_save(dir.path()).await;
+    let _reader = release_fifo(&fifo);
+    tokio::time::timeout(Duration::from_secs(5), driver.stop())
+        .await
+        .expect("stop hung")
+        .unwrap();
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "records stalled behind the save: {elapsed:?}"
+    );
+}
+
+/// #168: the final write after stop/END waits for the running save and carries the last position.
+#[tokio::test]
+async fn chain_driver_final_save_follows_a_blocked_save() {
+    let dir = TempDir::new().unwrap();
+    let (mut driver, fifo, elapsed) = chain_with_blocked_periodic_save(dir.path()).await;
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "records stalled behind the save: {elapsed:?}"
+    );
+    // Stop first; the blocked save is freed only afterwards.
+    let free_later = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        release_fifo(&fifo)
+    };
+    let (stopped, _reader) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(5), driver.stop()),
+        free_later
+    );
+    stopped.expect("stop hung").unwrap();
+
+    let (state, _) = StateFile::load(dir.path().join("chain.state"))
+        .unwrap()
+        .expect("no final State File");
+    let seqs: Vec<_> = state.entries.iter().map(|e| e.sequence).collect();
+    assert_eq!(seqs, [Some(3)]);
 }
 
 #[tokio::test]
