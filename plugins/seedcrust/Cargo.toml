@@ -1,8 +1,7 @@
 [package]
 name = "seedcrust"
 description = "CrustComP SeedLink v3.1/v4.0 server plugin with persistent segmented ringbuffer, shm:// egress, and native acquisition drivers"
-# Cargo needs semver: this is plugin version 0.1.4b-nightly.
-version = "0.1.4-nightly.b"
+version = "0.1.4-nightly.2"
 edition.workspace = true
 license.workspace = true
 

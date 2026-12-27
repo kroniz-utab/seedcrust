@@ -4,10 +4,10 @@ description = "SeedCrust multi-plugin Marketplace for seismic waveform acquisiti
 
 [[plugins]]
 name = "seedcrust"
-version = "0.1.4b-nightly"
+version = "0.1.4-nightly.2"
 description = "Unified persistent segmented Ringbuffer, shm:// waveform egress, and dual-version SeedLink v3.1/v4.0 TCP/TLS server"
-archive = "dist/seedcrust-0.1.4b-nightly.tar.zst"
-sha256 = "63b0854c66084f94c886651a4c99cc1b9b1665ea3ae0b8578df204d18efc5da8"
+archive = "dist/seedcrust-0.1.4-nightly.2.tar.zst"
+sha256 = "10c6380f0c4d18190fd8eec9b7e102a0c8e8fcabb7c306e2274709419e2bb90d"
 crustcomp_api = "^0.1.0"
 ipc_proto = "1.0"
 os = "linux"
@@ -40,10 +40,10 @@ dependencies = []
 
 [[plugins]]
 name = "crust-fdsnws"
-version = "0.1.4b-nightly"
+version = "0.1.4-nightly.2"
 description = "FDSN Web Services v1.x (dataselect, station, event, availability) server with HTTP/2 TLS, ObsPy-hardened WADL, and hot-cold SeedLink stitching"
-archive = "dist/crust-fdsnws-0.1.4b-nightly.tar.zst"
-sha256 = "b2c9cb8bfdec6128898f7528d497b8175cc5a44f5ca5ca3935258b07ce407531"
+archive = "dist/crust-fdsnws-0.1.4-nightly.2.tar.zst"
+sha256 = "abee91ee27fa17a11c857f1aa629bd58765b80f29fd477fc1fee517dbe2fd37f"
 crustcomp_api = "^0.1.0"
 ipc_proto = "1.0"
 os = "linux"
