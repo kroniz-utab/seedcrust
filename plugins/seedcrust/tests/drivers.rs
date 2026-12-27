@@ -434,8 +434,8 @@ async fn chain_driver_backs_off_when_upstream_keeps_sending_end() {
     let mut driver = ChainDriver::new(ending_chain_config(port));
     let (tx, _rx) = tokio::sync::mpsc::channel(4);
     driver.start(tx).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    // Mid-backoff: stop must not wait for the delay (800 ms by now) to pass.
+    // The 800 ms delay runs from about 750 ms to 1550 ms: stop must not wait for its end.
+    tokio::time::sleep(Duration::from_millis(1000)).await;
     let stopping = Instant::now();
     driver.stop().await.unwrap();
     assert!(stopping.elapsed() < Duration::from_millis(300));
@@ -446,6 +446,25 @@ async fn chain_driver_backs_off_when_upstream_keeps_sending_end() {
         gaps.iter().any(|g| *g >= Duration::from_millis(400)),
         "no exponential growth: {gaps:?}"
     );
+}
+
+#[tokio::test]
+async fn chain_driver_resets_the_end_backoff_after_a_record() {
+    let (port, conns) = spawn_ending_seedlink(vec![1..=1, 2..=2, 3..=3, 4..=4, 5..=5, 6..=6]).await;
+    let mut driver = ChainDriver::new(ending_chain_config(port));
+    let (tx, _rx) = tokio::sync::mpsc::channel(16);
+    driver.start(tx).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while conns.lock().unwrap().len() < 7 {
+        assert!(Instant::now() < deadline, "driver stopped reconnecting");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    driver.stop().await.unwrap();
+
+    // Every delay is 50 ms; without the reset the sixth would be 1600 ms.
+    let conns = conns.lock().unwrap();
+    let last_gap = conns[6].at - conns[5].at;
+    assert!(last_gap < Duration::from_millis(800), "{last_gap:?}");
 }
 
 /// `log_structured` writes to the process stdout, so the reconnect test runs in a child process.
