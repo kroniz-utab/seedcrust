@@ -1,6 +1,6 @@
 # `crust-fdsnws` Plugin Guide & Setup
 
-`crust-fdsnws` is SeedCrust's `#![forbid(unsafe_code)]`, pure-Rust **FDSN Web Services** **Plugin**, replacing SeisComP's `apps/fdsnws` (`fdsnws`) and eliminating external `scardac` and mandatory central RDBMS coupling. It serves all four FDSN v1.x specifications (**`fdsnws-dataselect` v1.1**, **`fdsnws-station` v1.1**, **`fdsnws-event` v1.2**, and **`fdsnws-availability` v1.0** plus `/fdsnws/ext/availability/1/*`), backed by an embedded pluggable SQL `AvailabilityIndexDriver`, a two-tier content-addressed `rkyv` `StationCache`, an async `EventDriver`, `Hot-Cold Stitching` via `crates/crust-recordstream`, shared HTTP Digest/JWT/**EIDA Auth Bridge** verification via `crates/crust-auth`, dynamically rendered ObsPy-hardened **WADL**, OpenAPI 3.1.0, and an embedded zero-CDN query Builder UI.
+`crust-fdsnws` is SeedCrust's `#![forbid(unsafe_code)]`, pure-Rust **FDSN Web Services** **Plugin**, replacing SeisComP's `apps/fdsnws` (`fdsnws`) and eliminating external `scardac` and mandatory central RDBMS coupling. It serves all four FDSN v1.x specifications (**`fdsnws-dataselect` v1.1**, **`fdsnws-station` v1.1**, **`fdsnws-event` v1.2**, and **`fdsnws-availability` v1.0** plus `/fdsnws/ext/availability/1/*`), backed by an embedded pluggable SQL `AvailabilityIndexDriver`, a two-tier content-addressed `rkyv` `StationCache`, an async `EventDriver`, `Hot-Cold Stitching` via `crust-recordstream`, shared HTTP Digest/JWT/**EIDA Auth Bridge** verification via `crust-auth`, dynamically rendered ObsPy-hardened **WADL**, OpenAPI 3.1.0, and an embedded zero-CDN query Builder UI.
 
 - **Manifest (`plugins/crust-fdsnws/plugin.toml`):** `version = "0.1.2"`, `provides = ["fdsnws"]`, `consumes = ["waveform-shm", "seedlink-server"]`, `dependencies = []`, `crustcomp_api = "^0.1.0"`, `ipc_proto = "1.0"`, `os = "linux"`, `arch = "x86_64"`. Distributed in Marketplace **Bundles** `webservices` (`["crust-fdsnws"]`) and `full` (`["seedcrust", "crustarc", "crust-watcher", "crust-fdsnws"]`).
 - **Config File Reference:** [crust-fdsnws Config File Reference (`etc/plugins/crust-fdsnws.toml`)](crust-fdsnws-config.md).
@@ -14,7 +14,7 @@
 Under normal operation `crustcompd` launches `crust-fdsnws` automatically as an out-of-process static binary bound to `$CRUSTCOMP_ROOT/var/run/crust-fdsnws.sock` (`PluginRuntime` on a dedicated SDK thread). Running the `crust-fdsnws` binary directly without `crustcompd` also works (it binds only its own control UDS), **but still requires an initialized `$CRUSTCOMP_ROOT` layout** (`plugins/crust-fdsnws/defaults.toml`, `etc/`, `var/`) for 6-layer TOML config resolution.
 
 **Global CLI Flags (`plugins/crust-fdsnws/src/main.rs`):**
-- `--root <PATH>` — Override `$CRUSTCOMP_ROOT` (resolved before `CRUSTCOMP_ROOT` env var or `~/.crustcomp`).
+- `--root <PATH>` — Override `$CRUSTCOMP_ROOT` (resolved before `CRUSTCOMP_ROOT` env var or the default root).
 - `--set <KEY=VALUE>` — Repeatable startup configuration override (Layer 6). Applies to both daemon startup and `event import`.
 - `-V`, `--version` / `-h`, `--help` — Print version or usage.
 
@@ -23,7 +23,7 @@ Under normal operation `crustcompd` launches `crust-fdsnws` automatically as an 
   `imported <N> event(s) from <M> file(s) (scanned <S>, failed <F>)`.
 
 **Environment Variables:**
-- `CRUSTCOMP_ROOT` — Base directory when `--root` is omitted (default `~/.crustcomp`).
+- `CRUSTCOMP_ROOT` — Base directory when `--root` is omitted (default: an existing `~/.crustcomp`, then an existing `/var/lib/crustcomp`, else `~/.crustcomp`).
 - `CRUSTCOMP_PLUGIN_NAME` — Override Plugin identity (default `"crust-fdsnws"`).
 - `RUST_LOG` — Overrides `[logging].level` for `stderr` JSON logging when set to a valid `EnvFilter` directive.
 - Custom variable named by `[auth].eida_hmac_secret_env` — Checked when `[auth].eida_hmac_secret` is empty and `eida_auth_enabled = true`; accepts `hex:<hex>` or raw trimmed UTF-8 secret bytes.
@@ -153,7 +153,7 @@ Under normal operation `crustcompd` launches `crust-fdsnws` automatically as an 
 
 ### 1.8 Authentication, Authorization & **EIDA Auth Bridge**
 
-Powered by the shared `#![forbid(unsafe_code)]` `crates/crust-auth` library:
+Powered by the shared `#![forbid(unsafe_code)]` `crust-auth` library:
 
 - **HTTP Digest (RFC 7616 / RFC 2617):**
   - Required on `/queryauth` and `/extentauth`; optional on public `/query` and `/extent`.

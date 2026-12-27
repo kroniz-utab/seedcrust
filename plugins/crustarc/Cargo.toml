@@ -12,11 +12,11 @@ path = "src/main.rs"
 [dependencies]
 crust-config = { workspace = true }
 crust-ipc = { workspace = true }
-crust-logging = { path = "../../crates/crust-logging" }
-crust-mseed = { path = "../../crates/crust-mseed" }
+crust-logging = { workspace = true }
+crust-mseed = { workspace = true }
 crust-plugin-sdk = { workspace = true }
-crust-recordstream = { path = "../../crates/crust-recordstream" }
-crust-slink-proto = { path = "../../crates/crust-slink-proto" }
+crust-recordstream = { workspace = true }
+crust-slink-proto = { workspace = true }
 libc = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -7,7 +7,7 @@ license.workspace = true
 publish = false
 
 [dev-dependencies]
-crust-mseed = { path = "../../../crates/crust-mseed" }
+crust-mseed = { workspace = true }
 serde_json = { workspace = true }
 
 [build-dependencies]

@@ -14,12 +14,15 @@ SeedCrust replaces the SeisComP SeedLink acquisition suite (`seedlink`, `slarchi
 | `crustarc` | `0.1.0` | — | `waveform-shm`, `seedlink-server` | Waveform archiver (`SDS`, `BUD`, `DLOG`, and custom **Archive Layouts**) with `-Fi`/`-Fc` **Overlap Filters**, `RLIMIT_NOFILE` idle-FD eviction, two-phase dirty-FD syncing, atomic `#V2`/legacy **State Files**, and automatic SeedLink backfill on shared-memory `OverrunGap` (plus `slarchive`-compatible standalone CLI mode). |
 | `crust-watcher` | `0.1.0` | — | `waveform-shm`, `seedlink-server` | Real-time stream latency monitor computing **Data Latency**, **Feed Latency**, and **Diff Latency** with channel-band priority (`HH > BH > SH > EH > LH > other`), worst-channel **Station Rollup**, `MmapInventory` coordinate enrichment, `axum` HTTP JSON API (`127.0.0.1:18080`), and opt-in Prometheus `/metrics`. |
 
-### Workspace Crates
+### SDK Crates
 
-- `crates/crust-mseed` (`#![forbid(unsafe_code)]`) — Synchronous miniSEED v2/v3 parser and encoder, canonical `SourceId`, and leap-second-aware `NsTime`.
-- `crates/crust-slink-proto` (`#![forbid(unsafe_code)]`) — SeedLink v3.1 and FDSN v4.0 wire protocol codec and session state machines.
-- `crates/crust-recordstream` (`#![forbid(unsafe_code)]`) — Transport-transparent async **RecordStream** client (`shm://`, `slink://`, `slinks://`, `auto`) with automatic SeedLink backfill on `OverrunGap` and atomic **State File** persistence.
-- `crates/crust-logging` (`#![forbid(unsafe_code)]`) — Shared `tracing_subscriber` initialization on `stderr` (structured JSON in daemon mode, compact human-readable in CLI mode).
+The shared crates come from crates.io. Their source, tests, and fixes live in [`crustcomp-sdk`](https://github.com/kroniz-utab/crustcomp-sdk) (`crust-recordstream`, `crust-auth`, `crust-logging`) and [`seedcrust-sdk`](https://github.com/kroniz-utab/seedcrust-sdk) (`crust-mseed`, `crust-slink-proto`).
+
+- `crust-mseed` (`#![forbid(unsafe_code)]`) — Synchronous miniSEED v2/v3 parser and encoder, canonical `SourceId`, and leap-second-aware `NsTime`.
+- `crust-slink-proto` (`#![forbid(unsafe_code)]`) — SeedLink v3.1 and FDSN v4.0 wire protocol codec and session state machines.
+- `crust-recordstream` (`#![forbid(unsafe_code)]`) — Transport-transparent async **RecordStream** client (`shm://`, `slink://`, `slinks://`, `auto`) with automatic SeedLink backfill on `OverrunGap` and atomic **State File** persistence.
+- `crust-auth` (`#![forbid(unsafe_code)]`) — Shared authentication: SHA-256 userpass, HTTP Digest, JWT/JWKS, and the EIDA token bridge.
+- `crust-logging` (`#![forbid(unsafe_code)]`) — Shared `tracing_subscriber` initialization on `stderr` (structured JSON in daemon mode, compact human-readable in CLI mode).
 
 ### Deployment Topologies
 

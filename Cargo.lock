@@ -409,15 +409,15 @@ checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
 name = "crust-auth"
-version = "0.1.3-dev"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "97825278d99fea758f1908fa377023164483de24c6f5842de3896cda4f1ca069"
 dependencies = [
  "arc-swap",
- "axum",
  "base64 0.22.1",
  "crust-slink-proto",
  "hex",
  "md-5",
- "rcgen",
  "reqwest",
  "ring",
  "rustls",
@@ -425,19 +425,16 @@ dependencies = [
  "serde",
  "serde_json",
  "subtle",
- "tempfile",
  "thiserror",
  "tokio",
- "tokio-rustls",
- "toml",
  "tracing",
 ]
 
 [[package]]
 name = "crust-config"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e03374e2b62140dbc51300b43b67b6c9816491eabeb687c5d5fff36fda596702"
+checksum = "901005793a8bc53030b56dd17360de8ab831de18614c2828f6bf89416b7c9a03"
 dependencies = [
  "libc",
  "serde",
@@ -522,21 +519,20 @@ dependencies = [
 
 [[package]]
 name = "crust-logging"
-version = "0.1.3-dev"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f24ccf05302d3c694f17c7c667d11a08aaecd230febf46483a01fed602dd453f"
 dependencies = [
  "crust-config",
  "serde",
- "serde_json",
- "tempfile",
- "tracing",
  "tracing-subscriber",
 ]
 
 [[package]]
 name = "crust-marketplace"
-version = "0.1.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "119c8057f69e7782ac06dc983956d98a52cb18e3c31b020c1f8833ec865b38fa"
+checksum = "16233e534fbb022bfaa71d3133da2d77951b4b342cb0d3bd06b46701337b94b7"
 dependencies = [
  "crust-config",
  "ed25519-dalek",
@@ -554,7 +550,9 @@ dependencies = [
 
 [[package]]
 name = "crust-mseed"
-version = "0.1.3-dev"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef60239674aa86b50fed5e2745fa5c0961e7d896bb6cffba3108c252e54cd5b6"
 dependencies = [
  "serde",
  "serde_json",
@@ -563,9 +561,9 @@ dependencies = [
 
 [[package]]
 name = "crust-plugin-sdk"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "61981e036859504d6d107e5c89ec6a6e31b5ed1e3e29fd7b1e4bacf569458624"
+checksum = "9ddbc9164aa28f2ecd3c164551e341343263d3651689132e03ebc0ef3f05ec88"
 dependencies = [
  "crust-config",
  "crust-inventory",
@@ -579,26 +577,27 @@ dependencies = [
 
 [[package]]
 name = "crust-recordstream"
-version = "0.1.3-dev"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e78c1cdbfea7ed49edf76912873876baf76ad814d2a81fdbb921c5cfd056781d"
 dependencies = [
  "crust-ipc",
  "crust-mseed",
  "crust-slink-proto",
- "rcgen",
  "rustls",
  "rustls-pemfile",
  "rustls-pki-types",
- "tempfile",
  "thiserror",
  "tokio",
  "tokio-rustls",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
 name = "crust-slink-proto"
-version = "0.1.3-dev"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bf0834d621b0ee963819dfcebaa89679da688ce9314bf15e5d52b8e20cdebc84"
 dependencies = [
  "crust-mseed",
  "serde",
@@ -1720,9 +1719,9 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.18"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkcs1"
@@ -2286,9 +2285,9 @@ checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 
 [[package]]
 name = "serde"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -2296,18 +2295,18 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",

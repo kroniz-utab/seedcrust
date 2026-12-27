@@ -11,7 +11,7 @@ workspace = true
 [dependencies]
 crust-config = { workspace = true }
 crust-marketplace = { workspace = true }
-crust-mseed = { path = "../../crates/crust-mseed" }
+crust-mseed = { workspace = true }
 ring = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
@@ -19,9 +19,9 @@ toml = { workspace = true }
 
 [dev-dependencies]
 axum = { workspace = true }
-crust-auth = { path = "../../crates/crust-auth" }
-crust-recordstream = { path = "../../crates/crust-recordstream" }
-crust-slink-proto = { path = "../../crates/crust-slink-proto" }
+crust-auth = { workspace = true }
+crust-recordstream = { workspace = true }
+crust-slink-proto = { workspace = true }
 crust-watcher = { path = "../../plugins/crust-watcher" }
 quick-xml = { workspace = true }
 rcgen = { workspace = true }

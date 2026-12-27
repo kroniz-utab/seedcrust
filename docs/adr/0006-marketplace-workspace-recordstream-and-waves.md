@@ -19,14 +19,15 @@ The `kroniz-utab/seedcrust` repository is structured as a single Cargo workspace
   - `Cargo.toml` — Workspace manifest enforcing `#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]`.
   - `NOTICE` — Apache-2.0 attribution for EarthScope `libmseed 3.1.11` translated algorithms.
   - `marketplace.toml` — Multi-plugin catalog named `"seedcrust"` defining `[bundles] acquisition = ["seedcrust", "crustarc", "crust-watcher"]`.
-  - `crates/crust-mseed/` — Pure synchronous `#![forbid(unsafe_code)]` miniSEED v2/v3 codec, `SourceId`, and `NsTime` (zero `tokio`).
-  - `crates/crust-slink-proto/` — Pure `#![forbid(unsafe_code)]` SeedLink v3.1 & FDSN v4.0 wire protocol codec and state machines.
-  - `crates/crust-recordstream/` — Reusable async `RecordStream` client (`shm://`, `slink://`, `slinks://`, `auto`) + shared `TOPIC_WAVEFORM` `WaveformEnvelope` framing + automatic SeedLink backfill on `ReadOutcome::OverrunGap`.
+  - `crust-mseed` — Pure synchronous `#![forbid(unsafe_code)]` miniSEED v2/v3 codec, `SourceId`, and `NsTime` (zero `tokio`).
+  - `crust-slink-proto` — Pure `#![forbid(unsafe_code)]` SeedLink v3.1 & FDSN v4.0 wire protocol codec and state machines.
+  - `crust-recordstream` — Reusable async `RecordStream` client (`shm://`, `slink://`, `slinks://`, `auto`) + shared `TOPIC_WAVEFORM` `WaveformEnvelope` framing + automatic SeedLink backfill on `ReadOutcome::OverrunGap`.
+  - *Superseded (#172):* these library crates no longer live in this repository. `crust-mseed` and `crust-slink-proto` come from `kroniz-utab/seedcrust-sdk`; `crust-recordstream`, `crust-auth`, and `crust-logging` come from `kroniz-utab/crustcomp-sdk`. All resolve from crates.io. Fix a crate in its SDK repository and release it first, then raise its version here. The C oracles stay in `rust/oracles/` and test the published crates.
   - `plugins/seedcrust/`, `plugins/crustarc/`, `plugins/crust-watcher/` — Independently installable Plugin binary crates, each co-located with `plugin.toml` and `defaults.toml`.
   - `rust/` — `$rust-anything` tracking artifacts (`MAP.md`, `DECISIONS.md`) and thin C oracle wrappers (`oracles/`).
   - `docs/` — Architecture plan (`PLAN.md`), ADRs (`adr/`), agent guidelines (`agents/`), and primary-source research (`research/`).
 - **CrustComP SDK Wiring & Runtime Stack**:
-  - Wire `crust-plugin-sdk`, `crust-ipc`, `crust-inventory`, and `crust-config` via relative path dependencies (`../crustcomp/crates/...`) during active `development`, switching to pinned git/tag refs before `nightly`/`stable` releases. *Superseded:* they now resolve from crates.io at `0.1.1`.
+  - Wire `crust-plugin-sdk`, `crust-ipc`, `crust-inventory`, and `crust-config` via relative path dependencies (`../crustcomp/crates/...`) during active `development`, switching to pinned git/tag refs before `nightly`/`stable` releases. *Superseded:* they now resolve from crates.io at the versions in the root `Cargo.toml`.
   - Standardize the `seedcrust` async Plugins and `crust-recordstream` on `tokio` (`rt-multi-thread`, `net`, `io-util`, `sync`, `time`, `signal`), `rustls` / `tokio-rustls`, and `axum` (for `crust-watcher`).
   - Host `crust_plugin_sdk::PluginRuntime::run()` on a dedicated OS thread per Plugin binary, forwarding `on_reload`, `on_assign_stations`, `on_unassign_stations`, `on_scope_filter`, and `on_shutdown` hooks into the Tokio runtime via channels.
 - **Manifest Capabilities & Distributed Topology**:
