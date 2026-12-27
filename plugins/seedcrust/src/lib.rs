@@ -26,6 +26,7 @@ use tokio::task::JoinHandle;
 
 use crate::config::SeedcrustConfig;
 use crate::drivers::DriverManager;
+use crate::drivers::health::SharedStatuses;
 use crate::ringbuffer::RingBuffer;
 use crate::scope::ScopeState;
 use crate::server::{
@@ -69,6 +70,31 @@ fn flush_new_records(ring: &RwLock<RingBuffer>) {
     }
 }
 
+/// Publishes the Driver health every second. `try_lock`: a reload holding the manager must not
+/// hold this up, nor shutdown; the last statuses stay until the next tick gets the lock.
+async fn run_health_checks(
+    manager: Arc<Mutex<DriverManager>>,
+    statuses: SharedStatuses,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    loop {
+        tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                let checked = manager.try_lock().map(|mut m| m.check(Instant::now()));
+                if let (Ok(next), Ok(mut guard)) = (checked, statuses.write()) {
+                    *guard = next;
+                }
+            }
+        }
+    }
+}
+
 /// Running `seedcrust` service instance exposing TCP/TLS addresses, Ringbuffer, `ScopeState`,
 /// `IngestPipeline`, and clean shutdown.
 pub struct SeedcrustService {
@@ -79,6 +105,8 @@ pub struct SeedcrustService {
     pub scope: ScopeState,
     pub runtime_snapshot: Arc<RwLock<SeedcrustRuntimeSnapshot>>,
     pub driver_manager: Arc<Mutex<DriverManager>>,
+    /// Driver health, refreshed every second.
+    pub driver_status: SharedStatuses,
     shutdown_tx: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
 }
@@ -159,7 +187,9 @@ impl SeedcrustService {
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
+        let driver_status = SharedStatuses::default();
         let server_state = ServerState {
+            drivers: Arc::clone(&driver_status),
             ring: Arc::clone(&ring),
             seq_rx: pipeline.subscribe_seq(),
             scope: scope.clone(),
@@ -220,6 +250,12 @@ impl SeedcrustService {
                 .map_err(|e| e.to_string())?,
         ));
 
+        tasks.push(tokio::spawn(run_health_checks(
+            Arc::clone(&driver_manager),
+            Arc::clone(&driver_status),
+            shutdown_rx.clone(),
+        )));
+
         // Start writeback of new records in small steps, instead of leaving the kernel to dump
         // them all when they expire.
         {
@@ -254,6 +290,7 @@ impl SeedcrustService {
             scope,
             runtime_snapshot,
             driver_manager,
+            driver_status,
             shutdown_tx,
             tasks,
         })

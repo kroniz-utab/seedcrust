@@ -89,3 +89,11 @@ Versions before the segmented ring stored one `ring.bin` file. It is no longer r
 ## `[drivers]`
 
 `channel_capacity` (default `4096`) plus the driver arrays `chain`, `mseedscan`, `mseedfifo` and `legacy_pipe`. Each entry's fields are documented in `plugins/seedcrust/src/config.rs`.
+
+### Driver health
+
+Every driver has a `quiet_warn_secs` field: how many seconds without a record before the driver counts as quiet (`0` turns the check off). It defaults to `600` for `chain` and to `0` for `mseedscan`, `mseedfifo` and `legacy_pipe`, which can legitimately sit idle.
+
+A driver that is not running (its task ended), or is quiet, logs one `WARN` when the problem starts and one `INFO` when it ends. While any driver has a problem the plugin reports `degraded` with the reason in `crustcomp status`. A SeedLink v4 `INFO CONNECTIONS` or `INFO ALL` request from a loopback client also returns a `drivers` array (`name`, `running`, `last_record`, `reconnects`, `last_error`, `problem`); other clients do not get the key.
+
+Two entries with the same `name` get a suffix (`chain`, `chain#2`, ...) so that each has its own status. A `chain` driver logs a repeated connect or stream error at most once per 10 minutes, and credentials are removed from the logged and reported errors.

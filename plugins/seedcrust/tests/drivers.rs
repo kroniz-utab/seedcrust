@@ -14,6 +14,7 @@ use seedcrust::config::{
 };
 use seedcrust::drivers::Driver;
 use seedcrust::drivers::chain::ChainDriver;
+use seedcrust::drivers::health::DriverStatus;
 use seedcrust::drivers::legacy_pipe::{
     LegacyPipeDriver, PLUGIN_FD, PLUGIN_HEADER_SIZE, PluginPacketHeader, PluginPacketType,
 };
@@ -144,6 +145,7 @@ async fn mseedfifo_driver_reads_v2_v3_and_survives_writer_eof() {
     cfg.ringbuffer.size_bytes = 64 * 1024;
     cfg.shm.enabled = false;
     cfg.drivers.mseedfifo.push(MseedFifoDriverConfig {
+        quiet_warn_secs: 0,
         name: "fifo1".into(),
         enabled: true,
         fifo_path: fifo_path.to_string_lossy().into_owned(),
@@ -586,6 +588,184 @@ fn chain_driver_warns_with_its_name_on_every_end() {
     assert_eq!(warnings, 2, "{stdout}");
 }
 
+/// Stdout of this test binary running only `test`: `log_structured` writes to the process stdout.
+fn run_in_child(test: &str) -> String {
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// SeedLink v4 server whose `AUTH` error echoes the password, like a careless real one.
+async fn spawn_echoing_auth_seedlink(password: &'static str) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((socket, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let (rd, mut wr) = socket.into_split();
+                let mut lines = tokio::io::BufReader::new(rd).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let reply = if line.starts_with("HELLO") {
+                        crust_slink_proto::HelloResponse {
+                            software: "SeedLink mock".into(),
+                            organization: "Test".into(),
+                            capabilities: vec!["SLPROTO:4.0".into()],
+                        }
+                        .to_wire()
+                    } else if line.starts_with("AUTH") {
+                        format!("ERROR AUTH bad login, password was {password}\r\n")
+                    } else {
+                        "OK\r\n".to_string()
+                    };
+                    if wr.write_all(reply.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+/// Child of [`chain_connect_errors_log_one_warning_and_never_the_password`].
+#[tokio::test]
+async fn child_chain_echoing_auth_error() {
+    let port = spawn_echoing_auth_seedlink("hunter2").await;
+    let mut driver = ChainDriver::new(ChainDriverConfig {
+        auth_user: "u".into(),
+        auth_password: "hunter2".into(),
+        protocol: "v4".into(),
+        ..ending_chain_config(port)
+    });
+    let (tx, _rx) = tokio::sync::mpsc::channel(4);
+    driver.start(tx).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let health = driver.health();
+    driver.stop().await.unwrap();
+    let err = health.last_error.expect("no last error");
+    assert!(err.contains("password was ***"), "{err}");
+}
+
+#[test]
+fn chain_connect_errors_log_one_warning_and_never_the_password() {
+    let stdout = run_in_child("child_chain_echoing_auth_error");
+    let warnings = stdout
+        .lines()
+        .filter(|l| l.contains("WARN") && l.contains("connect error"))
+        .count();
+    assert_eq!(warnings, 1, "{stdout}");
+    assert!(!stdout.contains("hunter2"), "{stdout}");
+}
+
+/// SeedLink v3 server for `XX_UP` that drops its first connection after the handshake. The second
+/// says nothing for 4 s, then sends a record every 200 ms.
+async fn spawn_dropping_then_silent_seedlink() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut dropped = false;
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = tokio::io::BufReader::new(socket);
+            let mut line = String::new();
+            while socket.read_line(&mut line).await.unwrap_or(0) > 0 && line != "END\r\n" {
+                let reply: &[u8] = match line.as_str() {
+                    "HELLO\r\n" => b"SeedLink v3.3 (mock)\r\nmock\r\n",
+                    _ => b"OK\r\n",
+                };
+                socket.write_all(reply).await.unwrap();
+                line.clear();
+            }
+            // An empty line is a port scanner, not the Driver.
+            if line.is_empty() || !std::mem::replace(&mut dropped, true) {
+                continue;
+            }
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            for tag in 1.. {
+                let mut frame = format!("SL{tag:06X}").into_bytes();
+                frame.extend(make_ms2("XX", "UP", "BHZ", tag));
+                if socket.write_all(&frame).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    });
+    port
+}
+
+async fn wait_for_status(
+    svc: &SeedcrustService,
+    what: &str,
+    ok: impl Fn(&DriverStatus) -> bool,
+) -> DriverStatus {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let found = svc.driver_status.read().unwrap().first().cloned();
+        if let Some(status) = found.filter(|s| ok(s)) {
+            return status;
+        }
+        assert!(Instant::now() < deadline, "driver never {what}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Child of [`a_silent_upstream_warns_once_and_its_recovery_is_logged`].
+#[tokio::test]
+async fn child_silent_upstream() {
+    let _fd_guard = FD_LOCK.read().await;
+    let dir = TempDir::new().unwrap();
+    let root = crust_config::CrustRoot::from_path(dir.path()).unwrap();
+    crust_config::init_root(&root).unwrap();
+    let port = spawn_dropping_then_silent_seedlink().await;
+    let mut cfg = SeedcrustConfig::default();
+    cfg.server.bind_addr = "127.0.0.1".to_string();
+    cfg.server.port = 0;
+    cfg.ringbuffer.size_bytes = 64 * 1024;
+    cfg.shm.enabled = false;
+    cfg.drivers.chain.push(ChainDriverConfig {
+        quiet_warn_secs: 1,
+        ..ending_chain_config(port)
+    });
+    let svc = SeedcrustService::start(cfg, &root, None).await.unwrap();
+
+    let quiet = wait_for_status(&svc, "went quiet", |s| s.problem.is_some()).await;
+    assert!(quiet.running && quiet.last_record.is_none(), "{quiet:?}");
+    let back = wait_for_status(&svc, "recovered", |s| {
+        s.last_record.is_some() && s.problem.is_none()
+    })
+    .await;
+    assert_eq!(back.reconnects, 1, "{back:?}");
+    assert!(
+        back.last_error.is_some(),
+        "the dropped connection: {back:?}"
+    );
+    svc.shutdown().await;
+}
+
+#[test]
+fn a_silent_upstream_warns_once_and_its_recovery_is_logged() {
+    let stdout = run_in_child("child_silent_upstream");
+    let count = |level: &str, text: &str| {
+        stdout
+            .lines()
+            .filter(|l| l.contains(level) && l.contains("driver 'ending'") && l.contains(text))
+            .count()
+    };
+    assert_eq!(count("WARN", "no record"), 1, "{stdout}");
+    assert_eq!(count("INFO", "recovered"), 1, "{stdout}");
+}
+
 #[tokio::test]
 async fn legacy_pipe_driver_ingests_fd63_mseed_log_and_rejects_raw_cleanly() {
     let _fd_guard = FD_LOCK.read().await;
@@ -662,6 +842,7 @@ async fn legacy_pipe_driver_ingests_fd63_mseed_log_and_rejects_raw_cleanly() {
     cfg.ringbuffer.size_bytes = 64 * 1024;
     cfg.shm.enabled = false;
     cfg.drivers.legacy_pipe.push(LegacyPipeDriverConfig {
+        quiet_warn_secs: 0,
         name: "leg1".into(),
         enabled: true,
         command: "/bin/bash".into(),
@@ -819,6 +1000,7 @@ async fn legacy_pipe_driver_survives_read_fd_63() {
     }
 
     let cfg = LegacyPipeDriverConfig {
+        quiet_warn_secs: 0,
         name: "leg63".into(),
         enabled: true,
         command: "/bin/bash".into(),
@@ -993,6 +1175,7 @@ async fn start_pid_driver_service(
 
 fn pid_driver_config(pid_file: &std::path::Path, sleep_secs: u32) -> LegacyPipeDriverConfig {
     LegacyPipeDriverConfig {
+        quiet_warn_secs: 0,
         name: "pid".into(),
         enabled: true,
         command: "/bin/sh".into(),

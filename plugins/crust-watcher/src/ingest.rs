@@ -232,14 +232,26 @@ pub async fn poll_info_on_stream(
     Ok(())
 }
 
-/// Connect to `endpoint` and perform a single `INFO` poll cycle.
+/// The endpoint for the next poll. Credentials mean nothing to a v3 server, and the SDK warns
+/// about them on every new stream; so after a poll that negotiated v3 they are left out. `last`
+/// is `None` after an error, and an error or a v4 result sends them again.
+pub fn endpoint_for_poll(ep: &SeedLinkEndpoint, last: Option<ProtocolVersion>) -> SeedLinkEndpoint {
+    let mut next = ep.clone();
+    if last == Some(ProtocolVersion::V3_1) {
+        next.auth = None;
+    }
+    next
+}
+
+/// Connect to `endpoint` and perform a single `INFO` poll cycle; returns the protocol it
+/// negotiated.
 pub async fn poll_seedlink_once(
     endpoint: &SeedLinkEndpoint,
     target: &TargetConfig,
     io_timeout: Duration,
     fetch_gaps: bool,
     store: &SharedStore,
-) -> Result<(), String> {
+) -> Result<Option<ProtocolVersion>, String> {
     let mut cfg = RecordStreamConfig::new(StreamEndpoint::SeedLink(endpoint.clone()), Vec::new());
     cfg.io_timeout = io_timeout;
     cfg.user_agent = format!("crust-watcher/{}", env!("CARGO_PKG_VERSION"));
@@ -249,9 +261,10 @@ pub async fn poll_seedlink_once(
         .map_err(|_| format!("connect to {} timed out", endpoint.socket_addr_str()))?
         .map_err(|e| format!("connect to {} failed: {e}", endpoint.socket_addr_str()))?;
 
+    let version = stream.protocol_version();
     let res = poll_info_on_stream(&mut stream, target, fetch_gaps, store).await;
     stream.close().await;
-    res
+    res.map(|()| version)
 }
 
 /// Run periodic INFO polling and optional live header streaming for one target until shutdown.
@@ -303,6 +316,7 @@ pub async fn run_target_loop(
         return;
     };
     let mut ticker = interval(Duration::from_secs(interval_secs));
+    let mut last_version = None;
     loop {
         tokio::select! {
             _ = shutdown_rx.changed() => {
@@ -314,10 +328,12 @@ pub async fn run_target_loop(
                 if *shutdown_rx.borrow() {
                     break;
                 }
+                let ep = endpoint_for_poll(&sl_ep, last_version);
                 let res = tokio::select! {
                     _ = shutdown_rx.changed() => break,
-                    r = poll_seedlink_once(&sl_ep, &target, io_timeout, polling.fetch_gaps, &store) => r,
+                    r = poll_seedlink_once(&ep, &target, io_timeout, polling.fetch_gaps, &store) => r,
                 };
+                last_version = res.as_ref().ok().copied().flatten();
                 if let Err(err) = res {
                     log_structured(
                         "WARN",
@@ -354,6 +370,7 @@ async fn run_live_and_poll_loop(
 ) {
     let mut ticker = interval(Duration::from_secs(interval_secs));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_version = None;
 
     loop {
         if *shutdown_rx.borrow() {
@@ -429,10 +446,12 @@ async fn run_live_and_poll_loop(
                 _ = ticker.tick() => {
                     if is_shm {
                         if let Some(sl_ep) = &info_endpoint {
+                            let ep = endpoint_for_poll(sl_ep, last_version);
                             let res = tokio::select! {
                                 _ = wait_for_shutdown(&mut shutdown_rx) => return,
-                                r = poll_seedlink_once(sl_ep, &target, io_timeout, fetch_gaps, &store) => r,
+                                r = poll_seedlink_once(&ep, &target, io_timeout, fetch_gaps, &store) => r,
                             };
+                            last_version = res.as_ref().ok().copied().flatten();
                             if let Err(e) = res {
                                 log_structured("WARN", PLUGIN_NAME, &format!("target '{}': {e}", target.name));
                             }
@@ -533,5 +552,20 @@ pub fn flush_if_dirty(state_path: &Path, store: &SharedStore) {
         if let Ok(mut guard) = store.write() {
             guard.dirty = true;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn credentials_are_left_out_only_after_a_v3_poll() {
+        let mut ep = SeedLinkEndpoint::plaintext("127.0.0.1", 18000);
+        ep.auth = Some(AuthCredentials::Jwt("tok".into()));
+        let has_auth = |last| endpoint_for_poll(&ep, last).auth.is_some();
+        assert!(has_auth(None), "first poll and after an error");
+        assert!(has_auth(Some(ProtocolVersion::V4_0)));
+        assert!(!has_auth(Some(ProtocolVersion::V3_1)));
     }
 }

@@ -23,6 +23,7 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::auth::{AuthIdentity, Authenticator};
 use crate::config::{AuthConfig, SeedcrustConfig};
+use crate::drivers::health::SharedStatuses;
 use crate::info::{
     ConnectionInfo, ServerMetadata, build_cat_response, build_v3_info_xml, build_v4_info_json,
 };
@@ -105,6 +106,7 @@ pub struct ServerState {
     pub per_ip: PerIpCounts,
     pub next_conn_id: Arc<AtomicU64>,
     pub started_iso: String,
+    pub drivers: SharedStatuses,
 }
 
 #[derive(Clone)]
@@ -188,6 +190,7 @@ impl SeedcrustRuntimeSnapshot {
             organization: self.organization.clone(),
             started_iso: started_iso.to_string(),
             capabilities: caps,
+            drivers: None,
         }
     }
 }
@@ -673,7 +676,7 @@ async fn handle_client_stream<S>(
                     }
                     ServerAction::SendInfo { level, filter } => {
                         let cur_snap = current_snapshot(&state, &snapshot);
-                        let meta = cur_snap
+                        let mut meta = cur_snap
                             .metadata(&state.started_iso, cur_snap.login_allowed(tls, peer));
                         // CONNECTIONS rows carry transport host, port and user agent: only a
                         // loopback peer gets them, so a remote caller cannot fingerprint other
@@ -690,6 +693,10 @@ async fn handle_client_stream<S>(
                             } else {
                                 Vec::new()
                             };
+                        // Driver health follows the same rule as the connection rows.
+                        if peer.ip().to_canonical().is_loopback() {
+                            meta.drivers = state.drivers.read().ok().map(|g| g.clone());
+                        }
                         let (scope, auth, who) =
                             (state.scope.clone(), cur_snap.auth.clone(), identity.clone());
                         let protocol = session.protocol;
@@ -1444,6 +1451,7 @@ mod auth_line_tests {
                 connections: Arc::new(RwLock::new(BTreeMap::new())),
                 next_conn_id: Arc::new(AtomicU64::new(1)),
                 started_iso: "2026-01-01T00:00:00Z".to_string(),
+                drivers: Arc::default(),
                 per_ip: Arc::default(),
             },
             shutdown_tx,
@@ -1764,6 +1772,7 @@ mod auth_failure_tests {
                 connections: Arc::default(),
                 next_conn_id: Arc::new(AtomicU64::new(1)),
                 started_iso: current_utc_iso(),
+                drivers: Arc::default(),
                 per_ip: Arc::default(),
             },
             shutdown: watch::channel(false).0,
@@ -2034,6 +2043,14 @@ mod info_connections_tests {
             connections: seeded_registry(),
             next_conn_id: Arc::new(AtomicU64::new(1)),
             started_iso: "2024-01-01T00:00:00Z".to_string(),
+            drivers: Arc::new(RwLock::new(vec![crate::drivers::health::DriverStatus {
+                name: "up1".into(),
+                running: true,
+                last_record: Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(86_400)),
+                reconnects: 3,
+                last_error: Some("refused".into()),
+                problem: None,
+            }])),
             per_ip: Arc::default(),
         };
         Fixture {
@@ -2266,6 +2283,41 @@ mod info_connections_tests {
                 return String::from_utf8(xml).unwrap();
             }
         }
+    }
+
+    #[tokio::test]
+    async fn info_shows_driver_health_to_loopback_peers_only() {
+        let fx = fixture(&SeedcrustConfig::default(), &["OPEN"]).await;
+        let loopback: SocketAddr = "127.0.0.1:5555".parse().unwrap();
+        let remote: SocketAddr = "192.0.2.10:5555".parse().unwrap();
+
+        let mut lb = spawn_session(&fx, loopback, 1).0;
+        lb.write_all(b"SLPROTO 4.0\r\nINFO CONNECTIONS\r\n")
+            .await
+            .unwrap();
+        read_ok(&mut lb, 1).await;
+        let lb_json = read_v4_json(&mut lb).await;
+        assert_eq!(
+            lb_json["drivers"],
+            serde_json::json!([{
+                "name": "up1",
+                "running": true,
+                "last_record": "1970-01-02T00:00:00Z",
+                "reconnects": 3,
+                "last_error": "refused",
+                "problem": null,
+            }]),
+            "{lb_json}"
+        );
+        lb.write_all(b"INFO STREAMS\r\n").await.unwrap();
+        assert!(read_v4_json(&mut lb).await.get("drivers").is_none());
+
+        let mut rm = spawn_session(&fx, remote, 2).0;
+        rm.write_all(b"SLPROTO 4.0\r\nINFO ALL\r\n").await.unwrap();
+        read_ok(&mut rm, 1).await;
+        let rm_json = read_v4_json(&mut rm).await;
+        assert!(rm_json.get("drivers").is_none(), "{rm_json}");
+        assert!(!rm_json.to_string().contains("up1"));
     }
 
     #[tokio::test]
