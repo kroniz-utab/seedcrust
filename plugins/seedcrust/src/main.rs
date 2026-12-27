@@ -1,6 +1,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use clap::Parser;
 use crust_config::{CliOverride, CrustRoot, ResolveRequest, resolve_config};
@@ -10,6 +11,7 @@ use tokio::sync::mpsc;
 use crust_logging::{extract_logging_level, init_daemon_tracing};
 use seedcrust::SeedcrustService;
 use seedcrust::config::SeedcrustConfig;
+use seedcrust::drivers::health::{SharedStatuses, degraded_text};
 use seedcrust::scope::ScopeState;
 
 const DEFAULT_PLUGIN_NAME: &str = "seedcrust";
@@ -39,6 +41,7 @@ struct SeedcrustHooks {
     plugin_name: String,
     tx: mpsc::UnboundedSender<ControlEvent>,
     scope: ScopeState,
+    drivers: SharedStatuses,
 }
 
 impl PluginHooks for SeedcrustHooks {
@@ -88,6 +91,10 @@ impl PluginHooks for SeedcrustHooks {
             &format!("updated scope filter with {} rule(s)", rules.len()),
         );
         Ok(())
+    }
+
+    fn degraded(&self) -> Option<String> {
+        degraded_text(&self.drivers.read().ok()?)
     }
 
     fn on_shutdown(&mut self) {
@@ -153,6 +160,7 @@ fn run() -> Result<(), String> {
         plugin_name: plugin_name.clone(),
         tx: ev_tx,
         scope: service.scope.clone(),
+        drivers: Arc::clone(&service.driver_status),
     };
 
     let mut runtime = PluginRuntime::with_hooks(ctx, Box::new(hooks)).map_err(|e| e.to_string())?;

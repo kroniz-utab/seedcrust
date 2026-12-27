@@ -1,11 +1,14 @@
 pub mod chain;
+pub mod health;
 pub mod legacy_pipe;
 pub mod mseedfifo;
 pub mod mseedscan;
 
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Instant, SystemTime};
 
 use crust_plugin_sdk::log_structured;
 use thiserror::Error;
@@ -13,6 +16,7 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 
 use crate::config::{DriversConfig, SeedcrustConfig};
 use crate::shm::IngestPipeline;
+use health::{DriverHealth, DriverStatus, ProblemKind};
 
 pub type DriverFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -44,6 +48,34 @@ pub trait Driver: Send + Sync {
     fn is_running(&self) -> bool {
         true
     }
+    /// Seconds without a record before the Driver counts as quiet (`0` = never).
+    fn quiet_warn_secs(&self) -> u64 {
+        0
+    }
+    /// Reconnect count and last error; a Driver that does not track them reports none.
+    fn health(&self) -> DriverHealth {
+        DriverHealth::default()
+    }
+}
+
+/// When a record arrived: monotonic for the quiet check, wall clock to show.
+type RecordTime = (Instant, SystemTime);
+
+/// Health bookkeeping of one running Driver.
+struct Watch {
+    started: Instant,
+    problem: Option<ProblemKind>,
+}
+
+/// `name` if still free, else `name#2`, `name#3`, ... so that every Driver has its own record time.
+fn unique_name(used: &mut HashSet<String>, name: &str) -> String {
+    let mut candidate = name.to_string();
+    let mut n = 1;
+    while !used.insert(candidate.clone()) {
+        n += 1;
+        candidate = format!("{name}#{n}");
+    }
+    candidate
 }
 
 /// Orchestrates all enabled acquisition Drivers feeding a bounded channel into [`IngestPipeline`].
@@ -55,6 +87,9 @@ pub struct DriverManager {
     stop_tx: Option<oneshot::Sender<()>>,
     /// Driver config the running `drivers` were started from (`None` after a failed respawn).
     applied: Option<DriversConfig>,
+    /// Time of the last record per Driver name, written by the ingest thread.
+    last_records: Arc<StdMutex<HashMap<String, RecordTime>>>,
+    watches: HashMap<String, Watch>,
 }
 
 impl DriverManager {
@@ -69,8 +104,13 @@ impl DriverManager {
         // Its own thread: an append can stall on the disk under the ring lock, which would freeze
         // a Tokio worker. Not the blocking pool either: dropping the runtime waits for that.
         let runtime = tokio::runtime::Handle::current();
+        let last_records: Arc<StdMutex<HashMap<String, RecordTime>>> = Arc::default();
+        let noted = Arc::clone(&last_records);
         let consume = async move {
             let ingest = |pkt: IngestedPacket| {
+                if let Ok(mut times) = noted.lock() {
+                    times.insert(pkt.driver_name.clone(), (Instant::now(), SystemTime::now()));
+                }
                 if let Err(err) = pipeline.ingest_record(&pkt.raw_mseed) {
                     log_structured(
                         "WARN",
@@ -105,6 +145,8 @@ impl DriverManager {
             ingest_thread: Some(ingest_thread),
             stop_tx: Some(stop_tx),
             applied: None,
+            last_records,
+            watches: HashMap::new(),
         };
         mgr.spawn_configured_drivers(config).await?;
         mgr.applied = Some(config.drivers.clone());
@@ -115,38 +157,85 @@ impl DriverManager {
         &mut self,
         config: &SeedcrustConfig,
     ) -> Result<(), DriverError> {
+        let mut used = HashSet::new();
         for cfg in &config.drivers.chain {
             if cfg.enabled && !cfg.endpoint.trim().is_empty() {
-                let mut drv: Box<dyn Driver> = Box::new(chain::ChainDriver::new(cfg.clone()));
-                drv.start(self.tx.clone()).await?;
-                self.drivers.push(drv);
+                let mut cfg = cfg.clone();
+                cfg.name = unique_name(&mut used, &cfg.name);
+                self.start_driver(Box::new(chain::ChainDriver::new(cfg)))
+                    .await?;
             }
         }
         for cfg in &config.drivers.mseedscan {
             if cfg.enabled && !cfg.dirs.is_empty() {
-                let mut drv: Box<dyn Driver> =
-                    Box::new(mseedscan::MseedScanDriver::new(cfg.clone()));
-                drv.start(self.tx.clone()).await?;
-                self.drivers.push(drv);
+                let mut cfg = cfg.clone();
+                cfg.name = unique_name(&mut used, &cfg.name);
+                self.start_driver(Box::new(mseedscan::MseedScanDriver::new(cfg)))
+                    .await?;
             }
         }
         for cfg in &config.drivers.mseedfifo {
             if cfg.enabled && !cfg.fifo_path.trim().is_empty() {
-                let mut drv: Box<dyn Driver> =
-                    Box::new(mseedfifo::MseedFifoDriver::new(cfg.clone()));
-                drv.start(self.tx.clone()).await?;
-                self.drivers.push(drv);
+                let mut cfg = cfg.clone();
+                cfg.name = unique_name(&mut used, &cfg.name);
+                self.start_driver(Box::new(mseedfifo::MseedFifoDriver::new(cfg)))
+                    .await?;
             }
         }
         for cfg in &config.drivers.legacy_pipe {
             if cfg.enabled && !cfg.command.trim().is_empty() {
-                let mut drv: Box<dyn Driver> =
-                    Box::new(legacy_pipe::LegacyPipeDriver::new(cfg.clone()));
-                drv.start(self.tx.clone()).await?;
-                self.drivers.push(drv);
+                let mut cfg = cfg.clone();
+                cfg.name = unique_name(&mut used, &cfg.name);
+                self.start_driver(Box::new(legacy_pipe::LegacyPipeDriver::new(cfg)))
+                    .await?;
             }
         }
         Ok(())
+    }
+
+    async fn start_driver(&mut self, mut drv: Box<dyn Driver>) -> Result<(), DriverError> {
+        drv.start(self.tx.clone()).await?;
+        self.drivers.push(drv);
+        Ok(())
+    }
+
+    /// One health tick: log problem episodes and return the status of every Driver.
+    pub fn check(&mut self, now: Instant) -> Vec<DriverStatus> {
+        let records = self
+            .last_records
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let mut statuses = Vec::new();
+        for drv in &self.drivers {
+            let name = drv.name().to_string();
+            let watch = self.watches.entry(name.clone()).or_insert(Watch {
+                started: now,
+                problem: None,
+            });
+            let last_record = records.get(&name).copied();
+            let since = last_record.map_or(watch.started, |(at, _)| at);
+            let quiet_for = now.saturating_duration_since(since);
+            let running = drv.is_running();
+            let kind = health::assess(running, quiet_for, drv.quiet_warn_secs());
+            if let Some((level, msg)) = health::transition(&name, watch.problem, kind, quiet_for) {
+                log_structured(level, "seedcrust", &msg);
+            }
+            watch.problem = kind;
+            let DriverHealth {
+                reconnects,
+                last_error,
+            } = drv.health();
+            statuses.push(DriverStatus {
+                name,
+                running,
+                last_record: last_record.map(|(_, wall)| wall),
+                reconnects,
+                last_error,
+                problem: kind.map(|k| health::problem_text(k, quiet_for)),
+            });
+        }
+        statuses
     }
 
     pub async fn reload(&mut self, config: &SeedcrustConfig) -> Result<(), DriverError> {
@@ -186,6 +275,10 @@ impl DriverManager {
             }
         }
         self.drivers.clear();
+        self.watches.clear();
+        if let Ok(mut times) = self.last_records.lock() {
+            times.clear();
+        }
     }
 }
 
@@ -290,8 +383,83 @@ mod tests {
             ingest_thread: None,
             stop_tx: None,
             applied: Some(config.drivers.clone()),
+            last_records: Arc::default(),
+            watches: HashMap::new(),
         };
         mgr.reload(&config).await.unwrap();
         assert!(stopped.load(Ordering::SeqCst), "dead driver was kept");
+    }
+
+    /// Running, but never reports a record unless the test sends one as "test".
+    struct QuietDriver;
+
+    impl Driver for QuietDriver {
+        fn name(&self) -> &str {
+            "test"
+        }
+        fn start(
+            &mut self,
+            _: mpsc::Sender<IngestedPacket>,
+        ) -> DriverFuture<'_, Result<(), DriverError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn stop(&mut self) -> DriverFuture<'_, Result<(), DriverError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn quiet_warn_secs(&self) -> u64 {
+            1
+        }
+    }
+
+    #[tokio::test]
+    async fn a_finished_driver_is_reported_not_running_without_a_reload() {
+        let (tx, _rx) = mpsc::channel(1);
+        let mut mgr = DriverManager {
+            tx,
+            drivers: vec![Box::new(DeadDriver(Arc::default()))],
+            ingest_thread: None,
+            stop_tx: None,
+            applied: None,
+            last_records: Arc::default(),
+            watches: HashMap::new(),
+        };
+        let statuses = mgr.check(Instant::now());
+        assert!(!statuses[0].running);
+        assert_eq!(statuses[0].problem.as_deref(), Some("not running"));
+        let text = health::degraded_text(&statuses).unwrap();
+        assert!(
+            text.contains("dead") && text.contains("not running"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_quiet_driver_is_a_problem_until_a_record_arrives() {
+        let (_dir, _pipeline, mut mgr) = manager().await;
+        mgr.drivers.push(Box::new(QuietDriver));
+        let t0 = Instant::now();
+        assert_eq!(mgr.check(t0)[0].problem, None);
+        let later = t0 + std::time::Duration::from_secs(2);
+        let quiet = &mgr.check(later)[0];
+        assert!(quiet.running && quiet.last_record.is_none());
+        assert!(quiet.problem.as_deref().unwrap().contains("no record"));
+
+        mgr.tx.send(packet()).await.unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while mgr.check(Instant::now())[0].last_record.is_none() {
+            assert!(std::time::Instant::now() < deadline, "record never noted");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(mgr.check(Instant::now())[0].problem, None);
+    }
+
+    #[test]
+    fn duplicate_driver_names_get_unique_suffixes() {
+        let mut used = HashSet::new();
+        let names: Vec<String> = ["chain", "chain", "chain", "other"]
+            .iter()
+            .map(|n| unique_name(&mut used, n))
+            .collect();
+        assert_eq!(names, ["chain", "chain#2", "chain#3", "other"]);
     }
 }

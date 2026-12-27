@@ -5,6 +5,7 @@ use crust_slink_proto::{InfoLevel, glob_match, v3_wire_seq};
 use serde_json::json;
 
 use crate::auth::{AuthIdentity, Authenticator};
+use crate::drivers::health::DriverStatus;
 use crate::ringbuffer::{RingBuffer, StationRingStats};
 use crate::scope::{ScopeState, VisibleStationMeta, split_net_sta};
 
@@ -14,6 +15,8 @@ pub struct ServerMetadata {
     pub organization: String,
     pub started_iso: String,
     pub capabilities: Vec<String>,
+    /// Driver health for `INFO CONNECTIONS` / `INFO ALL`: set for loopback callers only.
+    pub drivers: Option<Vec<DriverStatus>>,
 }
 
 /// Active client connection metadata reported in `INFO CONNECTIONS` / `INFO ALL`.
@@ -275,9 +278,32 @@ pub fn build_v4_info_json(
             "connections".to_string(),
             serde_json::Value::Array(conns_json),
         );
+        if let Some(drivers) = &meta.drivers {
+            obj.insert("drivers".to_string(), drivers_json(drivers));
+        }
     }
 
     serde_json::to_vec(&serde_json::Value::Object(obj)).unwrap_or_else(|_| b"{}".to_vec())
+}
+
+fn system_time_iso(t: std::time::SystemTime) -> Option<String> {
+    let since = t.duration_since(std::time::UNIX_EPOCH).ok()?;
+    let ns = NsTime::from_unix_secs(i64::try_from(since.as_secs()).ok()?, since.subsec_nanos());
+    ns.ok().map(format_iso_z)
+}
+
+fn drivers_json(drivers: &[DriverStatus]) -> serde_json::Value {
+    let rows = drivers.iter().map(|d| {
+        json!({
+            "name": d.name,
+            "running": d.running,
+            "last_record": d.last_record.and_then(system_time_iso),
+            "reconnects": d.reconnects,
+            "last_error": d.last_error,
+            "problem": d.problem,
+        })
+    });
+    serde_json::Value::Array(rows.collect())
 }
 
 fn format_v4_stream_id(network: &str, station: &str, location: &str, channel: &str) -> String {

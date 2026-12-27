@@ -230,6 +230,8 @@ impl Default for DriversConfig {
 #[serde(default)]
 pub struct ChainDriverConfig {
     pub name: String,
+    /// Warn when no record arrived for this many seconds (`0` = off).
+    pub quiet_warn_secs: u64,
     pub enabled: bool,
     pub endpoint: String,
     pub stations: Vec<String>,
@@ -250,6 +252,7 @@ impl Default for ChainDriverConfig {
     fn default() -> Self {
         Self {
             name: "chain".to_string(),
+            quiet_warn_secs: 600,
             enabled: true,
             endpoint: String::new(),
             stations: Vec::new(),
@@ -272,6 +275,8 @@ impl Default for ChainDriverConfig {
 #[serde(default)]
 pub struct MseedScanDriverConfig {
     pub name: String,
+    /// Warn when no record arrived for this many seconds (`0` = off).
+    pub quiet_warn_secs: u64,
     pub enabled: bool,
     pub dirs: Vec<String>,
     pub max_recursion: usize,
@@ -290,6 +295,7 @@ impl Default for MseedScanDriverConfig {
     fn default() -> Self {
         Self {
             name: "mseedscan".to_string(),
+            quiet_warn_secs: 0,
             enabled: true,
             dirs: Vec::new(),
             max_recursion: 3,
@@ -310,6 +316,8 @@ impl Default for MseedScanDriverConfig {
 #[serde(default)]
 pub struct MseedFifoDriverConfig {
     pub name: String,
+    /// Warn when no record arrived for this many seconds (`0` = off).
+    pub quiet_warn_secs: u64,
     pub enabled: bool,
     pub fifo_path: String,
     pub create_fifo: bool,
@@ -320,6 +328,7 @@ impl Default for MseedFifoDriverConfig {
     fn default() -> Self {
         Self {
             name: "mseedfifo".to_string(),
+            quiet_warn_secs: 0,
             enabled: true,
             fifo_path: String::new(),
             create_fifo: true,
@@ -332,6 +341,8 @@ impl Default for MseedFifoDriverConfig {
 #[serde(default)]
 pub struct LegacyPipeDriverConfig {
     pub name: String,
+    /// Warn when no record arrived for this many seconds (`0` = off).
+    pub quiet_warn_secs: u64,
     pub enabled: bool,
     pub command: String,
     pub args: Vec<String>,
@@ -344,6 +355,7 @@ impl Default for LegacyPipeDriverConfig {
     fn default() -> Self {
         Self {
             name: "legacy_pipe".to_string(),
+            quiet_warn_secs: 0,
             // Opt-in only per ADR-0004
             enabled: false,
             command: String::new(),
