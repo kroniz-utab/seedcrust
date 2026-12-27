@@ -7,9 +7,9 @@ license.workspace = true
 publish = false
 
 [dev-dependencies]
-crust-mseed = { path = "../../../crates/crust-mseed" }
-crust-recordstream = { path = "../../../crates/crust-recordstream" }
-crust-slink-proto = { path = "../../../crates/crust-slink-proto" }
+crust-mseed = { workspace = true }
+crust-recordstream = { workspace = true }
+crust-slink-proto = { workspace = true }
 tempfile = { workspace = true }
 
 [build-dependencies]

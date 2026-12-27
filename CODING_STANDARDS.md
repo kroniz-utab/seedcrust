@@ -12,7 +12,7 @@ All code, tests, documentation, and commit artifacts across `kroniz-utab/seedcru
 ## 2. Rust Safety, Error Handling & Lints
 
 - Workspace enforces Rust edition `2024`, `clippy::unwrap_used = "deny"`, `clippy::expect_used = "deny"`, and `unsafe_code = "deny"` (with `clippy.toml` allowing `.unwrap()`/`.expect()` inside `#[cfg(test)]` test code only).
-- Pure-Rust library crates (`crates/*`) and `plugins/crust-fdsnws` MUST declare `#![forbid(unsafe_code)]` and `[lints] workspace = true`.
+- `plugins/crust-fdsnws` MUST declare `#![forbid(unsafe_code)]` and `[lints] workspace = true`. The shared library crates come from crates.io; fix them in `crustcomp-sdk` or `seedcrust-sdk` first (ADR-0006).
 - Never use `.unwrap()`, `.expect()`, or `panic!()` in non-test production paths; define domain error enums with `thiserror` and propagate `Result`.
 - Keep functions small, cohesive, and shallowly nested; avoid duplicating logic across handlers or drivers.
 

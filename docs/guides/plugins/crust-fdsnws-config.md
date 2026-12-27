@@ -2,7 +2,7 @@
 
 User configuration overrides for `crust-fdsnws` live at `$CRUSTCOMP_ROOT/etc/plugins/crust-fdsnws.toml` (Layer 3 of CrustComP's 6-layer TOML config resolution, layered over `plugins/crust-fdsnws/defaults.toml` and `etc/global.toml`, and optionally overridden at startup via `--set KEY=VALUE`).
 
-All fields below are verified directly from `plugins/crust-fdsnws/src/config.rs`, `crates/crust-auth/src/config.rs`, `plugins/crust-fdsnws/defaults.toml`, `plugins/crust-fdsnws/src/runtime.rs`, and `crates/crust-logging/src/lib.rs`.
+All fields below are verified directly from `plugins/crust-fdsnws/src/config.rs`, the `crust-auth` crate, `plugins/crust-fdsnws/defaults.toml`, `plugins/crust-fdsnws/src/runtime.rs`, and the `crust-logging` crate.
 
 > **Important Deserialization Behavior (`serde`):**
 > - Every config struct (`FdsnwsConfig`, `HttpConfig`, `TlsConfig`, `ServicesConfig`, `ArchiveConfig`, `IndexConfig`, `RealtimeConfig`, `InventoryConfig`, `EventsConfig`, `AuthConfig`, `UserPassEntry`, `LimitsConfig`, `MetricsConfig`, `LoggingConfig`) uses `#[serde(default)]` **without** `#[serde(deny_unknown_fields)]` so global `[node]`, `[cluster]`, and `[ipc]` tables in `etc/global.toml` pass through cleanly.
@@ -150,7 +150,7 @@ All fields below are verified directly from `plugins/crust-fdsnws/src/config.rs`
 
 ---
 
-## 10. `[auth]` & `[[auth.users]]` — Shared Authentication (`crates/crust-auth`)
+## 10. `[auth]` & `[[auth.users]]` — Shared Authentication (`crust-auth`)
 
 | Key | Type | Valid Values | `defaults.toml` | Rust `Default` | Status | Reload Live? | Description & Validation |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :--- |

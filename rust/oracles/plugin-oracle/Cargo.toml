@@ -7,7 +7,7 @@ license.workspace = true
 publish = false
 
 [dev-dependencies]
-crust-mseed = { path = "../../../crates/crust-mseed" }
+crust-mseed = { workspace = true }
 libc = { workspace = true }
 seedcrust = { path = "../../../plugins/seedcrust" }
 tempfile = { workspace = true }
