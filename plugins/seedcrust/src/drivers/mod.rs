@@ -14,7 +14,7 @@ use crust_plugin_sdk::log_structured;
 use thiserror::Error;
 use tokio::sync::{Mutex, mpsc, oneshot};
 
-use crate::config::{DriversConfig, SeedcrustConfig};
+use crate::config::{ChainDriverConfig, DriversConfig, MseedFifoDriverConfig, SeedcrustConfig};
 use crate::shm::IngestPipeline;
 use health::{DriverHealth, DriverStatus, ProblemKind};
 
@@ -76,6 +76,95 @@ fn unique_name(used: &mut HashSet<String>, name: &str) -> String {
         candidate = format!("{name}#{n}");
     }
     candidate
+}
+
+/// Prefixes a config error with the Driver it belongs to.
+fn named(kind: &str, name: &str, err: DriverError) -> DriverError {
+    match err {
+        DriverError::InvalidConfig(msg) => {
+            DriverError::InvalidConfig(format!("{kind} driver '{name}': {msg}"))
+        }
+        other => other,
+    }
+}
+
+fn is_chain_enabled(cfg: &ChainDriverConfig) -> bool {
+    cfg.enabled && !cfg.endpoint.trim().is_empty()
+}
+
+fn is_fifo_enabled(cfg: &MseedFifoDriverConfig) -> bool {
+    cfg.enabled && !cfg.fifo_path.trim().is_empty()
+}
+
+/// Not yet started Drivers for every enabled entry, in start order, with unique names.
+fn configured_drivers(drivers: &DriversConfig) -> Vec<Box<dyn Driver>> {
+    fn add<C: Clone, D: Driver + 'static>(
+        out: &mut Vec<Box<dyn Driver>>,
+        used: &mut HashSet<String>,
+        cfgs: &[C],
+        on: impl Fn(&C) -> bool,
+        name: impl Fn(&mut C) -> &mut String,
+        make: impl Fn(C) -> D,
+    ) {
+        for cfg in cfgs.iter().filter(|c| on(c)) {
+            let mut cfg = cfg.clone();
+            let unique = unique_name(used, name(&mut cfg));
+            *name(&mut cfg) = unique;
+            out.push(Box::new(make(cfg)));
+        }
+    }
+    let (mut out, mut used) = (Vec::new(), HashSet::new());
+    add(
+        &mut out,
+        &mut used,
+        &drivers.chain,
+        is_chain_enabled,
+        |c| &mut c.name,
+        chain::ChainDriver::new,
+    );
+    add(
+        &mut out,
+        &mut used,
+        &drivers.mseedscan,
+        |c| c.enabled && !c.dirs.is_empty(),
+        |c| &mut c.name,
+        mseedscan::MseedScanDriver::new,
+    );
+    add(
+        &mut out,
+        &mut used,
+        &drivers.mseedfifo,
+        is_fifo_enabled,
+        |c| &mut c.name,
+        mseedfifo::MseedFifoDriver::new,
+    );
+    add(
+        &mut out,
+        &mut used,
+        &drivers.legacy_pipe,
+        |c| c.enabled && !c.command.trim().is_empty(),
+        |c| &mut c.name,
+        legacy_pipe::LegacyPipeDriver::new,
+    );
+    out
+}
+
+/// Two chain entries on one State File overwrite each other's resume position.
+fn warn_shared_state_files(chains: &[ChainDriverConfig]) {
+    let mut seen = HashSet::new();
+    let mut warned = HashSet::new();
+    for cfg in chains.iter().filter(|c| is_chain_enabled(c)) {
+        let path = cfg.state_file.trim();
+        if !path.is_empty() && !seen.insert(path) && warned.insert(path) {
+            log_structured(
+                "WARN",
+                "seedcrust",
+                &format!(
+                    "several chain drivers share the state file {path}: they overwrite each other's resume position"
+                ),
+            );
+        }
+    }
 }
 
 /// Orchestrates all enabled acquisition Drivers feeding a bounded channel into [`IngestPipeline`].
@@ -148,55 +237,50 @@ impl DriverManager {
             last_records,
             watches: HashMap::new(),
         };
-        mgr.spawn_configured_drivers(config).await?;
+        mgr.spawn_configured_drivers(config, false).await?;
         mgr.applied = Some(config.drivers.clone());
         Ok(mgr)
     }
 
-    async fn spawn_configured_drivers(
-        &mut self,
-        config: &SeedcrustConfig,
-    ) -> Result<(), DriverError> {
-        let mut used = HashSet::new();
-        for cfg in &config.drivers.chain {
-            if cfg.enabled && !cfg.endpoint.trim().is_empty() {
-                let mut cfg = cfg.clone();
-                cfg.name = unique_name(&mut used, &cfg.name);
-                self.start_driver(Box::new(chain::ChainDriver::new(cfg)))
-                    .await?;
-            }
+    /// Checks every enabled entry without starting or creating anything, so that an invalid
+    /// config can be refused before the running Drivers are touched.
+    pub fn validate(config: &SeedcrustConfig) -> Result<(), DriverError> {
+        let drivers = &config.drivers;
+        for cfg in drivers.chain.iter().filter(|c| is_chain_enabled(c)) {
+            chain::validate(cfg).map_err(|e| named("chain", &cfg.name, e))?;
         }
-        for cfg in &config.drivers.mseedscan {
-            if cfg.enabled && !cfg.dirs.is_empty() {
-                let mut cfg = cfg.clone();
-                cfg.name = unique_name(&mut used, &cfg.name);
-                self.start_driver(Box::new(mseedscan::MseedScanDriver::new(cfg)))
-                    .await?;
-            }
-        }
-        for cfg in &config.drivers.mseedfifo {
-            if cfg.enabled && !cfg.fifo_path.trim().is_empty() {
-                let mut cfg = cfg.clone();
-                cfg.name = unique_name(&mut used, &cfg.name);
-                self.start_driver(Box::new(mseedfifo::MseedFifoDriver::new(cfg)))
-                    .await?;
-            }
-        }
-        for cfg in &config.drivers.legacy_pipe {
-            if cfg.enabled && !cfg.command.trim().is_empty() {
-                let mut cfg = cfg.clone();
-                cfg.name = unique_name(&mut used, &cfg.name);
-                self.start_driver(Box::new(legacy_pipe::LegacyPipeDriver::new(cfg)))
-                    .await?;
-            }
+        for cfg in drivers.mseedfifo.iter().filter(|c| is_fifo_enabled(c)) {
+            mseedfifo::validate(cfg).map_err(|e| named("mseedfifo", &cfg.name, e))?;
         }
         Ok(())
     }
 
-    async fn start_driver(&mut self, mut drv: Box<dyn Driver>) -> Result<(), DriverError> {
-        drv.start(self.tx.clone()).await?;
-        self.drivers.push(drv);
-        Ok(())
+    /// Starts every enabled Driver. With `keep_going` (a reload) a Driver that fails to start stays
+    /// in the list, reported as not running, and the later ones still start; the first error is
+    /// returned at the end. Without it (startup) the first error ends the loop.
+    async fn spawn_configured_drivers(
+        &mut self,
+        config: &SeedcrustConfig,
+        keep_going: bool,
+    ) -> Result<(), DriverError> {
+        warn_shared_state_files(&config.drivers.chain);
+        let mut first_err = None;
+        for mut drv in configured_drivers(&config.drivers) {
+            let started = drv.start(self.tx.clone()).await;
+            if let Err(err) = started {
+                if !keep_going {
+                    return Err(err);
+                }
+                log_structured(
+                    "WARN",
+                    "seedcrust",
+                    &format!("driver '{}' failed to start: {err}", drv.name()),
+                );
+                first_err.get_or_insert(err);
+            }
+            self.drivers.push(drv);
+        }
+        first_err.map_or(Ok(()), Err)
     }
 
     /// One health tick: log problem episodes and return the status of every Driver.
@@ -249,9 +333,10 @@ impl DriverManager {
         {
             return Ok(());
         }
+        Self::validate(config)?;
         self.applied = None;
         self.stop_drivers().await;
-        self.spawn_configured_drivers(config).await?;
+        self.spawn_configured_drivers(config, true).await?;
         self.applied = Some(config.drivers.clone());
         Ok(())
     }

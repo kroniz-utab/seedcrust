@@ -303,6 +303,8 @@ impl SeedcrustService {
         ctx: Option<&PluginContext>,
     ) -> Result<(), String> {
         let next_snap = SeedcrustRuntimeSnapshot::from_config(cfg)?;
+        // Before anything changes: an invalid config must leave auth and Drivers as they are.
+        DriverManager::validate(cfg).map_err(|e| e.to_string())?;
         if let Ok(mut guard) = self.runtime_snapshot.write() {
             *guard = next_snap;
         }
