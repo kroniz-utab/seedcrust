@@ -1,4 +1,4 @@
-//! `crust-watcher`: CrustComP Plugin replacing SeisComP `slmon` / `slmon2` with a pull-based,
+//! `crust-watcher`: CrustComP Plugin for station latency monitoring, with a pull-based,
 //! versioned `axum` HTTP JSON API, `MmapInventory` coordinate enrichment, `ScopeFilter`
 //! enforcement, opt-in Prometheus `/metrics`, and dual SeedLink + `shm://` ingestion.
 

@@ -229,89 +229,83 @@ async fn get_with_digest_auth(
         .expect("authenticated request")
 }
 
-fn sample_quakeml_v7_style() -> &'static str {
+/// Four invented events: `alpha` and `bravo` lie within 30 degrees of the date line, only `alpha`
+/// was updated after June 2021, and `charlie` is not an earthquake.
+fn sample_quakeml_catalog() -> &'static str {
     r#"<?xml version="1.0" encoding="UTF-8"?>
-<q:quakeml xmlns="http://quakeml.org/xmlns/bed/1.2" xmlns:q="http://quakeml.org/xmlns/quakeml/1.2">
-  <eventParameters publicID="smi:org.seedcrust/EventParameters">
-    <event publicID="smi:org.gfz-potsdam.de/geofon/gfz2021meng">
-      <description><text>Loyalty Islands Region</text><type>region name</type></description>
-      <creationInfo><agencyID>GFZ</agencyID><creationTime>2021-06-23T05:45:26.54056Z</creationTime></creationInfo>
-      <origin publicID="smi:org.gfz-potsdam.de/geofon/Origin/20210623065752.1">
-        <time><value>2021-06-23T05:39:42.26Z</value></time>
-        <longitude><value>171.769</value></longitude>
-        <latitude><value>-22.619</value></latitude>
-        <depth><value>30200</value></depth>
-        <creationInfo><agencyID>GFZ</agencyID><creationTime>2021-06-23T06:57:52.157611Z</creationTime></creationInfo>
-      </origin>
-      <magnitude publicID="smi:org.gfz-potsdam.de/geofon/Magnitude/20210623070200.1">
-        <mag><value>5.39</value></mag>
-        <type>Mw</type>
-        <creationInfo><agencyID>GFZ</agencyID><creationTime>2021-06-23T07:02:00.092143Z</creationTime></creationInfo>
-      </magnitude>
-      <preferredOriginID>smi:org.gfz-potsdam.de/geofon/Origin/20210623065752.1</preferredOriginID>
-      <preferredMagnitudeID>smi:org.gfz-potsdam.de/geofon/Magnitude/20210623070200.1</preferredMagnitudeID>
+<q:quakeml xmlns:q="http://quakeml.org/xmlns/quakeml/1.2" xmlns="http://quakeml.org/xmlns/bed/1.2">
+  <eventParameters publicID="smi:org.example/catalog">
+    <event publicID="smi:org.example/event/alpha">
+      <preferredOriginID>smi:org.example/origin/alpha</preferredOriginID>
+      <preferredMagnitudeID>smi:org.example/magnitude/alpha</preferredMagnitudeID>
       <type>earthquake</type>
-    </event>
-    <event publicID="smi:org.gfz-potsdam.de/geofon/gfz2021jtmw">
-      <description><text>Southern East Pacific Rise</text><type>region name</type></description>
-      <creationInfo><agencyID>GFZ</agencyID><creationTime>2021-05-19T18:02:39.515659Z</creationTime></creationInfo>
-      <origin publicID="smi:org.gfz-potsdam.de/geofon/Origin/20210519184903.1">
-        <time><value>2021-05-19T17:54:36.232216Z</value></time>
-        <longitude><value>-110.2756348</value></longitude>
-        <latitude><value>-36.6749115</value></latitude>
-        <depth><value>10000</value></depth>
-        <creationInfo><agencyID>GFZ</agencyID><creationTime>2021-05-19T18:49:03.568603Z</creationTime></creationInfo>
+      <description><text>Imaginary Lantern Basin</text><type>region name</type></description>
+      <creationInfo><agencyID>Test</agencyID><creationTime>2021-08-10T09:00:00Z</creationTime></creationInfo>
+      <origin publicID="smi:org.example/origin/alpha">
+        <time><value>2021-07-04T03:15:00Z</value></time>
+        <latitude><value>12.5</value></latitude>
+        <longitude><value>171.25</value></longitude>
+        <depth><value>35000</value></depth>
+        <creationInfo><author>example-analyst</author></creationInfo>
       </origin>
-      <magnitude publicID="smi:org.gfz-potsdam.de/geofon/Magnitude/20210519191535.1">
-        <mag><value>5.491027531</value></mag>
-        <type>Mw</type>
-        <creationInfo><agencyID>GFZ</agencyID><creationTime>2021-05-19T19:15:35.241457Z</creationTime></creationInfo>
-      </magnitude>
-      <preferredOriginID>smi:org.gfz-potsdam.de/geofon/Origin/20210519184903.1</preferredOriginID>
-      <preferredMagnitudeID>smi:org.gfz-potsdam.de/geofon/Magnitude/20210519191535.1</preferredMagnitudeID>
-      <type>earthquake</type>
-    </event>
-    <event publicID="smi:org.gfz-potsdam.de/geofon/rs2019qsodmc">
-      <description><text>Solomon Islands</text><type>region name</type></description>
-      <creationInfo><agencyID>gempa</agencyID><author>scevent@mars</author><creationTime>2019-08-25T17:36:07.108647Z</creationTime></creationInfo>
-      <origin publicID="smi:org.gfz-potsdam.de/geofon/Origin/20190826002935.1">
-        <time><value>2019-08-25T17:28:52.37413Z</value></time>
-        <longitude><value>159.243103</value></longitude>
-        <latitude><value>-7.916882038</value></latitude>
-        <depth><value>63714.57291</value></depth>
-        <creationInfo><agencyID>gempa</agencyID><author>scolv@user</author><creationTime>2019-08-26T00:29:35.184417Z</creationTime></creationInfo>
-      </origin>
-      <magnitude publicID="smi:org.gfz-potsdam.de/geofon/Magnitude/20190826002948.1">
-        <mag><value>5.283150143</value></mag>
+      <magnitude publicID="smi:org.example/magnitude/alpha">
+        <mag><value>4.2</value></mag>
         <type>M</type>
-        <creationInfo><agencyID>gempa</agencyID><author>scmag@mars</author><creationTime>2019-08-26T00:29:48.972817Z</creationTime></creationInfo>
       </magnitude>
-      <preferredOriginID>smi:org.gfz-potsdam.de/geofon/Origin/20190826002935.1</preferredOriginID>
-      <preferredMagnitudeID>smi:org.gfz-potsdam.de/geofon/Magnitude/20190826002948.1</preferredMagnitudeID>
-      <type>earthquake</type>
     </event>
-    <event publicID="smi:org.gfz-potsdam.de/geofon/rs2019qtevor">
-      <description><text>Tarapaca, Chile</text><type>region name</type></description>
-      <creationInfo><agencyID>gempa</agencyID><author>scevent@mars</author><creationTime>2019-08-26T01:53:28.821501Z</creationTime></creationInfo>
-      <origin publicID="smi:org.gfz-potsdam.de/geofon/Origin/20190826015403.1">
-        <time><value>2019-08-26T01:52:33.931644Z</value></time>
-        <longitude><value>-69.32772827</value></longitude>
-        <latitude><value>-19.6568737</value></latitude>
-        <depth><value>95146.85822</value></depth>
-        <creationInfo><agencyID>gempa</agencyID><author>scanloc_CX</author><creationTime>2019-08-26T01:54:03.595853Z</creationTime></creationInfo>
+    <event publicID="smi:org.example/event/bravo">
+      <preferredOriginID>smi:org.example/origin/bravo</preferredOriginID>
+      <preferredMagnitudeID>smi:org.example/magnitude/bravo</preferredMagnitudeID>
+      <type>earthquake</type>
+      <description><text>Made-up Teacup Ridge</text><type>region name</type></description>
+      <creationInfo><agencyID>Test</agencyID><creationTime>2021-03-19T08:00:00Z</creationTime></creationInfo>
+      <origin publicID="smi:org.example/origin/bravo">
+        <time><value>2021-03-18T11:42:30Z</value></time>
+        <latitude><value>-21.375</value></latitude>
+        <longitude><value>-168.5</value></longitude>
+        <depth><value>12000</value></depth>
       </origin>
-      <magnitude publicID="smi:org.gfz-potsdam.de/geofon/Magnitude/20190826015407.1">
-        <mag><value>2.532054686</value></mag>
+      <magnitude publicID="smi:org.example/magnitude/bravo">
+        <mag><value>3.6</value></mag>
         <type>M</type>
-        <creationInfo><agencyID>gempa</agencyID><author>scmag@mars</author><creationTime>2019-08-26T01:54:07.442864Z</creationTime></creationInfo>
       </magnitude>
-      <preferredOriginID>smi:org.gfz-potsdam.de/geofon/Origin/20190826015403.1</preferredOriginID>
-      <preferredMagnitudeID>smi:org.gfz-potsdam.de/geofon/Magnitude/20190826015407.1</preferredMagnitudeID>
+    </event>
+    <event publicID="smi:org.example/event/charlie">
+      <preferredOriginID>smi:org.example/origin/charlie</preferredOriginID>
+      <preferredMagnitudeID>smi:org.example/magnitude/charlie</preferredMagnitudeID>
       <type>other event</type>
+      <description><text>Fictional Orchard Plain</text><type>region name</type></description>
+      <creationInfo><agencyID>Test</agencyID><creationTime>2021-02-10T01:00:00Z</creationTime></creationInfo>
+      <origin publicID="smi:org.example/origin/charlie">
+        <time><value>2021-02-09T22:05:10Z</value></time>
+        <latitude><value>33.5</value></latitude>
+        <longitude><value>42.75</value></longitude>
+        <depth><value>8000</value></depth>
+      </origin>
+      <magnitude publicID="smi:org.example/magnitude/charlie">
+        <mag><value>2.4</value></mag>
+        <type>M</type>
+      </magnitude>
+    </event>
+    <event publicID="smi:org.example/event/delta">
+      <preferredOriginID>smi:org.example/origin/delta</preferredOriginID>
+      <preferredMagnitudeID>smi:org.example/magnitude/delta</preferredMagnitudeID>
+      <type>earthquake</type>
+      <description><text>Pretend Harbour Hills</text><type>region name</type></description>
+      <creationInfo><agencyID>Test</agencyID><creationTime>2021-01-24T06:00:00Z</creationTime></creationInfo>
+      <origin publicID="smi:org.example/origin/delta">
+        <time><value>2021-01-23T17:30:45Z</value></time>
+        <latitude><value>51.25</value></latitude>
+        <longitude><value>9.75</value></longitude>
+        <depth><value>5000</value></depth>
+      </origin>
+      <magnitude publicID="smi:org.example/magnitude/delta">
+        <mag><value>3.1</value></mag>
+        <type>M</type>
+      </magnitude>
     </event>
   </eventParameters>
-</q:quakeml>
-"#
+</q:quakeml>"#
 }
 
 fn build_v7_stationxml_payload() -> &'static str {
@@ -431,7 +425,7 @@ fn webservices_bundle_standalone_lifecycle_reload_and_scope_e2e() {
 
     let quakeml_dir = root.join("var/data/crust-fdsnws/quakeml");
     fs::create_dir_all(&quakeml_dir).expect("mkdir quakeml");
-    fs::write(quakeml_dir.join("catalog.xml"), sample_quakeml_v7_style()).expect("write quakeml");
+    fs::write(quakeml_dir.join("catalog.xml"), sample_quakeml_catalog()).expect("write quakeml");
 
     // Generate ephemeral TLS cert/key so both [http] and [tls] listeners are exercised.
     let cert =
@@ -711,7 +705,7 @@ async fn verify_standalone_initial_endpoints(
         .text()
         .await
         .expect("event text body");
-    assert!(ev_body.contains("gfz2021meng") && ev_body.contains("rs2019qsodmc"));
+    assert!(ev_body.contains("event/alpha") && ev_body.contains("event/bravo"));
 
     let av_body = client
         .get(format!("{base_url}/fdsnws/availability/1/query"))
@@ -1191,7 +1185,7 @@ fn seiscomp_v7_golden_contract_supervisor_e2e() {
 
     let quakeml_dir = root.join("var/data/crust-fdsnws/quakeml");
     fs::create_dir_all(&quakeml_dir).expect("mkdir quakeml");
-    fs::write(quakeml_dir.join("v7_events.xml"), sample_quakeml_v7_style()).expect("write qml");
+    fs::write(quakeml_dir.join("v7_events.xml"), sample_quakeml_catalog()).expect("write qml");
 
     let htdigest_path = root.join("etc/fdsnws.htdigest");
     let digest_pass = format!("{}-v7-fixture", "sysop");
@@ -1516,13 +1510,14 @@ async fn verify_v7_event(client: &Client, base_url: &str) {
         .text()
         .await
         .expect("ev dateline body");
-    assert!(ev_text.contains("gfz2021meng"));
-    assert!(ev_text.contains("rs2019qsodmc"));
-    assert!(!ev_text.contains("rs2019qtevor"));
+    assert!(ev_text.contains("event/alpha"));
+    assert!(ev_text.contains("|example-analyst|"));
+    assert!(ev_text.contains("event/bravo"));
+    assert!(!ev_text.contains("event/charlie"));
 
     let ev_radial = client
         .get(format!(
-            "{base_url}/fdsnws/event/1/query?format=text&lat=-7.916882046&lon=159.24310297&maxradius=0.001"
+            "{base_url}/fdsnws/event/1/query?format=text&lat=-21.375&lon=-168.5&maxradius=0.001"
         ))
         .send()
         .await
@@ -1530,7 +1525,7 @@ async fn verify_v7_event(client: &Client, base_url: &str) {
         .text()
         .await
         .expect("ev radial body");
-    assert!(ev_radial.contains("rs2019qsodmc"));
+    assert!(ev_radial.contains("event/bravo"));
 
     let ev_updated_hi = client
         .get(format!(
@@ -1542,12 +1537,12 @@ async fn verify_v7_event(client: &Client, base_url: &str) {
         .text()
         .await
         .expect("ev updatedafter high body");
-    assert!(ev_updated_hi.contains("gfz2021meng"));
-    assert!(!ev_updated_hi.contains("gfz2021jtmw"));
+    assert!(ev_updated_hi.contains("event/alpha"));
+    assert!(!ev_updated_hi.contains("event/delta"));
 
     let ev_by_id = client
         .get(format!(
-            "{base_url}/fdsnws/event/1/query?eventid=smi:org.gfz-potsdam.de/geofon/gfz2021meng"
+            "{base_url}/fdsnws/event/1/query?eventid=smi:org.example/event/alpha"
         ))
         .send()
         .await
@@ -1561,11 +1556,11 @@ async fn verify_v7_event(client: &Client, base_url: &str) {
             .is_some_and(|ct| ct.contains("application/xml"))
     );
     let ev_xml = ev_by_id.text().await.expect("ev xml");
-    assert!(ev_xml.contains("quakeml") && ev_xml.contains("gfz2021meng"));
+    assert!(ev_xml.contains("quakeml") && ev_xml.contains("event/alpha"));
 
     let ev_400_mutex = client
         .get(format!(
-            "{base_url}/fdsnws/event/1/query?eventid=smi:org.gfz-potsdam.de/geofon/gfz2021meng&minmag=3"
+            "{base_url}/fdsnws/event/1/query?eventid=smi:org.example/event/alpha&minmag=3"
         ))
         .send()
         .await

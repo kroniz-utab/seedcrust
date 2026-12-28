@@ -1,8 +1,9 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -11,7 +12,7 @@ use std::time::{Duration, Instant};
 use crust_mseed::{Endian, RecordHeader, parse_header};
 use crust_slink_proto::glob_match;
 use serde::{Deserialize, Serialize};
-use tracing::{debug, warn};
+use tracing::{error, warn};
 
 use crate::error::CrustArcError;
 
@@ -604,9 +605,102 @@ enum LastSample {
     FromStream(i64),
 }
 
+/// A file that still ends in part of a failed write.
+struct TornFile {
+    /// Kept open so that the system cannot give the inode to a new file while it is marked.
+    handle: Arc<File>,
+    good_length: u64,
+}
+
+/// Keyed by device and inode. Process-wide, so that reopening a file (eviction, reload, a second
+/// target, another name) cannot append after its torn tail.
+static TORN_FILES: Mutex<BTreeMap<(u64, u64), TornFile>> = Mutex::new(BTreeMap::new());
+
+fn torn_files() -> std::sync::MutexGuard<'static, BTreeMap<(u64, u64), TornFile>> {
+    TORN_FILES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn file_id(meta: &fs::Metadata) -> (u64, u64) {
+    (meta.dev(), meta.ino())
+}
+
+/// What [`append`] needs from a file, so that tests can make writes and cuts fail.
+trait AppendFile {
+    /// Shared, so that marking the file needs no new descriptor.
+    fn handle(&self) -> &Arc<File>;
+
+    fn write_bytes(&mut self, bytes: &[u8]) -> std::io::Result<()>;
+
+    fn truncate(&self, length: u64) -> std::io::Result<()> {
+        self.handle().set_len(length)
+    }
+}
+
+impl AppendFile for Arc<File> {
+    fn handle(&self) -> &Arc<File> {
+        self
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        (&**self).write_all(bytes)
+    }
+}
+
+/// Cuts off what an earlier failed write left on `file`; an error means it is still there.
+fn heal(file: &impl AppendFile, path: &Path) -> Result<(), CrustArcError> {
+    if torn_files().is_empty() {
+        return Ok(());
+    }
+    // Read before locking: the lock covers file operations on marked files only.
+    let meta = file.handle().metadata()?;
+    let mut torn = torn_files();
+    // Deleted files need no protection, and dropping the handle frees their space.
+    torn.retain(|_, t| t.handle.metadata().map_or(true, |m| m.nlink() > 0));
+    let id = file_id(&meta);
+    if let Some(mark) = torn.get(&id) {
+        let length = meta.len().min(mark.good_length);
+        file.truncate(length).map_err(|err| {
+            std::io::Error::new(
+                err.kind(),
+                format!(
+                    "archive file '{}' ends in a partial write that cannot be cut off: {err}",
+                    path.display()
+                ),
+            )
+        })?;
+        torn.remove(&id);
+    }
+    Ok(())
+}
+
+/// The only way bytes reach an archive file: all of them, or the file keeps its old length (at the
+/// latest before the next append by this process). Relies on this process being the only writer.
+fn append(file: &mut impl AppendFile, path: &Path, bytes: &[u8]) -> Result<(), CrustArcError> {
+    heal(file, path)?;
+    // Everything a mark needs is read before writing, so that marking cannot fail.
+    let meta = file.handle().metadata()?;
+    let Err(err) = file.write_bytes(bytes) else {
+        return Ok(());
+    };
+    if let Err(cut) = file.truncate(meta.len()) {
+        let mark = TornFile {
+            handle: Arc::clone(file.handle()),
+            good_length: meta.len(),
+        };
+        torn_files().insert(file_id(&meta), mark);
+        error!(
+            path = %path.display(),
+            write_error = %err,
+            truncate_error = %cut,
+            "archive file is left with a partial write"
+        );
+    }
+    Err(err.into())
+}
+
 struct ArchiveStreamGroup {
     path: PathBuf,
-    file: File,
+    file: Arc<File>,
     buf: Vec<u8>,
     dirty: bool,
     mod_time: Instant,
@@ -617,6 +711,19 @@ struct ArchiveStreamGroup {
     warned_cont: bool,
 }
 
+impl ArchiveStreamGroup {
+    /// Writes the gathered bytes. After a failure they stay for a later attempt.
+    fn write_gathered(&mut self) -> Result<(), CrustArcError> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        append(&mut self.file, &self.path, &self.buf)?;
+        self.buf.clear();
+        self.dirty = true;
+        Ok(())
+    }
+}
+
 /// Stateful per-archive-layout writer managing per-stream buffers, Overlap Filters,
 /// `RLIMIT_NOFILE` raise, and idle-FD halving eviction (`dsarchive.c`).
 pub struct ArchiveDataStream {
@@ -625,9 +732,9 @@ pub struct ArchiveDataStream {
     idle_timeout_secs: i64,
     overlap: OverlapFilterConfig,
     groups: HashMap<String, ArchiveStreamGroup>,
-    open_counter: usize,
     max_open_files: usize,
     access_seq: u64,
+    last_idle_check: Option<Instant>,
     simulated_fd_limit: Option<usize>,
     last_sync_count: usize,
     total_sync_calls: u64,
@@ -654,9 +761,9 @@ impl ArchiveDataStream {
             idle_timeout_secs,
             overlap,
             groups: HashMap::new(),
-            open_counter: 0,
             max_open_files,
             access_seq: 0,
+            last_idle_check: None,
             simulated_fd_limit: None,
             last_sync_count: 0,
             total_sync_calls: 0,
@@ -716,6 +823,7 @@ impl ArchiveDataStream {
         now: Instant,
     ) -> Result<bool, CrustArcError> {
         if self.target.layout == ArchiveLayout::Bud && ptype != PacketType::Data {
+            self.check_idle(None, now)?;
             return Ok(false);
         }
 
@@ -760,10 +868,7 @@ impl ArchiveDataStream {
             )?;
         }
 
-        self.open_counter = (self.open_counter + 1) % 100;
-        if self.open_counter == 0 {
-            self.close_idle_at(self.idle_timeout_secs, Some(&def_key), now)?;
-        }
+        self.check_idle(Some(&def_key), now)?;
 
         let seq = self.next_access_seq();
         self.write_to_existing_group(&def_key, raw, header, ptype, now, record_day, seq)
@@ -774,20 +879,23 @@ impl ArchiveDataStream {
         &mut self,
         def_key: &str,
         resolved_path: PathBuf,
-        mut file: File,
+        file: File,
         raw_len: usize,
         ptype: PacketType,
         now: Instant,
         utc_day: (i32, u16),
         seq: u64,
     ) -> Result<(), CrustArcError> {
-        let last_sample = if ptype == PacketType::Data
-            && self.overlap.initial_overlap_secs.is_some()
-        {
-            read_last_record_end_ns_from_file(&mut file, raw_len)?.map(LastSample::FromExistingFile)
-        } else {
-            None
-        };
+        let file = Arc::new(file);
+        // Before the tail is read: a torn one gives a wrong last sample.
+        heal(&file, &resolved_path)?;
+        let last_sample =
+            if ptype == PacketType::Data && self.overlap.initial_overlap_secs.is_some() {
+                read_last_record_end_ns_from_file(&mut &*file, raw_len)?
+                    .map(LastSample::FromExistingFile)
+            } else {
+                None
+            };
 
         self.groups.insert(
             def_key.to_string(),
@@ -818,84 +926,75 @@ impl ArchiveDataStream {
         utc_day: (i32, u16),
         seq: u64,
     ) -> Result<bool, CrustArcError> {
+        let capacity = self.buffer_capacity;
+        let overlap = self.overlap;
         let Some(group) = self.groups.get_mut(def_key) else {
             return Err(CrustArcError::Io(std::io::Error::other(
-                "stream group disappeared unexpectedly",
+                "archive group is not open",
             )));
         };
 
-        // -Fi / -Fc Overlap Filters apply to waveform data records (SLDATA)
+        heal(&group.file, &group.path)?;
+
         if ptype == PacketType::Data {
-            let start_ns = header.start_time.as_nanos();
-            if let (Some(init_thresh), Some(LastSample::FromExistingFile(prev_end_ns))) =
-                (self.overlap.initial_overlap_secs, group.last_sample)
+            let check = match group.last_sample {
+                Some(LastSample::FromExistingFile(end)) => overlap
+                    .initial_overlap_secs
+                    .map(|limit| (end, limit, &mut group.warned_init, "initial")),
+                Some(LastSample::FromStream(end)) => overlap
+                    .continuous_overlap_secs
+                    .map(|limit| (end, limit, &mut group.warned_cont, "continuous")),
+                None => None,
+            };
+            if let Some((end, limit, warned, filter)) = check
+                && end.saturating_sub(header.start_time.as_nanos()) / 1_000_000_000 > limit
             {
-                let overlap_secs = (prev_end_ns - start_ns) / 1_000_000_000;
-                if overlap_secs > init_thresh {
-                    if !group.warned_init {
-                        warn!(
-                            overlap_secs,
-                            path = %group.path.display(),
-                            "initial archive overlap exceeds threshold, skipping"
-                        );
-                        group.warned_init = true;
-                    }
-                    self.skipped_overlap = self.skipped_overlap.saturating_add(1);
-                    return Ok(false);
+                if !std::mem::replace(warned, true) {
+                    warn!(
+                        path = %group.path.display(),
+                        "{filter} overlap filter: skipping records"
+                    );
                 }
-            }
-
-            if let (Some(cont_thresh), Some(LastSample::FromStream(prev_end_ns))) =
-                (self.overlap.continuous_overlap_secs, group.last_sample)
-            {
-                let overlap_secs = (prev_end_ns - start_ns) / 1_000_000_000;
-                if overlap_secs > cont_thresh {
-                    if !group.warned_cont {
-                        warn!(
-                            overlap_secs,
-                            path = %group.path.display(),
-                            "continuous archive overlap exceeds threshold, skipping"
-                        );
-                        group.warned_cont = true;
-                    }
-                    self.skipped_overlap = self.skipped_overlap.saturating_add(1);
-                    return Ok(false);
-                }
-                group.warned_cont = false;
+                self.skipped_overlap = self.skipped_overlap.saturating_add(1);
+                return Ok(false);
             }
         }
 
-        if group.buf.len() + raw.len() > self.buffer_capacity && !group.buf.is_empty() {
-            group.file.write_all(&group.buf)?;
-            group.buf.clear();
+        if group.buf.len() + raw.len() > capacity {
+            group.write_gathered()?;
+        }
+        if raw.len() > capacity {
+            append(&mut group.file, &group.path, raw)?;
             group.dirty = true;
-            group.mod_time = now;
-        }
-
-        if group.buf.len() + raw.len() <= self.buffer_capacity {
-            group.buf.extend_from_slice(raw);
-            group.mod_time = now;
-            debug!(
-                path = %group.path.display(),
-                buffered = group.buf.len(),
-                "queued record in archive buffer"
-            );
         } else {
-            group.file.write_all(raw)?;
-            group.dirty = true;
-            group.mod_time = now;
+            group.buf.extend_from_slice(raw);
         }
-        group.utc_day = group.utc_day.max(utc_day);
-        group.last_access_seq = seq;
 
+        group.mod_time = now;
+        group.last_access_seq = seq;
+        group.utc_day = group.utc_day.max(utc_day);
+        group.warned_cont = false;
         if ptype == PacketType::Data
-            && (self.overlap.initial_overlap_secs.is_some()
-                || self.overlap.continuous_overlap_secs.is_some())
+            && (overlap.initial_overlap_secs.is_some() || overlap.continuous_overlap_secs.is_some())
         {
             group.last_sample = Some(LastSample::FromStream(header.end_time().as_nanos()));
         }
-
         Ok(true)
+    }
+
+    /// Closes idle files other than `exclude_key`, looking again only after a quarter of the idle
+    /// timeout (1 to 30 s) so that a record does not cost a scan of every open file.
+    fn check_idle(&mut self, exclude_key: Option<&str>, now: Instant) -> Result<(), CrustArcError> {
+        let every = Duration::from_secs((self.idle_timeout_secs / 4).clamp(1, 30) as u64);
+        if self
+            .last_idle_check
+            .is_some_and(|last| now.saturating_duration_since(last) < every)
+        {
+            return Ok(());
+        }
+        self.last_idle_check = Some(now);
+        self.close_idle_at(self.idle_timeout_secs, exclude_key, now)?;
+        Ok(())
     }
 
     /// Phase 1 of two-phase flush: write every non-empty RAM buffer to its open `File`
@@ -904,9 +1003,7 @@ impl ArchiveDataStream {
         let mut flushed = 0usize;
         for group in self.groups.values_mut() {
             if !group.buf.is_empty() {
-                group.file.write_all(&group.buf)?;
-                group.buf.clear();
-                group.dirty = true;
+                group.write_gathered()?;
                 group.mod_time = now;
                 flushed += 1;
             }
@@ -926,7 +1023,7 @@ impl ArchiveDataStream {
             .groups
             .values()
             .filter(|group| group.dirty)
-            .map(|group| (group.path.as_path(), &group.file))
+            .map(|group| (group.path.as_path(), &*group.file))
             .collect();
         prefetch_files_concurrently(&files, &self.stop, force_pool);
     }
@@ -1037,12 +1134,8 @@ impl ArchiveDataStream {
 
     fn flush_group_buffers_for_keys(&mut self, keys: &[String]) -> Result<(), CrustArcError> {
         for key in keys {
-            if let Some(group) = self.groups.get_mut(key)
-                && !group.buf.is_empty()
-            {
-                group.file.write_all(&group.buf)?;
-                group.buf.clear();
-                group.dirty = true;
+            if let Some(group) = self.groups.get_mut(key) {
+                group.write_gathered()?;
             }
         }
         Ok(())
@@ -1053,7 +1146,7 @@ impl ArchiveDataStream {
             .iter()
             .filter_map(|key| self.groups.get(key))
             .filter(|group| group.dirty)
-            .map(|group| (group.path.as_path(), &group.file))
+            .map(|group| (group.path.as_path(), &*group.file))
             .collect();
         prefetch_files_concurrently(&files, &self.stop, false);
     }
@@ -1453,6 +1546,9 @@ impl ArchiveSet {
         let mut archived_any = false;
         for idx in 0..self.streams.len() {
             if self.streams[idx].target.layout == ArchiveLayout::Bud && ptype != PacketType::Data {
+                let checked = self.streams[idx].check_idle(None, now);
+                self.note_failure(&checked);
+                checked?;
                 continue;
             }
             let template = expand_layout_template(&self.streams[idx].target, &header);
@@ -1475,16 +1571,19 @@ impl ArchiveSet {
                     evicted?;
                 }
 
-                let (resolved_path, file) = open_rendered_file_with_recovery_slice(
+                // Recovery from FD exhaustion flushes other files, so a failure counts.
+                let opened = open_rendered_file_with_recovery_slice(
                     &mut self.streams,
                     idx,
                     &rendered,
                     record_day,
                     now,
                     self.simulated_fd_limit,
-                )?;
+                );
+                self.note_failure(&opened);
+                let (resolved_path, file) = opened?;
                 let seq = self.next_access_seq();
-                self.streams[idx].open_and_insert_group_with_file(
+                let inserted = self.streams[idx].open_and_insert_group_with_file(
                     &def_key,
                     resolved_path,
                     file,
@@ -1493,21 +1592,20 @@ impl ArchiveSet {
                     now,
                     record_day,
                     seq,
-                )?;
+                );
+                self.note_failure(&inserted);
+                inserted?;
             }
 
-            self.streams[idx].open_counter = (self.streams[idx].open_counter + 1) % 100;
-            if self.streams[idx].open_counter == 0 {
-                let timeout = self.streams[idx].idle_timeout_secs;
-                let closed = self.streams[idx].close_idle_at(timeout, Some(&def_key), now);
-                self.note_failure(&closed);
-                closed?;
-            }
+            let checked = self.streams[idx].check_idle(Some(&def_key), now);
+            self.note_failure(&checked);
+            checked?;
 
             let seq = self.next_access_seq();
-            if self.streams[idx]
-                .write_to_existing_group(&def_key, raw, &header, ptype, now, record_day, seq)?
-            {
+            let written = self.streams[idx]
+                .write_to_existing_group(&def_key, raw, &header, ptype, now, record_day, seq);
+            self.note_failure(&written);
+            if written? {
                 archived_any = true;
             }
         }
@@ -1595,7 +1693,7 @@ impl ArchiveSet {
 const TAIL_SCAN_WINDOWS: [usize; 3] = [64 * 1024, 1024 * 1024, 10 * 1024 * 1024];
 
 fn read_last_record_end_ns_from_file(
-    file: &mut File,
+    file: &mut &File,
     expected_reclen: usize,
 ) -> Result<Option<i64>, CrustArcError> {
     let res = read_last_record_end_ns_inner(file, expected_reclen);
@@ -1604,7 +1702,7 @@ fn read_last_record_end_ns_from_file(
 }
 
 fn read_last_record_end_ns_inner(
-    file: &mut File,
+    file: &mut &File,
     expected_reclen: usize,
 ) -> Result<Option<i64>, CrustArcError> {
     let len = file.metadata()?.len();
@@ -2095,7 +2193,7 @@ mod tests {
         let (reader, writer) = pipe().unwrap();
         let fd: OwnedFd = writer.into();
         let group = set.streams[0].groups.get_mut(&key).unwrap();
-        group.file = File::from(fd);
+        group.file = Arc::new(File::from(fd));
         group.dirty = true;
 
         assert!(set.flush_all(true).is_err());
@@ -2104,7 +2202,7 @@ mod tests {
 
         // Linux reports a writeback error only once per fd, so a retry on a healthy file succeeds.
         let group = set.streams[0].groups.get_mut(&key).unwrap();
-        group.file = OpenOptions::new().append(true).open(&path).unwrap();
+        group.file = Arc::new(OpenOptions::new().append(true).open(&path).unwrap());
         group.dirty = true;
         set.flush_all(true).unwrap();
         assert_eq!(set.dirty_fd_count(), 0);
@@ -2116,5 +2214,342 @@ mod tests {
         // Exit path: shutdown succeeds, yet the State File must still not be advanced.
         set.shutdown().unwrap();
         assert!(!set.may_save_state_on_exit(true));
+    }
+
+    fn record(start_secs: u32, len: usize) -> Vec<u8> {
+        record_of("STA", start_secs, len)
+    }
+
+    /// A miniSEED 2 record of 100 samples at 100 Hz (1 s long), starting `start_secs` into a day.
+    fn record_of(station: &str, start_secs: u32, len: usize) -> Vec<u8> {
+        let mut r = vec![0u8; len];
+        r[..8].copy_from_slice(b"000001D ");
+        r[8..20].copy_from_slice(format!("{station:<5}00BHZXX").as_bytes());
+        r[20..22].copy_from_slice(&2025u16.to_be_bytes());
+        r[22..24].copy_from_slice(&40u16.to_be_bytes());
+        r[25] = (start_secs / 60) as u8;
+        r[26] = (start_secs % 60) as u8;
+        r[30..32].copy_from_slice(&100u16.to_be_bytes());
+        r[32..34].copy_from_slice(&100i16.to_be_bytes());
+        r[34..36].copy_from_slice(&1i16.to_be_bytes());
+        r[39] = 1;
+        r[44..46].copy_from_slice(&64u16.to_be_bytes());
+        r[46..48].copy_from_slice(&48u16.to_be_bytes());
+        r[48..50].copy_from_slice(&1000u16.to_be_bytes());
+        r[52] = 1;
+        r[53] = 1;
+        r[54] = len.trailing_zeros() as u8;
+        r[64..68].copy_from_slice(&start_secs.to_be_bytes());
+        r
+    }
+
+    fn writer(
+        dir: &Path,
+        capacity: usize,
+        timeout: i64,
+        overlap: OverlapFilterConfig,
+    ) -> ArchiveDataStream {
+        let target = ArchiveTarget {
+            layout: ArchiveLayout::Custom,
+            path: format!("{}/%s", dir.display()),
+            retention_days: None,
+        };
+        ArchiveDataStream::new(target, capacity, timeout, overlap)
+    }
+
+    fn put(stream: &mut ArchiveDataStream, raw: &[u8], now: Instant) -> bool {
+        let header = parse_header(raw).unwrap();
+        stream
+            .write_record_at(raw, &header, PacketType::Data, now)
+            .unwrap()
+    }
+
+    #[test]
+    fn buffered_records_reach_disk_in_order_and_whole() {
+        for capacity in [0, 128, 256, 300] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut s = writer(dir.path(), capacity, 300, OverlapFilterConfig::default());
+            let t0 = Instant::now();
+            let records = [
+                record(0, 128),
+                record(1, 128),
+                record(2, 512),
+                record(3, 128),
+            ];
+            let mut all = Vec::new();
+            for raw in &records {
+                assert!(put(&mut s, raw, t0));
+                all.extend_from_slice(raw);
+                let group = s.groups.values().next().unwrap();
+                assert!(group.buf.len() <= capacity);
+                let disk = fs::read(dir.path().join("STA")).unwrap();
+                assert_eq!([disk, group.buf.clone()].concat(), all);
+                assert_eq!(group.dirty, group.buf.len() < all.len());
+            }
+            s.shutdown(t0).unwrap();
+            assert_eq!(fs::read(dir.path().join("STA")).unwrap(), all);
+        }
+    }
+
+    #[test]
+    fn continuous_overlap_uses_whole_seconds_and_warns_per_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let overlap = OverlapFilterConfig {
+            initial_overlap_secs: None,
+            continuous_overlap_secs: Some(2),
+        };
+        let mut s = writer(dir.path(), 4096, 300, overlap);
+        let t0 = Instant::now();
+        let later = t0 + Duration::from_secs(1);
+        assert!(put(&mut s, &record(10, 128), t0)); // last sample at 10.99 s
+        assert!(!put(&mut s, &record(7, 128), later)); // 3.99 s before it
+        let group = s.groups.values().next().unwrap();
+        assert!(group.warned_cont);
+        assert_eq!((group.mod_time, group.buf.len()), (t0, 128));
+        assert_eq!(s.skipped_overlap, 1);
+        assert!(put(&mut s, &record(8, 128), later)); // 2.99 s before: within the limit
+        assert!(!s.groups.values().next().unwrap().warned_cont);
+    }
+
+    #[test]
+    fn initial_overlap_applies_to_the_end_read_from_an_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("STA"), record(10, 128)).unwrap();
+        let overlap = OverlapFilterConfig {
+            initial_overlap_secs: Some(0),
+            continuous_overlap_secs: None,
+        };
+        let mut s = writer(dir.path(), 0, 300, overlap);
+        let t0 = Instant::now();
+        assert!(!put(&mut s, &record(9, 128), t0));
+        assert!(put(&mut s, &record(11, 128), t0));
+        // The end now comes from this run, where no filter is on.
+        assert!(put(&mut s, &record(1, 128), t0));
+        assert_eq!(s.skipped_overlap, 1);
+    }
+
+    #[test]
+    fn idle_files_close_while_another_keeps_receiving() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = writer(dir.path(), 4096, 8, OverlapFilterConfig::default());
+        let t0 = Instant::now();
+        let at = |secs| t0 + Duration::from_secs(secs);
+        put(&mut s, &record_of("OLD", 0, 128), at(0));
+        put(&mut s, &record(0, 128), at(0));
+        put(&mut s, &record(1, 128), at(8));
+        assert_eq!(s.open_stream_count(), 2); // idle for the timeout, not longer
+        put(&mut s, &record(2, 128), at(9));
+        assert_eq!(s.open_stream_count(), 2); // looked 1 s ago; the share is 2 s
+        put(&mut s, &record(3, 128), at(10));
+        assert_eq!(s.open_stream_count(), 1);
+        assert_eq!(fs::read(dir.path().join("OLD")).unwrap().len(), 128);
+        // The file about to be written is never closed, however long it sat.
+        put(&mut s, &record(4, 128), at(100));
+        assert_eq!((s.open_stream_count(), s.eviction_events), (1, 1));
+    }
+
+    /// Writes `room` bytes to a real file, then fails like a full disk.
+    struct FullDisk {
+        file: Arc<File>,
+        room: usize,
+        cuttable: bool,
+    }
+
+    impl FullDisk {
+        fn open(path: &Path, room: usize, cuttable: bool) -> Self {
+            let file = OpenOptions::new().create(true).append(true).open(path);
+            Self {
+                file: Arc::new(file.unwrap()),
+                room,
+                cuttable,
+            }
+        }
+    }
+
+    impl AppendFile for FullDisk {
+        fn handle(&self) -> &Arc<File> {
+            &self.file
+        }
+
+        fn write_bytes(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+            let n = bytes.len().min(self.room);
+            self.room -= n;
+            (&*self.file).write_all(&bytes[..n])?;
+            if n < bytes.len() {
+                return Err(std::io::Error::from_raw_os_error(libc::ENOSPC));
+            }
+            Ok(())
+        }
+
+        fn truncate(&self, length: u64) -> std::io::Result<()> {
+            if !self.cuttable {
+                return Err(std::io::Error::from_raw_os_error(libc::EIO));
+            }
+            self.file.set_len(length)
+        }
+    }
+
+    /// A file holding "old" followed by the first two bytes of a record that could not be cut.
+    fn tear(path: &Path) {
+        fs::write(path, b"old").unwrap();
+        let mut file = FullDisk::open(path, 2, false);
+        assert!(append(&mut file, path, b"record").is_err());
+        assert_eq!(fs::read(path).unwrap(), b"oldre");
+    }
+
+    fn id_of(path: &Path) -> (u64, u64) {
+        file_id(&fs::metadata(path).unwrap())
+    }
+
+    fn is_marked(path: &Path) -> bool {
+        torn_files().contains_key(&id_of(path))
+    }
+
+    #[test]
+    fn a_failed_append_is_cut_back_at_once_or_before_the_next_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cut");
+        fs::write(&path, b"old").unwrap();
+        assert!(append(&mut FullDisk::open(&path, 2, true), &path, b"record").is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        assert!(!is_marked(&path));
+
+        let path = dir.path().join("torn");
+        fs::write(&path, b"old").unwrap();
+        let mut torn = FullDisk::open(&path, 2, false);
+        let first = Arc::clone(&torn.file);
+        assert!(append(&mut torn, &path, b"record").is_err());
+        // Refused as long as the cut fails, healed as soon as it works.
+        let mut file = FullDisk::open(&path, 100, false);
+        assert!(append(&mut file, &path, b"record").is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"oldre");
+        // The mark shares the open handle: no descriptor had to be duplicated for it.
+        assert!(Arc::ptr_eq(&torn_files()[&id_of(&path)].handle, &first));
+        file.cuttable = true;
+        append(&mut file, &path, b"record").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"oldrecord");
+        assert!(!is_marked(&path));
+    }
+
+    #[test]
+    fn a_torn_file_is_known_under_another_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, link) = (dir.path().join("a"), dir.path().join("b"));
+        tear(&path);
+        fs::hard_link(&path, &link).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert!(append(&mut FullDisk::open(&link, 100, false), &link, b"x").is_err());
+        append(&mut FullDisk::open(&link, 100, true), &link, b"record").unwrap();
+        assert_eq!(fs::read(&link).unwrap(), b"oldrecord");
+    }
+
+    #[test]
+    fn a_new_file_under_a_torn_files_path_is_not_touched() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a");
+        tear(&path);
+        let old = id_of(&path);
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, b"new file, longer than the old one").unwrap();
+        // It cannot have the old inode while that is held, and it needs no cut.
+        append(&mut FullDisk::open(&path, 100, false), &path, b"!").unwrap();
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            b"new file, longer than the old one!"
+        );
+        assert!(!torn_files().contains_key(&old));
+    }
+
+    #[test]
+    fn a_torn_file_that_cannot_be_cut_fails_to_open_and_keeps_its_overlap_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("STA");
+        fs::write(&path, record(10, 128)).unwrap();
+        assert!(append(&mut FullDisk::open(&path, 2, false), &path, b"record").is_err());
+
+        let overlap = OverlapFilterConfig {
+            initial_overlap_secs: Some(0),
+            continuous_overlap_secs: None,
+        };
+        let mut s = writer(dir.path(), 0, 300, overlap);
+        let t0 = Instant::now();
+        // A read-only handle cannot cut.
+        let opened = s.open_and_insert_group_with_file(
+            "STA",
+            path.clone(),
+            File::open(&path).unwrap(),
+            128,
+            PacketType::Data,
+            t0,
+            (2025, 40),
+            1,
+        );
+        assert!(opened.is_err());
+        assert_eq!(s.open_stream_count(), 0);
+        // The next record opens it again, cuts, and reads the true last sample.
+        assert!(!put(&mut s, &record(9, 128), t0));
+        assert_eq!(fs::read(&path).unwrap(), record(10, 128));
+    }
+
+    #[test]
+    fn a_failed_write_is_noted_and_a_torn_file_heals_after_reopening() {
+        for capacity_blocks in [0, 1] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut set = ArchiveSet::new(
+                vec![ArchiveTarget {
+                    layout: ArchiveLayout::Custom,
+                    path: format!("{}/%s", dir.path().display()),
+                    retention_days: None,
+                }],
+                capacity_blocks,
+                300,
+                OverlapFilterConfig::default(),
+            );
+            let t0 = Instant::now();
+            assert!(set.archive_record_at(&record(0, 512), t0).unwrap());
+
+            // A read-only handle refuses both the write and the cut.
+            let path = dir.path().join("STA");
+            let group = set.streams[0].groups.values_mut().next().unwrap();
+            group.file = Arc::new(File::open(&path).unwrap());
+            let before = fs::read(&path).unwrap();
+
+            assert!(set.archive_record_at(&record(1, 512), t0).is_err());
+            assert!(!set.may_save_state_on_exit(true));
+            assert_eq!(fs::read(&path).unwrap(), before);
+
+            // A fresh, writable handle can cut, so appending works again.
+            set.streams[0].groups.clear();
+            assert!(set.archive_record_at(&record(2, 512), t0).unwrap());
+            set.shutdown().unwrap();
+            assert_eq!(fs::read(&path).unwrap(), [before, record(2, 512)].concat());
+            assert!(!set.may_save_state_on_exit(true));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gathered_bytes_outlive_a_failed_flush_and_are_written_whole() {
+        use std::os::fd::{FromRawFd, OwnedFd};
+
+        // An in-memory file sealed against growth: writes fail, cutting to the old length works.
+        // SAFETY: a static NUL-terminated name; the returned descriptor is owned by nobody else.
+        let sealed = unsafe {
+            let fd = libc::memfd_create(c"sealed".as_ptr(), libc::MFD_ALLOW_SEALING);
+            assert!(fd >= 0);
+            assert_eq!(libc::fcntl(fd, libc::F_ADD_SEALS, libc::F_SEAL_GROW), 0);
+            File::from(OwnedFd::from_raw_fd(fd))
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = writer(dir.path(), 4096, 300, OverlapFilterConfig::default());
+        let t0 = Instant::now();
+        let raw = record(0, 128);
+        put(&mut s, &raw, t0);
+        let group = s.groups.values_mut().next().unwrap();
+        let real = std::mem::replace(&mut group.file, Arc::new(sealed));
+        assert!(s.flush_buffers(t0).is_err());
+        s.groups.values_mut().next().unwrap().file = real;
+        s.flush_buffers(t0).unwrap();
+        assert_eq!(fs::read(dir.path().join("STA")).unwrap(), raw);
     }
 }

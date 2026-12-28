@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -227,39 +228,20 @@ pub fn is_valid_quakeml_event_type(raw: &str) -> bool {
     QUAKEML_EVENT_TYPES.contains(&lower.as_str())
 }
 
-/// Expand QuakeML event types with SeisComP `ExtraEventTypes` synonyms for filtering.
+/// Normalize requested event types: `unknown` selects events without a type (`include_null`);
+/// every other name is returned trimmed, lower case and once.
 pub fn expand_event_types(requested: &[String]) -> (bool, Vec<String>) {
     let mut include_null = false;
-    let mut names = Vec::new();
-    for raw in requested {
-        let lower = raw.trim().to_ascii_lowercase();
-        if lower.is_empty() {
-            continue;
-        }
-        if lower == "unknown" {
+    let mut names: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
+    for name in requested.iter().map(|r| r.trim().to_ascii_lowercase()) {
+        if name == "unknown" {
             include_null = true;
-            continue;
-        }
-        push_unique(&mut names, &lower);
-        match lower.as_str() {
-            "induced or triggered event" => {
-                push_unique(&mut names, "induced earthquake");
-            }
-            "other event" => {
-                push_unique(&mut names, "duplicate");
-                push_unique(&mut names, "not locatable");
-                push_unique(&mut names, "outside of network interest");
-            }
-            _ => {}
+        } else if !name.is_empty() && seen.insert(name.clone()) {
+            names.push(name);
         }
     }
     (include_null, names)
-}
-
-fn push_unique(vec: &mut Vec<String>, val: &str) {
-    if !vec.iter().any(|existing| existing == val) {
-        vec.push(val.to_string());
-    }
 }
 
 #[cfg(test)]
@@ -274,5 +256,21 @@ mod tests {
         assert_eq!(query.order_by, EventOrderBy::TimeDesc);
         assert_eq!(query.offset, 0);
         assert_eq!(query.max_results, 0);
+    }
+
+    #[test]
+    fn expand_event_types_normalizes_names_and_adds_no_synonyms() {
+        let raw = [
+            " Quarry Blast ",
+            "",
+            "quarry blast",
+            "UNKNOWN",
+            "earthquake",
+        ];
+        assert_eq!(
+            expand_event_types(&raw.map(str::to_string)),
+            (true, vec!["quarry blast".into(), "earthquake".into()])
+        );
+        assert_eq!(expand_event_types(&[]), (false, Vec::new()));
     }
 }

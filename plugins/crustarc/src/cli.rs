@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use crust_config::CliOverride;
@@ -8,8 +9,8 @@ use crust_recordstream::{
 use crust_slink_proto::StreamConfig;
 
 use crate::archive::{
-    ArchiveLayout, ArchiveTarget, DEFAULT_BUFFER_BLOCKS, DEFAULT_IDLE_TIMEOUT_SECS,
-    DEFAULT_OVERLAP_SECS, OverlapFilterConfig,
+    ArchiveLayout, ArchiveTarget, BUFFER_BLOCK_BYTES, DEFAULT_BUFFER_BLOCKS,
+    DEFAULT_IDLE_TIMEOUT_SECS, DEFAULT_OVERLAP_SECS, OverlapFilterConfig,
 };
 use crate::config::{
     ArchiverRunConfig, DEFAULT_IDLE_FLUSH_SECS, DEFAULT_NETWORK_TIMEOUT_SECS,
@@ -474,42 +475,138 @@ fn parse_time_window(val: &str) -> Result<(String, Option<String>), CrustArcErro
     Ok((begin.to_string(), end_opt))
 }
 
+/// Help text for `-h`, listing every option of the standalone and daemon parsers.
 pub fn usage_text() -> &'static str {
-    concat!(
-        "crustarc version ",
-        env!("CARGO_PKG_VERSION"),
-        "\n\n",
-        "Usage: crustarc [options] [host][:][port] | shm://path | slink://host:port | slinks://host:port\n",
-        "       crustarc [--daemon] [--root <dir>] [--set key=value ...]\n\n",
-        " ## General program options ##\n",
-        " -V                  report program version\n",
-        " -h                  show this usage message\n",
-        " -v                  be more verbose, multiple flags can be used\n",
-        " -p                  print details of data packets, multiple flags can be used\n",
-        " -nd delay           network re-connect delay (seconds), default 30\n",
-        " -nt timeout         network timeout (seconds), default 600\n",
-        " -k interval         send keepalive packets this often (seconds)\n",
-        " -x sfile[:int]      save/restore stream state information to this file\n",
-        " --state-format fmt  state file write format: v2 (default) or legacy\n",
-        " --sync-mode mode    write durability mode: periodic (default), strict, or buffered\n",
-        " -i timeout          idle stream entries might be closed (seconds), default 300\n",
-        " --max-open-files N  maximum open archive FDs (clamped below RLIMIT_NOFILE)\n",
-        " -d                  configure the connection in dial-up mode\n",
-        " -b                  configure the connection in batch mode\n",
-        " -Fi[:overlap]       initially check existing files for overlap (default 2s)\n",
-        " -Fc[:overlap]       continuously check stream records for overlap (default 2s)\n\n",
-        " ## Data stream selection ##\n",
-        " -s selectors        selectors for uni-station or default for multi-station mode\n",
-        " -l listfile         read a stream list from this file for multi-station mode\n",
-        " -S streams          'stream1[:selectors1],stream2[:selectors2],...'\n",
-        " -tw begin:[end]     time window in year,month,day,hour,min,sec format\n\n",
-        " ## Data archiving options ##\n",
-        " -A format           save received records using a custom path template\n",
-        " -B count            set record buffer size to count*512, default 1000\n",
-        " -SDS SDSdir         save received records in an SDS directory tree\n",
-        " -BUD BUDdir         save received waveform records in a BUD directory tree\n",
-        " -DLOG DLOGdir       save received records in a SeisComP/datalog directory tree\n\n",
-        " ## Data validation options ##\n",
-        " -Cs mode            signature checking mode ('ignore' supported in v0.1)\n",
-    )
+    static HELP: OnceLock<String> = OnceLock::new();
+    HELP.get_or_init(|| {
+        format!(
+            "crustarc {version} - archive miniSEED records from SeedLink or shared memory
+
+Usage: crustarc [options] <[host][:port] | stream-uri>
+       crustarc [--daemon] [--root <dir>] [--set <key=value>]...
+
+Daemon mode (the default without arguments; one of these must come first):
+  --daemon              run as a CrustComP plugin
+  --root <dir>          CrustComP root directory
+  --set <key=value>     override one configuration value (repeatable)
+
+Server:
+  --host <host>         server host, instead of the address argument
+  --port <port>         server port (default host: localhost)
+  --auth <credentials>  'USERPASS <user> <pass>' or 'JWT <token>'
+  --tls-ca <file>       CA certificate file
+  --tls-ca-dir <dir>    CA certificate directory
+  --tls-server-name <name>
+                        name expected in the server certificate
+  --backfill <uri>      slink:// or slinks:// server that fills gaps of a shm:// source
+
+Streams:
+  -S <list>             NET_STA[:selectors],...
+  -l <file>             stream list file, one 'NET STA [selectors]' per line
+  -s <selectors>        default selectors, space separated
+  -tw <begin:[end]>     time window
+
+Connection:
+  -d                    dial-up mode: stop when the buffered data has been received
+  -b                    batch mode
+  -nt <secs>            network timeout (default {net})
+  -nd <secs>            reconnect delay (default {delay})
+  -k <secs>             keepalive interval, 0 for none (default 0)
+
+State:
+  -x <file[:interval]>  state file, saved on exit and every <interval> records (default 0: exit)
+  --state-format <v2|legacy>
+                        state file format (default v2)
+  --sync-mode <periodic|strict|buffered>
+                        when archive data is forced to disk (default periodic)
+
+Archive layouts (repeatable, combinable):
+  -SDS <dir>            SDS tree
+  -BUD <dir>            BUD tree, waveform data only
+  -DLOG <dir>           DLOG tree
+  -A <format>           custom path format
+
+Files:
+  -i <secs>             close files idle for longer than this (default {idle})
+  -B <blocks>           write buffer per file in {block}-byte blocks, 0 for none (default {buffer})
+  --max-open-files <n>  limit on open archive files, at least 1
+  -Fi[:secs]            skip records overlapping existing files (default limit {overlap})
+  -Fc[:secs]            skip records overlapping earlier records (default limit {overlap})
+  -Cs <ignore>          miniSEED signature handling
+
+General:
+  -v                    more log output (repeatable: -vv)
+  -p                    print received packets (repeatable: -pp)
+  -V, --version         show the version
+  -h, --help            show this help
+",
+            version = env!("CARGO_PKG_VERSION"),
+            net = DEFAULT_NETWORK_TIMEOUT_SECS,
+            delay = DEFAULT_RECONNECT_DELAY_SECS,
+            idle = DEFAULT_IDLE_TIMEOUT_SECS,
+            block = BUFFER_BLOCK_BYTES,
+            buffer = DEFAULT_BUFFER_BLOCKS,
+            overlap = DEFAULT_OVERLAP_SECS,
+        )
+    })
+}
+
+#[cfg(test)]
+mod help_tests {
+    use super::*;
+
+    /// Options shown in the help that the parser need not accept.
+    const EXCEPTIONS: [&str; 0] = [];
+
+    /// The option at the start of each help line (`-V, --version` gives both).
+    fn listed_options() -> Vec<&'static str> {
+        usage_text()
+            .lines()
+            .filter(|l| l.starts_with("  -"))
+            .flat_map(|l| {
+                let mut words = l.split_whitespace();
+                let mut found = Vec::new();
+                for word in words.by_ref() {
+                    let name = word.trim_end_matches(',');
+                    found.push(name.split('[').next().unwrap_or(name));
+                    if !word.ends_with(',') {
+                        break;
+                    }
+                }
+                found
+            })
+            .collect()
+    }
+
+    fn knows(args: &[&str]) -> bool {
+        parse_args(args).map_or_else(
+            |e| {
+                let msg = e.to_string();
+                !msg.contains("unknown option") && !msg.contains("unexpected daemon flag")
+            },
+            |_| true,
+        )
+    }
+
+    #[test]
+    fn help_lists_exactly_the_accepted_options_and_the_version() {
+        assert!(usage_text().contains(env!("CARGO_PKG_VERSION")));
+        let listed = listed_options();
+        for opt in &listed {
+            assert!(
+                EXCEPTIONS.contains(opt)
+                    || knows(&["crustarc", "localhost", opt, "1"])
+                    || knows(&["crustarc", "--daemon", opt]),
+                "help lists unknown option {opt}"
+            );
+        }
+        let accepted = "--daemon --root --set --host --port --auth --tls-ca --tls-ca-dir \
+            --tls-server-name --backfill -S -l -s -tw -d -b -nt -nd -k -x --state-format \
+            --sync-mode -SDS -BUD -DLOG -A -i -B --max-open-files -Fi -Fc -Cs -v -p -V \
+            --version -h --help";
+        for opt in accepted.split_whitespace() {
+            assert!(listed.contains(&opt), "help is missing {opt}");
+        }
+        assert!(!knows(&["crustarc", "localhost", "--nope"]));
+    }
 }

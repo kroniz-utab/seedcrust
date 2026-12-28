@@ -1,6 +1,6 @@
 [package]
 name = "crust-watcher"
-description = "Real-time seismic stream latency monitor (slmon2 replacement) with versioned JSON API, MmapInventory enrichment, ScopeFilter enforcement, and opt-in Prometheus metrics"
+description = "Real-time seismic stream latency monitor with versioned JSON API, MmapInventory enrichment, ScopeFilter enforcement, and opt-in Prometheus metrics"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

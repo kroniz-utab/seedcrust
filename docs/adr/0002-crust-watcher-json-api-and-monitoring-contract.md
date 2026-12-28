@@ -32,3 +32,7 @@ status: accepted
 - External monitoring systems get stable JSON schemas and CrustComP inventory coordinates without requiring an external FDSNWS HTTP service.
 - Station lookup URLs strictly use `{net}_{sta}` (underscore) rather than `{net}.{sta}`.
 - Operators requiring Prometheus scraping must explicitly enable it in plugin configuration.
+
+## Amendment 2026-12-28: one severity scale
+
+The optional 0 to 11 tier named under "Latency & Rollup Semantics" is removed, with its JSON fields, metric and status filter values. `ok` / `warn` / `critical` / `offline` from the configurable limits is the only scale. The default limits are now 300 / 3600 / 86400 seconds, and 3600 / 21600 / 172800 for `LH`, whose records can take many minutes to fill.

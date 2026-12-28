@@ -24,7 +24,7 @@ seedcrust/
 ├── plugins/
 │   ├── seedcrust/                 # SeedLink v3.1/v4.0 server binary + plugin.toml + defaults.toml
 │   ├── crustarc/                  # slarchive replacement binary + plugin.toml + defaults.toml
-│   └── crust-watcher/             # slmon2 JSON API monitor binary + plugin.toml + defaults.toml
+│   └── crust-watcher/             # latency monitor with JSON API, binary + plugin.toml + defaults.toml
 ├── rust/
 │   ├── MAP.md                     # Wave claim table, oracle matrix, and benchmark log
 │   ├── DECISIONS.md               # ADR index (0001–0006)
@@ -90,7 +90,7 @@ All active implementation happens on `development`, promoting to `nightly` (beta
 
 ### Wave S5 — `plugins/crust-watcher` ([Issue #14](https://github.com/kroniz-utab/seedcrust/issues/14), blocked by #11)
 - Universal SeedLink v3/v4 + optional local `shm://` ingestion defaulting to all stations + multi-target `[[targets]]` filtering and atomic `state.json` persistence.
-- `slmon2` 3-latency calculations, channel-band priority (`HH > BH > SH > EH > LH > other`), worst-channel `Station Rollup`, `MmapInventory` coordinate enrichment, and `ScopeFilter`/`AssignStations` filtering.
+- 3-latency calculations, channel-band priority (`HH > BH > SH > EH > LH > other`), worst-channel `Station Rollup`, `MmapInventory` coordinate enrichment, and `ScopeFilter`/`AssignStations` filtering.
 - `axum` HTTP JSON API (`/healthz`, `/api/v1/{summary,stations,stations/{net}_{sta},streams,gaps}`), opt-in Prometheus `/metrics` (disabled by default), and optional Bearer / `X-API-Key` / CORS.
 
 ### Wave S6 — Marketplace Packaging, Supervisor E2E & Benchmarks ([Issue #15](https://github.com/kroniz-utab/seedcrust/issues/15), blocked by #12, #13, #14)
