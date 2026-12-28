@@ -52,27 +52,61 @@ TARGET=x86_64-unknown-linux-musl
 unset CARGO_TARGET_DIR   # the steps below use ./target
 
 stable_sha() { gh api "repos/$REPO/commits/stable" -q .sha; }
-rulesets() { # active | disabled
-  local name id failed=0
-  for name in phase0-freeze-stable phase0-freeze-release-tags; do
-    id="$(gh api "repos/$REPO/rulesets" -q ".[] | select(.name == \"$name\") | .id")"
-    gh api -X PUT "repos/$REPO/rulesets/$id" -f enforcement="$1" -q '.name + ": " + .enforcement' ||
-      { echo "could NOT set ruleset $name to $1" >&2; failed=1; }
-  done
-  return "$failed"
+set_ruleset() { # id, active | disabled
+  [[ "$(gh api -X PUT "repos/$REPO/rulesets/$1" -f enforcement="$2" -q .enforcement)" == "$2" ]]
+}
+# "id draft" for every release of the tag, drafts included. Empty means none; any error stops.
+releases_of_tag() {
+  gh api "repos/$REPO/releases" --paginate -q ".[] | select(.tag_name == \"$TAG\") | \"\(.id) \(.draft)\""
 }
 
-[[ -z "$(git status --porcelain)" ]] || { echo "checkout is not clean" >&2; exit 1; }
-# A published release must never be removed. "No release" is fine (a second run).
-if draft="$(gh release view "$TAG" -R "$REPO" --json isDraft -q .isDraft 2>/dev/null)"; then
-  [[ "$draft" == true ]] || { echo "release $TAG is already published: stop" >&2; exit 1; }
+# Delete and push only in the intended repository.
+for origin in "$(git remote get-url origin)" "$(git remote get-url --push origin)"; do
+  [[ "$origin" =~ ^(https://github\.com/|git@github\.com:|ssh://git@github\.com/)$REPO(\.git)?$ ]] ||
+    { echo "origin is $origin, not $REPO" >&2; exit 1; }
+done
+# Each answer is stored first: a failed command inside [[ ]] would not stop the script.
+status="$(git status --porcelain)"
+[[ -z "$status" ]] || { echo "checkout is not clean" >&2; exit 1; }
+# A published release must never be removed. No release is fine (a second run).
+releases="$(releases_of_tag)"
+if grep -q ' false$' <<<"$releases"; then
+  echo "release $TAG is already published: stop" >&2
+  exit 1
 fi
 
-trap 'rulesets active' EXIT
-rulesets disabled
+# Both ids first, so that nothing is disabled that could not be restored.
+NAMES=(phase0-freeze-stable phase0-freeze-release-tags)
+IDS=()
+for name in "${NAMES[@]}"; do
+  id="$(gh api "repos/$REPO/rulesets" -q ".[] | select(.name == \"$name\") | .id")"
+  [[ "$id" =~ ^[0-9]+$ ]] || { echo "no ruleset $name" >&2; exit 1; }
+  IDS+=("$id")
+done
+
+restore_rulesets() {
+  local code=$? i failed=0
+  trap - EXIT
+  trap '' INT TERM HUP
+  for i in "${!IDS[@]}"; do
+    if ! set_ruleset "${IDS[i]}" active; then
+      echo "NOT RESTORED: ruleset ${NAMES[i]} (id ${IDS[i]}). Enable it in the settings of $REPO now." >&2
+      failed=1
+    fi
+  done
+  if [[ "$code" == 0 ]]; then code=$failed; fi
+  exit "$code"
+}
+trap restore_rulesets EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+for id in "${IDS[@]}"; do
+  set_ruleset "$id" disabled
+done
 
 # Bring development into stable.
-if [[ "$(gh api "repos/$REPO/compare/stable...development" -q .ahead_by)" != 0 ]]; then
+ahead="$(gh api "repos/$REPO/compare/stable...development" -q .ahead_by)"
+if [[ "$ahead" != 0 ]]; then
   gh pr create -R "$REPO" --base stable --head development --title "Release $VERSION" --body "Release $VERSION." || true # it may exist from an earlier run
   gh pr merge -R "$REPO" development --merge
 fi
@@ -92,11 +126,16 @@ git fetch origin stable
 git switch --detach "$SHA"
 grep -qx "version = \"$VERSION\"" Cargo.toml || { echo "Cargo.toml is not at $VERSION" >&2; exit 1; }
 
-# Remove the old draft and tag.
-if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
-  gh release delete "$TAG" -R "$REPO" --yes
-fi
-if git ls-remote --exit-code origin "refs/tags/$TAG" >/dev/null; then
+# Remove the old draft and tag. Each release is read again right before it is deleted.
+releases="$(releases_of_tag)"
+while read -r id _; do
+  [[ -n "$id" ]] || continue
+  [[ "$(gh api "repos/$REPO/releases/$id" -q .draft)" == true ]] ||
+    { echo "release $id of $TAG is not a draft: stop" >&2; exit 1; }
+  gh api -X DELETE "repos/$REPO/releases/$id"
+done <<<"$releases"
+remote_tag="$(git ls-remote origin "refs/tags/$TAG")"
+if [[ -n "$remote_tag" ]]; then
   git push origin ":refs/tags/$TAG"
 fi
 git tag -d "$TAG" 2>/dev/null || true
