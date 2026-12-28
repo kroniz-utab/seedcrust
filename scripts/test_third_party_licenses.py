@@ -12,14 +12,17 @@ ROOT = Path(__file__).resolve().parent.parent
 CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
 NOTICES = "THIRD-PARTY-LICENSES.txt"
 
-APACHE = ("Apache License\nVersion 2.0, January 2004\n"
-          "TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION\n")
-MIT = "Permission is hereby granted,\nfree of charge, to any person\n"
+APACHE = ("Each Contributor hereby grants to You a perpetual, worldwide, non-exclusive license.\n"
+          "You may reproduce and distribute copies of the Work\n")
+MIT = ("Permission is hereby granted,\nfree of charge, to any person obtaining a copy of this "
+       "software\n")
+ISC = ("Permission to use, copy, modify, and/or distribute this software for any purpose with or "
+       "without fee is hereby granted, provided that the above copyright notice appears.\n")
+BSD2 = ("Redistribution and use in source and binary forms, with or without modification, are "
+        "permitted.\nRedistributions in binary form must reproduce the above copyright notice.\n")
+BSD3 = BSD2 + "Neither the name of the authors may be used to endorse products.\n"
 # Stands for the texts of all licences, for tests that are not about the content.
-ALL_TEXTS = APACHE + MIT + (
-    "Permission to use, copy, modify, and/or distribute this software, provided that the above "
-    "copyright notice\nRedistribution and use in source and binary forms. Redistributions in binary "
-    "form must reproduce. Endorse or promote.\n")
+ALL_TEXTS = APACHE + MIT + ISC
 
 
 class Gate(unittest.TestCase):
@@ -81,7 +84,9 @@ class Gate(unittest.TestCase):
         self.assertIn("text of reuse/LICENSES/MIT.txt", self.out.read_text())
 
     def test_zstd_uses_bsd_and_retains_other_copying_files(self):
-        self.add("zstd-sys", "BSD-3-Clause AND BSD-2-Clause", ("zstd/LICENSE", "zstd/COPYING"))
+        self.add("zstd-sys", "BSD-3-Clause AND BSD-2-Clause",
+                 ("zstd/LICENSE", "zstd/COPYING", "LICENSE.BSD-2-Clause"),
+                 text={"zstd/LICENSE": BSD3, "zstd/COPYING": "", "LICENSE.BSD-2-Clause": BSD2})
         self.add("other", files=("COPYING",))
         self.assertEqual(self.run_gate().returncode, 0)
         text = self.out.read_text()
@@ -117,7 +122,8 @@ class Gate(unittest.TestCase):
     def test_and_reads_all_files_of_the_crate_and_ignores_comment_marks(self):
         self.add("crust-mseed", "Apache-2.0 AND MIT", ("LICENSE", "NOTICE"),
                  text={"LICENSE": APACHE,
-                       "NOTICE": "// Permission is hereby\n// granted, free of charge\n"})
+                       "NOTICE": "// Permission is hereby\n// granted, free of charge, to any person\n"
+                                 "// obtaining a copy of this software\n"})
         result = self.run_gate()
         self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -127,6 +133,40 @@ class Gate(unittest.TestCase):
         result = self.run_gate()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assert_text_missing("MIT OR Apache-2.0", text="no licence here\n")
+
+    def test_a_title_or_a_mention_is_not_the_licence(self):
+        self.assert_text_missing("Unicode-3.0", text="Licensed under Unicode License v3\n")
+        self.assert_text_missing("Apache-2.0 OR BSL-1.0",
+                                 text="Boost Software License - Version 1.0\n")
+
+    def test_bsd_clauses_are_told_apart(self):
+        self.assert_text_missing("BSD-3-Clause AND BSD-2-Clause", text=BSD3)
+        self.assert_text_missing("BSD-3-Clause", text=BSD2)
+        self.add("both", "BSD-3-Clause AND BSD-2-Clause", ("LICENSE.two", "LICENSE.three"),
+                 text={"LICENSE.two": BSD2, "LICENSE.three": BSD3})
+        (self.tmp / NOTICES).unlink(missing_ok=True)
+        self.packages, self.deps = self.packages[-1:], self.deps[-1:]
+        result = self.run_gate()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_no_licence_name_or_title_satisfies_any_licence(self):
+        gate = runpy.run_path(str(ROOT / "scripts/third-party-licenses.py"))
+        titles = {
+            "0BSD": "BSD Zero Clause License", "Apache-2.0": "Apache License, Version 2.0, "
+            "January 2004, Terms and Conditions for Use, Reproduction, and Distribution",
+            "BSD-2-Clause": "BSD 2-Clause \"Simplified\" License",
+            "BSD-3-Clause": "BSD 3-Clause \"New\" License",
+            "BSL-1.0": "Boost Software License - Version 1.0",
+            "CC0-1.0": "Creative Commons CC0 1.0 Universal",
+            "CDLA-Permissive-2.0": "Community Data License Agreement - Permissive - Version 2.0",
+            "ISC": "ISC License", "LLVM-exception": "LLVM Exceptions to the Apache 2.0 License",
+            "MIT": "The MIT License", "Unicode-3.0": "Unicode License v3",
+            "Unlicense": "The Unlicense", "Zlib": "zlib License",
+        }
+        self.assertEqual(titles.keys(), gate["PHRASES"].keys())
+        mentions = [f"Licensed under {name} / {title}".encode() for name, title in titles.items()]
+        for name in gate["PHRASES"]:
+            self.assertFalse(gate["covered"](name, mentions), name)
 
     def test_every_reviewed_licence_has_a_phrase(self):
         gate = runpy.run_path(str(ROOT / "scripts/third-party-licenses.py"))

@@ -31,31 +31,37 @@ ALLOWED = {
 PREFIXES = ("LICENSE", "LICENCE", "COPYING", "COPYRIGHT", "NOTICE", "UNLICENSE")
 
 # --- licence text check: identical in crustcomp, seedcrust and wincrust ---
-# A licence counts as present when all phrases of one of its variants are in the crate's texts.
-# Phrases are lower case with single spaces. Apache-2.0 asks for a copy of the licence, so a short
-# notice that only refers to it is not enough.
+# A licence counts as present when one text of the crate holds all phrases of one of its variants.
+# Phrases come from the grant or the conditions, never from a title or a name, and are lower case
+# with single spaces. Apache-2.0 asks for a copy of the licence, so a short notice is not enough.
+BSD = ["redistribution and use in source and binary forms, with or without modification, are "
+       "permitted", "redistributions in binary form must reproduce the above copyright notice"]
+ISC_END = ["with or without fee is hereby granted, provided that the above copyright notice"]
 PHRASES = {
     "0BSD": [["permission to use, copy, modify, and/or distribute this software for any purpose "
               "with or without fee is hereby granted."]],
-    "Apache-2.0": [["apache license", "version 2.0, january 2004",
-                    "terms and conditions for use, reproduction, and distribution"]],
-    "BSD-2-Clause": [["redistribution and use in source and binary forms",
-                      "redistributions in binary form must reproduce"]],
-    "BSD-3-Clause": [["redistribution and use in source and binary forms",
-                      "redistributions in binary form must reproduce", "endorse or promote"]],
-    "BSL-1.0": [["boost software license - version 1.0"]],
-    "CC0-1.0": [["cc0 1.0 universal"]],
-    "CDLA-Permissive-2.0": [["community data license agreement - permissive - version 2.0"]],
-    "ISC": [["permission to use, copy, modify, and/or distribute this software",
-             "provided that the above copyright notice"],
-            ["permission to use, copy, modify, and distribute this software",
-             "provided that the above copyright notice"]],
-    "LLVM-exception": [["llvm exceptions to the apache 2.0 license"]],
-    "MIT": [["permission is hereby granted, free of charge"]],
-    "Unicode-3.0": [["unicode license v3"]],
-    "Unlicense": [["this is free and unencumbered software released into the public domain"]],
+    "Apache-2.0": [["each contributor hereby grants to you a perpetual, worldwide, non-exclusive",
+                    "you may reproduce and distribute copies of the work"]],
+    "BSD-2-Clause": [BSD],
+    "BSD-3-Clause": [BSD + ["neither the name"]],
+    "BSL-1.0": [["to any person or organization obtaining a copy of the software and accompanying "
+                 "documentation covered by this license"]],
+    "CC0-1.0": [["hereby overtly, fully, permanently, irrevocably and unconditionally waives"]],
+    "CDLA-Permissive-2.0": [["a data recipient may use, modify, and share the data made available"]],
+    "ISC": [["permission to use, copy, modify, and/or distribute this software"] + ISC_END,
+            ["permission to use, copy, modify, and distribute this software"] + ISC_END],
+    "LLVM-exception": [["if, as a result of your compiling your source code, portions of this "
+                        "software are embedded"]],
+    "MIT": [["permission is hereby granted, free of charge, to any person obtaining a copy of "
+             "this software"]],
+    "Unicode-3.0": [["to any person obtaining a copy of data files and any associated "
+                     "documentation"]],
+    "Unlicense": [["anyone is free to copy, modify, publish, use, compile, sell, or distribute "
+                   "this software"]],
     "Zlib": [["altered source versions must be plainly marked as such"]],
 }
+# A text with this clause is the 3-clause licence, so an AND of both needs a second text.
+EXCLUDES = {"BSD-2-Clause": "neither the name"}
 
 
 def normalized(body):
@@ -66,11 +72,13 @@ def normalized(body):
 
 def covered(expression, bodies):
     """Whether the texts satisfy an SPDX expression: every AND part and one side of each OR."""
-    text = "\0".join(map(normalized, bodies))
+    texts = list(map(normalized, bodies))
     tokens = re.findall(r"[()/]|[^\s()/]+", expression)
 
     def has(licence):
-        return any(all(p in text for p in variant) for variant in PHRASES.get(licence, ()))
+        excluded = EXCLUDES.get(licence)
+        return any(all(p in text for p in variant) and not (excluded and excluded in text)
+                   for variant in PHRASES.get(licence, ()) for text in texts)
 
     def either():
         result = every()

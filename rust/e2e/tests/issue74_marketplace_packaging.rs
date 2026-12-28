@@ -108,8 +108,16 @@ fn package_script_refuses_prebuilt_binaries_of_an_unknown_or_other_build() {
     stage_release_stub_target(&target_dir);
     let [_, host, _, copyright] = host_build_args();
     let musl = host.replace("-gnu", "-musl");
+    let source = ws
+        .join("scripts/package-marketplace.sh")
+        .display()
+        .to_string();
     for (args, reason) in [
         (vec![], "pass --target"),
+        (
+            vec!["--target", &host, "--rust-copyright", &source],
+            "not the Rust standard library",
+        ),
         (
             vec!["--target", &musl, "--rust-copyright", &copyright],
             "gnu binary, not a",
