@@ -275,7 +275,8 @@ from obspy.clients.fdsn import Client
 from obspy.clients.fdsn.wadl_parser import WADLParser
 
 base = sys.argv[1]
-for svc in ("dataselect", "station", "event", "availability"):
+# ObsPy has no availability client: its WADLParser raises NotImplementedError for that WADL.
+for svc in ("dataselect", "station", "event"):
     with urllib.request.urlopen(f"{base}/fdsnws/{svc}/1/application.wadl", timeout=5) as r:
         WADLParser(r.read())
 
