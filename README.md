@@ -26,7 +26,7 @@ The shared crates come from crates.io. Their source, tests, and fixes live in [`
 
 ### Deployment Topologies
 
-- **Co-Located Acquisition Node:** Runs `seedcrust`, `crustarc`, and `crust-watcher` under `crustcompd`. `crustarc` and `crust-watcher` attach to local `shm://` (`$CRUSTCOMP_ROOT/var/run/seedcrust-waveforms.shm`) by default (`source = "auto"`; `endpoint = "auto"` for a `crust-watcher` target), wait for a local `seedcrust` that is still starting, and fall back to local SeedLink `FETCH`/`DATA` backfill if a ring overrun occurs.
+- **Co-Located Acquisition Node:** Runs `seedcrust`, `crustarc`, and `crust-watcher` under `crustcompd`. `crustarc` and `crust-watcher` attach to local `shm://` (`$CRUSTCOMP_ROOT/var/run/seedcrust-waveforms.shm`) by default (`source = "auto"`; `endpoint = "auto"` for a `crust-watcher` target), wait for the node's own `seedcrust` when it is still starting (see the [configuration reference](docs/guides/plugins/seedcrust-config.md)), and fall back to local SeedLink `FETCH`/`DATA` backfill if a ring overrun occurs.
 - **Processing-Only Node:** Every Plugin declares `dependencies = []`, so downstream nodes can install only `crustarc` and/or `crust-watcher` without `seedcrust` and pull waveforms remotely over `slink://` or `slinks://`.
 
 ---

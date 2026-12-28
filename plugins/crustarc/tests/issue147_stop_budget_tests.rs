@@ -162,6 +162,7 @@ fn run_config(
         print_packets: 0,
         station_tags: Default::default(),
         default_tags: Vec::new(),
+        local_seedcrust: None,
     };
     (cfg, writer, state_path, sds_dir)
 }

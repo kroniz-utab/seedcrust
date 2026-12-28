@@ -28,7 +28,7 @@ use seedcrust_e2e::{
     ACQUISITION_PLUGINS as PLUGINS, ALL_PLUGINS, SupervisorGuard, alloc_free_port,
     build_temp_marketplace, collect_files_recursive, ensure_test_prerequisites, find_crustcomp_bin,
     http_get, init_supervisor_node, make_ms2, make_ms2_at, make_ms3, read_proc_vmrss_kib,
-    run_crustcomp, sha256_password_hash, short_temp_dir, stationxml_payload, status_json,
+    run_crustcomp, sha256_password_hash, shm_dir, short_temp_dir, stationxml_payload, status_json,
     wait_plugins_healthy, wait_until, wait_until_with_logs, workspace_root, write_fifo_record,
 };
 use serde_json::Value;
@@ -133,10 +133,7 @@ fn colocated_acquisition_node_supervisor_e2e() {
     let fifo_path = root.join("var/run/ingest.fifo");
     let spool_dir = root.join("spool");
     fs::create_dir_all(&spool_dir).expect("create spool");
-    let shm_path = crust_config::CrustRoot::from_path(&root)
-        .expect("crust root")
-        .shm_dir()
-        .join("seedcrust-waveforms.shm");
+    let shm_path = shm_dir(&root).join("seedcrust-waveforms.shm");
 
     fs::write(
         root.join("etc/plugins/seedcrust.toml"),
@@ -1249,15 +1246,20 @@ fn first_start_in_either_order_archives_every_record() {
             send(0, 30);
         }
         wait_archived(&root, 30);
+        let http_addr: SocketAddr = format!("127.0.0.1:{http_port}").parse().expect("addr");
+        // Record 29, sent before anything else, ends at 12:00:29: the watcher really read it.
+        wait_until(
+            Duration::from_secs(20),
+            "watcher saw the first records",
+            || {
+                http_get(http_addr, "/api/v1/streams")
+                    .is_ok_and(|(code, body)| code == 200 && body.contains("2024-06-15T12:00:29"))
+            },
+        )
+        .expect("watcher");
         let log = fs::read_to_string(root.join("var/log/crustarc.log")).expect("crustarc log");
         assert!(log.contains("auto attached to local shm://"), "{log}");
         assert!(!log.contains("falling back"), "{log}");
-        let http_addr: SocketAddr = format!("127.0.0.1:{http_port}").parse().expect("addr");
-        wait_until(Duration::from_secs(10), "watcher sees the station", || {
-            http_get(http_addr, "/api/v1/stations/IU_ANMO").is_ok_and(|(code, _)| code == 200)
-        })
-        .expect("watcher");
-
         // Restart with a State File while the old ring file is still there. The default order
         // starts both consumers before seedcrust.
         cc(&["stop"]);
@@ -1272,8 +1274,8 @@ fn first_start_in_either_order_archives_every_record() {
         send(60, 30);
         thread::sleep(Duration::from_secs(1));
         cc(&["stop"]);
-        let shm_dir = CrustRoot::from_path(&root).expect("root").shm_dir();
-        fs::remove_dir_all(shm_dir).expect("remove shm");
+        // Only the ring this test made, in its own temporary root.
+        fs::remove_file(shm_dir(&root).join("seedcrust-waveforms.shm")).expect("remove ring");
         cc(&["start"]);
         wait_plugins_healthy(&crustcomp, &root, &PLUGINS, 2).expect("healthy");
         send(90, 30);

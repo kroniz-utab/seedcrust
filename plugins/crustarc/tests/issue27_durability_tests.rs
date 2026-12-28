@@ -379,6 +379,7 @@ async fn regression_wall_clock_sync_interval_bounds_durability_under_trickle() {
         print_packets: 0,
         station_tags: Default::default(),
         default_tags: Vec::new(),
+        local_seedcrust: None,
     };
 
     let (tx, rx) = mpsc::unbounded_channel();
@@ -493,6 +494,7 @@ async fn regression_wall_clock_close_idle_evicts_fds_without_100_packets() {
         print_packets: 0,
         station_tags: Default::default(),
         default_tags: Vec::new(),
+        local_seedcrust: None,
     };
 
     let (tx, rx) = mpsc::unbounded_channel();
@@ -580,6 +582,7 @@ async fn regression_stream_error_exit_flushes_buffers_and_saves_state() {
         print_packets: 0,
         station_tags: Default::default(),
         default_tags: Vec::new(),
+        local_seedcrust: None,
     };
 
     let arch_task = tokio::spawn(run_archiver(cfg, None, Arc::new(Notify::new())));
@@ -681,6 +684,7 @@ async fn regression_biased_shutdown_not_starved_by_continuous_packets() {
         print_packets: 0,
         station_tags: Default::default(),
         default_tags: Vec::new(),
+        local_seedcrust: None,
     };
 
     let stop_flood = Arc::new(AtomicBool::new(false));

@@ -7,9 +7,8 @@ use std::time::Duration;
 use crust_plugin_sdk::{ScopeFilter, ScopeRule, ScopedStation, log_structured};
 use crust_recordstream::{
     RecordStream, RecordStreamConfig, RecordStreamError, StateEntry, StateFile, StateFileFormat,
-    StreamEndpoint, StreamRecord,
+    StreamRecord,
 };
-use tokio::net::TcpStream;
 use tokio::sync::{Notify, mpsc};
 use tokio::time::{Instant as TokioInstant, MissedTickBehavior};
 use tracing::{info, warn};
@@ -17,6 +16,7 @@ use tracing::{info, warn};
 use crate::archive::{ArchiveLayout, ArchiveSet, STOP_SYNC_BUDGET};
 use crate::config::{ArchiverRunConfig, SyncMode};
 use crate::error::CrustArcError;
+use crate::local_seedcrust;
 use crate::retention::{PurgeReport, purge_archive_target, utc_today_yday};
 
 /// At least two workers so the reader never starves behind the archive writer's blocking I/O.
@@ -62,6 +62,56 @@ struct StationVisibility {
 }
 
 impl StationVisibility {
+    /// Station assignment and `Scope` events; others are not for this type.
+    fn apply(&mut self, evt: DaemonControlEvent) {
+        match evt {
+            DaemonControlEvent::AssignStations {
+                generation,
+                stations,
+            } => {
+                if generation > self.fencing_generation {
+                    self.fencing_generation = generation;
+                    self.assigned_stations = Some(
+                        stations
+                            .into_iter()
+                            .map(|s| normalize_station_id(&s))
+                            .collect(),
+                    );
+                    log_structured(
+                        "INFO",
+                        "crustarc",
+                        &format!("updated station assignment at generation {generation}"),
+                    );
+                }
+            }
+            DaemonControlEvent::UnassignStations {
+                generation,
+                stations,
+            } => {
+                if generation > self.fencing_generation {
+                    self.fencing_generation = generation;
+                    let set = self.assigned_stations.get_or_insert_with(BTreeSet::new);
+                    for s in stations {
+                        set.remove(&normalize_station_id(&s));
+                    }
+                    log_structured(
+                        "INFO",
+                        "crustarc",
+                        &format!("updated station unassignment at generation {generation}"),
+                    );
+                }
+            }
+            DaemonControlEvent::SetScope(rules) => match ScopeFilter::parse_rules(&rules) {
+                Ok(parsed) => {
+                    self.scope_rules = parsed;
+                    log_structured("INFO", "crustarc", "updated Scope rules");
+                }
+                Err(err) => warn!(error = %err, "ignoring invalid Scope rules"),
+            },
+            DaemonControlEvent::Reload(_) | DaemonControlEvent::Shutdown => {}
+        }
+    }
+
     fn from_config(cfg: &ArchiverRunConfig) -> Self {
         Self {
             assigned_stations: None,
@@ -493,6 +543,72 @@ async fn enqueue(tx: &mpsc::Sender<Queued>, item: Queued, queue_records: usize) 
     true
 }
 
+/// Writer-side part of a reload. The caller reconnects if the endpoint changed.
+fn apply_reload(
+    config: &mut ArchiverRunConfig,
+    new_cfg: ArchiverRunConfig,
+    archives: &mut ArchiveSet,
+    visibility: &mut StationVisibility,
+    purge_scheduler: &mut PurgeScheduler,
+    stop: &Arc<AtomicBool>,
+    stop_budget: Duration,
+) -> Result<(), CrustArcError> {
+    let writer_targets_changed =
+        !crate::archive::same_writer_targets(&config.archives, &new_cfg.archives);
+    visibility.update_tags(&new_cfg);
+    if writer_targets_changed
+        || config.buffer_blocks != new_cfg.buffer_blocks
+        || config.idle_timeout_secs != new_cfg.idle_timeout_secs
+        || config.max_open_files != new_cfg.max_open_files
+        || config.overlap != new_cfg.overlap
+    {
+        archives.shutdown()?;
+        *archives = ArchiveSet::new(
+            new_cfg.archives.clone(),
+            new_cfg.buffer_blocks,
+            new_cfg.idle_timeout_secs,
+            new_cfg.overlap,
+        )
+        .with_max_open_files(new_cfg.max_open_files)
+        .with_stop_flag(Arc::clone(stop))
+        .with_stop_budget(stop_budget);
+    }
+    *config = new_cfg;
+    purge_scheduler.on_reload(writer_targets_changed, config, archives, utc_today_yday());
+    Ok(())
+}
+
+#[allow(clippy::large_enum_variant)] // one value at a time, never stored
+enum Connect {
+    Done(Result<RecordStream, CrustArcError>),
+    /// The pending connection was dropped; the caller connects again with this config.
+    Reload(Box<ArchiverRunConfig>),
+    Stop,
+}
+
+/// Connect, staying responsive to control events: the wait and back-off have no time limit.
+async fn connect_or_control(
+    config: &ArchiverRunConfig,
+    control_rx: &mut Option<mpsc::UnboundedReceiver<DaemonControlEvent>>,
+    shutdown: &Notify,
+    visibility: &mut StationVisibility,
+) -> Connect {
+    let connect = connect_with_state(config);
+    tokio::pin!(connect);
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown.notified() => return Connect::Stop,
+            evt = recv_control_event(control_rx) => match evt {
+                None | Some(DaemonControlEvent::Shutdown) => return Connect::Stop,
+                Some(DaemonControlEvent::Reload(new_cfg)) => return Connect::Reload(new_cfg),
+                Some(other) => visibility.apply(other),
+            },
+            res = &mut connect => return Connect::Done(res),
+        }
+    }
+}
+
 /// Run the standalone CLI archiver until `END` (dial-up/fetch) or `SIGINT`/`SIGTERM`.
 pub async fn run_standalone(config: ArchiverRunConfig) -> Result<ArchiverSummary, CrustArcError> {
     let shutdown = Arc::new(Notify::new());
@@ -558,6 +674,23 @@ pub async fn run_archiver_with_stop_budget(
         warn!("no archive output targets configured (-SDS/-BUD/-DLOG/-A)");
     }
 
+    let mut visibility = StationVisibility::from_config(&config);
+
+    // The initial connect retries forever while the server is unreachable.
+    let stream = loop {
+        match connect_or_control(&config, &mut control_rx, &shutdown, &mut visibility).await {
+            Connect::Done(res) => break res?,
+            Connect::Reload(new_cfg) => {
+                visibility.update_tags(&new_cfg);
+                config = *new_cfg;
+                log_structured("INFO", "crustarc", "reloaded configuration");
+            }
+            Connect::Stop => {
+                info!("crustarc shutdown requested during startup");
+                return Ok(ArchiverSummary::default());
+            }
+        }
+    };
     let mut archives = ArchiveSet::new(
         config.archives.clone(),
         config.buffer_blocks,
@@ -567,17 +700,6 @@ pub async fn run_archiver_with_stop_budget(
     .with_max_open_files(config.max_open_files)
     .with_stop_flag(Arc::clone(&stop))
     .with_stop_budget(stop_budget);
-    let mut visibility = StationVisibility::from_config(&config);
-
-    // The initial connect retries forever while the server is unreachable; SIGTERM must still exit.
-    let stream = tokio::select! {
-        biased;
-        _ = shutdown.notified() => {
-            info!("crustarc shutdown requested during startup");
-            return Ok(ArchiverSummary::default());
-        }
-        res = connect_with_state(&config) => res?,
-    };
     let (mut checkpoint, mut reader) = spawn_reader(stream, config.queue_records);
     let mut summary = ArchiverSummary::default();
     let mut interval_packets: u64 = 0;
@@ -616,44 +738,9 @@ pub async fn run_archiver_with_stop_budget(
                         info!("crustarc received control Shutdown");
                         break;
                     }
-                    DaemonControlEvent::AssignStations { generation, stations } => {
-                        if generation > visibility.fencing_generation {
-                            visibility.fencing_generation = generation;
-                            visibility.assigned_stations = Some(
-                                stations.into_iter().map(|s| normalize_station_id(&s)).collect(),
-                            );
-                            log_structured(
-                                "INFO",
-                                "crustarc",
-                                &format!("updated station assignment at generation {generation}"),
-                            );
-                        }
-                    }
-                    DaemonControlEvent::UnassignStations { generation, stations } => {
-                        if generation > visibility.fencing_generation {
-                            visibility.fencing_generation = generation;
-                            let set = visibility.assigned_stations.get_or_insert_with(BTreeSet::new);
-                            for s in stations {
-                                set.remove(&normalize_station_id(&s));
-                            }
-                            log_structured(
-                                "INFO",
-                                "crustarc",
-                                &format!("updated station unassignment at generation {generation}"),
-                            );
-                        }
-                    }
-                    DaemonControlEvent::SetScope(rules) => {
-                        match ScopeFilter::parse_rules(&rules) {
-                            Ok(parsed) => {
-                                visibility.scope_rules = parsed;
-                                log_structured("INFO", "crustarc", "updated Scope rules");
-                            }
-                            Err(err) => {
-                                warn!(error = %err, "ignoring invalid Scope rules");
-                            }
-                        }
-                    }
+                    other @ (DaemonControlEvent::AssignStations { .. }
+                    | DaemonControlEvent::UnassignStations { .. }
+                    | DaemonControlEvent::SetScope(_)) => visibility.apply(other),
                     DaemonControlEvent::Reload(new_cfg) => {
                         purge_scheduler.cancel_in_flight();
                         if let Err(err) = flush_and_save_state(
@@ -671,41 +758,23 @@ pub async fn run_archiver_with_stop_budget(
 
                         let endpoint_changed = config.stream_config.endpoint != new_cfg.stream_config.endpoint
                             || config.stream_config.streams != new_cfg.stream_config.streams;
-                        let writer_targets_changed =
-                            !crate::archive::same_writer_targets(&config.archives, &new_cfg.archives);
-                        visibility.update_tags(&new_cfg);
-                        if writer_targets_changed
-                            || config.buffer_blocks != new_cfg.buffer_blocks
-                            || config.idle_timeout_secs != new_cfg.idle_timeout_secs
-                            || config.max_open_files != new_cfg.max_open_files
-                            || config.overlap != new_cfg.overlap
-                        {
-                            if let Err(err) = archives.shutdown() {
-                                loop_err = Some(err);
-                                break;
-                            }
-                            archives = ArchiveSet::new(
-                                new_cfg.archives.clone(),
-                                new_cfg.buffer_blocks,
-                                new_cfg.idle_timeout_secs,
-                                new_cfg.overlap,
-                            )
-                            .with_max_open_files(new_cfg.max_open_files)
-                            .with_stop_flag(Arc::clone(&stop))
-                            .with_stop_budget(stop_budget);
+                        if let Err(err) = apply_reload(
+                            &mut config,
+                            *new_cfg,
+                            &mut archives,
+                            &mut visibility,
+                            &mut purge_scheduler,
+                            &stop,
+                            stop_budget,
+                        ) {
+                            loop_err = Some(err);
+                            break;
                         }
-                        config = *new_cfg;
                         if endpoint_changed {
                             // Let the old reader finish what it queued; the writer reconnects from
                             // the resulting checkpoint when `Queued::Stopped` arrives.
                             reader.stop.notify_one();
                         }
-                        purge_scheduler.on_reload(
-                            writer_targets_changed,
-                            &config,
-                            &archives,
-                            utc_today_yday(),
-                        );
                         log_structured("INFO", "crustarc", "reloaded configuration");
                     }
                 }
@@ -777,11 +846,26 @@ pub async fn run_archiver_with_stop_budget(
                             loop_err = Some(err);
                             break;
                         }
-                        // Reconnect can block forever on an unreachable endpoint; shutdown must win.
-                        let reconnect = tokio::select! {
-                            biased;
-                            _ = shutdown.notified() => None,
-                            res = connect_with_state(&config) => Some(res),
+                        // Reconnect can block forever on an unreachable endpoint.
+                        let reconnect = loop {
+                            match connect_or_control(&config, &mut control_rx, &shutdown, &mut visibility).await {
+                                Connect::Done(res) => break Some(res),
+                                Connect::Stop => break None,
+                                Connect::Reload(new_cfg) => {
+                                    if let Err(err) = apply_reload(
+                                        &mut config,
+                                        *new_cfg,
+                                        &mut archives,
+                                        &mut visibility,
+                                        &mut purge_scheduler,
+                                        &stop,
+                                        stop_budget,
+                                    ) {
+                                        break Some(Err(err));
+                                    }
+                                    log_structured("INFO", "crustarc", "reloaded configuration");
+                                }
+                            }
                         };
                         match reconnect {
                             None => {
@@ -799,9 +883,6 @@ pub async fn run_archiver_with_stop_budget(
                                 break;
                             }
                         }
-                        interval_packets = 0;
-                        has_uncheckpointed_data = false;
-                        last_checkpoint_at = TokioInstant::now();
                     }
                     Some(Queued::Err(err)) => {
                         warn!(error = %err, "record stream error; flushing archives before exit");
@@ -984,41 +1065,6 @@ pub fn reader_config(config: &ArchiverRunConfig) -> RecordStreamConfig {
     stream_cfg
 }
 
-const LOCAL_RETRY: Duration = Duration::from_millis(500);
-const LOCAL_WARN_EVERY: Duration = Duration::from_secs(60);
-
-fn is_loopback(host: &str) -> bool {
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
-}
-
-/// `source = "auto"` picks `shm://` or SeedLink once, so a local server that is still starting
-/// must be waited for: until its ring exists, or it accepts connections (seedcrust creates the
-/// ring before it listens). A server on another host is never waited for.
-async fn wait_for_local_source(endpoint: &StreamEndpoint) {
-    let StreamEndpoint::Auto { shm_path, remote } = endpoint else {
-        return;
-    };
-    if !is_loopback(&remote.host) {
-        return;
-    }
-    let mut warn_at = TokioInstant::now();
-    while !shm_path.exists() && TcpStream::connect(remote.socket_addr_str()).await.is_err() {
-        if TokioInstant::now() >= warn_at {
-            warn!(
-                shm = %shm_path.display(),
-                server = %remote.socket_addr_str(),
-                "waiting for the local SeedLink server"
-            );
-            warn_at = TokioInstant::now() + LOCAL_WARN_EVERY;
-        }
-        tokio::time::sleep(LOCAL_RETRY).await;
-    }
-}
-
 async fn connect_with_state(config: &ArchiverRunConfig) -> Result<RecordStream, CrustArcError> {
     let loaded_state = match config.state_file.as_deref() {
         Some(path) => match StateFile::load(path)? {
@@ -1043,7 +1089,14 @@ async fn connect_with_state(config: &ArchiverRunConfig) -> Result<RecordStream, 
         state.apply_to_streams(&mut stream_cfg.streams);
     }
 
-    wait_for_local_source(&stream_cfg.endpoint).await;
+    stream_cfg.endpoint = local_seedcrust::resolve(
+        "crustarc",
+        stream_cfg.endpoint,
+        config.local_seedcrust.as_ref(),
+        local_seedcrust::Timing::default(),
+        |_| {},
+    )
+    .await;
     let mut stream = RecordStream::connect(stream_cfg).await?;
     if let Some(state) = loaded_state.as_ref() {
         stream.apply_state_file(state);
@@ -1258,31 +1311,5 @@ mod tests {
         s.finish((2026, 100)).await;
         s.config.retention_days = 0;
         assert!(!s.tick((2026, 101)), "disabled by a reload");
-    }
-}
-
-#[cfg(test)]
-mod local_source_tests {
-    use super::*;
-    use crust_recordstream::SeedLinkEndpoint;
-
-    #[tokio::test(start_paused = true)]
-    async fn waits_only_for_a_local_server_without_a_ring() {
-        let missing = |host: &str| StreamEndpoint::Auto {
-            shm_path: PathBuf::from("/nonexistent/ring.shm"),
-            remote: SeedLinkEndpoint::plaintext(host, 1),
-        };
-        // A server on another host is left to RecordStream (live start, its own backoff).
-        wait_for_local_source(&missing("192.0.2.1")).await;
-        for host in ["127.0.0.1", "localhost", "[::1]"] {
-            let endpoint = missing(host);
-            let wait = wait_for_local_source(&endpoint);
-            assert!(
-                tokio::time::timeout(Duration::from_secs(5), wait)
-                    .await
-                    .is_err(),
-                "{host}"
-            );
-        }
     }
 }

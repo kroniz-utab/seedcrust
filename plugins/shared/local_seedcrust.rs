@@ -1,0 +1,324 @@
+//! `source = "auto"` on a node that runs its own `seedcrust`. Shared by `crustarc` and
+//! `crust-watcher`, which include this file with `#[path]`.
+//!
+//! `RecordStream` picks `shm://` or SeedLink once, when it connects, and `crustcompd` starts the
+//! consumers before `seedcrust`. So the choice is made here, once `seedcrust` can be judged.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+use std::{fs, path::PathBuf};
+
+use crust_config::CrustRoot;
+use crust_plugin_sdk::{ControlRequest, log_structured, send_control_request_with_timeout};
+use crust_recordstream::{SeedLinkEndpoint, StreamEndpoint};
+use tokio::net::TcpStream;
+use tokio::time::Instant;
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+static WAITING: AtomicUsize = AtomicUsize::new(0);
+
+/// For the `Health` reply: why this Plugin is degraded while it waits.
+pub fn waiting_reason() -> Option<String> {
+    (WAITING.load(Ordering::Relaxed) > 0).then(|| "waiting for the local seedcrust".to_string())
+}
+
+/// Counts a wait for [`waiting_reason`], also when the waiting future is dropped.
+struct Waiting;
+
+impl Waiting {
+    fn new() -> Self {
+        WAITING.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        WAITING.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Timing {
+    pub retry: Duration,
+    /// How long an accepting port may be without an answering `seedcrust` before SeedLink is used.
+    pub grace: Duration,
+    pub warn_every: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            retry: Duration::from_millis(500),
+            grace: Duration::from_secs(10),
+            warn_every: Duration::from_secs(60),
+        }
+    }
+}
+
+/// The `seedcrust` of this CrustComP root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalSeedcrust {
+    control_socket: PathBuf,
+}
+
+impl LocalSeedcrust {
+    /// `Some` when `seedcrust` is installed in `root` and enabled, so `crustcompd` starts it.
+    pub fn find(root: &CrustRoot) -> Option<Self> {
+        if !root.plugins_dir().join("seedcrust/plugin.toml").is_file() {
+            return None;
+        }
+        let enabled = fs::read_to_string(root.etc_dir().join("enabled.toml"))
+            .ok()?
+            .parse::<toml::Table>()
+            .ok()?;
+        enabled
+            .get("plugins")?
+            .as_array()?
+            .iter()
+            .any(|p| p.as_str() == Some("seedcrust"))
+            .then(|| Self {
+                control_socket: root.var_run_dir().join("seedcrust.sock"),
+            })
+    }
+
+    /// The running `seedcrust` answers on its control socket. It creates its ring (or removes an
+    /// old one) before it binds that socket, so from then on a ring file is not a leftover.
+    async fn answers(&self) -> bool {
+        let socket = self.control_socket.clone();
+        tokio::task::spawn_blocking(move || {
+            send_control_request_with_timeout(
+                &socket,
+                "local-source",
+                &ControlRequest::Health,
+                PROBE_TIMEOUT,
+            )
+            .is_ok()
+        })
+        .await
+        .unwrap_or(false)
+    }
+}
+
+fn is_loopback(host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+async fn accepts(server: &SeedLinkEndpoint) -> bool {
+    let connect = TcpStream::connect(server.socket_addr_str());
+    matches!(
+        tokio::time::timeout(PROBE_TIMEOUT, connect).await,
+        Ok(Ok(_))
+    )
+}
+
+/// The endpoint to connect to. Only an `auto` endpoint with a loopback server, on a node with
+/// its own `seedcrust`, is waited for or changed; everything else is returned at once.
+///
+/// It stays `auto` once the ring of a running `seedcrust` is there, and becomes plain SeedLink
+/// when the server accepts but no such ring will appear (`shm://` off, or another server while
+/// `seedcrust` is down). `on_wait` gets the message of each warning.
+pub async fn resolve(
+    plugin: &str,
+    endpoint: StreamEndpoint,
+    local: Option<&LocalSeedcrust>,
+    timing: Timing,
+    mut on_wait: impl FnMut(&str),
+) -> StreamEndpoint {
+    let (Some(local), StreamEndpoint::Auto { shm_path, remote }) = (local, &endpoint) else {
+        return endpoint;
+    };
+    if !is_loopback(&remote.host) {
+        return endpoint;
+    }
+    let mut waiting = None;
+    let mut accepting_since = None;
+    let mut warn_at = Instant::now();
+    loop {
+        let answers = local.answers().await;
+        let ring = shm_path.exists();
+        if answers && ring {
+            return endpoint;
+        }
+        if accepts(remote).await {
+            let since = *accepting_since.get_or_insert_with(Instant::now);
+            if (answers && !ring) || since.elapsed() >= timing.grace {
+                log_structured(
+                    "INFO",
+                    plugin,
+                    &format!(
+                        "no shm:// ring of the local seedcrust; using SeedLink {}",
+                        remote.socket_addr_str()
+                    ),
+                );
+                return StreamEndpoint::SeedLink(remote.clone());
+            }
+        } else {
+            accepting_since = None;
+        }
+        waiting.get_or_insert_with(Waiting::new);
+        if Instant::now() >= warn_at {
+            let msg = format!(
+                "waiting for the local seedcrust (ring {}, SeedLink {})",
+                shm_path.display(),
+                remote.socket_addr_str()
+            );
+            log_structured("WARN", plugin, &msg);
+            on_wait(&msg);
+            warn_at = Instant::now() + timing.warn_every;
+        }
+        tokio::time::sleep(timing.retry).await;
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::result_large_err)] // the SDK error type, only in the test server thread
+mod tests {
+    use super::*;
+    use crust_plugin_sdk::{PluginContext, PluginRuntime};
+    use tempfile::TempDir;
+    use tokio::net::TcpListener;
+
+    const FAST: Timing = Timing {
+        retry: Duration::from_millis(20),
+        grace: Duration::from_secs(1),
+        warn_every: Duration::from_secs(60),
+    };
+
+    fn root_with(enabled: &str) -> (TempDir, CrustRoot) {
+        let dir = tempfile::Builder::new()
+            .prefix("sc-ls-")
+            .tempdir_in("/tmp")
+            .expect("tempdir");
+        let root = CrustRoot::from_path(dir.path()).expect("root");
+        crust_config::init_root(&root).expect("init");
+        let plugin = root.plugins_dir().join("seedcrust");
+        fs::create_dir_all(&plugin).expect("plugin dir");
+        fs::write(plugin.join("plugin.toml"), "name = \"seedcrust\"\n").expect("manifest");
+        fs::write(root.etc_dir().join("enabled.toml"), enabled).expect("enabled");
+        (dir, root)
+    }
+
+    fn auto(ring: PathBuf, host: &str, port: u16) -> StreamEndpoint {
+        StreamEndpoint::Auto {
+            shm_path: ring,
+            remote: SeedLinkEndpoint::plaintext(host, port),
+        }
+    }
+
+    /// A control runtime like the one `seedcrust` binds after it has created its ring.
+    fn start_control(root: &CrustRoot) -> impl Drop {
+        let ctx = PluginContext::load_with_root(root.clone(), "seedcrust").expect("context");
+        let mut runtime = PluginRuntime::new(ctx).expect("runtime");
+        runtime.bind().expect("bind");
+        let handle = runtime.shutdown_handle();
+        let thread = std::thread::spawn(move || runtime.run());
+        struct Stop<F: FnMut()>(F);
+        impl<F: FnMut()> Drop for Stop<F> {
+            fn drop(&mut self) {
+                (self.0)()
+            }
+        }
+        let mut thread = Some(thread);
+        Stop(move || {
+            handle.request_shutdown();
+            if let Some(t) = thread.take() {
+                let _ = t.join();
+            }
+        })
+    }
+
+    async fn now(endpoint: StreamEndpoint, local: Option<&LocalSeedcrust>) -> StreamEndpoint {
+        let resolve = resolve("test", endpoint, local, FAST, |_| {});
+        tokio::time::timeout(Duration::from_millis(500), resolve)
+            .await
+            .expect("no wait")
+    }
+
+    async fn waits(endpoint: StreamEndpoint, local: &LocalSeedcrust) {
+        let resolve = resolve("test", endpoint, Some(local), FAST, |_| {});
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), resolve)
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn paired_only_when_installed_and_enabled() {
+        let (_dir, root) = root_with("plugins = [\"crustarc\"]\n");
+        assert_eq!(LocalSeedcrust::find(&root), None);
+        fs::write(
+            root.etc_dir().join("enabled.toml"),
+            "plugins = [\"seedcrust\"]\n",
+        )
+        .expect("enable");
+        assert!(LocalSeedcrust::find(&root).is_some());
+        fs::remove_file(root.plugins_dir().join("seedcrust/plugin.toml")).expect("uninstall");
+        assert_eq!(LocalSeedcrust::find(&root), None);
+    }
+
+    #[tokio::test]
+    async fn without_a_paired_local_server_nothing_waits_or_changes() {
+        let (dir, root) = root_with("plugins = [\"seedcrust\"]\n");
+        let local = LocalSeedcrust::find(&root).expect("paired");
+        let foreign = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = foreign.local_addr().expect("addr").port();
+        // A tunnel or another server on loopback, and no seedcrust in the root: at once.
+        for port in [port, 1] {
+            let endpoint = auto(dir.path().join("none.shm"), "127.0.0.1", port);
+            assert_eq!(now(endpoint.clone(), None).await, endpoint);
+        }
+        // Another host, or an explicit SeedLink address, is never waited for.
+        let remote = auto(dir.path().join("none.shm"), "192.0.2.1", 1);
+        assert_eq!(now(remote.clone(), Some(&local)).await, remote);
+        let explicit = StreamEndpoint::SeedLink(SeedLinkEndpoint::plaintext("127.0.0.1", 1));
+        assert_eq!(now(explicit.clone(), Some(&local)).await, explicit);
+    }
+
+    #[tokio::test]
+    async fn a_port_open_before_the_ring_and_a_leftover_ring_are_not_taken() {
+        let (dir, root) = root_with("plugins = [\"seedcrust\"]\n");
+        let local = LocalSeedcrust::find(&root).expect("paired");
+        let server = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = server.local_addr().expect("addr").port();
+        let ring = dir.path().join("ring.shm");
+
+        // Port open, no ring yet: wait, then take the ring once seedcrust is up.
+        waits(auto(ring.clone(), "127.0.0.1", port), &local).await;
+        // A ring left by a stopped seedcrust: nobody answers, so it is not used.
+        fs::write(&ring, b"old").expect("ring");
+        waits(auto(ring.clone(), "127.0.0.1", 1), &local).await;
+        let _control = start_control(&root);
+        let endpoint = auto(ring.clone(), "127.0.0.1", port);
+        assert_eq!(now(endpoint.clone(), Some(&local)).await, endpoint);
+        // The ring is used even if the SeedLink port in the config is wrong.
+        let wrong_port = auto(ring.clone(), "127.0.0.1", 1);
+        assert_eq!(now(wrong_port.clone(), Some(&local)).await, wrong_port);
+        // seedcrust runs and has no ring (`shm://` off): SeedLink, without the grace period.
+        fs::remove_file(&ring).expect("remove ring");
+        assert!(matches!(
+            now(auto(ring, "127.0.0.1", port), Some(&local)).await,
+            StreamEndpoint::SeedLink(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_accepting_port_without_seedcrust_is_used_after_the_grace_period() {
+        let (dir, root) = root_with("plugins = [\"seedcrust\"]\n");
+        let local = LocalSeedcrust::find(&root).expect("paired");
+        let server = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = server.local_addr().expect("addr").port();
+        fs::write(dir.path().join("ring.shm"), b"old").expect("ring");
+        let endpoint = auto(dir.path().join("ring.shm"), "127.0.0.1", port);
+        let started = Instant::now();
+        let got = resolve("test", endpoint, Some(&local), FAST, |_| {}).await;
+        assert!(started.elapsed() >= FAST.grace);
+        assert!(matches!(got, StreamEndpoint::SeedLink(_)));
+    }
+}

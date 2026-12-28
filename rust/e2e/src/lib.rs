@@ -122,8 +122,11 @@ pub fn short_temp_dir(prefix: &str) -> Result<TempDir, String> {
 
 /// Run a command and return its `Output`, returning an error message if it fails.
 pub fn run_cmd(bin: &Path, args: &[&str]) -> Result<Output, String> {
-    let out = Command::new(bin)
-        .args(args)
+    output_of(Command::new(bin).args(args), bin, args)
+}
+
+fn output_of(command: &mut Command, bin: &Path, args: &[&str]) -> Result<Output, String> {
+    let out = command
         .output()
         .map_err(|e| format!("failed running {} {:?}: {e}", bin.display(), args))?;
     if !out.status.success() {
@@ -139,12 +142,20 @@ pub fn run_cmd(bin: &Path, args: &[&str]) -> Result<Output, String> {
     Ok(out)
 }
 
-/// Run `crustcomp --root <root> <args...>` and return its `Output`.
+/// The `shm://` directory of a test node: inside its own root, never one shared with other nodes.
+pub fn shm_dir(root: &Path) -> PathBuf {
+    root.join("shm")
+}
+
+/// Run `crustcomp --root <root> <args...>` and return its `Output`. The daemon it may start
+/// inherits [`shm_dir`], whatever `CRUSTCOMP_SHM_DIR` the caller has set.
 pub fn run_crustcomp(crustcomp: &Path, root: &Path, args: &[&str]) -> Result<Output, String> {
     let root_str = root.to_string_lossy().into_owned();
     let mut full = vec!["--root", &root_str];
     full.extend_from_slice(args);
-    run_cmd(crustcomp, &full)
+    let mut command = Command::new(crustcomp);
+    command.args(&full).env("CRUSTCOMP_SHM_DIR", shm_dir(root));
+    output_of(&mut command, crustcomp, &full)
 }
 
 /// RAII guard that stops `crustcompd` for `root` when dropped.

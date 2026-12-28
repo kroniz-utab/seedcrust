@@ -86,6 +86,14 @@ Versions before the segmented ring stored one `ring.bin` file. It is no longer r
 
 ---
 
+## `crustarc` and `crust-watcher` on the same node
+
+With `source = "auto"` (`crustarc`) or `endpoint = "auto"` (a `crust-watcher` target), a loopback `seedlink_url`, and `seedcrust` installed and enabled in the same CrustComP root, both wait for that `seedcrust` and read its `shm://` ring. Start order does not matter. They fall back to SeedLink when the port accepts connections and no ring of a running `seedcrust` appears: at once if `seedcrust` runs with `shm.enabled = false`, after 10 seconds if it does not answer. While they wait, `crustcomp status` shows `degraded`.
+
+**A tunnel, a port forward or another SeedLink server on loopback:** write the address explicitly (`source = "slink://127.0.0.1:18000"`, or the same as a target `endpoint`). An explicit address is always taken literally.
+
+**Records already archived.** A consumer without saved state reads the local ring from its oldest record. Adding `crustarc` later, or losing its State File, can therefore write records that are already in the archive. To avoid most of this, set `initial_overlap_secs = 0` in `etc/plugins/crustarc.toml` (CLI `-Fi:0`): records that overlap the end of an existing file by a second or more are skipped. It also skips older data that would fill a gap in such a file.
+
 ## `[drivers]`
 
 `channel_capacity` (default `4096`) plus the driver arrays `chain`, `mseedscan`, `mseedfifo` and `legacy_pipe`. Each entry's fields are documented in `plugins/seedcrust/src/config.rs`.

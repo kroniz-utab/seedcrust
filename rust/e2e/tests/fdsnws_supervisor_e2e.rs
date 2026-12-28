@@ -24,8 +24,8 @@ use seedcrust_e2e::{
     ALL_PLUGINS, SupervisorGuard, WEBSERVICES_PLUGINS, alloc_free_port, build_temp_marketplace,
     collect_files_recursive, ensure_test_prerequisites, find_crustcomp_bin,
     find_seiscomp_fdsnws_test_data, init_supervisor_node, make_ms2_at, read_proc_vmrss_kib,
-    run_cmd, run_crustcomp, short_temp_dir, stationxml_payload, status_json, wait_plugins_healthy,
-    wait_until_with_logs, workspace_root, write_fifo_record,
+    run_cmd, run_crustcomp, shm_dir, short_temp_dir, stationxml_payload, status_json,
+    wait_plugins_healthy, wait_until_with_logs, workspace_root, write_fifo_record,
 };
 use serde_json::Value;
 
@@ -860,10 +860,7 @@ fn full_bundle_colocated_stitching_and_availability_e2e() {
     let watcher_port = alloc_free_port().expect("watcher port");
     let fdsnws_port = alloc_free_port().expect("fdsnws port");
     let fifo_path = root.join("var/run/ingest.fifo");
-    let shm_path = crust_config::CrustRoot::from_path(&root)
-        .expect("crust root")
-        .shm_dir()
-        .join("seedcrust-waveforms.shm");
+    let shm_path = shm_dir(&root).join("seedcrust-waveforms.shm");
 
     fs::write(
         root.join("etc/plugins/seedcrust.toml"),

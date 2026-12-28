@@ -7,6 +7,8 @@ pub mod cli;
 pub mod config;
 pub mod daemon;
 pub mod error;
+#[path = "../../shared/local_seedcrust.rs"]
+pub mod local_seedcrust;
 pub mod logging;
 pub mod retention;
 pub mod stream;

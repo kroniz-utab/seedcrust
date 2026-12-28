@@ -11,6 +11,7 @@ use tokio::sync::{Notify, mpsc};
 
 use crate::config::ArchiverRunConfig;
 use crate::error::CrustArcError;
+use crate::local_seedcrust::waiting_reason;
 use crate::logging::{extract_logging_level, init_daemon_tracing};
 use crate::stream::{DaemonControlEvent, run_archiver_with_stop};
 
@@ -51,6 +52,10 @@ impl PluginHooks for CrustArcHooks {
         self.tx
             .send(DaemonControlEvent::SetScope(rules.to_vec()))
             .map_err(|_| "archiver loop stopped".to_string())
+    }
+
+    fn degraded(&self) -> Option<String> {
+        waiting_reason()
     }
 
     fn on_shutdown(&mut self) {
