@@ -113,6 +113,10 @@ subprocess.run(
         bin_path,
         "--out",
         archive_abs,
+        "--license",
+        os.path.join(os.path.dirname(manifest_path), "../../LICENSE"),
+        "--notice",
+        os.path.join(os.path.dirname(manifest_path), "../../NOTICE"),
     ],
     check=True,
 )

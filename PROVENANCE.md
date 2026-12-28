@@ -18,4 +18,5 @@ Relationship is one of: **own work**, **adapted** (includes copied or translated
 | `plugins/seedcrust/src/drivers/legacy_pipe.rs` | SeisComP `seedlink` `plugin.h` packet layout | AGPL-3.0 | interface facts only | No adaptation recorded |
 | `rust/e2e/tests/fdsnws_supervisor_e2e.rs`: event fixtures | this project | Apache-2.0 | own work | Invented events; earlier versions used SeisComP `fdsnws` test results |
 | `rust/oracles` | compile libmseed, libslink (Apache-2.0) and SeisComP `seedlink` C code (AGPL-3.0, `plugin-oracle`) from outside the repository | as named | reference read | Local tests only; `plugin-oracle` must never be distributed |
+| `scripts/licenses/musl-COPYRIGHT` | musl 1.2.6, copied from crustcomp | MIT | copied | Shipped in the licence texts of a musl build |
 | Linked SDK crates | [seedcrust-sdk](https://github.com/kroniz-utab/seedcrust-sdk/blob/development/PROVENANCE.md), [crustcomp-sdk](https://github.com/kroniz-utab/crustcomp-sdk/blob/development/PROVENANCE.md) | see there | unmodified dependencies | See those records |

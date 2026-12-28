@@ -2,7 +2,9 @@
 set -euo pipefail
 
 # Package all SeedCrust Plugins into dist/*.tar.zst and regenerate marketplace.toml.
-# Usage: scripts/package-marketplace.sh [--sign-key <ed25519-private-key.pem>] [--archive-base-url <url>] [--output <path>] [--dist-dir <dir>] [--skip-build]
+# Usage: scripts/package-marketplace.sh [--sign-key <ed25519-private-key.pem>] [--archive-base-url <url>] [--output <path>] [--dist-dir <dir>] [--skip-build [--target <triple> --rust-copyright <file>]]
+# --skip-build packs binaries built earlier and needs the target and Rust copyright file of that build.
+# Whoever packs a prebuilt binary is responsible for passing the file of the same build.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
@@ -14,6 +16,8 @@ OUT_MANIFEST="$ROOT_DIR/marketplace.toml"
 DIST_DIR="$ROOT_DIR/dist"
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT_DIR/target}"
 SKIP_BUILD=0
+TARGET=""
+RUST_COPYRIGHT=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -53,8 +57,25 @@ while [[ $# -gt 0 ]]; do
       SKIP_BUILD=1
       shift
       ;;
+    --target)
+      TARGET="${2:?missing triple for --target}"
+      shift 2
+      ;;
+    --target=*)
+      TARGET="${1#*=}"
+      shift
+      ;;
+    --rust-copyright)
+      RUST_COPYRIGHT="${2:?missing path for --rust-copyright}"
+      shift 2
+      ;;
+    --rust-copyright=*)
+      RUST_COPYRIGHT="${1#*=}"
+      shift
+      ;;
     -h|--help)
-      echo "Usage: $0 [--sign-key <ed25519-private-key.pem>] [--archive-base-url <url>] [--output <path>] [--dist-dir <dir>] [--skip-build]"
+      echo "Usage: $0 [--sign-key <ed25519-private-key.pem>] [--archive-base-url <url>] [--output <path>] [--dist-dir <dir>] [--skip-build [--target <triple> --rust-copyright <file>]]"
+      echo "Whoever packs a prebuilt binary is responsible for passing the file of the same build."
       exit 0
       ;;
     *)
@@ -63,6 +84,38 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+# Refuses a binary that is not what $2 says, so that the notices match what was linked. Reads the
+# ELF program headers: the loader path, or for a static binary the ABI note that only glibc leaves.
+check_target() {
+  python3 -I - "$1" "$2" <<'PY'
+import struct, sys
+
+path, target = sys.argv[1:]
+with open(path, "rb") as f:
+    data = f.read()
+if data[:6] != b"\x7fELF\x02\x01":
+    sys.exit(f"{path}: not a 64-bit little-endian ELF file, so its target cannot be determined")
+arch = {62: "x86_64", 183: "aarch64"}.get(struct.unpack_from("<H", data, 18)[0])
+headers = struct.unpack_from("<Q", data, 32)[0]
+size, count = struct.unpack_from("<HH", data, 54)
+loader, glibc_note = b"", False
+for i in range(count):
+    kind, _, offset = struct.unpack_from("<IIQ", data, headers + i * size)
+    length = struct.unpack_from("<Q", data, headers + i * size + 32)[0]
+    segment = data[offset:offset + length]
+    if kind == 3:  # PT_INTERP
+        loader = segment
+    elif kind == 4:  # PT_NOTE: NT_GNU_ABI_TAG
+        glibc_note |= struct.pack("<III4s", 4, 16, 1, b"GNU\0") in segment
+if loader:
+    libc = "musl" if b"ld-musl" in loader else "gnu"
+else:
+    libc = "gnu" if glibc_note else "musl"
+if arch is None or not (target.startswith(f"{arch}-") and target.endswith(f"-linux-{libc}")):
+    sys.exit(f"{path}: this is a {arch} {libc} binary, not a {target} one")
+PY
+}
 
 if [[ -n "$ARCHIVE_BASE_URL" ]]; then
   while [[ "$ARCHIVE_BASE_URL" == */ ]]; do
@@ -76,6 +129,40 @@ fi
 
 PLUGINS=("seedcrust" "crustarc" "crust-watcher" "crust-fdsnws")
 
+# The notices must be those of the build that made the binary. Only a build made here tells them.
+if [[ "$SKIP_BUILD" -eq 1 ]]; then
+  [[ -n "$TARGET" && -n "$RUST_COPYRIGHT" ]] || {
+    echo "--skip-build packs binaries built elsewhere: pass --target <triple> and --rust-copyright <COPYRIGHT-library.html> of that build" >&2
+    exit 1
+  }
+else
+  [[ -z "$TARGET$RUST_COPYRIGHT" ]] || {
+    echo "--target and --rust-copyright are only for a prebuilt binary" >&2
+    exit 1
+  }
+  TARGET="$(rustc -vV | sed -n 's/^host: //p')"
+  RUST_COPYRIGHT="$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html"
+fi
+[[ -f "$RUST_COPYRIGHT" ]] || {
+  echo "no such file: $RUST_COPYRIGHT" >&2
+  exit 1
+}
+# The real document is over a megabyte.
+if ! grep -qF '<title>Copyright notices for The Rust Standard Library</title>' "$RUST_COPYRIGHT" ||
+  (($(stat -c%s "$RUST_COPYRIGHT") < 100000)); then
+  echo "$RUST_COPYRIGHT is not the Rust standard library copyright document (COPYRIGHT-library.html)" >&2
+  exit 1
+fi
+runtime_notices=("$RUST_COPYRIGHT")
+if [[ "$TARGET" == *-musl* ]]; then
+  runtime_notices+=(scripts/licenses/musl-COPYRIGHT)
+fi
+# Cargo puts a --target build in target/<triple>/release.
+BIN_DIR="$TARGET_DIR/release"
+if [[ "$SKIP_BUILD" -eq 1 && -d "$TARGET_DIR/$TARGET/release" ]]; then
+  BIN_DIR="$TARGET_DIR/$TARGET/release"
+fi
+
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
   cargo build --release -p seedcrust -p crustarc -p crust-watcher -p crust-fdsnws
 fi
@@ -83,6 +170,9 @@ fi
 mkdir -p "$DIST_DIR" "$(dirname "$OUT_MANIFEST")"
 STAGE_DIR="$(mktemp -d)"
 trap 'rm -rf "$STAGE_DIR"' EXIT
+
+# What each archive's THIRD-PARTY-LICENSES.txt is made from.
+cargo metadata --locked --format-version 1 --filter-platform "$TARGET" > "$STAGE_DIR/metadata.json"
 
 PUBLIC_KEY_HEX=""
 if [[ -n "$SIGN_KEY" ]]; then
@@ -93,11 +183,13 @@ ENTRIES_JSON="$STAGE_DIR/entries.json"
 printf '[]' > "$ENTRIES_JSON"
 
 for plugin in "${PLUGINS[@]}"; do
-  src_bin="$TARGET_DIR/release/$plugin"
+  src_bin="$BIN_DIR/$plugin"
   if [[ ! -f "$src_bin" ]]; then
     echo "missing release binary: $src_bin" >&2
     exit 1
   fi
+
+  check_target "$src_bin" "$TARGET"
 
   stripped_bin="$STAGE_DIR/$plugin"
   cp "$src_bin" "$stripped_bin"
@@ -114,7 +206,19 @@ for plugin in "${PLUGINS[@]}"; do
     archive_ref="$archive_rel"
   fi
 
-  "$CRUSTCOMP_BIN" plugin pack "$ROOT_DIR/plugins/$plugin" --bin "$stripped_bin" --out "$archive_abs"
+  third_party="$STAGE_DIR/$plugin-THIRD-PARTY-LICENSES.txt"
+  python3 -I scripts/third-party-licenses.py --root "$plugin" \
+    --title "Third-party software in the $plugin binary" \
+    "$STAGE_DIR/metadata.json" "$third_party" "${runtime_notices[@]}"
+
+  "$CRUSTCOMP_BIN" plugin pack "$ROOT_DIR/plugins/$plugin" --bin "$stripped_bin" --out "$archive_abs" \
+    --license "$ROOT_DIR/LICENSE" --notice "$ROOT_DIR/NOTICE" --third-party-licenses "$third_party"
+  for file in LICENSE NOTICE THIRD-PARTY-LICENSES.txt; do
+    if ! tar --zstd -xOf "$archive_abs" "$file" | grep '[^[:space:]]' >/dev/null; then
+      echo "$archive_abs: $file is missing or empty" >&2
+      exit 1
+    fi
+  done
   sha256="$(sha256sum "$archive_abs" | awk '{print $1}')"
 
   sig_hex=""

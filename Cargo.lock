@@ -409,9 +409,9 @@ checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
 name = "crust-auth"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97825278d99fea758f1908fa377023164483de24c6f5842de3896cda4f1ca069"
+checksum = "ea501b24766024cc74e45149298589a31210d7a42dc91bc1b9167c6ec755e9f9"
 dependencies = [
  "arc-swap",
  "base64 0.22.1",
@@ -432,9 +432,9 @@ dependencies = [
 
 [[package]]
 name = "crust-config"
-version = "0.1.2"
+version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "901005793a8bc53030b56dd17360de8ab831de18614c2828f6bf89416b7c9a03"
+checksum = "0837b3f0350e204597488747e7dcb9feb936d9b42403400277afbd8723652840"
 dependencies = [
  "libc",
  "serde",
@@ -488,9 +488,9 @@ dependencies = [
 
 [[package]]
 name = "crust-inventory"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d892395690e537e1c000537c154ae3927e897418530ab4beb81de65a67834c8"
+checksum = "4473abb93261170f3bb279be027009b81fd2c256ceed3303994609489fb1a928"
 dependencies = [
  "crust-config",
  "memmap2",
@@ -504,9 +504,9 @@ dependencies = [
 
 [[package]]
 name = "crust-ipc"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d9d2188eca75e8849f095f8fdd0270d61ae26e251322ac376c164fa87d8d0c65"
+checksum = "884608bff5a0bc12cb880fade040e7f073c71d170417c1619c9912ff663a6ca6"
 dependencies = [
  "libc",
  "memmap2",
@@ -519,9 +519,9 @@ dependencies = [
 
 [[package]]
 name = "crust-logging"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f24ccf05302d3c694f17c7c667d11a08aaecd230febf46483a01fed602dd453f"
+checksum = "8d8b7b62af52200144564fb97ecc85313648f941954a2100cb751fd9201ab557"
 dependencies = [
  "crust-config",
  "serde",
@@ -530,9 +530,9 @@ dependencies = [
 
 [[package]]
 name = "crust-marketplace"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "16233e534fbb022bfaa71d3133da2d77951b4b342cb0d3bd06b46701337b94b7"
+checksum = "f693e3933b49a7ba8ea9b1a17286b59d45a9e25711c2a290e9fea91245aeb393"
 dependencies = [
  "crust-config",
  "ed25519-dalek",
@@ -550,9 +550,9 @@ dependencies = [
 
 [[package]]
 name = "crust-mseed"
-version = "0.1.3"
+version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ef60239674aa86b50fed5e2745fa5c0961e7d896bb6cffba3108c252e54cd5b6"
+checksum = "4ee7385c540289cf271539e7bb02558795a469ef030df74d9d8c834b1cb3ee9a"
 dependencies = [
  "serde",
  "serde_json",
@@ -561,9 +561,9 @@ dependencies = [
 
 [[package]]
 name = "crust-plugin-sdk"
-version = "0.1.2"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9ddbc9164aa28f2ecd3c164551e341343263d3651689132e03ebc0ef3f05ec88"
+checksum = "e047638f17b26649a1d87158ac5273c4bd3f36b2faac475fad6dbbd3af31758f"
 dependencies = [
  "crust-config",
  "crust-inventory",
@@ -577,9 +577,9 @@ dependencies = [
 
 [[package]]
 name = "crust-recordstream"
-version = "0.1.3"
+version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e78c1cdbfea7ed49edf76912873876baf76ad814d2a81fdbb921c5cfd056781d"
+checksum = "b37aebf2af0f280d12dec565b1907f0b066cfb8e932630e314355006e82987f6"
 dependencies = [
  "crust-ipc",
  "crust-mseed",
@@ -595,9 +595,9 @@ dependencies = [
 
 [[package]]
 name = "crust-slink-proto"
-version = "0.1.4"
+version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf0834d621b0ee963819dfcebaa89679da688ce9314bf15e5d52b8e20cdebc84"
+checksum = "e6346675ce7ab192f63a59748a410e0db7a144777e6a0e56fcaed2dce3eb8e35"
 dependencies = [
  "crust-mseed",
  "serde",

@@ -53,12 +53,34 @@ fn find_crustcomp_bin() -> PathBuf {
     panic!("crustcomp binary not found in CRUSTCOMP_BIN, PATH, or ~/.local/bin");
 }
 
-fn stage_release_stub_target(crustcomp: &Path, target_dir: &Path) {
+fn stage_release_stub_target(target_dir: &Path) {
     let release_dir = target_dir.join("release");
     fs::create_dir_all(&release_dir).expect("create staged release dir");
+    // This test binary: built by the same toolchain that the script is told about.
+    let stub = std::env::current_exe().expect("test binary");
     for plugin in PLUGINS {
-        fs::copy(crustcomp, release_dir.join(plugin)).expect("copy ELF stub binary");
+        fs::copy(&stub, release_dir.join(plugin)).expect("copy ELF stub binary");
     }
+}
+
+/// `--target` and `--rust-copyright` of this toolchain, which built the binaries under test.
+fn host_build_args() -> [String; 4] {
+    let rustc = |args: &[&str]| {
+        let out = Command::new("rustc").args(args).output().expect("rustc");
+        String::from_utf8(out.stdout).expect("utf-8")
+    };
+    let version = rustc(&["-vV"]);
+    let host = version
+        .lines()
+        .find_map(|line| line.strip_prefix("host: "))
+        .expect("host triple");
+    let sysroot = rustc(&["--print", "sysroot"]);
+    [
+        "--target".into(),
+        host.into(),
+        "--rust-copyright".into(),
+        format!("{}/share/doc/rust/COPYRIGHT-library.html", sysroot.trim()),
+    ]
 }
 
 fn run_package_script(
@@ -70,10 +92,58 @@ fn run_package_script(
     Command::new("bash")
         .arg(ws.join("scripts/package-marketplace.sh"))
         .args(args)
+        .args(host_build_args())
         .env("CRUSTCOMP_BIN", crustcomp)
         .env("CARGO_TARGET_DIR", target_dir)
         .output()
         .expect("execute scripts/package-marketplace.sh")
+}
+
+#[test]
+fn package_script_refuses_prebuilt_binaries_of_an_unknown_or_other_build() {
+    let ws = workspace_root();
+    let crustcomp = find_crustcomp_bin();
+    let tmp = TempDir::new().expect("tempdir");
+    let target_dir = tmp.path().join("target");
+    stage_release_stub_target(&target_dir);
+    let [_, host, _, copyright] = host_build_args();
+    let musl = host.replace("-gnu", "-musl");
+    let source = ws
+        .join("scripts/package-marketplace.sh")
+        .display()
+        .to_string();
+    for (args, reason) in [
+        (vec![], "pass --target"),
+        (
+            vec!["--target", &host, "--rust-copyright", &source],
+            "not the Rust standard library",
+        ),
+        (
+            vec!["--target", &musl, "--rust-copyright", &copyright],
+            "gnu binary, not a",
+        ),
+    ] {
+        let out = Command::new("bash")
+            .arg(ws.join("scripts/package-marketplace.sh"))
+            .arg("--skip-build")
+            .arg("--output")
+            .arg(tmp.path().join("marketplace.toml"))
+            .arg("--dist-dir")
+            .arg(tmp.path().join("dist"))
+            .args(args)
+            .env("CRUSTCOMP_BIN", &crustcomp)
+            .env("CARGO_TARGET_DIR", &target_dir)
+            .output()
+            .expect("execute scripts/package-marketplace.sh");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && err.contains(reason), "{err}");
+        assert!(
+            !tmp.path()
+                .join("marketplace.toml")
+                .try_exists()
+                .expect("stat")
+        );
+    }
 }
 
 #[test]
@@ -82,7 +152,7 @@ fn package_script_default_emits_relative_dist_paths_and_installs_via_directory()
     let crustcomp = find_crustcomp_bin();
     let tmp = TempDir::new().expect("tempdir");
     let target_dir = tmp.path().join("target");
-    stage_release_stub_target(&crustcomp, &target_dir);
+    stage_release_stub_target(&target_dir);
 
     let mkt_dir = tmp.path().join("mkt");
     fs::create_dir_all(&mkt_dir).expect("create mkt dir");
@@ -138,6 +208,13 @@ fn package_script_default_emits_relative_dist_paths_and_installs_via_directory()
     let installed = install_target(&root, "acquisition@seedcrust", true, false)
         .expect("install acquisition bundle from directory marketplace");
     assert_eq!(installed.len(), 3);
+    for name in &PLUGINS[..3] {
+        for file in ["LICENSE", "NOTICE", "THIRD-PARTY-LICENSES.txt"] {
+            let path = root.plugins_dir().join(name).join(file);
+            let text = fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            assert!(!text.trim_ascii().is_empty(), "empty {}", path.display());
+        }
+    }
     assert_eq!(
         list_installed_plugins(&root).expect("list installed").len(),
         3
@@ -163,7 +240,7 @@ fn package_script_archive_base_url_normalizes_trailing_slash_and_verifies_signed
     let crustcomp = find_crustcomp_bin();
     let tmp = TempDir::new().expect("tempdir");
     let target_dir = tmp.path().join("target");
-    stage_release_stub_target(&crustcomp, &target_dir);
+    stage_release_stub_target(&target_dir);
 
     let sign_key = tmp.path().join("sign.pem");
     generate_ed25519_signing_key(&sign_key);
@@ -290,7 +367,7 @@ async fn http_marketplace_install_with_archive_base_url_avoids_404() {
     let crustcomp = find_crustcomp_bin();
     let tmp = TempDir::new().expect("tempdir");
     let target_dir = tmp.path().join("target");
-    stage_release_stub_target(&crustcomp, &target_dir);
+    stage_release_stub_target(&target_dir);
 
     let sign_key = tmp.path().join("sign.pem");
     generate_ed25519_signing_key(&sign_key);

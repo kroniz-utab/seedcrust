@@ -73,6 +73,17 @@ For local development builds from a source checkout, package the Plugins into `d
 crustcomp marketplace add seedcrust /path/to/seedcrust
 ```
 
+Binaries from a native build need a glibc at least as new as the build machine's. For older servers, build static (musl) binaries in Docker and pack them with the target and the Rust copyright file of that build:
+
+```bash
+docker run --rm --user "$(id -u):$(id -g)" -e CARGO_HOME=/tmp/cargo -v "$PWD":/src -w /src \
+  rust:1-alpine sh -ec 'cargo build --release --locked --target x86_64-unknown-linux-musl \
+      -p seedcrust -p crustarc -p crust-watcher -p crust-fdsnws
+    cp "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" target/x86_64-unknown-linux-musl/release/'
+./scripts/package-marketplace.sh --skip-build --target x86_64-unknown-linux-musl \
+  --rust-copyright target/x86_64-unknown-linux-musl/release/COPYRIGHT-library.html
+```
+
 > Release catalogs uploaded to GitHub Releases are generated with `./scripts/package-marketplace.sh --archive-base-url https://github.com/kroniz-utab/seedcrust/releases/download/<tag>` so `marketplace.toml` references reachable flat release asset URLs instead of gitignored `dist/*.tar.zst` paths.
 
 ### 3. Install Plugins

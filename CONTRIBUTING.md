@@ -7,6 +7,7 @@ The [CrustComP contributing guide](https://github.com/kroniz-utab/crustcomp/blob
 Base your branch on `development`. CI runs:
 
 ```bash
+python3 -I scripts/test_third_party_licenses.py
 cargo build --workspace --locked
 cargo test --workspace --locked --exclude seedcrust-e2e
 cargo test -p seedcrust-e2e --locked --lib --test supervisor_e2e --test fdsnws_supervisor_e2e
