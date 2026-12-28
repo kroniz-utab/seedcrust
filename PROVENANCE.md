@@ -10,8 +10,8 @@ Relationship is one of: **own work**, **adapted** (includes copied or translated
 | `plugins/crust-fdsnws/src/availability.rs` | SeisComP `main` 7.5.0 `fdsnws/availability.py`; FDSN availability specification | AGPL-3.0 | adapted | Independent rewrite planned before the first release |
 | `plugins/crust-fdsnws/src/event/driver.rs`: event type mapping | SeisComP `main` 7.5.0 `fdsnws/event.py` | AGPL-3.0 | adapted | Independent rewrite planned before the first release |
 | `plugins/crust-fdsnws`: other files | FDSN web service specifications; SeisComP `fdsnws` behaviour | AGPL-3.0 (SeisComP) | reference read | Not verified line by line |
-| `plugins/crustarc/src/archive.rs` (parts) | EarthScope slarchive 3.2 and the SeisComP `seedlink` 7.5.0 copy of slarchive | Apache-2.0 (EarthScope); AGPL-3.0 (SeisComP copy) | adapted (parts) | Independent rewrite planned before the first release |
-| `plugins/crustarc/src/cli.rs`: help text | SeisComP `seedlink` 7.5.0 `slarchive.c` | AGPL-3.0 | adapted (copied text) | Independent rewrite planned before the first release |
+| `plugins/crustarc/src/archive.rs` (parts) | EarthScope slarchive 3.2 and the SeisComP `seedlink` 7.5.0 copy of slarchive | Apache-2.0 (EarthScope); GPL-2.0-or-later (SeisComP copy) | adapted (parts) | Independent rewrite planned before the first release |
+| `plugins/crustarc/src/cli.rs`: help text | SeisComP `seedlink` 7.5.0 `slarchive.c` | GPL-2.0-or-later | adapted (copied text) | Independent rewrite planned before the first release |
 | `plugins/crust-watcher/src/latency.rs` | SeisComP `extras` 7.5.0 `slmon2.py` | AGPL-3.0 | adapted (names and values) | Independent rewrite planned before the first release |
 | `plugins/crust-watcher`: other files | SeisComP `slmon2` behaviour | AGPL-3.0 | reference read | Not verified line by line |
 | `plugins/seedcrust`: server, Ringbuffer and Drivers | SeedLink specification; SeisComP `seedlink` 7.5.0; EarthScope ringserver | AGPL-3.0 (SeisComP), Apache-2.0 (ringserver) | reference read | No adaptation recorded |
