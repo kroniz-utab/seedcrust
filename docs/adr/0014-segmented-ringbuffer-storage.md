@@ -36,3 +36,7 @@ Amends the storage section of [ADR-0004](0004-seedcrust-ringbuffer-shm-egress-an
 - Replay parses and checksums every record it reads. On a 1 GiB ring in the page cache it delivers about a quarter of the `mmap` ring's rate (0.47 M against 1.8 M records/s), still hundreds of times the ingest rate.
 - A legacy `ring.bin` is not read or deleted. The new store has a new epoch, so consumers reset their watermarks.
 - Readers go through `pread` and parse the record header of each scanned record. Sealed segments holding none of a client's streams are skipped unread.
+
+## Correction, 2026-12-28
+
+This record says the design is "clean-room". It is not: upstream source was available and read during development. See [PROVENANCE.md](../../PROVENANCE.md).

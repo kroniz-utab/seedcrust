@@ -1,10 +1,12 @@
 SeedCrust
-Copyright 2026 SeedCrust Contributors
-Copyright 2026 kroniz-utab
+Copyright 2026 kroniz-utab and contributors
 
-The plugins in this repository link crust-mseed, published from
-https://github.com/kroniz-utab/seedcrust-sdk. The notices below apply to the
-named parts of crust-mseed; file paths refer to that repository.
+The plugins in this repository link crust-mseed and crust-slink-proto,
+published from https://github.com/kroniz-utab/seedcrust-sdk, and
+crust-recordstream, published from
+https://github.com/kroniz-utab/crustcomp-sdk. Parts of crustarc are adapted
+from EarthScope slarchive. The notices below apply to the named parts only.
+PROVENANCE.md records the origin of the rest of the code.
 
 1. libmseed
    Parts of crust-mseed are Rust adaptations and translations of EarthScope
@@ -70,3 +72,25 @@ named parts of crust-mseed; file paths refer to that repository.
     LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
     THE SOFTWARE.
+
+4. libslink (crate crust-slink-proto, seedcrust-sdk)
+   src/utils.rs, parts of src/frame.rs and src/state_machine.rs, and test
+   values are adapted from EarthScope libslink 4.4.0 and modified. The Apache
+   License 2.0 text is in LICENSE. src/glob.rs follows libslink globmatch.c,
+   which is released into the public domain; it is credited as a courtesy.
+
+    Copyright (C) 2024-2025 Chad Trabant, EarthScope Data Services
+
+5. libslink (crate crust-recordstream, crustcomp-sdk)
+   The state file handling (src/statefile.rs), the list of CA bundle paths
+   (src/tls.rs) and test values are adapted from EarthScope libslink 4.4.0
+   and modified. The Apache License 2.0 text is in LICENSE.
+
+    Copyright (C) 2024-2025 Chad Trabant, EarthScope Data Services
+
+6. slarchive (plugins/crustarc/src/archive.rs in this repository)
+   Parts are adapted from EarthScope slarchive 3.2 and modified. This entry
+   covers only material that is in the EarthScope version. The Apache License
+   2.0 text is in LICENSE.
+
+    Copyright (C) 2023 Chad Trabant, EarthScope Data Services
