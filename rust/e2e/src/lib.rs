@@ -211,6 +211,10 @@ pub fn build_temp_marketplace(
                 &bin.to_string_lossy(),
                 "--out",
                 &archive_abs.to_string_lossy(),
+                "--license",
+                &ws.join("LICENSE").to_string_lossy(),
+                "--notice",
+                &ws.join("NOTICE").to_string_lossy(),
             ],
         )?;
         let bytes = fs::read(&archive_abs)

@@ -84,6 +84,11 @@ mkdir -p "$DIST_DIR" "$(dirname "$OUT_MANIFEST")"
 STAGE_DIR="$(mktemp -d)"
 trap 'rm -rf "$STAGE_DIR"' EXIT
 
+# What each archive's THIRD-PARTY-LICENSES.txt is made from, including the Rust standard library.
+cargo metadata --locked --format-version 1 \
+  --filter-platform "$(rustc -vV | sed -n 's/^host: //p')" > "$STAGE_DIR/metadata.json"
+STD_NOTICES="$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html"
+
 PUBLIC_KEY_HEX=""
 if [[ -n "$SIGN_KEY" ]]; then
   PUBLIC_KEY_HEX="$(openssl pkey -in "$SIGN_KEY" -pubout -outform DER | tail -c 32 | od -An -tx1 -v | tr -d ' \n')"
@@ -114,7 +119,19 @@ for plugin in "${PLUGINS[@]}"; do
     archive_ref="$archive_rel"
   fi
 
-  "$CRUSTCOMP_BIN" plugin pack "$ROOT_DIR/plugins/$plugin" --bin "$stripped_bin" --out "$archive_abs"
+  third_party="$STAGE_DIR/$plugin-THIRD-PARTY-LICENSES.txt"
+  python3 -I scripts/third-party-licenses.py --root "$plugin" \
+    --title "Third-party software in the $plugin binary" \
+    "$STAGE_DIR/metadata.json" "$third_party" "$STD_NOTICES"
+
+  "$CRUSTCOMP_BIN" plugin pack "$ROOT_DIR/plugins/$plugin" --bin "$stripped_bin" --out "$archive_abs" \
+    --license "$ROOT_DIR/LICENSE" --notice "$ROOT_DIR/NOTICE" --third-party-licenses "$third_party"
+  for file in LICENSE NOTICE THIRD-PARTY-LICENSES.txt; do
+    if ! tar --zstd -xOf "$archive_abs" "$file" | grep '[^[:space:]]' >/dev/null; then
+      echo "$archive_abs: $file is missing or empty" >&2
+      exit 1
+    fi
+  done
   sha256="$(sha256sum "$archive_abs" | awk '{print $1}')"
 
   sig_hex=""

@@ -138,6 +138,13 @@ fn package_script_default_emits_relative_dist_paths_and_installs_via_directory()
     let installed = install_target(&root, "acquisition@seedcrust", true, false)
         .expect("install acquisition bundle from directory marketplace");
     assert_eq!(installed.len(), 3);
+    for name in &PLUGINS[..3] {
+        for file in ["LICENSE", "NOTICE", "THIRD-PARTY-LICENSES.txt"] {
+            let path = root.plugins_dir().join(name).join(file);
+            let text = fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            assert!(!text.trim_ascii().is_empty(), "empty {}", path.display());
+        }
+    }
     assert_eq!(
         list_installed_plugins(&root).expect("list installed").len(),
         3
