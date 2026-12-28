@@ -233,7 +233,7 @@ All fields below are verified directly from `plugins/crust-fdsnws/src/config.rs`
 7. **`fdsnws-availability` Covers Indexed Disk Archives Only:** `/fdsnws/availability/1/*` queries SQL `spans` scanned from `[[archives]]` on disk; transient packets only sitting in the `seedcrust` Ringbuffer are not included until archived to disk by `crustarc` (`v0.1.2` disk-only coverage deliberately diverges from [ADR-0008](../../adr/0008-pluggable-sql-availability-index-and-hot-cold-dataselect.md)'s live hot-tail availability wording).
 8. **`limits.dataselect_max_post_lines` Shared Across All POST Services:** Despite its name, `dataselect_max_post_lines` limits line counts on `POST` bodies for `dataselect`, `station`, and `availability` alike.
 9. **`includerestricted` Defaults to `false`:** Both `[services].station_includerestricted_default` and `availability_includerestricted_default` default to `false` (strictly matching FDSN specs, unlike SeisComP's runtime inverse behavior).
-10. **`Scope` `tag:` Rule Limitation (`v0.1.2`):** `crustcomp plugin set-scope` filters `net:<NET>` and `station:<NET.STA>` rules immediately, but `tag:<tag>` rules do not match stations inside `crust-fdsnws` in `v0.1.2`.
+10. **`Scope` `tag:` Rule Limitation (`v0.1.0`):** `crustcomp plugin set-scope` filters `net:<NET>` and `station:<NET.STA>` rules immediately, but `tag:<tag>` rules do not match stations inside `crust-fdsnws` in `v0.1.2`.
 
 ---
 

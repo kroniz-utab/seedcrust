@@ -128,7 +128,7 @@ The internal SQL persistence trait behind `crust-fdsnws` (`[index].database_url`
 _Avoid_: scardac DB, extent cache DB
 
 **EventDriver**:
-The internal async catalog query trait behind `fdsnws-event` (`SqlEventDriver` in `v0.1.2`), designed so a future `crust-bus` IPC backend can swap in without configuration changes.
+The internal async catalog query trait behind `fdsnws-event` (`SqlEventDriver` in `v0.1.0`), designed so a future `crust-bus` IPC backend can swap in without configuration changes.
 _Avoid_: Event repository, catalog service
 
 **StationCache**:

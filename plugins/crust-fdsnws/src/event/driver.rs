@@ -150,7 +150,7 @@ impl Default for EventQuery {
 
 /// Internal async seismic event catalog trait (`EventDriver`, ADR-0010).
 ///
-/// Backed by [`crate::event::SqlEventDriver`] in `v0.1.2` and structured so a future `crust-bus`
+/// Backed by [`crate::event::SqlEventDriver`] in `v0.1.0` and structured so a future `crust-bus`
 /// IPC/broker implementation can swap in without changing HTTP handlers or configuration.
 pub trait EventDriver: Send + Sync + fmt::Debug {
     /// Query seismic events matching `query` with nanosecond ordering and pagination.

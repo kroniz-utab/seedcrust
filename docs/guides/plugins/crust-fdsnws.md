@@ -2,7 +2,7 @@
 
 `crust-fdsnws` is SeedCrust's `#![forbid(unsafe_code)]`, pure-Rust **FDSN Web Services** **Plugin**, replacing SeisComP's `apps/fdsnws` (`fdsnws`) and eliminating external `scardac` and mandatory central RDBMS coupling. It serves all four FDSN v1.x specifications (**`fdsnws-dataselect` v1.1**, **`fdsnws-station` v1.1**, **`fdsnws-event` v1.2**, and **`fdsnws-availability` v1.0** plus `/fdsnws/ext/availability/1/*`), backed by an embedded pluggable SQL `AvailabilityIndexDriver`, a two-tier content-addressed `rkyv` `StationCache`, an async `EventDriver`, `Hot-Cold Stitching` via `crust-recordstream`, shared HTTP Digest/JWT/**EIDA Auth Bridge** verification via `crust-auth`, dynamically rendered ObsPy-hardened **WADL**, OpenAPI 3.1.0, and an embedded zero-CDN query Builder UI.
 
-- **Manifest (`plugins/crust-fdsnws/plugin.toml`):** `version = "0.1.2"`, `provides = ["fdsnws"]`, `consumes = ["waveform-shm", "seedlink-server"]`, `dependencies = []`, `crustcomp_api = "^0.1.0"`, `ipc_proto = "1.0"`, `os = "linux"`, `arch = "x86_64"`. Distributed in Marketplace **Bundles** `webservices` (`["crust-fdsnws"]`) and `full` (`["seedcrust", "crustarc", "crust-watcher", "crust-fdsnws"]`).
+- **Manifest (`plugins/crust-fdsnws/plugin.toml`):** `version = "0.1.0-dev"`, `provides = ["fdsnws"]`, `consumes = ["waveform-shm", "seedlink-server"]`, `dependencies = []`, `crustcomp_api = "^0.1.0"`, `ipc_proto = "1.0"`, `os = "linux"`, `arch = "x86_64"`. Distributed in Marketplace **Bundles** `webservices` (`["crust-fdsnws"]`) and `full` (`["seedcrust", "crustarc", "crust-watcher", "crust-fdsnws"]`).
 - **Config File Reference:** [crust-fdsnws Config File Reference (`etc/plugins/crust-fdsnws.toml`)](crust-fdsnws-config.md).
 
 ---
