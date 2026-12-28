@@ -54,6 +54,8 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Licence gate of the packaging script
         run: python3 -I scripts/test_third_party_licenses.py
+      - name: Release script, with stub gh and git
+        run: python3 -I scripts/test_release.py
       - name: Test the workspace except seedcrust-e2e
         run: cargo test --workspace --locked --exclude seedcrust-e2e
       # seedcrust-e2e minus issue74_marketplace_packaging, which panics without a

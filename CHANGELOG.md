@@ -41,4 +41,4 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `crust-watcher --version` prints the version instead of starting the daemon.
 - README: registering a source checkout now works, and an upgrade says to restart.
 - `run-fdsnws-e2e.sh` no longer feeds the availability WADL to ObsPy, which cannot parse it.
-- Added `docs/releasing.md`.
+- Added `docs/releasing.md` and `scripts/release.sh`.
