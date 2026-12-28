@@ -340,7 +340,13 @@ impl RequestOptions {
             let name = percent_decode(name)?;
             let (param, long) = Param::find(service, &name)
                 .ok_or_else(|| bad(format!("unknown parameter '{name}'")))?;
-            params.add(param, long, percent_decode(value)?);
+            params.add(
+                service,
+                allowed_formats,
+                param,
+                long,
+                percent_decode(value)?,
+            )?;
         }
         params.build(service, allowed_formats)
     }
@@ -375,10 +381,14 @@ impl RequestOptions {
                 let (param, long) = Param::find(service, name)
                     .filter(|(p, _)| p.allowed_in_post())
                     .ok_or_else(|| at(format!("parameter '{name}' is not allowed")))?;
-                params.add(param, long, value.trim().to_string());
-                // Validate at once, so that the error can name the line.
                 params
-                    .check(service, allowed_formats, param)
+                    .add(
+                        service,
+                        allowed_formats,
+                        param,
+                        long,
+                        value.trim().to_string(),
+                    )
                     .map_err(|e| at(e.to_string()))?;
             } else {
                 if streams.len() >= limits.dataselect_max_post_lines {
@@ -453,7 +463,7 @@ pub fn parse_fdsn_float(
 /// Parse an FDSN ISO 8601 UTC timestamp (`YYYY-MM-DD[THH:MM:SS[.fffffffff][Z]]`) into [`NsTime`].
 pub fn parse_fdsn_datetime(raw: &str) -> Result<NsTime, RequestError> {
     let invalid = || bad(format!("invalid time '{raw}'"));
-    let text = raw.strip_suffix('Z').unwrap_or(raw);
+    let text = raw.strip_suffix(['Z', 'z']).unwrap_or(raw);
     let (whole, fraction) = match text.split_once('.') {
         Some((whole, fraction)) => (whole, Some(fraction)),
         None => (text, None),
@@ -467,7 +477,7 @@ pub fn parse_fdsn_datetime(raw: &str) -> Result<NsTime, RequestError> {
                     if s == b'd' {
                         c.is_ascii_digit()
                     } else {
-                        c == s
+                        c.eq_ignore_ascii_case(&s)
                     }
                 })
         });
@@ -478,7 +488,7 @@ pub fn parse_fdsn_datetime(raw: &str) -> Result<NsTime, RequestError> {
         return Err(invalid());
     }
     let mut fields = whole
-        .split(['-', 'T', ':'])
+        .split(['-', 'T', 't', ':'])
         .map(|f| f.parse::<u16>().unwrap_or(0));
     let year = i32::from(fields.next().unwrap_or(0));
     let [month, day, hour, minute, second] =
@@ -486,21 +496,17 @@ pub fn parse_fdsn_datetime(raw: &str) -> Result<NsTime, RequestError> {
     let nanos = format!("{:0<9}", fraction.unwrap_or(""))
         .parse()
         .map_err(|_| invalid())?;
-    // Nanosecond times end in 2262, but 2500 or 2599 are usual for "no end". Check such a date
-    // in a year with the same calendar (it repeats every 400 years) and saturate.
-    let in_range = (1678..=2261).contains(&year);
-    let same = if in_range {
-        year
-    } else {
-        1700 + (year - 1700).rem_euclid(400)
-    };
-    let time = NsTime::from_ymd_hms_ns(same, month, day, hour, minute, second, nanos)
+    // `from_ymd_hms_ns` covers less than `NsTime` holds. The calendar repeats every 400 years,
+    // so convert in a year that fits and shift. A date beyond what `NsTime` holds (2500 is usual
+    // for "no end") becomes the nearest time that it can.
+    let shadow = 1700 + (year - 1700).rem_euclid(400);
+    let time = NsTime::from_ymd_hms_ns(shadow, month, day, hour, minute, second, nanos)
         .map_err(|_| invalid())?;
-    if in_range {
-        return Ok(time);
-    }
-    let limit = if year < 1678 { 1678 } else { 2262 };
-    NsTime::from_ymd_hms_ns(limit, 1, 1, 0, 0, 0, 0).map_err(|_| invalid())
+    const NANOS_PER_400_YEARS: i128 = 146_097 * 86_400 * 1_000_000_000;
+    let shifted =
+        i128::from(time.as_nanos()) + i128::from((year - shadow) / 400) * NANOS_PER_400_YEARS;
+    let held = shifted.clamp(i64::MIN.into(), i64::MAX.into());
+    Ok(NsTime(i64::try_from(held).map_err(|_| invalid())?))
 }
 
 /// Parse an FDSN boolean value (`true`/`false`/`1`/`0`/`t`/`f`/`yes`/`no`/`y`/`n`).
@@ -637,15 +643,35 @@ struct Params {
 }
 
 impl Params {
-    fn add(&mut self, param: &Param, long: bool, value: String) {
+    /// Validate `value` on its own, then collect it. Rules over several parameters wait for `build`.
+    fn add(
+        &mut self,
+        service: ServiceKind,
+        formats: &[&str],
+        param: &Param,
+        long: bool,
+        value: String,
+    ) -> Result<(), RequestError> {
+        let name = param.names[0];
+        let mut alone = Params::default();
+        alone.long.insert(name, vec![value]);
+        // A circle is only complete with its radius, which may come later.
+        if matches!(name, "latitude" | "longitude") {
+            alone.long.insert("maxradius", vec!["180".to_string()]);
+        }
+        alone.build(service, formats)?;
         let map = if long {
             &mut self.long
         } else {
             &mut self.alias
         };
-        map.entry(param.names[0]).or_default().push(value);
+        map.entry(name)
+            .or_default()
+            .extend(alone.long.remove(name).unwrap_or_default());
+        Ok(())
     }
 
+    /// Values of a scalar parameter: the long name wins over an alias.
     fn all(&self, name: &str) -> &[String] {
         self.long
             .get(name)
@@ -653,25 +679,16 @@ impl Params {
             .map_or(&[], Vec::as_slice)
     }
 
-    fn first(&self, name: &str) -> Option<&str> {
-        self.all(name).first().map(String::as_str)
+    /// Values of a repeatable parameter: all spellings count.
+    fn combined(&self, name: &str) -> impl Iterator<Item = &String> {
+        [&self.long, &self.alias]
+            .into_iter()
+            .filter_map(move |map| map.get(name))
+            .flatten()
     }
 
-    /// Validate one parameter alone, for a POST line number in the error.
-    fn check(
-        &self,
-        service: ServiceKind,
-        formats: &[&str],
-        param: &Param,
-    ) -> Result<(), RequestError> {
-        let mut alone = Params::default();
-        let name = param.names[0];
-        alone.long.insert(name, self.all(name).to_vec());
-        // A circle is only complete with its radius, which may follow on another line.
-        if matches!(name, "latitude" | "longitude") {
-            alone.long.insert("maxradius", vec!["180".to_string()]);
-        }
-        alone.build(service, formats).map(drop)
+    fn first(&self, name: &str) -> Option<&str> {
+        self.all(name).first().map(String::as_str)
     }
 
     fn flag(&self, name: &str) -> Result<Option<bool>, RequestError> {
@@ -712,7 +729,7 @@ impl Params {
     /// Comma lists of all occurrences, lower case, without duplicates.
     fn list(&self, name: &str) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
-        for item in self.all(name).iter().flat_map(|v| v.split(',')) {
+        for item in self.combined(name).flat_map(|v| v.split(',')) {
             let item = item.trim().to_ascii_lowercase();
             if !item.is_empty() && !out.contains(&item) {
                 out.push(item);
@@ -723,11 +740,11 @@ impl Params {
 
     fn channel(&self) -> Result<Option<ChannelFilter>, RequestError> {
         let field = |name: &str| {
-            let raw = self.all(name);
+            let raw: Vec<String> = self.combined(name).cloned().collect();
             if raw.is_empty() {
                 return Ok(None);
             }
-            parse_channel_items(raw, name, name == "location", name == "network").map(Some)
+            parse_channel_items(&raw, name, name == "location", name == "network").map(Some)
         };
         let filter = ChannelFilter {
             net: field("network")?,
@@ -805,29 +822,21 @@ impl Params {
         };
         let format = self.choice("format", allowed_formats)?;
 
-        let quality = if self.all("quality").is_empty() {
-            None
+        let (items, allowed): (Vec<&str>, &[&str]) = if availability {
+            let lists = self.combined("quality").flat_map(|v| v.split(','));
+            (lists.map(str::trim).collect(), &["D", "R", "Q", "M", "*"])
         } else {
-            let allowed: &[&str] = if availability {
-                &["D", "R", "Q", "M", "*"]
-            } else {
-                &["D", "R", "Q", "M", "B"]
-            };
-            let items: Vec<&str> = if availability {
-                self.all("quality")
-                    .iter()
-                    .flat_map(|v| v.split(','))
-                    .collect()
-            } else {
-                self.first("quality").into_iter().collect()
-            };
-            Some(
-                items
-                    .into_iter()
-                    .map(|v| one_of("quality", v, allowed))
-                    .collect::<Result<_, _>>()?,
-            )
+            let first = self.first("quality").into_iter().collect();
+            (first, &["D", "R", "Q", "M", "B"])
         };
+        let mut quality: Option<Vec<String>> = None;
+        for item in items {
+            let item = one_of("quality", item, allowed)?;
+            let stored = quality.get_or_insert_default();
+            if !stored.contains(&item) {
+                stored.push(item);
+            }
+        }
 
         let merge = self.list("merge");
         let merge_values: &[&str] = if service == ServiceKind::AvailabilityQuery {
@@ -878,7 +887,7 @@ impl Params {
         let event_types = self.list("eventtype");
         // Identifiers may contain commas, so only repeated parameters combine them.
         let values = |name: &str| -> Vec<String> {
-            let given = self.all(name).iter().filter(|v| !v.is_empty());
+            let given = self.combined(name).filter(|v| !v.is_empty());
             given.cloned().collect()
         };
 
@@ -916,7 +925,7 @@ impl Params {
             max_magnitude,
             magnitude_type: self.first("magnitudetype").map(str::to_string),
             event_types,
-            event_ids: self.all("eventid").to_vec(),
+            event_ids: self.combined("eventid").cloned().collect(),
             include_all_origins: self.flag("includeallorigins")?,
             include_all_magnitudes: self.flag("includeallmagnitudes")?,
             include_arrivals: self.flag("includearrivals")?,
@@ -1259,8 +1268,8 @@ GE * -- BH? 2024-01-02T00:00:00Z
     fn get_decoding_names_repeats_and_choices() {
         let ro = station("N%65T=AA&net=BB&network=CC&network=DD&&Level=chan&nodata=404&nodata=204")
             .unwrap();
-        // the long name wins over aliases; repeated long values combine
-        assert_eq!(ro.channel.unwrap().net.unwrap(), ["CC", "DD"]);
+        // repeated and aliased list values combine
+        assert_eq!(ro.channel.unwrap().net.unwrap(), ["CC", "DD", "AA", "BB"]);
         assert_eq!(ro.level.as_deref(), Some("channel"));
         assert_eq!(ro.nodata, NoDataCode::NotFound);
         assert_eq!((ro.format.as_str(), ro.format_explicit), ("xml", false));
@@ -1318,11 +1327,21 @@ GE * -- BH? 2024-01-02T00:00:00Z
             assert_eq!(parse_fdsn_datetime(ok), Ok(base), "{ok}");
         }
         assert!(parse_fdsn_datetime("2024-02-29").is_ok());
-        // Beyond the nanosecond range: saturated, still calendar checked.
-        let far = parse_fdsn_datetime("2262-01-01").unwrap();
-        assert_eq!(parse_fdsn_datetime("2500-12-31T23:59:59"), Ok(far));
-        assert!(parse_fdsn_datetime("1600-01-01").unwrap() < base);
+        // Everything `NsTime` holds is exact; beyond that the nearest time, still checked.
+        let time = |raw| parse_fdsn_datetime(raw).unwrap().as_nanos();
+        assert_eq!(time("2262-04-11T23:47:16.854775807"), i64::MAX);
+        assert_eq!(time("2262-04-11T23:47:16.854775806"), i64::MAX - 1);
+        assert_eq!(time("1677-09-21T00:12:43.145224192"), i64::MIN);
+        assert_eq!(time("1677-09-21T00:12:43.145224193"), i64::MIN + 1);
+        assert_eq!(time("2262-01-01") - time("2261-12-31"), 86_400_000_000_000);
+        assert_eq!(time("1678-01-01") - time("1677-12-31"), 86_400_000_000_000);
+        for far in ["2262-04-12", "2500-12-31T23:59:59", "9999-12-31"] {
+            assert_eq!(time(far), i64::MAX, "{far}");
+        }
+        assert_eq!(time("0000-01-01"), i64::MIN);
         assert!(parse_fdsn_datetime("2500-02-29").is_err());
+        assert!(parse_fdsn_datetime("1600-13-01").is_err());
+        assert_eq!(parse_fdsn_datetime("2024-02-29t12:30z"), Ok(base));
         for bad in [
             "2023-02-29",
             "2024-13-01",
@@ -1337,7 +1356,7 @@ GE * -- BH? 2024-01-02T00:00:00Z
             "2024-01-01T00:00.5",
             "2024-01-01T00:00:00.",
             "2024-01-01T00:00:00.0000000001",
-            "2024-01-01t00:00",
+            "2024-01-01x00:00",
             "2024-1-01",
             "",
         ] {
@@ -1417,6 +1436,45 @@ GE * -- BH? 2024-01-02T00:00:00Z
         let ro = post(ServiceKind::Station, &format!("lat=1\n{line}maxradius=2\n")).unwrap();
         assert!(matches!(ro.geo, Some(GeoFilter::BCircle(c)) if c.lat == 1.0 && c.lon == 0.0));
         assert!(ro.channel.is_none() && ro.time.is_none());
+    }
+
+    #[test]
+    fn aliases_combine_for_lists_and_lose_for_scalars() {
+        let ro = station("net=BB&network=AA&level=net&nodata=404").unwrap();
+        assert_eq!(ro.channel.unwrap().net.unwrap(), ["AA", "BB"]);
+        let ro = station("start=2020-01-01&starttime=2021-01-01").unwrap();
+        assert_eq!(
+            ro.time.unwrap().start,
+            parse_fdsn_datetime("2021-01-01").ok()
+        );
+        // the losing value must still be valid
+        assert!(station("starttime=2021-01-01&start=nope").is_err());
+        assert!(station("minlat=999&minlatitude=1").is_err());
+
+        let avail = |q| RequestOptions::parse_get(ServiceKind::AvailabilityQuery, q, &["text"]);
+        let ro = avail("quality=%20d%20,+m&quality=D&merge=quality&merge=Quality").unwrap();
+        assert_eq!(ro.quality.unwrap(), ["D", "M"]);
+        assert_eq!(ro.merge, ["quality"]);
+    }
+
+    #[test]
+    fn a_large_post_body_parses_quickly() {
+        let limits = LimitsConfig::default();
+        let line = "quality=D\n";
+        let selection = "AA S1 -- HHZ 2024-01-01\n";
+        let count = (limits.max_post_body_bytes - selection.len()) / line.len();
+        let body = line.repeat(count) + selection;
+        let started = std::time::Instant::now();
+        let ro = RequestOptions::parse_post(
+            ServiceKind::AvailabilityQuery,
+            body.as_bytes(),
+            &limits,
+            &["text"],
+        )
+        .unwrap();
+        // Quadratic parsing takes minutes; this leaves room for a loaded debug build.
+        assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
+        assert_eq!(ro.quality.unwrap(), ["D"]);
     }
 
     #[test]

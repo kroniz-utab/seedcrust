@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 #[cfg(target_os = "linux")]
@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use crust_mseed::{Endian, RecordHeader, parse_header};
 use crust_slink_proto::glob_match;
 use serde::{Deserialize, Serialize};
-use tracing::warn;
+use tracing::{error, warn};
 
 use crate::error::CrustArcError;
 
@@ -604,6 +604,61 @@ enum LastSample {
     FromStream(i64),
 }
 
+/// Files this process could not cut back after a failed write. Process-wide, because closing and
+/// reopening such a file (eviction, reload, a second target) must not append after its torn tail.
+static TORN_FILES: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+fn torn_files() -> std::sync::MutexGuard<'static, BTreeSet<PathBuf>> {
+    TORN_FILES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn check_not_torn(path: &Path) -> Result<(), CrustArcError> {
+    if torn_files().contains(path) {
+        return Err(CrustArcError::Io(std::io::Error::other(format!(
+            "archive file '{}' ends in a partial write and is closed to appends",
+            path.display()
+        ))));
+    }
+    Ok(())
+}
+
+/// What [`append`] needs from a file, so that tests can make writes fail.
+trait AppendFile: Write {
+    fn length(&self) -> std::io::Result<u64>;
+    fn truncate(&self, length: u64) -> std::io::Result<()>;
+}
+
+impl AppendFile for File {
+    fn length(&self) -> std::io::Result<u64> {
+        Ok(self.metadata()?.len())
+    }
+
+    fn truncate(&self, length: u64) -> std::io::Result<()> {
+        self.set_len(length)
+    }
+}
+
+/// The only way bytes reach an archive file: all of them, or the file keeps its old length.
+/// Relies on this process being the only writer.
+fn append(file: &mut impl AppendFile, path: &Path, bytes: &[u8]) -> Result<(), CrustArcError> {
+    check_not_torn(path)?;
+    let before = file.length()?;
+    if let Err(err) = file.write_all(bytes) {
+        if let Err(cut) = file.truncate(before)
+            && torn_files().insert(path.to_path_buf())
+        {
+            error!(
+                path = %path.display(),
+                write_error = %err,
+                truncate_error = %cut,
+                "archive file is left with a partial write; not appending to it again"
+            );
+        }
+        return Err(err.into());
+    }
+    Ok(())
+}
+
 struct ArchiveStreamGroup {
     path: PathBuf,
     file: File,
@@ -615,6 +670,22 @@ struct ArchiveStreamGroup {
     last_sample: Option<LastSample>,
     warned_init: bool,
     warned_cont: bool,
+}
+
+impl ArchiveStreamGroup {
+    /// Writes the gathered bytes. They stay for a later attempt unless the file is torn.
+    fn write_gathered(&mut self) -> Result<(), CrustArcError> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        let written = append(&mut self.file, &self.path, &self.buf);
+        if written.is_ok() || check_not_torn(&self.path).is_err() {
+            self.buf.clear();
+        }
+        written?;
+        self.dirty = true;
+        Ok(())
+    }
 }
 
 /// Stateful per-archive-layout writer managing per-stream buffers, Overlap Filters,
@@ -824,6 +895,8 @@ impl ArchiveDataStream {
             )));
         };
 
+        check_not_torn(&group.path)?;
+
         if ptype == PacketType::Data {
             let check = match group.last_sample {
                 Some(LastSample::FromExistingFile(end)) => overlap
@@ -848,13 +921,11 @@ impl ArchiveDataStream {
             }
         }
 
-        if group.buf.len() + raw.len() > capacity && !group.buf.is_empty() {
-            group.file.write_all(&group.buf)?;
-            group.buf.clear();
-            group.dirty = true;
+        if group.buf.len() + raw.len() > capacity {
+            group.write_gathered()?;
         }
         if raw.len() > capacity {
-            group.file.write_all(raw)?;
+            append(&mut group.file, &group.path, raw)?;
             group.dirty = true;
         } else {
             group.buf.extend_from_slice(raw);
@@ -893,9 +964,7 @@ impl ArchiveDataStream {
         let mut flushed = 0usize;
         for group in self.groups.values_mut() {
             if !group.buf.is_empty() {
-                group.file.write_all(&group.buf)?;
-                group.buf.clear();
-                group.dirty = true;
+                group.write_gathered()?;
                 group.mod_time = now;
                 flushed += 1;
             }
@@ -1026,12 +1095,8 @@ impl ArchiveDataStream {
 
     fn flush_group_buffers_for_keys(&mut self, keys: &[String]) -> Result<(), CrustArcError> {
         for key in keys {
-            if let Some(group) = self.groups.get_mut(key)
-                && !group.buf.is_empty()
-            {
-                group.file.write_all(&group.buf)?;
-                group.buf.clear();
-                group.dirty = true;
+            if let Some(group) = self.groups.get_mut(key) {
+                group.write_gathered()?;
             }
         }
         Ok(())
@@ -1467,14 +1532,17 @@ impl ArchiveSet {
                     evicted?;
                 }
 
-                let (resolved_path, file) = open_rendered_file_with_recovery_slice(
+                // Recovery from FD exhaustion flushes other files, so a failure counts.
+                let opened = open_rendered_file_with_recovery_slice(
                     &mut self.streams,
                     idx,
                     &rendered,
                     record_day,
                     now,
                     self.simulated_fd_limit,
-                )?;
+                );
+                self.note_failure(&opened);
+                let (resolved_path, file) = opened?;
                 let seq = self.next_access_seq();
                 self.streams[idx].open_and_insert_group_with_file(
                     &def_key,
@@ -1493,9 +1561,10 @@ impl ArchiveSet {
             checked?;
 
             let seq = self.next_access_seq();
-            if self.streams[idx]
-                .write_to_existing_group(&def_key, raw, &header, ptype, now, record_day, seq)?
-            {
+            let written = self.streams[idx]
+                .write_to_existing_group(&def_key, raw, &header, ptype, now, record_day, seq);
+            self.note_failure(&written);
+            if written? {
                 archived_any = true;
             }
         }
@@ -1950,6 +2019,7 @@ fn raise_rlimit_nofile() -> bool {
 mod tests {
     use super::*;
     use crust_mseed::{Encoding, NsTime, PackOptions, SampleSlice, SourceId, pack_v2};
+    use std::cell::RefCell;
     use tempfile::TempDir;
 
     fn make_record(sta: &str, sec: u8) -> Vec<u8> {
@@ -2236,5 +2306,129 @@ mod tests {
         // The file about to be written is never closed, however long it sat.
         put(&mut s, &record(4, 128), at(100));
         assert_eq!((s.open_stream_count(), s.eviction_events), (1, 1));
+    }
+
+    /// Takes `room` bytes, then fails like a full disk. `data` is a `RefCell` because
+    /// `truncate` takes `&self`, as `File::set_len` does.
+    struct FullDisk {
+        data: RefCell<Vec<u8>>,
+        room: usize,
+        cuttable: bool,
+    }
+
+    impl Write for FullDisk {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let n = bytes.len().min(self.room);
+            if n == 0 {
+                return Err(std::io::Error::from_raw_os_error(libc::ENOSPC));
+            }
+            self.data.get_mut().extend_from_slice(&bytes[..n]);
+            self.room -= n;
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl AppendFile for FullDisk {
+        fn length(&self) -> std::io::Result<u64> {
+            Ok(self.data.borrow().len() as u64)
+        }
+
+        fn truncate(&self, length: u64) -> std::io::Result<()> {
+            if !self.cuttable {
+                return Err(std::io::Error::from_raw_os_error(libc::EIO));
+            }
+            self.data.borrow_mut().truncate(length as usize);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_failed_append_leaves_the_old_length_or_closes_the_file() {
+        let disk = |cuttable| FullDisk {
+            data: RefCell::new(b"old".to_vec()),
+            room: 2,
+            cuttable,
+        };
+        let dir = tempfile::tempdir().unwrap();
+
+        let mut file = disk(true);
+        let path = dir.path().join("cut");
+        assert!(append(&mut file, &path, b"record").is_err());
+        assert_eq!(*file.data.borrow(), b"old");
+        file.room = 100;
+        append(&mut file, &path, b"record").unwrap();
+        assert_eq!(*file.data.borrow(), b"oldrecord");
+
+        let mut file = disk(false);
+        let path = dir.path().join("torn");
+        assert!(append(&mut file, &path, b"record").is_err());
+        file.room = 100;
+        assert!(append(&mut file, &path, b"record").is_err());
+        assert_eq!(*file.data.borrow(), b"oldre");
+    }
+
+    #[test]
+    fn a_failed_write_is_noted_and_a_torn_file_stays_closed_after_reopening() {
+        for capacity_blocks in [0, 1] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut set = ArchiveSet::new(
+                vec![ArchiveTarget {
+                    layout: ArchiveLayout::Custom,
+                    path: format!("{}/%s", dir.path().display()),
+                    retention_days: None,
+                }],
+                capacity_blocks,
+                300,
+                OverlapFilterConfig::default(),
+            );
+            let t0 = Instant::now();
+            assert!(set.archive_record_at(&record(0, 512), t0).unwrap());
+
+            // A read-only handle refuses both the write and the cut.
+            let path = dir.path().join("STA");
+            let group = set.streams[0].groups.values_mut().next().unwrap();
+            group.file = File::open(&path).unwrap();
+            let before = fs::read(&path).unwrap();
+
+            assert!(set.archive_record_at(&record(1, 512), t0).is_err());
+            assert!(!set.may_save_state_on_exit(true));
+            assert!(set.streams[0].groups.values().all(|g| g.buf.is_empty()));
+            assert_eq!(fs::read(&path).unwrap(), before);
+
+            set.streams[0].groups.clear();
+            assert!(set.archive_record_at(&record(2, 512), t0).is_err());
+            set.shutdown().unwrap();
+            assert_eq!(fs::read(&path).unwrap(), before);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gathered_bytes_outlive_a_failed_flush_and_are_written_whole() {
+        use std::os::fd::{FromRawFd, OwnedFd};
+
+        // An in-memory file sealed against growth: writes fail, cutting to the old length works.
+        // SAFETY: a static NUL-terminated name; the returned descriptor is owned by nobody else.
+        let sealed = unsafe {
+            let fd = libc::memfd_create(c"sealed".as_ptr(), libc::MFD_ALLOW_SEALING);
+            assert!(fd >= 0);
+            assert_eq!(libc::fcntl(fd, libc::F_ADD_SEALS, libc::F_SEAL_GROW), 0);
+            File::from(OwnedFd::from_raw_fd(fd))
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = writer(dir.path(), 4096, 300, OverlapFilterConfig::default());
+        let t0 = Instant::now();
+        let raw = record(0, 128);
+        put(&mut s, &raw, t0);
+        let group = s.groups.values_mut().next().unwrap();
+        let real = std::mem::replace(&mut group.file, sealed);
+        assert!(s.flush_buffers(t0).is_err());
+        s.groups.values_mut().next().unwrap().file = real;
+        s.flush_buffers(t0).unwrap();
+        assert_eq!(fs::read(dir.path().join("STA")).unwrap(), raw);
     }
 }

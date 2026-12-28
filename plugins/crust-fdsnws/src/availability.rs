@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use axum::http::StatusCode;
 use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE, HeaderValue};
@@ -92,13 +92,22 @@ pub async fn execute_availability_request(
         visible_spans.push((span, restricted));
     }
 
-    let mut rows = build_rows(ro, &selections, visible_spans);
+    let Some(mut rows) = build_rows(ro, &selections, visible_spans, MAX_ROWS) else {
+        return fdsn_error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            &format!("more than {MAX_ROWS} rows: ask for fewer channels or a shorter time"),
+            ctx,
+        );
+    };
     sort_and_limit(ro, &mut rows);
     if rows.is_empty() {
         return fdsn_nodata_response(ro.nodata, "no matching availability information found", ctx);
     }
     render(ro, &rows)
 }
+
+/// Rows are held in memory to be sorted, so a request may not build more than this.
+const MAX_ROWS: usize = 1_000_000;
 
 fn is_channel_restricted(snap: &FdsnwsRuntimeSnapshot, network: &str, station: &str) -> bool {
     [
@@ -122,6 +131,11 @@ impl Selection<'_> {
             .is_none_or(|c| c.match_nslc(&key.net, &key.sta, &key.loc, &key.cha))
     }
 
+    /// Whether `[start, end]` and the selected times share at least an instant.
+    fn touches(&self, start: i64, end: i64) -> bool {
+        self.start.is_none_or(|s| end >= s) && self.end.is_none_or(|e| start <= e)
+    }
+
     /// The part of `[start, end]` inside the selected times. A part that is only an instant counts
     /// when the data or the request is an instant.
     fn cut(&self, start: i64, end: i64) -> Option<(i64, i64)> {
@@ -141,8 +155,21 @@ fn selections(ro: &RequestOptions) -> Vec<Selection<'_>> {
             end: time.and_then(|t| t.end).map(|t| t.as_nanos()),
         }];
     }
+    // A repeated line must not repeat its rows.
+    let mut seen = HashSet::new();
     ro.streams
         .iter()
+        .filter(|s| {
+            let c = &s.channel;
+            seen.insert((
+                &c.net,
+                &c.sta,
+                &c.loc,
+                &c.cha,
+                s.start.as_nanos(),
+                s.end.map(|t| t.as_nanos()),
+            ))
+        })
         .map(|s| Selection {
             channel: Some(&s.channel),
             start: Some(s.start.as_nanos()),
@@ -211,116 +238,151 @@ struct Row {
     restricted: bool,
 }
 
+/// The index spans of one network, station, location, channel and (unless merged) quality.
+/// The key's rate is unused here.
+type Groups = BTreeMap<Key, (bool, Vec<Item>)>;
+
+struct Item {
+    rate: f64,
+    /// The quality in the index, also when the output merges qualities.
+    quality: String,
+    piece: Piece,
+}
+
+/// Split one group, sorted by rate, into runs of rates that differ only by rounding.
+fn same_rates<'a>(items: &[&'a Item], merge_rates: bool) -> Vec<Vec<&'a Item>> {
+    let mut runs: Vec<Vec<&Item>> = Vec::new();
+    for &item in items {
+        match runs.last_mut() {
+            Some(run) if merge_rates || sample_rates_equal(run[0].rate, item.rate) => {
+                run.push(item)
+            }
+            _ => runs.push(vec![item]),
+        }
+    }
+    runs
+}
+
+/// `None` when more than `max_rows` rows would be built.
 fn build_rows(
     ro: &RequestOptions,
     selections: &[Selection<'_>],
     spans: Vec<(SpanRecord, bool)>,
-) -> Vec<Row> {
+    max_rows: usize,
+) -> Option<Vec<Row>> {
     let merges = |what: &str| ro.merge.iter().any(|m| m == what);
+    let merge_rates = merges("samplerate");
     let extent = ro.service == ServiceKind::AvailabilityExtent;
+    // Float to integer casts saturate.
+    let gap = (ro.merge_gaps.unwrap_or(0.0) * 1e9).round() as i64;
 
-    let mut rates: Vec<f64> = Vec::new();
-    let mut series: BTreeMap<Key, (bool, Vec<Piece>)> = BTreeMap::new();
+    let mut groups = Groups::new();
     for (span, restricted) in spans {
-        // One representative for rates that differ only by rounding.
-        let rate = match rates
-            .iter()
-            .find(|r| sample_rates_equal(**r, span.sample_rate))
-        {
-            Some(rate) => *rate,
-            None => {
-                rates.push(span.sample_rate);
-                span.sample_rate
-            }
-        };
         let key = Key {
             net: span.network,
             sta: span.station,
             loc: span.location,
             cha: span.channel,
-            quality: span.quality,
-            rate: rate.max(0.0).to_bits(),
+            quality: if merges("quality") {
+                String::new()
+            } else {
+                span.quality.clone()
+            },
+            rate: 0,
         };
-        let entry = series.entry(key).or_default();
-        entry.0 |= restricted;
-        entry.1.push(Piece {
-            start: span.start_ns,
-            end: span.end_ns,
-            updated: span.updated_ns,
-            jitter: jitter_ns_for_sample_rate(rate),
+        let group = groups.entry(key).or_default();
+        group.0 |= restricted;
+        group.1.push(Item {
+            rate: span.sample_rate.max(0.0),
+            quality: span.quality,
+            piece: Piece {
+                start: span.start_ns,
+                end: span.end_ns,
+                updated: span.updated_ns,
+                jitter: jitter_ns_for_sample_rate(span.sample_rate),
+            },
         });
     }
 
-    let merged_key = |mut key: Key| {
-        if merges("quality") {
-            key.quality.clear();
-        }
-        if merges("samplerate") {
-            key.rate = 0;
-        }
-        key
-    };
-    // Float to integer casts saturate.
-    let gap = (ro.merge_gaps.unwrap_or(0.0) * 1e9) as i64;
-    let mut merged: BTreeMap<Key, (bool, Vec<Piece>)> = BTreeMap::new();
-    let mut counts: HashMap<Key, usize> = HashMap::new();
-    for (key, (restricted, mut pieces)) in series {
-        let key = merged_key(key);
-        // Extent counts are per full identity and then add up.
-        if extent {
-            pieces = continuous(pieces, 0, false);
-            *counts.entry(key.clone()).or_default() += pieces.len();
-        }
-        let entry = merged.entry(key).or_default();
-        entry.0 |= restricted;
-        entry.1.append(&mut pieces);
-    }
-
-    let row = |key: &Key, (start, end): (i64, i64), updated, restricted| Row {
-        key: key.clone(),
-        start,
-        end,
-        updated,
-        count: counts.get(key).copied().unwrap_or(0),
-        restricted,
-    };
     let mut rows = Vec::new();
-    for (key, (restricted, pieces)) in merged {
-        let matching = selections.iter().filter(|s| s.matches(&key));
+    let push = |rows: &mut Vec<Row>, row: Row| (rows.len() < max_rows).then(|| rows.push(row));
+    for (mut key, (restricted, mut items)) in groups {
+        items.sort_by(|a, b| a.rate.total_cmp(&b.rate));
+        let matching: Vec<&Selection<'_>> = selections.iter().filter(|s| s.matches(&key)).collect();
+        let mut row = |rate: f64, (start, end): (i64, i64), updated, count| {
+            key.rate = if merge_rates { 0 } else { rate.to_bits() };
+            Row {
+                key: key.clone(),
+                start,
+                end,
+                updated,
+                count,
+                restricted,
+            }
+        };
         if extent {
-            let Some(whole) = pieces.into_iter().reduce(|a, b| Piece {
-                start: a.start.min(b.start),
-                end: a.end.max(b.end),
-                updated: a.updated.max(b.updated),
-                jitter: a.jitter,
-            }) else {
-                continue;
-            };
-            let mut cuts = matching.filter_map(|s| s.cut(whole.start, whole.end));
-            if ro.format == "request" {
-                rows.extend(cuts.map(|c| row(&key, c, whole.updated, restricted)));
-            } else if cuts.next().is_some() {
-                rows.push(row(
-                    &key,
-                    (whole.start, whole.end),
-                    whole.updated,
-                    restricted,
-                ));
+            // Over all data, whatever the selections.
+            let all: Vec<&Item> = items.iter().collect();
+            for run in same_rates(&all, merge_rates) {
+                // Counts are per full identity and then add up.
+                let mut full: BTreeMap<(&str, u64), Vec<Piece>> = BTreeMap::new();
+                for rated in same_rates(&run, false) {
+                    for item in &rated {
+                        let identity = (item.quality.as_str(), rated[0].rate.to_bits());
+                        full.entry(identity).or_default().push(item.piece);
+                    }
+                }
+                let count = full
+                    .into_values()
+                    .map(|p| continuous(p, 0, false).len())
+                    .sum();
+                let Some(whole) = run.iter().map(|i| i.piece).reduce(|a, b| Piece {
+                    start: a.start.min(b.start),
+                    end: a.end.max(b.end),
+                    updated: a.updated.max(b.updated),
+                    jitter: a.jitter,
+                }) else {
+                    continue;
+                };
+                let (from, to) = (whole.start, whole.end);
+                if ro.format == "request" {
+                    for cut in matching.iter().filter_map(|s| s.cut(from, to)) {
+                        push(&mut rows, row(run[0].rate, cut, whole.updated, count))?;
+                    }
+                } else if matching.iter().any(|s| s.touches(from, to)) {
+                    push(
+                        &mut rows,
+                        row(run[0].rate, (from, to), whole.updated, count),
+                    )?;
+                }
             }
         } else {
-            let spans = continuous(pieces, gap, merges("overlap"));
             let first = rows.len();
+            // Each selection joins only the spans that it touches itself.
             for selection in matching {
-                rows.extend(spans.iter().filter_map(|p| {
-                    let cut = selection.cut(p.start, p.end)?;
-                    Some(row(&key, cut, p.updated, restricted))
-                }));
+                let touched: Vec<&Item> = items
+                    .iter()
+                    .filter(|i| selection.touches(i.piece.start, i.piece.end))
+                    .collect();
+                for run in same_rates(&touched, merge_rates) {
+                    let pieces = run.iter().map(|i| i.piece).collect();
+                    for span in continuous(pieces, gap, merges("overlap")) {
+                        if let Some(cut) = selection.cut(span.start, span.end) {
+                            push(&mut rows, row(run[0].rate, cut, span.updated, 0))?;
+                        }
+                    }
+                }
             }
-            let count = rows.len() - first;
-            rows[first..].iter_mut().for_each(|r| r.count = count);
+            let mut counts: HashMap<u64, usize> = HashMap::new();
+            for r in &rows[first..] {
+                *counts.entry(r.key.rate).or_default() += 1;
+            }
+            for r in &mut rows[first..] {
+                r.count = counts[&r.key.rate];
+            }
         }
     }
-    rows
+    Some(rows)
 }
 
 fn sort_and_limit(ro: &RequestOptions, rows: &mut Vec<Row>) {
@@ -628,6 +690,123 @@ mod tests {
         assert_eq!(at(Some(11), None).cut(0, 10), None);
         assert_eq!(at(Some(5), Some(5)).cut(0, 10), Some((5, 5)));
         assert_eq!(at(None, None).cut(7, 7), Some((7, 7)));
+    }
+
+    const SECOND: i64 = 1_000_000_000;
+
+    fn span(sta: &str, quality: &str, rate: f64, start: i64, end: i64) -> (SpanRecord, bool) {
+        let record = SpanRecord {
+            span_id: 0,
+            section_id: 0,
+            network: "AA".into(),
+            station: sta.into(),
+            location: String::new(),
+            channel: "HHZ".into(),
+            quality: quality.into(),
+            sample_rate: rate,
+            start_ns: start * SECOND,
+            end_ns: end * SECOND,
+            updated_ns: 0,
+        };
+        (record, false)
+    }
+
+    fn rows(
+        service: ServiceKind,
+        query: &str,
+        lines: &str,
+        spans: &[(SpanRecord, bool)],
+        max_rows: usize,
+    ) -> Option<Vec<Row>> {
+        let mut ro = RequestOptions::parse_get(service, query, &["text", "request"]).unwrap();
+        if !lines.is_empty() {
+            let limits = crate::config::LimitsConfig::default();
+            let posted =
+                RequestOptions::parse_post(service, lines.as_bytes(), &limits, &["text"]).unwrap();
+            ro.streams = posted.streams;
+        }
+        build_rows(&ro, &selections(&ro), spans.to_vec(), max_rows)
+    }
+
+    fn line(sta: &str, from: u8, to: u8) -> String {
+        format!("AA {sta} -- HHZ 1970-01-01T00:00:{from:02} 1970-01-01T00:00:{to:02}\n")
+    }
+
+    const QUERY: ServiceKind = ServiceKind::AvailabilityQuery;
+    const EXTENT: ServiceKind = ServiceKind::AvailabilityExtent;
+
+    #[test]
+    fn a_selection_never_changes_the_result_of_another() {
+        let spans = [
+            span("A", "D", 1.0, 0, 1),
+            span("A", "D", 1.0, 9, 10),
+            span("B", "D", 1.0, 0, 15),
+        ];
+        let lines = line("A", 3, 5) + &line("B", 0, 15);
+        let got = rows(QUERY, "mergegaps=10", &lines, &spans, 10).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].key.sta, "B");
+    }
+
+    #[test]
+    fn extent_keeps_rows_that_only_touch_the_selection() {
+        let spans = [span("A", "D", 1.0, 0, 10)];
+        let window = "start=1970-01-01T00:00:10&end=1970-01-01T00:00:20";
+        let got = rows(EXTENT, window, "", &spans, 10).unwrap();
+        assert_eq!((got.len(), got[0].start, got[0].end), (1, 0, 10 * SECOND));
+        // query and `format=request` cut, and drop what is left of one instant
+        assert!(rows(QUERY, window, "", &spans, 10).unwrap().is_empty());
+        let request = format!("{window}&format=request");
+        assert!(rows(EXTENT, &request, "", &spans, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn rates_are_equalised_only_within_one_channel_and_quality() {
+        let near = 100.0 + 1e-10;
+        let spans = [
+            span("A", "D", 100.0, 0, 1),
+            span("B", "D", near, 0, 1),
+            span("B", "M", 100.0, 0, 1),
+            span("B", "D", 100.0, 5, 6),
+        ];
+        for service in [QUERY, EXTENT] {
+            let got = rows(service, "sta=B", "", &spans[1..3], 10).unwrap();
+            assert_eq!(got[0].key.rate, near.to_bits());
+            let got = rows(service, "", "", &spans[..3], 10).unwrap();
+            let rates: Vec<u64> = got.iter().map(|r| r.key.rate).collect();
+            assert_eq!(rates, [100f64, near, 100.0].map(f64::to_bits));
+        }
+        // the same channel and quality: one identity
+        let got = rows(EXTENT, "", "", &spans[1..], 10).unwrap();
+        assert_eq!(got.iter().map(|r| r.count).collect::<Vec<_>>(), [2, 1]);
+        let got = rows(EXTENT, "merge=quality", "", &spans[1..], 10).unwrap();
+        assert_eq!((got.len(), got[0].count), (1, 3));
+
+        // many different rates stay cheap
+        let many: Vec<_> = (0..100_000u32)
+            .map(|i| span("A", "D", f64::from(i + 1), 0, 1))
+            .collect();
+        assert_eq!(rows(QUERY, "", "", &many, 100_000).unwrap().len(), 100_000);
+    }
+
+    #[test]
+    fn mergegaps_rounds_to_the_nearest_nanosecond() {
+        let mut spans = [span("A", "D", 0.0, 0, 1), span("A", "D", 0.0, 1, 2)];
+        spans[1].0.start_ns += 249;
+        // 249 ns as seconds is 248.99999999999997 ns in floating point
+        let got = rows(QUERY, "mergegaps=0.000000249", "", &spans, 10).unwrap();
+        assert_eq!(got.len(), 1);
+    }
+
+    #[test]
+    fn rows_are_bounded_and_repeated_lines_count_once() {
+        let spans = [span("A", "D", 1.0, 0, 1), span("A", "D", 1.0, 5, 6)];
+        let repeated = line("A", 0, 9).repeat(100);
+        assert_eq!(rows(QUERY, "", &repeated, &spans, 2).unwrap().len(), 2);
+        assert!(rows(QUERY, "", &repeated, &spans, 1).is_none());
+        let two = line("A", 0, 9) + &line("A", 0, 8);
+        assert!(rows(QUERY, "", &two, &spans, 3).is_none());
+        assert!(rows(EXTENT, "", "", &spans, 0).is_none());
     }
 
     #[test]

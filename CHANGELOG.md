@@ -29,3 +29,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `fdsnws-availability` `format=text` now starts with the column names of the FDSN specification (`#Network Station Location Channel ...`).
 - `fdsnws-event` `eventtype` matches only the requested QuakeML 1.2 names; synonyms such as `induced earthquake` are no longer added.
 - `crust-fdsnws` request parsing and the availability service, and in `crustarc` the record buffering and the `-h` text, are new implementations. Error messages and the help have new wording.
+- `fdsnws-availability`: one selection no longer affects another; `extent` keeps rows that only touch the time window; rates are equalised per channel and quality; `mergegaps` is rounded to the nanosecond; repeated POST lines count once; over 1,000,000 rows is `413`.
+- FDSN requests: aliases of list parameters combine, and a losing alias value must be valid; `quality` accepts spaces and either case; `t`/`z` in times; valid dates outside nanosecond time are clamped; large POST bodies parse in linear time.
+
+### Fixed
+
+- `crustarc`: a write that fails part way (full disk) no longer leaves a torn or doubled record; the file is cut back to its previous length, and a file that cannot be cut is not appended to again. The State File does not advance past a failed write.
