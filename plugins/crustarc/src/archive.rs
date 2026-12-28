@@ -608,7 +608,7 @@ enum LastSample {
 /// A file that still ends in part of a failed write.
 struct TornFile {
     /// Kept open so that the system cannot give the inode to a new file while it is marked.
-    handle: File,
+    handle: Arc<File>,
     good_length: u64,
 }
 
@@ -620,37 +620,45 @@ fn torn_files() -> std::sync::MutexGuard<'static, BTreeMap<(u64, u64), TornFile>
     TORN_FILES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn file_id(file: &File) -> std::io::Result<(u64, u64)> {
-    let meta = file.metadata()?;
-    Ok((meta.dev(), meta.ino()))
+fn file_id(meta: &fs::Metadata) -> (u64, u64) {
+    (meta.dev(), meta.ino())
 }
 
 /// What [`append`] needs from a file, so that tests can make writes and cuts fail.
-trait AppendFile: Write {
-    fn handle(&self) -> &File;
+trait AppendFile {
+    /// Shared, so that marking the file needs no new descriptor.
+    fn handle(&self) -> &Arc<File>;
+
+    fn write_bytes(&mut self, bytes: &[u8]) -> std::io::Result<()>;
 
     fn truncate(&self, length: u64) -> std::io::Result<()> {
         self.handle().set_len(length)
     }
 }
 
-impl AppendFile for File {
-    fn handle(&self) -> &File {
+impl AppendFile for Arc<File> {
+    fn handle(&self) -> &Arc<File> {
         self
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        (&**self).write_all(bytes)
     }
 }
 
 /// Cuts off what an earlier failed write left on `file`; an error means it is still there.
 fn heal(file: &impl AppendFile, path: &Path) -> Result<(), CrustArcError> {
-    let mut torn = torn_files();
-    if torn.is_empty() {
+    if torn_files().is_empty() {
         return Ok(());
     }
+    // Read before locking: the lock covers file operations on marked files only.
+    let meta = file.handle().metadata()?;
+    let mut torn = torn_files();
     // Deleted files need no protection, and dropping the handle frees their space.
     torn.retain(|_, t| t.handle.metadata().map_or(true, |m| m.nlink() > 0));
-    let id = file_id(file.handle())?;
+    let id = file_id(&meta);
     if let Some(mark) = torn.get(&id) {
-        let length = file.handle().metadata()?.len().min(mark.good_length);
+        let length = meta.len().min(mark.good_length);
         file.truncate(length).map_err(|err| {
             std::io::Error::new(
                 err.kind(),
@@ -669,25 +677,21 @@ fn heal(file: &impl AppendFile, path: &Path) -> Result<(), CrustArcError> {
 /// latest before the next append by this process). Relies on this process being the only writer.
 fn append(file: &mut impl AppendFile, path: &Path, bytes: &[u8]) -> Result<(), CrustArcError> {
     heal(file, path)?;
-    let before = file.handle().metadata()?.len();
-    let Err(err) = file.write_all(bytes) else {
+    // Everything a mark needs is read before writing, so that marking cannot fail.
+    let meta = file.handle().metadata()?;
+    let Err(err) = file.write_bytes(bytes) else {
         return Ok(());
     };
-    if let Err(cut) = file.truncate(before) {
-        let marked = file.handle().try_clone().and_then(|handle| {
-            let id = file_id(&handle)?;
-            let mark = TornFile {
-                handle,
-                good_length: before,
-            };
-            torn_files().insert(id, mark);
-            Ok(())
-        });
+    if let Err(cut) = file.truncate(meta.len()) {
+        let mark = TornFile {
+            handle: Arc::clone(file.handle()),
+            good_length: meta.len(),
+        };
+        torn_files().insert(file_id(&meta), mark);
         error!(
             path = %path.display(),
             write_error = %err,
             truncate_error = %cut,
-            mark_error = ?marked.err(),
             "archive file is left with a partial write"
         );
     }
@@ -696,7 +700,7 @@ fn append(file: &mut impl AppendFile, path: &Path, bytes: &[u8]) -> Result<(), C
 
 struct ArchiveStreamGroup {
     path: PathBuf,
-    file: File,
+    file: Arc<File>,
     buf: Vec<u8>,
     dirty: bool,
     mod_time: Instant,
@@ -875,22 +879,23 @@ impl ArchiveDataStream {
         &mut self,
         def_key: &str,
         resolved_path: PathBuf,
-        mut file: File,
+        file: File,
         raw_len: usize,
         ptype: PacketType,
         now: Instant,
         utc_day: (i32, u16),
         seq: u64,
     ) -> Result<(), CrustArcError> {
-        // Before the tail is read; if it cannot be cut yet, the first append reports it.
-        let _ = heal(&file, &resolved_path);
-        let last_sample = if ptype == PacketType::Data
-            && self.overlap.initial_overlap_secs.is_some()
-        {
-            read_last_record_end_ns_from_file(&mut file, raw_len)?.map(LastSample::FromExistingFile)
-        } else {
-            None
-        };
+        let file = Arc::new(file);
+        // Before the tail is read: a torn one gives a wrong last sample.
+        heal(&file, &resolved_path)?;
+        let last_sample =
+            if ptype == PacketType::Data && self.overlap.initial_overlap_secs.is_some() {
+                read_last_record_end_ns_from_file(&mut &*file, raw_len)?
+                    .map(LastSample::FromExistingFile)
+            } else {
+                None
+            };
 
         self.groups.insert(
             def_key.to_string(),
@@ -1018,7 +1023,7 @@ impl ArchiveDataStream {
             .groups
             .values()
             .filter(|group| group.dirty)
-            .map(|group| (group.path.as_path(), &group.file))
+            .map(|group| (group.path.as_path(), &*group.file))
             .collect();
         prefetch_files_concurrently(&files, &self.stop, force_pool);
     }
@@ -1141,7 +1146,7 @@ impl ArchiveDataStream {
             .iter()
             .filter_map(|key| self.groups.get(key))
             .filter(|group| group.dirty)
-            .map(|group| (group.path.as_path(), &group.file))
+            .map(|group| (group.path.as_path(), &*group.file))
             .collect();
         prefetch_files_concurrently(&files, &self.stop, false);
     }
@@ -1578,7 +1583,7 @@ impl ArchiveSet {
                 self.note_failure(&opened);
                 let (resolved_path, file) = opened?;
                 let seq = self.next_access_seq();
-                self.streams[idx].open_and_insert_group_with_file(
+                let inserted = self.streams[idx].open_and_insert_group_with_file(
                     &def_key,
                     resolved_path,
                     file,
@@ -1587,7 +1592,9 @@ impl ArchiveSet {
                     now,
                     record_day,
                     seq,
-                )?;
+                );
+                self.note_failure(&inserted);
+                inserted?;
             }
 
             let checked = self.streams[idx].check_idle(Some(&def_key), now);
@@ -1686,7 +1693,7 @@ impl ArchiveSet {
 const TAIL_SCAN_WINDOWS: [usize; 3] = [64 * 1024, 1024 * 1024, 10 * 1024 * 1024];
 
 fn read_last_record_end_ns_from_file(
-    file: &mut File,
+    file: &mut &File,
     expected_reclen: usize,
 ) -> Result<Option<i64>, CrustArcError> {
     let res = read_last_record_end_ns_inner(file, expected_reclen);
@@ -1695,7 +1702,7 @@ fn read_last_record_end_ns_from_file(
 }
 
 fn read_last_record_end_ns_inner(
-    file: &mut File,
+    file: &mut &File,
     expected_reclen: usize,
 ) -> Result<Option<i64>, CrustArcError> {
     let len = file.metadata()?.len();
@@ -2186,7 +2193,7 @@ mod tests {
         let (reader, writer) = pipe().unwrap();
         let fd: OwnedFd = writer.into();
         let group = set.streams[0].groups.get_mut(&key).unwrap();
-        group.file = File::from(fd);
+        group.file = Arc::new(File::from(fd));
         group.dirty = true;
 
         assert!(set.flush_all(true).is_err());
@@ -2195,7 +2202,7 @@ mod tests {
 
         // Linux reports a writeback error only once per fd, so a retry on a healthy file succeeds.
         let group = set.streams[0].groups.get_mut(&key).unwrap();
-        group.file = OpenOptions::new().append(true).open(&path).unwrap();
+        group.file = Arc::new(OpenOptions::new().append(true).open(&path).unwrap());
         group.dirty = true;
         set.flush_all(true).unwrap();
         assert_eq!(set.dirty_fd_count(), 0);
@@ -2343,7 +2350,7 @@ mod tests {
 
     /// Writes `room` bytes to a real file, then fails like a full disk.
     struct FullDisk {
-        file: File,
+        file: Arc<File>,
         room: usize,
         cuttable: bool,
     }
@@ -2352,31 +2359,26 @@ mod tests {
         fn open(path: &Path, room: usize, cuttable: bool) -> Self {
             let file = OpenOptions::new().create(true).append(true).open(path);
             Self {
-                file: file.unwrap(),
+                file: Arc::new(file.unwrap()),
                 room,
                 cuttable,
             }
         }
     }
 
-    impl Write for FullDisk {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+    impl AppendFile for FullDisk {
+        fn handle(&self) -> &Arc<File> {
+            &self.file
+        }
+
+        fn write_bytes(&mut self, bytes: &[u8]) -> std::io::Result<()> {
             let n = bytes.len().min(self.room);
-            if n == 0 {
+            self.room -= n;
+            (&*self.file).write_all(&bytes[..n])?;
+            if n < bytes.len() {
                 return Err(std::io::Error::from_raw_os_error(libc::ENOSPC));
             }
-            self.room -= n;
-            self.file.write(&bytes[..n])
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
-        }
-    }
-
-    impl AppendFile for FullDisk {
-        fn handle(&self) -> &File {
-            &self.file
         }
 
         fn truncate(&self, length: u64) -> std::io::Result<()> {
@@ -2395,8 +2397,12 @@ mod tests {
         assert_eq!(fs::read(path).unwrap(), b"oldre");
     }
 
+    fn id_of(path: &Path) -> (u64, u64) {
+        file_id(&fs::metadata(path).unwrap())
+    }
+
     fn is_marked(path: &Path) -> bool {
-        torn_files().contains_key(&file_id(&File::open(path).unwrap()).unwrap())
+        torn_files().contains_key(&id_of(path))
     }
 
     #[test]
@@ -2409,11 +2415,16 @@ mod tests {
         assert!(!is_marked(&path));
 
         let path = dir.path().join("torn");
-        tear(&path);
+        fs::write(&path, b"old").unwrap();
+        let mut torn = FullDisk::open(&path, 2, false);
+        let first = Arc::clone(&torn.file);
+        assert!(append(&mut torn, &path, b"record").is_err());
         // Refused as long as the cut fails, healed as soon as it works.
         let mut file = FullDisk::open(&path, 100, false);
         assert!(append(&mut file, &path, b"record").is_err());
         assert_eq!(fs::read(&path).unwrap(), b"oldre");
+        // The mark shares the open handle: no descriptor had to be duplicated for it.
+        assert!(Arc::ptr_eq(&torn_files()[&id_of(&path)].handle, &first));
         file.cuttable = true;
         append(&mut file, &path, b"record").unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"oldrecord");
@@ -2437,7 +2448,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a");
         tear(&path);
-        let old = file_id(&File::open(&path).unwrap()).unwrap();
+        let old = id_of(&path);
         fs::remove_file(&path).unwrap();
         fs::write(&path, b"new file, longer than the old one").unwrap();
         // It cannot have the old inode while that is held, and it needs no cut.
@@ -2447,6 +2458,37 @@ mod tests {
             b"new file, longer than the old one!"
         );
         assert!(!torn_files().contains_key(&old));
+    }
+
+    #[test]
+    fn a_torn_file_that_cannot_be_cut_fails_to_open_and_keeps_its_overlap_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("STA");
+        fs::write(&path, record(10, 128)).unwrap();
+        assert!(append(&mut FullDisk::open(&path, 2, false), &path, b"record").is_err());
+
+        let overlap = OverlapFilterConfig {
+            initial_overlap_secs: Some(0),
+            continuous_overlap_secs: None,
+        };
+        let mut s = writer(dir.path(), 0, 300, overlap);
+        let t0 = Instant::now();
+        // A read-only handle cannot cut.
+        let opened = s.open_and_insert_group_with_file(
+            "STA",
+            path.clone(),
+            File::open(&path).unwrap(),
+            128,
+            PacketType::Data,
+            t0,
+            (2025, 40),
+            1,
+        );
+        assert!(opened.is_err());
+        assert_eq!(s.open_stream_count(), 0);
+        // The next record opens it again, cuts, and reads the true last sample.
+        assert!(!put(&mut s, &record(9, 128), t0));
+        assert_eq!(fs::read(&path).unwrap(), record(10, 128));
     }
 
     #[test]
@@ -2469,7 +2511,7 @@ mod tests {
             // A read-only handle refuses both the write and the cut.
             let path = dir.path().join("STA");
             let group = set.streams[0].groups.values_mut().next().unwrap();
-            group.file = File::open(&path).unwrap();
+            group.file = Arc::new(File::open(&path).unwrap());
             let before = fs::read(&path).unwrap();
 
             assert!(set.archive_record_at(&record(1, 512), t0).is_err());
@@ -2504,7 +2546,7 @@ mod tests {
         let raw = record(0, 128);
         put(&mut s, &raw, t0);
         let group = s.groups.values_mut().next().unwrap();
-        let real = std::mem::replace(&mut group.file, sealed);
+        let real = std::mem::replace(&mut group.file, Arc::new(sealed));
         assert!(s.flush_buffers(t0).is_err());
         s.groups.values_mut().next().unwrap().file = real;
         s.flush_buffers(t0).unwrap();
