@@ -1,5 +1,7 @@
 # `rust-anything` Analysis Inventory & Reference Checkouts
 
+> Correction, 2026-12-28: where this note says "clean-room", read it as the intent at the time. Upstream source was read during development. See [PROVENANCE.md](../../PROVENANCE.md).
+
 Measured inventory for Wayfinder ticket [#3](https://github.com/kroniz-utab/seedcrust/issues/3) (Map [#1](https://github.com/kroniz-utab/seedcrust/issues/1)). All numbers below were collected directly from the external read-only reference checkouts and local read-only `libmseed 3.1.11` using `rust-anything 3.3.0` (`rust-anything/analyze@1`).
 
 ---

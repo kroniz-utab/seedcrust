@@ -2,7 +2,7 @@
 
 ## 1. Vision & Scope
 
-**SeedCrust** (`kroniz-utab/seedcrust`) is a clean-room, Apache-2.0, 100% pure-Rust multi-plugin **CrustComP Marketplace** for Linux `x86_64` that replaces the SeisComP SeedLink family (`seedlink`, `slarchive`, `slmon`/`slmon2`) while maintaining strict backward compatibility with legacy **SeedLink v3.1** and **miniSEED v2** alongside modern **FDSN SeedLink v4.0** and **miniSEED v3**.
+**SeedCrust** (`kroniz-utab/seedcrust`) is an Apache-2.0, 100% pure-Rust multi-plugin **CrustComP Marketplace** for Linux `x86_64` that replaces the SeisComP SeedLink family (`seedlink`, `slarchive`, `slmon`/`slmon2`) while maintaining strict backward compatibility with legacy **SeedLink v3.1** and **miniSEED v2** alongside modern **FDSN SeedLink v4.0** and **miniSEED v3**.
 
 All architectural decisions are locked in [ADR-0001](./adr/0001-owned-crust-mseed-and-canonical-sourceid.md) through [ADR-0006](./adr/0006-marketplace-workspace-recordstream-and-waves.md) and defined using canonical terminology in [GLOSSARY.md](../GLOSSARY.md).
 
@@ -82,7 +82,7 @@ All active implementation happens on `development`, promoting to `nightly` (beta
 ### Wave S3 — `plugins/seedcrust` ([Issue #12](https://github.com/kroniz-utab/seedcrust/issues/12), blocked by #11)
 - Unified persistent segmented Ringbuffer (a directory of segment files under `var/data/seedcrust/ring/`, appended with plain writes and evicted a segment at a time, 64-bit monotonic `Sequence`, crash-safe index rebuild; [ADR-0014](adr/0014-segmented-ringbuffer-storage.md)) and non-blocking SPMC `ShmRingWriter` egress (`var/run/seedcrust-waveforms.shm`).
 - Dual-version TCP `18000` + opt-in `tokio-rustls` TLS `18500` server with `AUTH USERPASS|JWT`, v3->v2 repacking, and strict `ScopeFilter`/`AssignStations` live enforcement.
-- Native `Driver` trait (`chain`, `mseedscan`, `mseedfifo`) + opt-in clean-room `fd 63` `legacy_pipe` Driver (`PluginMSEEDPacket`/`PluginLogPacket`, verified against `reference/seedlink/libs/plugin/plugin.c`).
+- Native `Driver` trait (`chain`, `mseedscan`, `mseedfifo`) + opt-in `fd 63` `legacy_pipe` Driver (`PluginMSEEDPacket`/`PluginLogPacket`, verified against `reference/seedlink/libs/plugin/plugin.c`).
 
 ### Wave S4 — `plugins/crustarc` ([Issue #13](https://github.com/kroniz-utab/seedcrust/issues/13), blocked by #11)
 - Full `slarchive 1.8-sc3` parity (`SDS`/`BUD`/`DLOG`/`-A`, `-B`, `RLIMIT_NOFILE` idle-FD halving eviction, `-Fi`/`-Fc` Overlap Filters, stream selectors) in both CrustComP TOML daemon mode and `slarchive`-compatible CLI mode.

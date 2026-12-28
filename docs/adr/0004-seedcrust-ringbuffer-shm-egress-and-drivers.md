@@ -26,3 +26,7 @@ The storage of the Ringbuffer (a single `mmap`'d `ring.bin`) is amended by [ADR-
 - `seedcrust` runs with a bounded, predictable file-descriptor count regardless of station count.
 - Co-located `crustarc`, `crust-watcher`, and future processing Plugins consume waveforms lock-free over `shm://` while remaining isolated from crashes or stalls.
 - Operators migrating from SeisComP can keep existing miniSEED-emitting external plugins running via `legacy_pipe` without blocking v0.1 adoption.
+
+## Correction, 2026-12-28
+
+This record calls the Legacy Shim a "clean-room implementation". It is not: upstream source was available and read during development. See [PROVENANCE.md](../../PROVENANCE.md).

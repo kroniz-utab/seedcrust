@@ -1,7 +1,7 @@
 # SeedCrust Handoff & Context
 
 **Target Repository:** `kroniz-utab/seedcrust` (`/home/utabdev/seis-project/seedcrust`)
-**Role:** Clean-room, Apache-2.0, ultra-lightweight **SeedLink v3.1 & FDSN v4.0 seismic data acquisition server Plugin** written in Rust (edition `2024`) for Linux `x86_64`, built for the **CrustComP** modular platform (`kroniz-utab/crustcomp`).
+**Role:** Apache-2.0, ultra-lightweight **SeedLink v3.1 & FDSN v4.0 seismic data acquisition server Plugin** written in Rust (edition `2024`) for Linux `x86_64`, built for the **CrustComP** modular platform (`kroniz-utab/crustcomp`).
 
 This handoff consolidates all SeedCrust design context, primary-source protocol research, and CrustComP Core integration contracts previously parked in `crustcomp`.
 
@@ -10,7 +10,7 @@ This handoff consolidates all SeedCrust design context, primary-source protocol 
 ## 1. Local Workspace & Reference Repositories
 
 - **SeedCrust (this repo):** `/home/utabdev/seis-project/seedcrust` (`origin`: `https://github.com/kroniz-utab/seedcrust.git`, no initial commits yet; contains `AGENTS.md`, `CLAUDE.md`, `docs/agents/`).
-- **CrustComP Core & Plugin SDK (sibling repo):** `/home/utabdev/seis-project/crustcomp` (active branch: `development`, clean-room Apache-2.0 Rust platform).
+- **CrustComP Core & Plugin SDK (sibling repo):** `/home/utabdev/seis-project/crustcomp` (active branch: `development`, Apache-2.0 Rust platform).
 - **SeisComP Reference Checkout (READ-ONLY — never modify):** `/home/utabdev/seis-project/seiscomp` (`v7.5.0`), which includes bundled Apache-2.0 `libmseed 3.1.11` at:
   `/home/utabdev/seis-project/seiscomp/src/system/libs/3rd-party/libmseed/`
 - **Moved Primary-Source Research Doc:** [docs/research/seedlink-protocol-and-mseed.md](file:///home/utabdev/seis-project/seedcrust/docs/research/seedlink-protocol-and-mseed.md) — covers SeedLink v3.1 (`520`-byte `"SL"` frames) vs. FDSN SeedLink v4.0 (`17`-byte `"SE"` little-endian frames), `SeisComP/seedlink` & `slmon` internals, `libmseed 3.1.11` (`rust-anything 3.3.0` static analysis), and Rust crate evaluation (`miniseed-rs`, `seedlink-rs-protocol`, `stationxml-rs`, `mseedio`).
@@ -52,7 +52,7 @@ Every `.tar.zst` Plugin archive built with `crustcomp plugin pack` must contain 
 ```toml
 name = "seedcrust"
 version = "0.1.0"
-description = "Clean-room SeedLink v3.1 & FDSN v4.0 waveform acquisition server Plugin"
+description = "SeedLink v3.1 & FDSN v4.0 waveform acquisition server Plugin"
 entrypoint = "seedcrust"
 crustcomp_api = "^0.1.0"
 ipc_proto = "1.0"

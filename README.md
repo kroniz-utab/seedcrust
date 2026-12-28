@@ -55,6 +55,8 @@ If `~/.local/bin` was newly added to your `PATH`, reload your shell profile or r
 
 ### 2. Register the SeedCrust Marketplace
 
+There is no published release yet, so the release URLs below do not work; build from a source checkout instead.
+
 Register the published SeedCrust Marketplace from GitHub Releases (where `marketplace.toml` and the `.tar.zst` Plugin archives are hosted together):
 
 ```bash

@@ -47,7 +47,7 @@ impl PluginPacketType {
     }
 }
 
-/// Clean-room 60-byte LP64 representation of SeisComP's `struct PluginPacketHeader`.
+/// 60-byte LP64 representation of SeisComP's `struct PluginPacketHeader`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginPacketHeader {
     pub packtype: i32,
