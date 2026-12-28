@@ -10,8 +10,9 @@ use crust_recordstream::{
     TlsClientOptions, parse_stream_uri,
 };
 use crust_slink_proto::{AuthCredentials, InfoLevel, ProtocolVersion, StreamConfig};
+use tokio::net::TcpStream;
 use tokio::sync::watch;
-use tokio::time::{interval, timeout};
+use tokio::time::{Instant, interval, timeout};
 
 use crate::config::{PollingConfig, TargetConfig};
 use crate::http::SharedStore;
@@ -267,6 +268,52 @@ pub async fn poll_seedlink_once(
     res.map(|()| version)
 }
 
+const LOCAL_RETRY: Duration = Duration::from_millis(500);
+const LOCAL_WARN_EVERY: Duration = Duration::from_secs(60);
+
+fn is_loopback(host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// `source = "auto"` picks `shm://` or SeedLink once, so a local server that is still starting
+/// must be waited for: until its ring exists, or it accepts connections (seedcrust creates the
+/// ring before it listens). A server on another host is never waited for.
+async fn wait_for_local_source(
+    endpoint: &StreamEndpoint,
+    target: &TargetConfig,
+    store: &SharedStore,
+) {
+    let StreamEndpoint::Auto { shm_path, remote } = endpoint else {
+        return;
+    };
+    if !is_loopback(&remote.host) {
+        return;
+    }
+    let mut warn_at = Instant::now();
+    while !shm_path.exists() && TcpStream::connect(remote.socket_addr_str()).await.is_err() {
+        if Instant::now() >= warn_at {
+            let msg = format!(
+                "waiting for the local SeedLink server {}",
+                remote.socket_addr_str()
+            );
+            log_structured(
+                "WARN",
+                PLUGIN_NAME,
+                &format!("target '{}': {msg}", target.name),
+            );
+            if let Ok(mut guard) = store.write() {
+                guard.record_target_error(&target.name, target.group.as_deref(), msg);
+            }
+            warn_at = Instant::now() + LOCAL_WARN_EVERY;
+        }
+        tokio::time::sleep(LOCAL_RETRY).await;
+    }
+}
+
 /// Run periodic INFO polling and optional live header streaming for one target until shutdown.
 pub async fn run_target_loop(
     target: TargetConfig,
@@ -292,6 +339,11 @@ pub async fn run_target_loop(
             return;
         }
     };
+
+    tokio::select! {
+        _ = wait_for_shutdown(&mut shutdown_rx) => return,
+        _ = wait_for_local_source(&endpoint, &target, &store) => {}
+    }
 
     let use_live = target.live_stream
         || matches!(&endpoint, StreamEndpoint::Shm { .. })

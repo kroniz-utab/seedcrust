@@ -7,8 +7,9 @@ use std::time::Duration;
 use crust_plugin_sdk::{ScopeFilter, ScopeRule, ScopedStation, log_structured};
 use crust_recordstream::{
     RecordStream, RecordStreamConfig, RecordStreamError, StateEntry, StateFile, StateFileFormat,
-    StreamRecord,
+    StreamEndpoint, StreamRecord,
 };
+use tokio::net::TcpStream;
 use tokio::sync::{Notify, mpsc};
 use tokio::time::{Instant as TokioInstant, MissedTickBehavior};
 use tracing::{info, warn};
@@ -983,6 +984,41 @@ pub fn reader_config(config: &ArchiverRunConfig) -> RecordStreamConfig {
     stream_cfg
 }
 
+const LOCAL_RETRY: Duration = Duration::from_millis(500);
+const LOCAL_WARN_EVERY: Duration = Duration::from_secs(60);
+
+fn is_loopback(host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// `source = "auto"` picks `shm://` or SeedLink once, so a local server that is still starting
+/// must be waited for: until its ring exists, or it accepts connections (seedcrust creates the
+/// ring before it listens). A server on another host is never waited for.
+async fn wait_for_local_source(endpoint: &StreamEndpoint) {
+    let StreamEndpoint::Auto { shm_path, remote } = endpoint else {
+        return;
+    };
+    if !is_loopback(&remote.host) {
+        return;
+    }
+    let mut warn_at = TokioInstant::now();
+    while !shm_path.exists() && TcpStream::connect(remote.socket_addr_str()).await.is_err() {
+        if TokioInstant::now() >= warn_at {
+            warn!(
+                shm = %shm_path.display(),
+                server = %remote.socket_addr_str(),
+                "waiting for the local SeedLink server"
+            );
+            warn_at = TokioInstant::now() + LOCAL_WARN_EVERY;
+        }
+        tokio::time::sleep(LOCAL_RETRY).await;
+    }
+}
+
 async fn connect_with_state(config: &ArchiverRunConfig) -> Result<RecordStream, CrustArcError> {
     let loaded_state = match config.state_file.as_deref() {
         Some(path) => match StateFile::load(path)? {
@@ -1007,6 +1043,7 @@ async fn connect_with_state(config: &ArchiverRunConfig) -> Result<RecordStream, 
         state.apply_to_streams(&mut stream_cfg.streams);
     }
 
+    wait_for_local_source(&stream_cfg.endpoint).await;
     let mut stream = RecordStream::connect(stream_cfg).await?;
     if let Some(state) = loaded_state.as_ref() {
         stream.apply_state_file(state);
@@ -1221,5 +1258,31 @@ mod tests {
         s.finish((2026, 100)).await;
         s.config.retention_days = 0;
         assert!(!s.tick((2026, 101)), "disabled by a reload");
+    }
+}
+
+#[cfg(test)]
+mod local_source_tests {
+    use super::*;
+    use crust_recordstream::SeedLinkEndpoint;
+
+    #[tokio::test(start_paused = true)]
+    async fn waits_only_for_a_local_server_without_a_ring() {
+        let missing = |host: &str| StreamEndpoint::Auto {
+            shm_path: PathBuf::from("/nonexistent/ring.shm"),
+            remote: SeedLinkEndpoint::plaintext(host, 1),
+        };
+        // A server on another host is left to RecordStream (live start, its own backoff).
+        wait_for_local_source(&missing("192.0.2.1")).await;
+        for host in ["127.0.0.1", "localhost", "[::1]"] {
+            let endpoint = missing(host);
+            let wait = wait_for_local_source(&endpoint);
+            assert!(
+                tokio::time::timeout(Duration::from_secs(5), wait)
+                    .await
+                    .is_err(),
+                "{host}"
+            );
+        }
     }
 }

@@ -3,12 +3,14 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crust_config::CrustRoot;
 use crust_marketplace::{MarketplaceCatalog, PluginManifest};
+use crust_mseed::NsTime;
 use crust_recordstream::{
     ProtocolPreference, RecordStream, RecordStreamConfig, SeedLinkEndpoint, StreamEndpoint,
     TlsClientOptions,
@@ -25,9 +27,9 @@ use seedcrust::shm::{IngestPipeline, ShmEgress};
 use seedcrust_e2e::{
     ACQUISITION_PLUGINS as PLUGINS, ALL_PLUGINS, SupervisorGuard, alloc_free_port,
     build_temp_marketplace, collect_files_recursive, ensure_test_prerequisites, find_crustcomp_bin,
-    http_get, init_supervisor_node, make_ms2, make_ms3, read_proc_vmrss_kib, run_crustcomp,
-    sha256_password_hash, short_temp_dir, stationxml_payload, status_json, wait_plugins_healthy,
-    wait_until, wait_until_with_logs, workspace_root, write_fifo_record,
+    http_get, init_supervisor_node, make_ms2, make_ms2_at, make_ms3, read_proc_vmrss_kib,
+    run_crustcomp, sha256_password_hash, short_temp_dir, stationxml_payload, status_json,
+    wait_plugins_healthy, wait_until, wait_until_with_logs, workspace_root, write_fifo_record,
 };
 use serde_json::Value;
 use tempfile::TempDir;
@@ -1126,4 +1128,155 @@ fn benchmark_ringbuffer_shm_and_rss() {
         println!("BENCH_RSS: {name} pid={pid} VmRSS={vmrss_kib} kB");
     }
     run_crustcomp(&crustcomp, &root, &["stop"]).expect("stop");
+}
+
+/// `count` distinct IU.ANMO records, one second apart, starting at record `first`.
+fn anmo_records(first: u32, count: u32) -> Vec<Vec<u8>> {
+    (first..first + count)
+        .map(|i| {
+            let time = NsTime::from_ymd_hms_ns(2024, 6, 15, 12, (i / 60) as u8, (i % 60) as u8, 0)
+                .expect("record time");
+            make_ms2_at("IU", "ANMO", "00", "BHZ", time, 100.0, &[i as i32; 4]).expect("ms2")
+        })
+        .collect()
+}
+
+/// Waits until the SDS archive holds exactly the records `0..count`, each once.
+fn wait_archived(root: &Path, count: u32) {
+    let mut want = anmo_records(0, count)
+        .iter()
+        // Bytes 0..6 are the sequence number, which seedcrust rewrites.
+        .map(|r| r[20..].to_vec())
+        .collect::<Vec<_>>();
+    want.sort();
+    wait_until_with_logs(
+        Duration::from_secs(20),
+        &format!("{count} archived records"),
+        &[root],
+        || {
+            let mut files = Vec::new();
+            collect_files_recursive(&root.join("var/data/archive"), &mut files);
+            let mut got = files
+                .iter()
+                .flat_map(|f| {
+                    let bytes = fs::read(f).unwrap_or_default();
+                    bytes
+                        .chunks(512)
+                        .filter(|r| r.len() == 512)
+                        .map(|r| r[20..].to_vec())
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            got.sort();
+            got == want
+        },
+    )
+    .expect("archive");
+}
+
+/// The defaults (`source = "auto"`) on a new root: whichever of server and consumers starts
+/// first, nothing is lost, the consumers use `shm://`, and saved state wins after a restart.
+#[test]
+fn first_start_in_either_order_archives_every_record() {
+    let Some((crustcomp, ws)) = ensure_test_prerequisites(&PLUGINS) else {
+        return;
+    };
+    let tmp = short_temp_dir("sc-first-").expect("tempdir");
+    let mkt_dir = tmp.path().join("mkt");
+    build_temp_marketplace(&crustcomp, &ws, &mkt_dir, &PLUGINS, false)
+        .expect("build temp marketplace");
+
+    for consumers_first in [true, false] {
+        let root = tmp.path().join(format!("root-{consumers_first}"));
+        let inv_xml = stationxml_payload(false);
+        init_supervisor_node(
+            &crustcomp,
+            &root,
+            &mkt_dir,
+            &[("stations.xml", &inv_xml)],
+            &[&["--bundle", "acquisition@seedcrust"]],
+        )
+        .expect("init node");
+        let sl_port = alloc_free_port().expect("sl port");
+        let http_port = alloc_free_port().expect("http port");
+        let fifo = root.join("var/run/ingest.fifo");
+        let url = format!("slink://127.0.0.1:{sl_port}");
+        for (plugin, toml) in [
+            (
+                "seedcrust",
+                format!(
+                    "[server]\nbind_addr = \"127.0.0.1\"\nport = {sl_port}\n\n[[drivers.mseedfifo]]\nname = \"fifo_in\"\nenabled = true\nfifo_path = \"{}\"\ncreate_fifo = true\nreopen_on_eof = true\n",
+                    fifo.display()
+                ),
+            ),
+            (
+                "crustarc",
+                format!(
+                    "seedlink_url = \"{url}\"\nretention_days = 0\nsync_interval_secs = 1\nidle_flush_secs = 1\n"
+                ),
+            ),
+            (
+                "crust-watcher",
+                format!(
+                    "[http]\nbind = \"127.0.0.1:{http_port}\"\n\n[[targets]]\nname = \"local\"\nendpoint = \"auto\"\nseedlink_url = \"{url}\"\nstations = [\"*\"]\n"
+                ),
+            ),
+        ] {
+            fs::write(root.join(format!("etc/plugins/{plugin}.toml")), toml).expect("config");
+        }
+        let cc = |args: &[&str]| run_crustcomp(&crustcomp, &root, args).expect("crustcomp");
+        cc(&["enable", "seedcrust", "crustarc", "crust-watcher"]);
+        let _guard = SupervisorGuard {
+            crustcomp: crustcomp.clone(),
+            root: root.clone(),
+        };
+        let send = |first: u32, count: u32| {
+            write_fifo_record(&fifo, &anmo_records(first, count).concat()).expect("write fifo");
+        };
+
+        if consumers_first {
+            cc(&["start", "crustarc", "crust-watcher"]);
+            thread::sleep(Duration::from_secs(2));
+            cc(&["start", "seedcrust"]);
+        } else {
+            cc(&["start", "seedcrust"]);
+            wait_plugins_healthy(&crustcomp, &root, &["seedcrust"], 2).expect("healthy");
+            send(0, 30);
+            cc(&["start", "crustarc", "crust-watcher"]);
+        }
+        wait_plugins_healthy(&crustcomp, &root, &PLUGINS, 2).expect("healthy");
+        if consumers_first {
+            send(0, 30);
+        }
+        wait_archived(&root, 30);
+        let log = fs::read_to_string(root.join("var/log/crustarc.log")).expect("crustarc log");
+        assert!(log.contains("auto attached to local shm://"), "{log}");
+        assert!(!log.contains("falling back"), "{log}");
+        let http_addr: SocketAddr = format!("127.0.0.1:{http_port}").parse().expect("addr");
+        wait_until(Duration::from_secs(10), "watcher sees the station", || {
+            http_get(http_addr, "/api/v1/stations/IU_ANMO").is_ok_and(|(code, _)| code == 200)
+        })
+        .expect("watcher");
+
+        // Restart with a State File while the old ring file is still there. The default order
+        // starts both consumers before seedcrust.
+        cc(&["stop"]);
+        cc(&["start"]);
+        wait_plugins_healthy(&crustcomp, &root, &PLUGINS, 2).expect("healthy");
+        send(30, 30);
+        wait_archived(&root, 60);
+
+        // Records received while crustarc was down, then a "reboot" that empties shm://: the
+        // State File says where to resume.
+        cc(&["stop", "crustarc"]);
+        send(60, 30);
+        thread::sleep(Duration::from_secs(1));
+        cc(&["stop"]);
+        let shm_dir = CrustRoot::from_path(&root).expect("root").shm_dir();
+        fs::remove_dir_all(shm_dir).expect("remove shm");
+        cc(&["start"]);
+        wait_plugins_healthy(&crustcomp, &root, &PLUGINS, 2).expect("healthy");
+        send(90, 30);
+        wait_archived(&root, 120);
+    }
 }
