@@ -10,6 +10,7 @@ binaries. The metadata comes from `cargo metadata --locked --filter-platform <ta
 """
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -28,6 +29,78 @@ ALLOWED = {
 }
 # musl-COPYRIGHT comes from https://musl.libc.org/releases/musl-1.2.6.tar.gz
 PREFIXES = ("LICENSE", "LICENCE", "COPYING", "COPYRIGHT", "NOTICE", "UNLICENSE")
+
+# --- licence text check: identical in crustcomp, seedcrust and wincrust ---
+# A licence counts as present when all phrases of one of its variants are in the crate's texts.
+# Phrases are lower case with single spaces. Apache-2.0 asks for a copy of the licence, so a short
+# notice that only refers to it is not enough.
+PHRASES = {
+    "0BSD": [["permission to use, copy, modify, and/or distribute this software for any purpose "
+              "with or without fee is hereby granted."]],
+    "Apache-2.0": [["apache license", "version 2.0, january 2004",
+                    "terms and conditions for use, reproduction, and distribution"]],
+    "BSD-2-Clause": [["redistribution and use in source and binary forms",
+                      "redistributions in binary form must reproduce"]],
+    "BSD-3-Clause": [["redistribution and use in source and binary forms",
+                      "redistributions in binary form must reproduce", "endorse or promote"]],
+    "BSL-1.0": [["boost software license - version 1.0"]],
+    "CC0-1.0": [["cc0 1.0 universal"]],
+    "CDLA-Permissive-2.0": [["community data license agreement - permissive - version 2.0"]],
+    "ISC": [["permission to use, copy, modify, and/or distribute this software",
+             "provided that the above copyright notice"],
+            ["permission to use, copy, modify, and distribute this software",
+             "provided that the above copyright notice"]],
+    "LLVM-exception": [["llvm exceptions to the apache 2.0 license"]],
+    "MIT": [["permission is hereby granted, free of charge"]],
+    "Unicode-3.0": [["unicode license v3"]],
+    "Unlicense": [["this is free and unencumbered software released into the public domain"]],
+    "Zlib": [["altered source versions must be plainly marked as such"]],
+}
+
+
+def normalized(body):
+    """Lower case, single spaces, without the comment markers some licence files carry."""
+    text = re.sub(r"(?m)^[ \t]*(//+|#+|\*|>)", " ", body.decode("utf-8", "replace"))
+    return " ".join(text.split()).lower()
+
+
+def covered(expression, bodies):
+    """Whether the texts satisfy an SPDX expression: every AND part and one side of each OR."""
+    text = "\0".join(map(normalized, bodies))
+    tokens = re.findall(r"[()/]|[^\s()/]+", expression)
+
+    def has(licence):
+        return any(all(p in text for p in variant) for variant in PHRASES.get(licence, ()))
+
+    def either():
+        result = every()
+        while tokens and tokens[0] in ("OR", "/"):
+            tokens.pop(0)
+            result = every() or result
+        return result
+
+    def every():
+        result = one()
+        while tokens and tokens[0] == "AND":
+            tokens.pop(0)
+            result = one() and result
+        return result
+
+    def one():
+        token = tokens.pop(0)
+        if token == "(":
+            result = either()
+            tokens.pop(0)
+            return result
+        result = has(token)
+        if tokens and tokens[0] == "WITH":
+            tokens.pop(0)
+            result = has(tokens.pop(0)) and result
+        return result
+
+    return either()
+# --- end of the licence text check ---
+
 
 def texts(package):
     """(label, path) of every license text for one package."""
@@ -68,10 +141,11 @@ def main(metadata_path, output, extra, title, root):
             body = path.read_bytes()
         except OSError as error:
             errors.append(f"{title}: {error.strerror}: {path.name}")
-            return
+            return b""
         if not body.strip():
             errors.append(f"{title}: empty file {path.name}")
         chunks.append(f"\n{'=' * 78}\n{title}\n{'=' * 78}\n".encode() + body)
+        return body
 
     third_party = [packages[i] for i in seen - set(members)]
     for package in sorted(third_party, key=lambda p: (p["name"], p["version"])):
@@ -81,8 +155,10 @@ def main(metadata_path, output, extra, title, root):
         found = texts(package)
         if not found:
             errors.append(f"{name}: no license file")
-        for label, path in found:
-            add(f"{name} ({package['license']}): {label}", path)
+        bodies = [add(f"{name} ({package['license']}): {label}", path) for label, path in found]
+        if found and package["license"] in ALLOWED and not covered(package["license"], bodies):
+            errors.append(f"{name}: the collected files do not hold the text of "
+                          f"{package['license']!r}")
     for path in map(Path, extra):
         add(path.name, path)
 
