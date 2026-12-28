@@ -149,4 +149,4 @@ Default ports and endpoints:
 
 ## License & Attribution
 
-Licensed under the **Apache License, Version 2.0**. See [NOTICE](./NOTICE) for attribution of clean-room Rust algorithm translations derived from EarthScope `libmseed 3.1.11`, `aws-checksums` CRC-32C, and `y2038` `gmtime64`.
+Licensed under the **Apache License, Version 2.0**. See [LICENSE](./LICENSE), and [NOTICE](./NOTICE) for attribution of the Rust translations of EarthScope `libmseed 3.1.11`, `aws-checksums` CRC-32C, and `y2038` `gmtime64` code.
