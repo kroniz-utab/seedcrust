@@ -121,21 +121,23 @@ pub struct BandThresholds {
 }
 
 impl BandThresholds {
-    /// Default `slmon2.py` standard thresholds (>1m warn, >6h critical, >5d offline).
+    /// Standard bands deliver a record every few seconds to a minute or so: five minutes of
+    /// silence is worth a look, an hour is a fault, and after a day the station is gone.
     pub const fn standard_default() -> Self {
         Self {
-            warn_secs: 60.0,
-            critical_secs: 21_600.0,
-            offline_secs: 432_000.0,
+            warn_secs: 300.0,
+            critical_secs: 3_600.0,
+            offline_secs: 86_400.0,
         }
     }
 
-    /// Default `slmon2.py` lenient `LH` thresholds (>30m warn, >1d critical, >7d offline).
+    /// `LH` has 1 sample per second, so one record can take many minutes to fill; its limits are
+    /// accordingly longer (1 h, 6 h, 2 days).
     pub const fn lh_default() -> Self {
         Self {
-            warn_secs: 1_800.0,
-            critical_secs: 86_400.0,
-            offline_secs: 604_800.0,
+            warn_secs: 3_600.0,
+            critical_secs: 21_600.0,
+            offline_secs: 172_800.0,
         }
     }
 }

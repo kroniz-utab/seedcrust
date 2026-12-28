@@ -951,9 +951,9 @@ async fn all_four_formats_post_ext_alias_and_clean_nodata_headers() {
             .contains("fdsnws-availability_")
     );
     let text_body = read_body_string(text_resp.into_body()).await;
-    assert!(text_body.starts_with("#N  S      L   C"));
+    assert!(text_body.starts_with("#Network Station Location Channel "));
     assert!(text_body.contains("Updated"));
-    assert!(text_body.contains("GE  BER    --  VHZ"));
+    assert!(text_body.contains("GE       BER     --       VHZ"));
     assert!(text_body.contains("0.5"));
 
     // 2. format=geocsv (GeoCSV 2.0, clean pipes, empty location stays "")

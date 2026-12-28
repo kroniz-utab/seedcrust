@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use crust_mseed::{Endian, RecordHeader, parse_header};
 use crust_slink_proto::glob_match;
 use serde::{Deserialize, Serialize};
-use tracing::{debug, warn};
+use tracing::warn;
 
 use crate::error::CrustArcError;
 
@@ -625,9 +625,9 @@ pub struct ArchiveDataStream {
     idle_timeout_secs: i64,
     overlap: OverlapFilterConfig,
     groups: HashMap<String, ArchiveStreamGroup>,
-    open_counter: usize,
     max_open_files: usize,
     access_seq: u64,
+    last_idle_check: Option<Instant>,
     simulated_fd_limit: Option<usize>,
     last_sync_count: usize,
     total_sync_calls: u64,
@@ -654,9 +654,9 @@ impl ArchiveDataStream {
             idle_timeout_secs,
             overlap,
             groups: HashMap::new(),
-            open_counter: 0,
             max_open_files,
             access_seq: 0,
+            last_idle_check: None,
             simulated_fd_limit: None,
             last_sync_count: 0,
             total_sync_calls: 0,
@@ -716,6 +716,7 @@ impl ArchiveDataStream {
         now: Instant,
     ) -> Result<bool, CrustArcError> {
         if self.target.layout == ArchiveLayout::Bud && ptype != PacketType::Data {
+            self.check_idle(None, now)?;
             return Ok(false);
         }
 
@@ -760,10 +761,7 @@ impl ArchiveDataStream {
             )?;
         }
 
-        self.open_counter = (self.open_counter + 1) % 100;
-        if self.open_counter == 0 {
-            self.close_idle_at(self.idle_timeout_secs, Some(&def_key), now)?;
-        }
+        self.check_idle(Some(&def_key), now)?;
 
         let seq = self.next_access_seq();
         self.write_to_existing_group(&def_key, raw, header, ptype, now, record_day, seq)
@@ -818,84 +816,75 @@ impl ArchiveDataStream {
         utc_day: (i32, u16),
         seq: u64,
     ) -> Result<bool, CrustArcError> {
+        let capacity = self.buffer_capacity;
+        let overlap = self.overlap;
         let Some(group) = self.groups.get_mut(def_key) else {
             return Err(CrustArcError::Io(std::io::Error::other(
-                "stream group disappeared unexpectedly",
+                "archive group is not open",
             )));
         };
 
-        // -Fi / -Fc Overlap Filters apply to waveform data records (SLDATA)
         if ptype == PacketType::Data {
-            let start_ns = header.start_time.as_nanos();
-            if let (Some(init_thresh), Some(LastSample::FromExistingFile(prev_end_ns))) =
-                (self.overlap.initial_overlap_secs, group.last_sample)
+            let check = match group.last_sample {
+                Some(LastSample::FromExistingFile(end)) => overlap
+                    .initial_overlap_secs
+                    .map(|limit| (end, limit, &mut group.warned_init, "initial")),
+                Some(LastSample::FromStream(end)) => overlap
+                    .continuous_overlap_secs
+                    .map(|limit| (end, limit, &mut group.warned_cont, "continuous")),
+                None => None,
+            };
+            if let Some((end, limit, warned, filter)) = check
+                && end.saturating_sub(header.start_time.as_nanos()) / 1_000_000_000 > limit
             {
-                let overlap_secs = (prev_end_ns - start_ns) / 1_000_000_000;
-                if overlap_secs > init_thresh {
-                    if !group.warned_init {
-                        warn!(
-                            overlap_secs,
-                            path = %group.path.display(),
-                            "initial archive overlap exceeds threshold, skipping"
-                        );
-                        group.warned_init = true;
-                    }
-                    self.skipped_overlap = self.skipped_overlap.saturating_add(1);
-                    return Ok(false);
+                if !std::mem::replace(warned, true) {
+                    warn!(
+                        path = %group.path.display(),
+                        "{filter} overlap filter: skipping records"
+                    );
                 }
-            }
-
-            if let (Some(cont_thresh), Some(LastSample::FromStream(prev_end_ns))) =
-                (self.overlap.continuous_overlap_secs, group.last_sample)
-            {
-                let overlap_secs = (prev_end_ns - start_ns) / 1_000_000_000;
-                if overlap_secs > cont_thresh {
-                    if !group.warned_cont {
-                        warn!(
-                            overlap_secs,
-                            path = %group.path.display(),
-                            "continuous archive overlap exceeds threshold, skipping"
-                        );
-                        group.warned_cont = true;
-                    }
-                    self.skipped_overlap = self.skipped_overlap.saturating_add(1);
-                    return Ok(false);
-                }
-                group.warned_cont = false;
+                self.skipped_overlap = self.skipped_overlap.saturating_add(1);
+                return Ok(false);
             }
         }
 
-        if group.buf.len() + raw.len() > self.buffer_capacity && !group.buf.is_empty() {
+        if group.buf.len() + raw.len() > capacity && !group.buf.is_empty() {
             group.file.write_all(&group.buf)?;
             group.buf.clear();
             group.dirty = true;
-            group.mod_time = now;
         }
-
-        if group.buf.len() + raw.len() <= self.buffer_capacity {
-            group.buf.extend_from_slice(raw);
-            group.mod_time = now;
-            debug!(
-                path = %group.path.display(),
-                buffered = group.buf.len(),
-                "queued record in archive buffer"
-            );
-        } else {
+        if raw.len() > capacity {
             group.file.write_all(raw)?;
             group.dirty = true;
-            group.mod_time = now;
+        } else {
+            group.buf.extend_from_slice(raw);
         }
-        group.utc_day = group.utc_day.max(utc_day);
-        group.last_access_seq = seq;
 
+        group.mod_time = now;
+        group.last_access_seq = seq;
+        group.utc_day = group.utc_day.max(utc_day);
+        group.warned_cont = false;
         if ptype == PacketType::Data
-            && (self.overlap.initial_overlap_secs.is_some()
-                || self.overlap.continuous_overlap_secs.is_some())
+            && (overlap.initial_overlap_secs.is_some() || overlap.continuous_overlap_secs.is_some())
         {
             group.last_sample = Some(LastSample::FromStream(header.end_time().as_nanos()));
         }
-
         Ok(true)
+    }
+
+    /// Closes idle files other than `exclude_key`, looking again only after a quarter of the idle
+    /// timeout (1 to 30 s) so that a record does not cost a scan of every open file.
+    fn check_idle(&mut self, exclude_key: Option<&str>, now: Instant) -> Result<(), CrustArcError> {
+        let every = Duration::from_secs((self.idle_timeout_secs / 4).clamp(1, 30) as u64);
+        if self
+            .last_idle_check
+            .is_some_and(|last| now.saturating_duration_since(last) < every)
+        {
+            return Ok(());
+        }
+        self.last_idle_check = Some(now);
+        self.close_idle_at(self.idle_timeout_secs, exclude_key, now)?;
+        Ok(())
     }
 
     /// Phase 1 of two-phase flush: write every non-empty RAM buffer to its open `File`
@@ -1453,6 +1442,9 @@ impl ArchiveSet {
         let mut archived_any = false;
         for idx in 0..self.streams.len() {
             if self.streams[idx].target.layout == ArchiveLayout::Bud && ptype != PacketType::Data {
+                let checked = self.streams[idx].check_idle(None, now);
+                self.note_failure(&checked);
+                checked?;
                 continue;
             }
             let template = expand_layout_template(&self.streams[idx].target, &header);
@@ -1496,13 +1488,9 @@ impl ArchiveSet {
                 )?;
             }
 
-            self.streams[idx].open_counter = (self.streams[idx].open_counter + 1) % 100;
-            if self.streams[idx].open_counter == 0 {
-                let timeout = self.streams[idx].idle_timeout_secs;
-                let closed = self.streams[idx].close_idle_at(timeout, Some(&def_key), now);
-                self.note_failure(&closed);
-                closed?;
-            }
+            let checked = self.streams[idx].check_idle(Some(&def_key), now);
+            self.note_failure(&checked);
+            checked?;
 
             let seq = self.next_access_seq();
             if self.streams[idx]
@@ -2116,5 +2104,137 @@ mod tests {
         // Exit path: shutdown succeeds, yet the State File must still not be advanced.
         set.shutdown().unwrap();
         assert!(!set.may_save_state_on_exit(true));
+    }
+
+    fn record(start_secs: u32, len: usize) -> Vec<u8> {
+        record_of("STA", start_secs, len)
+    }
+
+    /// A miniSEED 2 record of 100 samples at 100 Hz (1 s long), starting `start_secs` into a day.
+    fn record_of(station: &str, start_secs: u32, len: usize) -> Vec<u8> {
+        let mut r = vec![0u8; len];
+        r[..8].copy_from_slice(b"000001D ");
+        r[8..20].copy_from_slice(format!("{station:<5}00BHZXX").as_bytes());
+        r[20..22].copy_from_slice(&2025u16.to_be_bytes());
+        r[22..24].copy_from_slice(&40u16.to_be_bytes());
+        r[25] = (start_secs / 60) as u8;
+        r[26] = (start_secs % 60) as u8;
+        r[30..32].copy_from_slice(&100u16.to_be_bytes());
+        r[32..34].copy_from_slice(&100i16.to_be_bytes());
+        r[34..36].copy_from_slice(&1i16.to_be_bytes());
+        r[39] = 1;
+        r[44..46].copy_from_slice(&64u16.to_be_bytes());
+        r[46..48].copy_from_slice(&48u16.to_be_bytes());
+        r[48..50].copy_from_slice(&1000u16.to_be_bytes());
+        r[52] = 1;
+        r[53] = 1;
+        r[54] = len.trailing_zeros() as u8;
+        r[64..68].copy_from_slice(&start_secs.to_be_bytes());
+        r
+    }
+
+    fn writer(
+        dir: &Path,
+        capacity: usize,
+        timeout: i64,
+        overlap: OverlapFilterConfig,
+    ) -> ArchiveDataStream {
+        let target = ArchiveTarget {
+            layout: ArchiveLayout::Custom,
+            path: format!("{}/%s", dir.display()),
+            retention_days: None,
+        };
+        ArchiveDataStream::new(target, capacity, timeout, overlap)
+    }
+
+    fn put(stream: &mut ArchiveDataStream, raw: &[u8], now: Instant) -> bool {
+        let header = parse_header(raw).unwrap();
+        stream
+            .write_record_at(raw, &header, PacketType::Data, now)
+            .unwrap()
+    }
+
+    #[test]
+    fn buffered_records_reach_disk_in_order_and_whole() {
+        for capacity in [0, 128, 256, 300] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut s = writer(dir.path(), capacity, 300, OverlapFilterConfig::default());
+            let t0 = Instant::now();
+            let records = [
+                record(0, 128),
+                record(1, 128),
+                record(2, 512),
+                record(3, 128),
+            ];
+            let mut all = Vec::new();
+            for raw in &records {
+                assert!(put(&mut s, raw, t0));
+                all.extend_from_slice(raw);
+                let group = s.groups.values().next().unwrap();
+                assert!(group.buf.len() <= capacity);
+                let disk = fs::read(dir.path().join("STA")).unwrap();
+                assert_eq!([disk, group.buf.clone()].concat(), all);
+                assert_eq!(group.dirty, group.buf.len() < all.len());
+            }
+            s.shutdown(t0).unwrap();
+            assert_eq!(fs::read(dir.path().join("STA")).unwrap(), all);
+        }
+    }
+
+    #[test]
+    fn continuous_overlap_uses_whole_seconds_and_warns_per_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let overlap = OverlapFilterConfig {
+            initial_overlap_secs: None,
+            continuous_overlap_secs: Some(2),
+        };
+        let mut s = writer(dir.path(), 4096, 300, overlap);
+        let t0 = Instant::now();
+        let later = t0 + Duration::from_secs(1);
+        assert!(put(&mut s, &record(10, 128), t0)); // last sample at 10.99 s
+        assert!(!put(&mut s, &record(7, 128), later)); // 3.99 s before it
+        let group = s.groups.values().next().unwrap();
+        assert!(group.warned_cont);
+        assert_eq!((group.mod_time, group.buf.len()), (t0, 128));
+        assert_eq!(s.skipped_overlap, 1);
+        assert!(put(&mut s, &record(8, 128), later)); // 2.99 s before: within the limit
+        assert!(!s.groups.values().next().unwrap().warned_cont);
+    }
+
+    #[test]
+    fn initial_overlap_applies_to_the_end_read_from_an_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("STA"), record(10, 128)).unwrap();
+        let overlap = OverlapFilterConfig {
+            initial_overlap_secs: Some(0),
+            continuous_overlap_secs: None,
+        };
+        let mut s = writer(dir.path(), 0, 300, overlap);
+        let t0 = Instant::now();
+        assert!(!put(&mut s, &record(9, 128), t0));
+        assert!(put(&mut s, &record(11, 128), t0));
+        // The end now comes from this run, where no filter is on.
+        assert!(put(&mut s, &record(1, 128), t0));
+        assert_eq!(s.skipped_overlap, 1);
+    }
+
+    #[test]
+    fn idle_files_close_while_another_keeps_receiving() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = writer(dir.path(), 4096, 8, OverlapFilterConfig::default());
+        let t0 = Instant::now();
+        let at = |secs| t0 + Duration::from_secs(secs);
+        put(&mut s, &record_of("OLD", 0, 128), at(0));
+        put(&mut s, &record(0, 128), at(0));
+        put(&mut s, &record(1, 128), at(8));
+        assert_eq!(s.open_stream_count(), 2); // idle for the timeout, not longer
+        put(&mut s, &record(2, 128), at(9));
+        assert_eq!(s.open_stream_count(), 2); // looked 1 s ago; the share is 2 s
+        put(&mut s, &record(3, 128), at(10));
+        assert_eq!(s.open_stream_count(), 1);
+        assert_eq!(fs::read(dir.path().join("OLD")).unwrap().len(), 128);
+        // The file about to be written is never closed, however long it sat.
+        put(&mut s, &record(4, 128), at(100));
+        assert_eq!((s.open_stream_count(), s.eviction_events), (1, 1));
     }
 }
