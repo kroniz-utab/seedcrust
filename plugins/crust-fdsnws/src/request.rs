@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use axum::http::StatusCode;
 use crust_mseed::NsTime;
@@ -93,13 +93,14 @@ pub fn extract_exact_channel_literals<'a>(
     getter: impl Fn(&ChannelFilter) -> Option<&[String]>,
 ) -> Option<Vec<String>> {
     let mut out: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
     for channel in channels {
         let codes = getter(channel?).filter(|codes| !codes.is_empty())?;
         for code in codes {
             if code.contains(['*', '?']) {
                 return None;
             }
-            if !out.contains(code) {
+            if seen.insert(code.clone()) {
                 out.push(code.clone());
             }
         }
@@ -659,15 +660,29 @@ impl Params {
         if matches!(name, "latitude" | "longitude") {
             alone.long.insert("maxradius", vec!["180".to_string()]);
         }
-        alone.build(service, formats)?;
+        let checked = alone.build(service, formats)?;
         let map = if long {
             &mut self.long
         } else {
             &mut self.alias
         };
-        map.entry(name)
-            .or_default()
-            .extend(alone.long.remove(name).unwrap_or_default());
+        let stored = map.entry(name).or_default();
+        // These two have a handful of valid values: keep each once, however often it is sent.
+        let items = match name {
+            "merge" => Some(checked.merge),
+            "quality" if checked.service != ServiceKind::Dataselect => checked.quality,
+            _ => None,
+        };
+        match items {
+            Some(items) => {
+                for item in items {
+                    if !stored.contains(&item) {
+                        stored.push(item);
+                    }
+                }
+            }
+            None => stored.extend(alone.long.remove(name).unwrap_or_default()),
+        }
         Ok(())
     }
 
@@ -712,9 +727,12 @@ impl Params {
     fn positive(&self, name: &str) -> Result<Option<u64>, RequestError> {
         self.first(name)
             .map(|v| {
-                v.parse()
+                // A literal `+` in a query string arrives decoded as a space.
+                let digits = v.strip_prefix(['+', ' ']).unwrap_or(v);
+                digits
+                    .parse()
                     .ok()
-                    .filter(|n| *n >= 1 && v.bytes().all(|c| c.is_ascii_digit()))
+                    .filter(|n| *n >= 1 && digits.bytes().all(|c| c.is_ascii_digit()))
                     .ok_or_else(|| bad(format!("{name}: '{v}' is not a positive integer")))
             })
             .transpose()
@@ -726,16 +744,11 @@ impl Params {
             .transpose()
     }
 
-    /// Comma lists of all occurrences, lower case, without duplicates.
-    fn list(&self, name: &str) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        for item in self.combined(name).flat_map(|v| v.split(',')) {
-            let item = item.trim().to_ascii_lowercase();
-            if !item.is_empty() && !out.contains(&item) {
-                out.push(item);
-            }
-        }
-        out
+    /// Items of the comma lists of all occurrences, without surrounding space.
+    fn items(&self, name: &str) -> impl Iterator<Item = &str> {
+        self.combined(name)
+            .flat_map(|v| v.split(','))
+            .map(str::trim)
     }
 
     fn channel(&self) -> Result<Option<ChannelFilter>, RequestError> {
@@ -822,31 +835,23 @@ impl Params {
         };
         let format = self.choice("format", allowed_formats)?;
 
-        let (items, allowed): (Vec<&str>, &[&str]) = if availability {
-            let lists = self.combined("quality").flat_map(|v| v.split(','));
-            (lists.map(str::trim).collect(), &["D", "R", "Q", "M", "*"])
+        let quality = if self.all("quality").is_empty() {
+            None
+        } else if availability {
+            let allowed = ["D", "R", "Q", "M", "*"];
+            Some(distinct("quality", self.items("quality"), &allowed)?)
         } else {
-            let first = self.first("quality").into_iter().collect();
-            (first, &["D", "R", "Q", "M", "B"])
+            let first = self.first("quality").into_iter();
+            Some(distinct("quality", first, &["D", "R", "Q", "M", "B"])?)
         };
-        let mut quality: Option<Vec<String>> = None;
-        for item in items {
-            let item = one_of("quality", item, allowed)?;
-            let stored = quality.get_or_insert_default();
-            if !stored.contains(&item) {
-                stored.push(item);
-            }
-        }
 
-        let merge = self.list("merge");
         let merge_values: &[&str] = if service == ServiceKind::AvailabilityQuery {
             &["samplerate", "quality", "overlap"]
         } else {
             &["samplerate", "quality"]
         };
-        for value in &merge {
-            one_of("merge", value, merge_values)?;
-        }
+        let merge_items = self.items("merge").filter(|v| !v.is_empty());
+        let merge = distinct("merge", merge_items, merge_values)?;
 
         let order_values: &[&str] = if availability {
             &[
@@ -884,12 +889,15 @@ impl Params {
         let max_magnitude = self.float("maxmagnitude", f64::MIN, f64::MAX)?;
         ordered("minmagnitude", min_magnitude, "maxmagnitude", max_magnitude)?;
 
-        let event_types = self.list("eventtype");
-        // Identifiers may contain commas, so only repeated parameters combine them.
-        let values = |name: &str| -> Vec<String> {
-            let given = self.combined(name).filter(|v| !v.is_empty());
-            given.cloned().collect()
-        };
+        let mut seen = HashSet::new();
+        let event_types = self
+            .items("eventtype")
+            .map(str::to_ascii_lowercase)
+            .filter(|t| !t.is_empty() && seen.insert(t.clone()))
+            .collect();
+        // Identifiers may contain commas, so only repeated parameters combine them. An empty
+        // value is a filter for the empty value.
+        let values = |name: &str| self.combined(name).cloned().collect::<Vec<_>>();
 
         let options = RequestOptions {
             service,
@@ -925,7 +933,7 @@ impl Params {
             max_magnitude,
             magnitude_type: self.first("magnitudetype").map(str::to_string),
             event_types,
-            event_ids: self.combined("eventid").cloned().collect(),
+            event_ids: values("eventid"),
             include_all_origins: self.flag("includeallorigins")?,
             include_all_magnitudes: self.flag("includeallmagnitudes")?,
             include_arrivals: self.flag("includearrivals")?,
@@ -967,6 +975,22 @@ impl Params {
         }
         Ok(options)
     }
+}
+
+/// The `allowed` entries named by `items`, each once. Stops at the first invalid item.
+fn distinct<'a>(
+    name: &str,
+    items: impl Iterator<Item = &'a str>,
+    allowed: &[&str],
+) -> Result<Vec<String>, RequestError> {
+    let mut out = Vec::new();
+    for item in items {
+        let item = one_of(name, item, allowed)?;
+        if !out.contains(&item) {
+            out.push(item);
+        }
+    }
+    Ok(out)
 }
 
 /// The entry of `allowed` equal to `value` in any case.
@@ -1404,7 +1428,9 @@ GE * -- BH? 2024-01-02T00:00:00Z
             "limit=0",
             "offset=0",
             "limit=1.5",
-            "limit=%2B1",
+            "limit=%2B%2B1",
+            "limit=%2B",
+            "offset=%2B0",
             "eventid=a&start=2024-01-01",
             "eventid=a&minlat=0",
             "eventid=a&offset=1",
@@ -1455,6 +1481,44 @@ GE * -- BH? 2024-01-02T00:00:00Z
         let ro = avail("quality=%20d%20,+m&quality=D&merge=quality&merge=Quality").unwrap();
         assert_eq!(ro.quality.unwrap(), ["D", "M"]);
         assert_eq!(ro.merge, ["quality"]);
+    }
+
+    #[test]
+    fn long_lists_are_linear_and_keep_only_distinct_values() {
+        let query = ServiceKind::AvailabilityQuery;
+        let (quality, _) = Param::find(query, "quality").unwrap();
+        let mut params = Params::default();
+        for _ in 0..1000 {
+            params
+                .add(query, &["text"], quality, true, "D".to_string())
+                .unwrap();
+        }
+        assert_eq!(params.all("quality"), ["D"]);
+
+        let limits = LimitsConfig::default();
+        let post = |line: String| {
+            let body = line + "\nAA S1 -- HHZ 2024-01-01\n";
+            RequestOptions::parse_post(query, body.as_bytes(), &limits, &["text"])
+        };
+        let started = std::time::Instant::now();
+        let ro = post(format!("merge={}quality", "quality,".repeat(200_000))).unwrap();
+        assert_eq!(ro.merge, ["quality"]);
+        let ro = post(format!("quality={}m", "d,".repeat(500_000))).unwrap();
+        assert_eq!(ro.quality.unwrap(), ["D", "M"]);
+        let junk: Vec<String> = (0..200_000).map(|i| format!("x{i}")).collect();
+        assert!(post(format!("merge={}", junk.join(","))).is_err());
+        let ro = event(&format!("eventtype={}", junk.join(","))).unwrap();
+        assert_eq!(ro.event_types.len(), junk.len());
+        assert!(started.elapsed().as_secs() < 30, "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn empty_filters_and_signed_counts() {
+        let ro = event("catalog=&contributor=&limit=%2B5&offset=+2").unwrap();
+        assert_eq!(ro.catalogs, [""]);
+        assert_eq!(ro.contributors, [""]);
+        assert_eq!((ro.limit, ro.offset), (Some(5), Some(2)));
+        assert!(event("").unwrap().catalogs.is_empty());
     }
 
     #[test]

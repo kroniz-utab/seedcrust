@@ -131,6 +131,18 @@ impl Selection<'_> {
             .is_none_or(|c| c.match_nslc(&key.net, &key.sta, &key.loc, &key.cha))
     }
 
+    /// The items, sorted by start, that can touch the selected times. `reach[i]` is the latest end
+    /// among `items[..=i]`.
+    fn window<'a>(&self, items: &'a [Item], reach: &[i64]) -> &'a [Item] {
+        let to = self.end.map_or(items.len(), |e| {
+            items.partition_point(|i| i.piece.start <= e)
+        });
+        let from = self
+            .start
+            .map_or(0, |s| reach.partition_point(|&end| end < s));
+        &items[from.min(to)..to]
+    }
+
     /// Whether `[start, end]` and the selected times share at least an instant.
     fn touches(&self, start: i64, end: i64) -> bool {
         self.start.is_none_or(|s| end >= s) && self.end.is_none_or(|e| start <= e)
@@ -201,7 +213,8 @@ struct Piece {
 
 /// Join index spans into continuous time spans.
 fn continuous(mut pieces: Vec<Piece>, gap: i64, merge_overlap: bool) -> Vec<Piece> {
-    pieces.sort_by_key(|p| (p.start, p.end));
+    // Sorted by every field, so that the input order cannot change the result.
+    pieces.sort_by_key(|p| (p.start, p.end, p.updated, p.jitter));
     let reach = pieces.iter().map(|p| p.jitter).max().unwrap_or(0).max(gap);
     let mut spans: Vec<Piece> = Vec::new();
     // Spans that a later piece can still join.
@@ -307,7 +320,6 @@ fn build_rows(
     let mut rows = Vec::new();
     let push = |rows: &mut Vec<Row>, row: Row| (rows.len() < max_rows).then(|| rows.push(row));
     for (mut key, (restricted, mut items)) in groups {
-        items.sort_by(|a, b| a.rate.total_cmp(&b.rate));
         let matching: Vec<&Selection<'_>> = selections.iter().filter(|s| s.matches(&key)).collect();
         let mut row = |rate: f64, (start, end): (i64, i64), updated, count| {
             key.rate = if merge_rates { 0 } else { rate.to_bits() };
@@ -322,6 +334,7 @@ fn build_rows(
         };
         if extent {
             // Over all data, whatever the selections.
+            items.sort_by(|a, b| a.rate.total_cmp(&b.rate));
             let all: Vec<&Item> = items.iter().collect();
             for run in same_rates(&all, merge_rates) {
                 // Counts are per full identity and then add up.
@@ -358,12 +371,22 @@ fn build_rows(
             }
         } else {
             let first = rows.len();
+            items.sort_by_key(|i| i.piece.start);
+            let reach: Vec<i64> = items
+                .iter()
+                .scan(i64::MIN, |latest, i| {
+                    *latest = i.piece.end.max(*latest);
+                    Some(*latest)
+                })
+                .collect();
             // Each selection joins only the spans that it touches itself.
             for selection in matching {
-                let touched: Vec<&Item> = items
+                let mut touched: Vec<&Item> = selection
+                    .window(&items, &reach)
                     .iter()
                     .filter(|i| selection.touches(i.piece.start, i.piece.end))
                     .collect();
+                touched.sort_by(|a, b| a.rate.total_cmp(&b.rate));
                 for run in same_rates(&touched, merge_rates) {
                     let pieces = run.iter().map(|i| i.piece).collect();
                     for span in continuous(pieces, gap, merges("overlap")) {
@@ -371,6 +394,19 @@ fn build_rows(
                             push(&mut rows, row(run[0].rate, cut, span.updated, 0))?;
                         }
                     }
+                }
+            }
+            // Selections that saw different spans may have picked rates that differ by rounding.
+            rows[first..].sort_by_key(|r| r.key.rate);
+            let mut lead: Option<u64> = None;
+            for r in &mut rows[first..] {
+                match lead {
+                    Some(l)
+                        if sample_rates_equal(f64::from_bits(l), f64::from_bits(r.key.rate)) =>
+                    {
+                        r.key.rate = l;
+                    }
+                    _ => lead = Some(r.key.rate),
                 }
             }
             let mut counts: HashMap<u64, usize> = HashMap::new();
@@ -787,6 +823,59 @@ mod tests {
             .map(|i| span("A", "D", f64::from(i + 1), 0, 1))
             .collect();
         assert_eq!(rows(QUERY, "", "", &many, 100_000).unwrap().len(), 100_000);
+    }
+
+    #[test]
+    fn rates_of_different_selections_make_one_series() {
+        let spans = [
+            span("A", "D", 10.0, 0, 1),
+            span("A", "D", 10.000_005, 20, 21),
+        ];
+        let lines = line("A", 0, 5) + &line("A", 15, 25);
+        let got = rows(QUERY, "", &lines, &spans, 10).unwrap();
+        assert_eq!(got.len(), 2);
+        for r in &got {
+            assert_eq!((r.key.rate, r.count), (10f64.to_bits(), 2));
+        }
+    }
+
+    #[test]
+    fn updated_ignores_the_order_of_equal_spans() {
+        let mut first = piece(0, 100);
+        first.updated = 1;
+        let mut second = first;
+        second.updated = 2;
+        let next = piece(100, 200);
+        let updated = |data: Vec<Piece>| -> Vec<(i64, i64)> {
+            let spans = continuous(data, 0, false);
+            spans.iter().map(|p| (p.end, p.updated)).collect()
+        };
+        assert_eq!(
+            updated(vec![first, second, next]),
+            updated(vec![second, first, next])
+        );
+    }
+
+    #[test]
+    fn a_selection_looks_only_at_the_spans_around_its_times() {
+        let items: Vec<Item> = (0..1000)
+            .map(|i| Item {
+                rate: 1.0,
+                quality: String::new(),
+                piece: piece(i * 10, i * 10 + 5),
+            })
+            .collect();
+        let reach: Vec<i64> = items.iter().map(|i| i.piece.end).collect();
+        let at = |start, end| Selection {
+            channel: None,
+            start,
+            end,
+        };
+        let window = |s: Selection<'_>| s.window(&items, &reach).len();
+        assert_eq!(window(at(Some(5000), Some(5010))), 2);
+        assert_eq!(window(at(None, None)), 1000);
+        assert_eq!(window(at(Some(20_000), None)), 0);
+        assert_eq!(window(at(Some(8), Some(7))), 0);
     }
 
     #[test]

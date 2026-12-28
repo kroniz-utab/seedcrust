@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -232,10 +233,11 @@ pub fn is_valid_quakeml_event_type(raw: &str) -> bool {
 pub fn expand_event_types(requested: &[String]) -> (bool, Vec<String>) {
     let mut include_null = false;
     let mut names: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
     for name in requested.iter().map(|r| r.trim().to_ascii_lowercase()) {
         if name == "unknown" {
             include_null = true;
-        } else if !name.is_empty() && !names.contains(&name) {
+        } else if !name.is_empty() && seen.insert(name.clone()) {
             names.push(name);
         }
     }

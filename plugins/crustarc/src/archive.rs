@@ -1,8 +1,9 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -604,59 +605,93 @@ enum LastSample {
     FromStream(i64),
 }
 
-/// Files this process could not cut back after a failed write. Process-wide, because closing and
-/// reopening such a file (eviction, reload, a second target) must not append after its torn tail.
-static TORN_FILES: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+/// A file that still ends in part of a failed write.
+struct TornFile {
+    /// Kept open so that the system cannot give the inode to a new file while it is marked.
+    handle: File,
+    good_length: u64,
+}
 
-fn torn_files() -> std::sync::MutexGuard<'static, BTreeSet<PathBuf>> {
+/// Keyed by device and inode. Process-wide, so that reopening a file (eviction, reload, a second
+/// target, another name) cannot append after its torn tail.
+static TORN_FILES: Mutex<BTreeMap<(u64, u64), TornFile>> = Mutex::new(BTreeMap::new());
+
+fn torn_files() -> std::sync::MutexGuard<'static, BTreeMap<(u64, u64), TornFile>> {
     TORN_FILES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn check_not_torn(path: &Path) -> Result<(), CrustArcError> {
-    if torn_files().contains(path) {
-        return Err(CrustArcError::Io(std::io::Error::other(format!(
-            "archive file '{}' ends in a partial write and is closed to appends",
-            path.display()
-        ))));
-    }
-    Ok(())
+fn file_id(file: &File) -> std::io::Result<(u64, u64)> {
+    let meta = file.metadata()?;
+    Ok((meta.dev(), meta.ino()))
 }
 
-/// What [`append`] needs from a file, so that tests can make writes fail.
+/// What [`append`] needs from a file, so that tests can make writes and cuts fail.
 trait AppendFile: Write {
-    fn length(&self) -> std::io::Result<u64>;
-    fn truncate(&self, length: u64) -> std::io::Result<()>;
+    fn handle(&self) -> &File;
+
+    fn truncate(&self, length: u64) -> std::io::Result<()> {
+        self.handle().set_len(length)
+    }
 }
 
 impl AppendFile for File {
-    fn length(&self) -> std::io::Result<u64> {
-        Ok(self.metadata()?.len())
-    }
-
-    fn truncate(&self, length: u64) -> std::io::Result<()> {
-        self.set_len(length)
+    fn handle(&self) -> &File {
+        self
     }
 }
 
-/// The only way bytes reach an archive file: all of them, or the file keeps its old length.
-/// Relies on this process being the only writer.
-fn append(file: &mut impl AppendFile, path: &Path, bytes: &[u8]) -> Result<(), CrustArcError> {
-    check_not_torn(path)?;
-    let before = file.length()?;
-    if let Err(err) = file.write_all(bytes) {
-        if let Err(cut) = file.truncate(before)
-            && torn_files().insert(path.to_path_buf())
-        {
-            error!(
-                path = %path.display(),
-                write_error = %err,
-                truncate_error = %cut,
-                "archive file is left with a partial write; not appending to it again"
-            );
-        }
-        return Err(err.into());
+/// Cuts off what an earlier failed write left on `file`; an error means it is still there.
+fn heal(file: &impl AppendFile, path: &Path) -> Result<(), CrustArcError> {
+    let mut torn = torn_files();
+    if torn.is_empty() {
+        return Ok(());
+    }
+    // Deleted files need no protection, and dropping the handle frees their space.
+    torn.retain(|_, t| t.handle.metadata().map_or(true, |m| m.nlink() > 0));
+    let id = file_id(file.handle())?;
+    if let Some(mark) = torn.get(&id) {
+        let length = file.handle().metadata()?.len().min(mark.good_length);
+        file.truncate(length).map_err(|err| {
+            std::io::Error::new(
+                err.kind(),
+                format!(
+                    "archive file '{}' ends in a partial write that cannot be cut off: {err}",
+                    path.display()
+                ),
+            )
+        })?;
+        torn.remove(&id);
     }
     Ok(())
+}
+
+/// The only way bytes reach an archive file: all of them, or the file keeps its old length (at the
+/// latest before the next append by this process). Relies on this process being the only writer.
+fn append(file: &mut impl AppendFile, path: &Path, bytes: &[u8]) -> Result<(), CrustArcError> {
+    heal(file, path)?;
+    let before = file.handle().metadata()?.len();
+    let Err(err) = file.write_all(bytes) else {
+        return Ok(());
+    };
+    if let Err(cut) = file.truncate(before) {
+        let marked = file.handle().try_clone().and_then(|handle| {
+            let id = file_id(&handle)?;
+            let mark = TornFile {
+                handle,
+                good_length: before,
+            };
+            torn_files().insert(id, mark);
+            Ok(())
+        });
+        error!(
+            path = %path.display(),
+            write_error = %err,
+            truncate_error = %cut,
+            mark_error = ?marked.err(),
+            "archive file is left with a partial write"
+        );
+    }
+    Err(err.into())
 }
 
 struct ArchiveStreamGroup {
@@ -673,16 +708,13 @@ struct ArchiveStreamGroup {
 }
 
 impl ArchiveStreamGroup {
-    /// Writes the gathered bytes. They stay for a later attempt unless the file is torn.
+    /// Writes the gathered bytes. After a failure they stay for a later attempt.
     fn write_gathered(&mut self) -> Result<(), CrustArcError> {
         if self.buf.is_empty() {
             return Ok(());
         }
-        let written = append(&mut self.file, &self.path, &self.buf);
-        if written.is_ok() || check_not_torn(&self.path).is_err() {
-            self.buf.clear();
-        }
-        written?;
+        append(&mut self.file, &self.path, &self.buf)?;
+        self.buf.clear();
         self.dirty = true;
         Ok(())
     }
@@ -850,6 +882,8 @@ impl ArchiveDataStream {
         utc_day: (i32, u16),
         seq: u64,
     ) -> Result<(), CrustArcError> {
+        // Before the tail is read; if it cannot be cut yet, the first append reports it.
+        let _ = heal(&file, &resolved_path);
         let last_sample = if ptype == PacketType::Data
             && self.overlap.initial_overlap_secs.is_some()
         {
@@ -895,7 +929,7 @@ impl ArchiveDataStream {
             )));
         };
 
-        check_not_torn(&group.path)?;
+        heal(&group.file, &group.path)?;
 
         if ptype == PacketType::Data {
             let check = match group.last_sample {
@@ -2019,7 +2053,6 @@ fn raise_rlimit_nofile() -> bool {
 mod tests {
     use super::*;
     use crust_mseed::{Encoding, NsTime, PackOptions, SampleSlice, SourceId, pack_v2};
-    use std::cell::RefCell;
     use tempfile::TempDir;
 
     fn make_record(sta: &str, sec: u8) -> Vec<u8> {
@@ -2308,12 +2341,22 @@ mod tests {
         assert_eq!((s.open_stream_count(), s.eviction_events), (1, 1));
     }
 
-    /// Takes `room` bytes, then fails like a full disk. `data` is a `RefCell` because
-    /// `truncate` takes `&self`, as `File::set_len` does.
+    /// Writes `room` bytes to a real file, then fails like a full disk.
     struct FullDisk {
-        data: RefCell<Vec<u8>>,
+        file: File,
         room: usize,
         cuttable: bool,
+    }
+
+    impl FullDisk {
+        fn open(path: &Path, room: usize, cuttable: bool) -> Self {
+            let file = OpenOptions::new().create(true).append(true).open(path);
+            Self {
+                file: file.unwrap(),
+                room,
+                cuttable,
+            }
+        }
     }
 
     impl Write for FullDisk {
@@ -2322,9 +2365,8 @@ mod tests {
             if n == 0 {
                 return Err(std::io::Error::from_raw_os_error(libc::ENOSPC));
             }
-            self.data.get_mut().extend_from_slice(&bytes[..n]);
             self.room -= n;
-            Ok(n)
+            self.file.write(&bytes[..n])
         }
 
         fn flush(&mut self) -> std::io::Result<()> {
@@ -2333,46 +2375,82 @@ mod tests {
     }
 
     impl AppendFile for FullDisk {
-        fn length(&self) -> std::io::Result<u64> {
-            Ok(self.data.borrow().len() as u64)
+        fn handle(&self) -> &File {
+            &self.file
         }
 
         fn truncate(&self, length: u64) -> std::io::Result<()> {
             if !self.cuttable {
                 return Err(std::io::Error::from_raw_os_error(libc::EIO));
             }
-            self.data.borrow_mut().truncate(length as usize);
-            Ok(())
+            self.file.set_len(length)
         }
     }
 
-    #[test]
-    fn a_failed_append_leaves_the_old_length_or_closes_the_file() {
-        let disk = |cuttable| FullDisk {
-            data: RefCell::new(b"old".to_vec()),
-            room: 2,
-            cuttable,
-        };
-        let dir = tempfile::tempdir().unwrap();
+    /// A file holding "old" followed by the first two bytes of a record that could not be cut.
+    fn tear(path: &Path) {
+        fs::write(path, b"old").unwrap();
+        let mut file = FullDisk::open(path, 2, false);
+        assert!(append(&mut file, path, b"record").is_err());
+        assert_eq!(fs::read(path).unwrap(), b"oldre");
+    }
 
-        let mut file = disk(true);
-        let path = dir.path().join("cut");
-        assert!(append(&mut file, &path, b"record").is_err());
-        assert_eq!(*file.data.borrow(), b"old");
-        file.room = 100;
-        append(&mut file, &path, b"record").unwrap();
-        assert_eq!(*file.data.borrow(), b"oldrecord");
-
-        let mut file = disk(false);
-        let path = dir.path().join("torn");
-        assert!(append(&mut file, &path, b"record").is_err());
-        file.room = 100;
-        assert!(append(&mut file, &path, b"record").is_err());
-        assert_eq!(*file.data.borrow(), b"oldre");
+    fn is_marked(path: &Path) -> bool {
+        torn_files().contains_key(&file_id(&File::open(path).unwrap()).unwrap())
     }
 
     #[test]
-    fn a_failed_write_is_noted_and_a_torn_file_stays_closed_after_reopening() {
+    fn a_failed_append_is_cut_back_at_once_or_before_the_next_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cut");
+        fs::write(&path, b"old").unwrap();
+        assert!(append(&mut FullDisk::open(&path, 2, true), &path, b"record").is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        assert!(!is_marked(&path));
+
+        let path = dir.path().join("torn");
+        tear(&path);
+        // Refused as long as the cut fails, healed as soon as it works.
+        let mut file = FullDisk::open(&path, 100, false);
+        assert!(append(&mut file, &path, b"record").is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"oldre");
+        file.cuttable = true;
+        append(&mut file, &path, b"record").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"oldrecord");
+        assert!(!is_marked(&path));
+    }
+
+    #[test]
+    fn a_torn_file_is_known_under_another_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, link) = (dir.path().join("a"), dir.path().join("b"));
+        tear(&path);
+        fs::hard_link(&path, &link).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert!(append(&mut FullDisk::open(&link, 100, false), &link, b"x").is_err());
+        append(&mut FullDisk::open(&link, 100, true), &link, b"record").unwrap();
+        assert_eq!(fs::read(&link).unwrap(), b"oldrecord");
+    }
+
+    #[test]
+    fn a_new_file_under_a_torn_files_path_is_not_touched() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a");
+        tear(&path);
+        let old = file_id(&File::open(&path).unwrap()).unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, b"new file, longer than the old one").unwrap();
+        // It cannot have the old inode while that is held, and it needs no cut.
+        append(&mut FullDisk::open(&path, 100, false), &path, b"!").unwrap();
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            b"new file, longer than the old one!"
+        );
+        assert!(!torn_files().contains_key(&old));
+    }
+
+    #[test]
+    fn a_failed_write_is_noted_and_a_torn_file_heals_after_reopening() {
         for capacity_blocks in [0, 1] {
             let dir = tempfile::tempdir().unwrap();
             let mut set = ArchiveSet::new(
@@ -2396,13 +2474,14 @@ mod tests {
 
             assert!(set.archive_record_at(&record(1, 512), t0).is_err());
             assert!(!set.may_save_state_on_exit(true));
-            assert!(set.streams[0].groups.values().all(|g| g.buf.is_empty()));
             assert_eq!(fs::read(&path).unwrap(), before);
 
+            // A fresh, writable handle can cut, so appending works again.
             set.streams[0].groups.clear();
-            assert!(set.archive_record_at(&record(2, 512), t0).is_err());
+            assert!(set.archive_record_at(&record(2, 512), t0).unwrap());
             set.shutdown().unwrap();
-            assert_eq!(fs::read(&path).unwrap(), before);
+            assert_eq!(fs::read(&path).unwrap(), [before, record(2, 512)].concat());
+            assert!(!set.may_save_state_on_exit(true));
         }
     }
 
