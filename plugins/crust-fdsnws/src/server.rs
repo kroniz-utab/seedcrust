@@ -1054,7 +1054,7 @@ async fn handle_not_found(State(state): State<SharedState>, req: Request<Body>) 
     );
     fdsn_error_response(
         StatusCode::NOT_FOUND,
-        "The requested resource does not exist on this server.",
+        "No service is available under this path.",
         &ctx,
     )
 }
