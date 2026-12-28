@@ -83,7 +83,7 @@ pub async fn handle_event_query(State(state): State<SharedState>, req: Request<B
         if !is_valid_quakeml_event_type(et) {
             return fdsn_error_response(
                 StatusCode::BAD_REQUEST,
-                &format!("'{et}' is not a valid QuakeML 1.2 event type"),
+                &format!("eventtype '{et}' is not in the QuakeML 1.2 list"),
                 &ctx,
             );
         }
