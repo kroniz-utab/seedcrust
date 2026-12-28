@@ -701,6 +701,10 @@ pub async fn run_archiver_with_stop_budget(
     .with_stop_flag(Arc::clone(&stop))
     .with_stop_budget(stop_budget);
     let (mut checkpoint, mut reader) = spawn_reader(stream, config.queue_records);
+    // The State File `checkpoint` belongs to. A reload that changes the source must not move the
+    // old source's checkpoint into the new source's file: this changes only with the reader.
+    let mut state_target = (config.state_file.clone(), config.state_format);
+    let mut reconnect_pending = false;
     let mut summary = ArchiverSummary::default();
     let mut interval_packets: u64 = 0;
     let start_now = TokioInstant::now();
@@ -746,8 +750,8 @@ pub async fn run_archiver_with_stop_budget(
                         if let Err(err) = flush_and_save_state(
                             &mut archives,
                             &checkpoint,
-                            config.state_file.as_deref(),
-                            config.state_format,
+                            state_target.0.as_deref(),
+                            state_target.1,
                         ) {
                             loop_err = Some(err);
                             break;
@@ -770,7 +774,11 @@ pub async fn run_archiver_with_stop_budget(
                             loop_err = Some(err);
                             break;
                         }
+                        if !endpoint_changed && !reconnect_pending {
+                            state_target = (config.state_file.clone(), config.state_format);
+                        }
                         if endpoint_changed {
+                            reconnect_pending = true;
                             // Let the old reader finish what it queued; the writer reconnects from
                             // the resulting checkpoint when `Queued::Stopped` arrives.
                             reader.stop.notify_one();
@@ -807,14 +815,14 @@ pub async fn run_archiver_with_stop_budget(
                         SyncMode::Periodic | SyncMode::Strict => flush_and_save_state(
                             &mut archives,
                             &checkpoint,
-                            config.state_file.as_deref(),
-                            config.state_format,
+                            state_target.0.as_deref(),
+                            state_target.1,
                         ),
                         SyncMode::Buffered => flush_buffered_and_save_state(
                             &mut archives,
                             &checkpoint,
-                            config.state_file.as_deref(),
-                            config.state_format,
+                            state_target.0.as_deref(),
+                            state_target.1,
                         ),
                     };
                     if let Err(err) = res {
@@ -840,8 +848,8 @@ pub async fn run_archiver_with_stop_budget(
                         if let Err(err) = flush_and_save_state(
                             &mut archives,
                             &checkpoint,
-                            config.state_file.as_deref(),
-                            config.state_format,
+                            state_target.0.as_deref(),
+                            state_target.1,
                         ) {
                             loop_err = Some(err);
                             break;
@@ -877,6 +885,8 @@ pub async fn run_archiver_with_stop_budget(
                                 summary.backfill_events +=
                                     reader.stats.backfill_events.load(Ordering::Relaxed);
                                 (checkpoint, reader) = spawn_reader(new_stream, config.queue_records);
+                                state_target = (config.state_file.clone(), config.state_format);
+                                reconnect_pending = false;
                             }
                             Some(Err(err)) => {
                                 loop_err = Some(err);
@@ -899,7 +909,7 @@ pub async fn run_archiver_with_stop_budget(
                             last_checkpoint_at = now;
                         }
                         last_packet_at = now;
-                        if config.state_file.is_some() {
+                        if state_target.0.is_some() {
                             has_uncheckpointed_data = true;
                         }
 
@@ -937,7 +947,7 @@ pub async fn run_archiver_with_stop_budget(
                             checkpoint.progress.insert(entry.station_id.clone(), entry);
                         }
 
-                        if config.state_file.is_some() && config.state_interval > 0 {
+                        if state_target.0.is_some() && config.state_interval > 0 {
                             interval_packets += 1;
                             if interval_packets >= config.state_interval {
                                 interval_packets = 0;
@@ -946,8 +956,8 @@ pub async fn run_archiver_with_stop_budget(
                                         if let Err(err) = flush_and_save_state(
                                             &mut archives,
                                             &checkpoint,
-                                            config.state_file.as_deref(),
-                                            config.state_format,
+                                            state_target.0.as_deref(),
+                                            state_target.1,
                                         ) {
                                             loop_err = Some(err);
                                             break;
@@ -959,8 +969,8 @@ pub async fn run_archiver_with_stop_budget(
                                         if let Err(err) = flush_buffered_and_save_state(
                                             &mut archives,
                                             &checkpoint,
-                                            config.state_file.as_deref(),
-                                            config.state_format,
+                                            state_target.0.as_deref(),
+                                            state_target.1,
                                         ) {
                                             loop_err = Some(err);
                                             break;
@@ -977,8 +987,8 @@ pub async fn run_archiver_with_stop_budget(
                                             if let Err(err) = flush_and_save_state(
                                                 &mut archives,
                                                 &checkpoint,
-                                                config.state_file.as_deref(),
-                                                config.state_format,
+                                                state_target.0.as_deref(),
+                                                state_target.1,
                                             ) {
                                                 loop_err = Some(err);
                                                 break;
@@ -1008,8 +1018,8 @@ pub async fn run_archiver_with_stop_budget(
     // per fd), so the State File must not advance past records that may be lost.
     let state_res: Result<(), CrustArcError> =
         if shutdown_res.is_ok() && archives.may_save_state_on_exit(save_state_on_exit) {
-            if let Some(state_path) = config.state_file.as_deref() {
-                checkpoint.save(state_path, config.state_format)
+            if let Some(state_path) = state_target.0.as_deref() {
+                checkpoint.save(state_path, state_target.1)
             } else {
                 Ok(())
             }

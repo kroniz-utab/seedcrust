@@ -88,7 +88,7 @@ Versions before the segmented ring stored one `ring.bin` file. It is no longer r
 
 ## `crustarc` and `crust-watcher` on the same node
 
-With `source = "auto"` (`crustarc`) or `endpoint = "auto"` (a `crust-watcher` target), a loopback `seedlink_url`, and `seedcrust` installed and enabled in the same CrustComP root, both wait for that `seedcrust` and read its `shm://` ring. Start order does not matter. They fall back to SeedLink when the port accepts connections and no ring of a running `seedcrust` appears: at once if `seedcrust` runs with `shm.enabled = false`, after 10 seconds if it does not answer. While they wait, `crustcomp status` shows `degraded`.
+With `source = "auto"` (`crustarc`) or `endpoint = "auto"` (a `crust-watcher` target), a loopback `seedlink_url`, and `seedcrust` installed and enabled in the same CrustComP root, both wait for that `seedcrust` and read its `shm://` ring. Start order does not matter. They fall back to SeedLink when the port accepts connections and no ring mapped by a running `seedcrust` is found: at once if `seedcrust` runs with `shm.enabled = false`, after 10 seconds if it does not answer. While they wait, `crustcomp status` shows `degraded`. A ring file that the running `seedcrust` does not have mapped (`shm.path` changed, `shm://` switched off) is not read; neither is one when `/proc/<pid>/maps` cannot be read.
 
 **A tunnel, a port forward or another SeedLink server on loopback:** write the address explicitly (`source = "slink://127.0.0.1:18000"`, or the same as a target `endpoint`). An explicit address is always taken literally.
 

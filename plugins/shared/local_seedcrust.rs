@@ -4,9 +4,11 @@
 //! `RecordStream` picks `shm://` or SeedLink once, when it connects, and `crustcompd` starts the
 //! consumers before `seedcrust`. So the choice is made here, once `seedcrust` can be judged.
 
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
-use std::{fs, path::PathBuf};
 
 use crust_config::CrustRoot;
 use crust_plugin_sdk::{ControlRequest, log_structured, send_control_request_with_timeout};
@@ -83,9 +85,8 @@ impl LocalSeedcrust {
             })
     }
 
-    /// The running `seedcrust` answers on its control socket. It creates its ring (or removes an
-    /// old one) before it binds that socket, so from then on a ring file is not a leftover.
-    async fn answers(&self) -> bool {
+    /// The pid of the running `seedcrust`, when it answers on its control socket.
+    async fn pid(&self) -> Option<u32> {
         let socket = self.control_socket.clone();
         tokio::task::spawn_blocking(move || {
             send_control_request_with_timeout(
@@ -94,11 +95,34 @@ impl LocalSeedcrust {
                 &ControlRequest::Health,
                 PROBE_TIMEOUT,
             )
-            .is_ok()
+            .ok()
+            .map(|reply| reply.pid)
         })
         .await
-        .unwrap_or(false)
+        .ok()
+        .flatten()
     }
+}
+
+/// Whether process `pid` has the file now at `ring` mapped: it is then the ring that process
+/// writes. A leftover, after `shm.path` or `shm.enabled` changed, is not. `false` when that cannot
+/// be read, so an unproven ring is never used.
+fn maps_ring(pid: u32, ring: &Path) -> bool {
+    let (Ok(path), Ok(meta)) = (ring.canonicalize(), ring.metadata()) else {
+        return false;
+    };
+    let Ok(maps) = fs::read_to_string(format!("/proc/{pid}/maps")) else {
+        return false;
+    };
+    let inode = meta.ino().to_string();
+    maps.lines().any(|line| {
+        // address perms offset dev inode path
+        let mut fields = line.splitn(6, ' ');
+        fields.nth(4) == Some(inode.as_str())
+            && fields
+                .next()
+                .is_some_and(|p| Path::new(p.trim_start()) == path)
+    })
 }
 
 fn is_loopback(host: &str) -> bool {
@@ -140,9 +164,10 @@ pub async fn resolve(
     let mut accepting_since = None;
     let mut warn_at = Instant::now();
     loop {
-        let answers = local.answers().await;
-        let ring = shm_path.exists();
-        if answers && ring {
+        let pid = local.pid().await;
+        let answers = pid.is_some();
+        let ring = pid.is_some_and(|pid| maps_ring(pid, shm_path));
+        if ring {
             return endpoint;
         }
         if accepts(remote).await {
@@ -180,6 +205,7 @@ pub async fn resolve(
 #[allow(clippy::result_large_err)] // the SDK error type, only in the test server thread
 mod tests {
     use super::*;
+    use crust_ipc::ShmRingWriter;
     use crust_plugin_sdk::{PluginContext, PluginRuntime};
     use tempfile::TempDir;
     use tokio::net::TcpListener;
@@ -231,6 +257,10 @@ mod tests {
                 let _ = t.join();
             }
         })
+    }
+
+    fn create_ring(path: &Path) -> ShmRingWriter {
+        ShmRingWriter::create(path, 4, 512).expect("ring")
     }
 
     async fn now(endpoint: StreamEndpoint, local: Option<&LocalSeedcrust>) -> StreamEndpoint {
@@ -292,15 +322,24 @@ mod tests {
         // Port open, no ring yet: wait, then take the ring once seedcrust is up.
         waits(auto(ring.clone(), "127.0.0.1", port), &local).await;
         // A ring left by a stopped seedcrust: nobody answers, so it is not used.
-        fs::write(&ring, b"old").expect("ring");
+        drop(create_ring(&ring));
         waits(auto(ring.clone(), "127.0.0.1", 1), &local).await;
         let _control = start_control(&root);
+        // seedcrust runs but does not map this file (`shm.path` changed, or `shm://` switched
+        // off): the old ring is not read.
+        assert!(matches!(
+            now(auto(ring.clone(), "127.0.0.1", port), Some(&local)).await,
+            StreamEndpoint::SeedLink(_)
+        ));
+        // It writes this one. (The control server and the writer are this test process.)
+        let writer = create_ring(&ring);
         let endpoint = auto(ring.clone(), "127.0.0.1", port);
         assert_eq!(now(endpoint.clone(), Some(&local)).await, endpoint);
         // The ring is used even if the SeedLink port in the config is wrong.
         let wrong_port = auto(ring.clone(), "127.0.0.1", 1);
         assert_eq!(now(wrong_port.clone(), Some(&local)).await, wrong_port);
-        // seedcrust runs and has no ring (`shm://` off): SeedLink, without the grace period.
+        // seedcrust runs and has no ring at all: SeedLink, without the grace period.
+        drop(writer);
         fs::remove_file(&ring).expect("remove ring");
         assert!(matches!(
             now(auto(ring, "127.0.0.1", port), Some(&local)).await,

@@ -1,13 +1,16 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-//! The wait for a local `seedcrust` must not hold back a reload or a stop.
+//! Reload and stop while `crustarc` waits for its source, initially or on a reconnect.
 
 use std::fs;
 use std::sync::Arc;
 use std::time::Duration;
 
 use crust_config::CrustRoot;
+use crust_ipc::ShmRingWriter;
+use crust_mseed::{Encoding, NsTime, PackOptions, SampleSlice, SourceId, pack_v2};
 use crust_plugin_sdk::PluginContext;
+use crust_recordstream::WaveformEnvelope;
 use crustarc::config::ArchiverRunConfig;
 use crustarc::local_seedcrust::waiting_reason;
 use crustarc::stream::{DaemonControlEvent, run_archiver};
@@ -105,4 +108,73 @@ async fn a_stop_ends_the_wait() {
         .expect("stops while waiting")
         .expect("join")
         .expect("clean stop");
+}
+
+#[tokio::test]
+async fn a_reload_during_a_reconnect_keeps_each_checkpoint_in_its_own_state_file() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = CrustRoot::from_path(dir.path()).expect("root");
+    crust_config::init_root(&root).expect("init");
+    fs::create_dir_all(root.etc_dir().join("plugins")).expect("config dir");
+    let ring = dir.path().join("a.shm");
+    let mut writer = ShmRingWriter::create(&ring, 8, 2048).expect("ring");
+    let toml = |source: &str, state: &str| {
+        format!(
+            "source = \"{source}\"\nseedlink_url = \"slink://127.0.0.1:1\"\nstate_file = \"{}\"\n\
+             idle_flush_secs = 1\nretention_days = 0\n",
+            dir.path().join(state).display()
+        )
+    };
+    let (tx, rx) = mpsc::unbounded_channel();
+    let shutdown = Arc::new(Notify::new());
+    let task = tokio::spawn(run_archiver(
+        config(
+            &root,
+            &toml(&format!("shm://{}", ring.display()), "a.state"),
+        ),
+        Some(rx),
+        Arc::clone(&shutdown),
+    ));
+
+    let sid = SourceId::from_nslc("XX", "STA", "00", "BHZ").expect("sid");
+    let start = NsTime::from_ymd_hms_ns(2024, 6, 15, 12, 0, 0, 0).expect("time");
+    let mut opts = PackOptions::new(sid, start, 100.0);
+    opts.encoding = Encoding::Int32;
+    opts.record_len = 512;
+    let (mut records, _) = pack_v2(&opts, SampleSlice::I32(&[1, 2, 3, 4])).expect("pack");
+    let frame = WaveformEnvelope::from_mseed_record(7, records.remove(0))
+        .expect("envelope")
+        .to_ipc_frame()
+        .expect("frame");
+    writer.write_frame(&frame).expect("publish");
+    let old = dir.path().join("a.state");
+    tokio::time::timeout(SOON, async {
+        while !old.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("checkpoint of the first source");
+    let saved = fs::read_to_string(&old).expect("state");
+
+    // Two reloads to sources that are down: the first starts the reconnect, the second arrives
+    // while it waits.
+    for (port, state) in [(1, "b.state"), (2, "c.state")] {
+        let next = config(&root, &toml(&format!("slink://127.0.0.1:{port}"), state));
+        tx.send(DaemonControlEvent::Reload(Box::new(next)))
+            .expect("reload");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    shutdown.notify_one();
+    tokio::time::timeout(SOON, task)
+        .await
+        .expect("stops")
+        .expect("join")
+        .expect("clean stop");
+
+    assert!(!dir.path().join("b.state").exists());
+    assert!(!dir.path().join("c.state").exists());
+    let after = fs::read_to_string(&old).expect("state");
+    assert_eq!(after, saved);
+    assert!(after.contains("XX_STA"), "{after}");
 }
