@@ -70,6 +70,9 @@ fn build_archiver_cfg(
     }
 }
 
+// The mocks number a connection when it sends HELLO, not on accept: local port scanners
+// connect to new listeners and send `GET /`, which is not an archiver connection.
+
 #[tokio::test]
 async fn issue72_run_archiver_preserves_seedlink_backoff_across_maintenance_ticks() {
     let dir = TempDir::new().unwrap();
@@ -92,19 +95,15 @@ async fn issue72_run_archiver_preserves_seedlink_backoff_across_maintenance_tick
 
     let srv = tokio::spawn(async move {
         while let Ok((mut tcp, _)) = listener.accept().await {
-            let conn_idx = conns_bg.fetch_add(1, Ordering::SeqCst) + 1;
-            if conn_idx == 2 {
-                let mut guard = reconnect_bg.lock().await;
-                if guard.is_none() {
-                    *guard = Some(TokioInstant::now());
-                }
-            }
+            let conns_bg = Arc::clone(&conns_bg);
             let r1 = r1.clone();
             let r2 = r2.clone();
             let disconnect_bg = Arc::clone(&disconnect_bg);
+            let reconnect_bg = Arc::clone(&reconnect_bg);
             let done_bg = Arc::clone(&done_bg);
 
             tokio::spawn(async move {
+                let mut conn_idx = 0;
                 let mut session = ServerSession::new(false).with_single_station("XX_TEST");
                 let mut buf = Vec::new();
                 let mut tmp = [0u8; 2048];
@@ -117,6 +116,13 @@ async fn issue72_run_archiver_preserves_seedlink_backoff_across_maintenance_tick
                         for act in session.handle_command(&line) {
                             match act {
                                 ServerAction::SendHello => {
+                                    conn_idx = conns_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                                    if conn_idx == 2 {
+                                        reconnect_bg
+                                            .lock()
+                                            .await
+                                            .get_or_insert_with(TokioInstant::now);
+                                    }
                                     let hello = HelloResponse {
                                         software: "SeedLink v4.0 (mock)".into(),
                                         organization: "Test".into(),
@@ -256,13 +262,14 @@ async fn issue72_run_archiver_completes_slow_multi_station_reconnect_handshake_o
 
     let srv = tokio::spawn(async move {
         while let Ok((mut tcp, _)) = listener.accept().await {
-            let conn_idx = conns_bg.fetch_add(1, Ordering::SeqCst) + 1;
+            let conns_bg = Arc::clone(&conns_bg);
             let r1 = r1.clone();
             let r2 = r2.clone();
             let aborted_bg = Arc::clone(&aborted_bg);
             let done_bg = Arc::clone(&done_bg);
 
             tokio::spawn(async move {
+                let mut conn_idx = 0;
                 let mut session = ServerSession::new(false);
                 let mut buf = Vec::new();
                 let mut tmp = [0u8; 2048];
@@ -277,6 +284,7 @@ async fn issue72_run_archiver_completes_slow_multi_station_reconnect_handshake_o
                         for act in session.handle_command(&line) {
                             match act {
                                 ServerAction::SendHello => {
+                                    conn_idx = conns_bg.fetch_add(1, Ordering::SeqCst) + 1;
                                     if conn_idx >= 2 {
                                         tokio::time::sleep(Duration::from_millis(40)).await;
                                     }
@@ -437,13 +445,14 @@ async fn issue72_run_archiver_triggers_io_timeout_on_stalled_seedlink_and_shm_ba
 
         let srv = tokio::spawn(async move {
             while let Ok((mut tcp, _)) = listener.accept().await {
-                let conn_idx = conns_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                let conns_bg = Arc::clone(&conns_bg);
                 let r1 = r1.clone();
                 let r2 = r2.clone();
                 let hold_bg = Arc::clone(&hold_bg);
                 let done_bg = Arc::clone(&done_bg);
 
                 tokio::spawn(async move {
+                    let mut conn_idx = 0;
                     let mut session = ServerSession::new(false).with_single_station("XX_TEST");
                     let mut buf = Vec::new();
                     let mut tmp = [0u8; 2048];
@@ -456,6 +465,7 @@ async fn issue72_run_archiver_triggers_io_timeout_on_stalled_seedlink_and_shm_ba
                             for act in session.handle_command(&line) {
                                 match act {
                                     ServerAction::SendHello => {
+                                        conn_idx = conns_bg.fetch_add(1, Ordering::SeqCst) + 1;
                                         let hello = HelloResponse {
                                             software: "SeedLink v4.0 (stalled mock)".into(),
                                             organization: "Test".into(),
@@ -612,12 +622,13 @@ async fn issue72_run_archiver_triggers_io_timeout_on_stalled_seedlink_and_shm_ba
 
         let srv = tokio::spawn(async move {
             while let Ok((mut tcp, _)) = listener.accept().await {
-                let conn_idx = conns_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                let conns_bg = Arc::clone(&conns_bg);
                 let stored = stored.clone();
                 let hold_bg = Arc::clone(&hold_bg);
                 let done_bg = Arc::clone(&done_bg);
 
                 tokio::spawn(async move {
+                    let mut conn_idx = 0;
                     let mut session = ServerSession::new(false).with_single_station("XX_TEST");
                     let mut buf = Vec::new();
                     let mut tmp = [0u8; 2048];
@@ -630,6 +641,7 @@ async fn issue72_run_archiver_triggers_io_timeout_on_stalled_seedlink_and_shm_ba
                             for act in session.handle_command(&line) {
                                 match act {
                                     ServerAction::SendHello => {
+                                        conn_idx = conns_bg.fetch_add(1, Ordering::SeqCst) + 1;
                                         let hello = HelloResponse {
                                             software: "SeedLink v4.0 (stalled backfill mock)"
                                                 .into(),

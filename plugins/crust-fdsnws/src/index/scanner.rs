@@ -648,9 +648,10 @@ pub(crate) async fn plan_single_file(
         && state.file.size_bytes > 0
     {
         let start_offset = state.file.size_bytes as u64;
+        let stat_len = meta.size_bytes as u64;
         let path_owned = abs_path.to_path_buf();
         let parsed_tail = tokio::task::spawn_blocking(move || {
-            parse_mseed_records_from_offset(&path_owned, start_offset)
+            parse_mseed_records_from_offset(&path_owned, start_offset, stat_len)
         })
         .await
         .map_err(|e| IndexError::Io(std::io::Error::other(format!("scanner join error: {e}"))))?;
@@ -678,12 +679,12 @@ pub(crate) async fn plan_single_file(
 
     // Full scan fallback (new file, shrunk/truncated file, rotated inode, or rewritten tail).
     let path_owned = abs_path.to_path_buf();
-    let parsed =
-        tokio::task::spawn_blocking(move || parse_mseed_records_from_offset(&path_owned, 0))
-            .await
-            .map_err(|e| {
-                IndexError::Io(std::io::Error::other(format!("scanner join error: {e}")))
-            })?;
+    let stat_len = meta.size_bytes as u64;
+    let parsed = tokio::task::spawn_blocking(move || {
+        parse_mseed_records_from_offset(&path_owned, 0, stat_len)
+    })
+    .await
+    .map_err(|e| IndexError::Io(std::io::Error::other(format!("scanner join error: {e}"))))?;
     let full = match parsed {
         // Purged between metadata() and open(): gone, not a reason to abort the root's sweep.
         Err(IndexError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -863,12 +864,16 @@ fn is_partial_v2_header_prefix(buf: &[u8]) -> bool {
         && matches!(buf[6], b'D' | b'R' | b'Q' | b'M' | b' ')
 }
 
+/// Reads no further than `stat_len`, the size taken together with the mtime that gets stored:
+/// a record appended since would give the row a newer size than its mtime, and the next event
+/// would then reindex the whole file.
 fn parse_mseed_records_from_offset(
     path: &Path,
     start_offset: u64,
+    stat_len: u64,
 ) -> Result<ParseResult, IndexError> {
     let mut file = File::open(path)?;
-    let file_len = file.metadata()?.len();
+    let file_len = file.metadata()?.len().min(stat_len);
     if start_offset >= file_len {
         return Ok(ParseResult {
             records: Vec::new(),
@@ -878,6 +883,7 @@ fn parse_mseed_records_from_offset(
         });
     }
     file.seek(SeekFrom::Start(start_offset))?;
+    let mut file = file.take(file_len - start_offset);
 
     let mut records = Vec::new();
     let mut buf = Vec::with_capacity(READ_CHUNK_BYTES);
@@ -1304,6 +1310,25 @@ fn current_utc_ns() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_record_appended_after_the_stat_is_left_for_the_next_event() {
+        use crust_mseed::{Encoding, NsTime, PackOptions, SampleSlice, SourceId, pack_v2};
+        let sid = SourceId::from_nslc("IU", "ANMO", "00", "BHZ").unwrap();
+        let start = NsTime::parse_str("2024-02-01T00:00:00Z").unwrap();
+        let mut opts = PackOptions::new(sid, start, 10.0);
+        opts.encoding = Encoding::Int32;
+        opts.record_len = 512;
+        let (recs, _) = pack_v2(&opts, SampleSlice::I32(&[1; 50])).unwrap();
+        let record = recs.concat();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("file");
+        std::fs::write(&path, [&record[..], &record[..]].concat()).unwrap();
+
+        // The file held one record when it was stat'ed.
+        let parsed = parse_mseed_records_from_offset(&path, 0, 512).unwrap();
+        assert_eq!((parsed.records.len(), parsed.end_offset), (1, 512));
+    }
 
     #[test]
     fn jitter_tolerance_matches_half_sample_period() {

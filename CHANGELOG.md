@@ -35,4 +35,5 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `crust-fdsnws`: a record appended while a file was being indexed no longer causes a second, full reindex of that file and a reload of the availability snapshot.
 - `crustarc`: a write that fails part way (full disk) no longer leaves a torn or doubled record; the file is cut back to its previous length. If the cut fails too, it is tried again before the next append to that file, which is refused until it works; this protection lasts only as long as the process runs. The State File does not advance past a failed write.
