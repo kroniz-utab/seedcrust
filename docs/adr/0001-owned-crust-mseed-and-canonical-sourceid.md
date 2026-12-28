@@ -4,7 +4,7 @@ status: accepted
 
 # Owned Pure-Rust `crust-mseed` and Canonical `SourceId`
 
-We build an owned, clean-room, `#![forbid(unsafe_code)]`, Apache-2.0 `crust-mseed` crate by translating EarthScope `libmseed 3.1.11` algorithms into Rust and proving bit-for-bit parity against the local read-only `libmseed 3.1.11` C oracle via `$rust-anything`, rather than depending on `miniseed-rs` or linking C `libmseed` via FFI.
+We build an owned, `#![forbid(unsafe_code)]`, Apache-2.0 `crust-mseed` crate by translating EarthScope `libmseed 3.1.11` algorithms into Rust and proving bit-for-bit parity against the local read-only `libmseed 3.1.11` C oracle via `$rust-anything`, rather than depending on `miniseed-rs` or linking C `libmseed` via FFI.
 
 ## Considered Options
 
