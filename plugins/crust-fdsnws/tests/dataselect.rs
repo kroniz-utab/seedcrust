@@ -1272,159 +1272,70 @@ fn make_v3_record_with_pub_version(
 }
 
 #[tokio::test]
-async fn dataselect_seiscomp_test_dataselect_py_parity() {
+async fn dataselect_cuts_times_and_guards_restricted_channels_on_get_and_post() {
     let dir = TempDir::new().unwrap();
     let archive_dir = dir.path().join("archive");
-
-    // Port SeisComP/main@v7 test-dataselect.py scenario:
-    // AM.R187C.00.EHZ (open) and AM.R0F05.00.EHZ (restricted) on 2019-08-02 (jday 214)
-    let t_open_1 = NsTime::parse_str("2019-08-02T18:00:00Z").unwrap();
-    let t_open_2 = NsTime::parse_str("2019-08-02T18:00:30Z").unwrap();
-    let t_open_3 = NsTime::parse_str("2019-08-02T18:00:50Z").unwrap();
-    let mut open_bytes = Vec::new();
-    open_bytes.extend_from_slice(&make_v2_records_with_offset(
-        "AM", "R187C", "00", "EHZ", 'D', t_open_1, 1.0, 20, 100,
-    ));
-    open_bytes.extend_from_slice(&make_v2_records_with_offset(
-        "AM", "R187C", "00", "EHZ", 'D', t_open_2, 1.0, 10, 200,
-    ));
-    open_bytes.extend_from_slice(&make_v2_records_with_offset(
-        "AM", "R187C", "00", "EHZ", 'D', t_open_3, 1.0, 10, 300,
-    ));
-    write_sds_file(
-        &archive_dir,
-        "AM",
-        "R187C",
-        "00",
-        "EHZ",
-        "2019",
-        "214",
-        &open_bytes,
-    );
-
-    let t_priv = NsTime::parse_str("2019-08-02T12:00:00Z").unwrap();
-    let priv_bytes =
-        make_v2_records_with_offset("AM", "R0F05", "00", "EHZ", 'D', t_priv, 1.0, 30, 900);
-    write_sds_file(
-        &archive_dir,
-        "AM",
-        "R0F05",
-        "00",
-        "EHZ",
-        "2019",
-        "214",
-        &priv_bytes,
-    );
-
+    // 600 samples at 1 Hz from 10:00:00 on day 125 of 2023, one open and one restricted station.
+    let start = NsTime::parse_str("2023-05-05T10:00:00Z").unwrap();
+    for (net, sta, base) in [("QQ", "OPEN1", 0), ("QQ", "SHUT1", 10_000)] {
+        let records = make_v2_records_with_offset(net, sta, "", "HHZ", 'D', start, 1.0, 600, base);
+        write_sds_file(&archive_dir, net, sta, "", "HHZ", "2023", "125", &records);
+    }
+    let secret = "cuts-jwt-secret-key-0123456789abcdef";
     let mut cfg = FdsnwsConfig::default();
     cfg.realtime.enabled = false;
-    cfg.auth.digest_realm = "fdsnws".to_string();
-    cfg.auth.digest_algorithm = DigestAlgorithm::Sha256;
-    cfg.auth.restricted_stations = vec!["AM.R0F05".to_string()];
-    cfg.auth.users = vec![UserPassEntry {
-        username: "sysop".to_string(),
-        password_hash: format_digest_ha1_entry(
-            DigestAlgorithm::Sha256,
-            "sysop",
-            "fdsnws",
-            "sysop-secret",
-        ),
-        allow_stations: vec!["AM.R0F05".to_string()],
-    }];
-
+    cfg.auth.restricted_stations = vec!["QQ.SHUT1".to_string()];
+    cfg.auth.jwt_hs256_secret = secret.to_string();
     let (state, _) = setup_indexed_state(&dir, cfg).await;
     let app = build_router(state, ListenerContext::default());
-
-    // 1. Unauthenticated /query?station=R0F05 -> 403 text/plain
-    let resp_403 = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/fdsnws/dataselect/1/query?station=R0F05")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp_403.status(), StatusCode::FORBIDDEN);
-    assert_eq!(
-        resp_403.headers().get(CONTENT_TYPE).unwrap(),
-        "text/plain; charset=utf-8"
-    );
-
-    // 2. Mixed open + restricted ?channel=EHZ -> 200 serving open AM.R187C ONLY
-    let resp_mixed = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/fdsnws/dataselect/1/query?channel=EHZ")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp_mixed.status(), StatusCode::OK);
-    assert_eq!(
-        resp_mixed.headers().get(CONTENT_TYPE).unwrap(),
-        "application/vnd.fdsn.mseed"
-    );
-    let mixed_recs = parse_all_mseed_records(&read_body_bytes(resp_mixed.into_body()).await);
-    assert_eq!(mixed_recs.len(), 3);
-    assert!(mixed_recs.iter().all(|r| r.1 == "FDSN:AM_R187C_00_E_H_Z"));
-
-    // 3. Windowed AM.R187C query
-    let resp_win = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/fdsnws/dataselect/1/query?net=AM&sta=R187C&loc=00&cha=EHZ&starttime=2019-08-02T18:00:30&endtime=2019-08-02T18:00:40")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp_win.status(), StatusCode::OK);
-    let win_recs = parse_all_mseed_records(&read_body_bytes(resp_win.into_body()).await);
-    assert_eq!(win_recs.len(), 1);
-    assert_eq!(win_recs[0].5[0], 200);
-
-    // 4. Digest /queryauth for restricted AM.R0F05
-    let uri_auth =
-        "/fdsnws/dataselect/1/queryauth?network=AM&station=R0F05&starttime=2019-08-02T12:00:00";
-    let chal = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri(uri_auth)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(chal.status(), StatusCode::UNAUTHORIZED);
-    let www = chal
-        .headers()
-        .get(WWW_AUTHENTICATE)
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
         .unwrap()
-        .to_str()
-        .unwrap()
-        .to_string();
-    let digest_hdr = build_digest_auth_header(&www, "sysop", "sysop-secret", "GET", uri_auth);
-    let resp_auth = app
-        .oneshot(
-            Request::builder()
-                .uri(uri_auth)
-                .header(AUTHORIZATION, digest_hdr)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp_auth.status(), StatusCode::OK);
-    let auth_recs = parse_all_mseed_records(&read_body_bytes(resp_auth.into_body()).await);
-    assert_eq!(auth_recs.len(), 1);
-    assert_eq!(auth_recs[0].1, "FDSN:AM_R0F05_00_E_H_Z");
-    assert_eq!(auth_recs[0].5[0], 900);
+        .as_secs();
+    let token = sign_hs256_jwt(secret, "reader@example.org", &["QQ.SHUT1"], now + 600);
+
+    let window = "starttime=2023-05-05T10:02:00&endtime=2023-05-05T10:04:00";
+    let line = |sta: &str| format!("QQ {sta} -- HHZ 2023-05-05T10:02:00 2023-05-05T10:04:00\n");
+    for (sta, base, restricted) in [("OPEN1", 0, false), ("SHUT1", 10_000, true)] {
+        for post in [false, true] {
+            for authenticated in [false, true] {
+                let route = if authenticated { "queryauth" } else { "query" };
+                let mut request = Request::builder();
+                let body = if post {
+                    request = request
+                        .method(Method::POST)
+                        .uri(format!("/fdsnws/dataselect/1/{route}"));
+                    Body::from(line(sta))
+                } else {
+                    request = request.uri(format!(
+                        "/fdsnws/dataselect/1/{route}?net=QQ&sta={sta}&loc=--&cha=HHZ&{window}"
+                    ));
+                    Body::empty()
+                };
+                if authenticated {
+                    request = request.header(AUTHORIZATION, format!("Bearer {token}"));
+                }
+                let response = app
+                    .clone()
+                    .oneshot(request.body(body).unwrap())
+                    .await
+                    .unwrap();
+                let case = format!("{sta} post={post} auth={authenticated}");
+                if restricted && !authenticated {
+                    assert_eq!(response.status(), StatusCode::FORBIDDEN, "{case}");
+                    continue;
+                }
+                assert_eq!(response.status(), StatusCode::OK, "{case}");
+                let records = parse_all_mseed_records(&read_body_bytes(response.into_body()).await);
+                let samples: Vec<i32> = records.iter().flat_map(|r| r.5.clone()).collect();
+                // Records may be whole or trimmed, but must cover the window and be a small
+                // part of the file.
+                assert!(samples.contains(&(base + 120)), "{case}");
+                assert!(samples.contains(&(base + 239)), "{case}");
+                assert!(samples.len() < 600, "{case}: {}", samples.len());
+            }
+        }
+    }
 }
 
 #[tokio::test]

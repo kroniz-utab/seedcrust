@@ -2,10 +2,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::ThresholdsConfig;
 
-/// Large finite sentinel matching `slmon2.py` (`10**9`) when `last_data` is absent.
-pub const MISSING_LATENCY_SECS: f64 = 1_000_000_000.0;
+/// Latency used to rank a stream without `last_data`: worse than any real one.
+pub const MISSING_LATENCY_SECS: f64 = f64::INFINITY;
 
-/// Channel-band priority group matching `slmon2.py` (`HH > BH > SH > EH > LH > other`).
+/// Channel-band priority group (`HH > BH > SH > EH > LH > other`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ChannelBand {
     Hh = 0,
@@ -69,74 +69,6 @@ impl StatusSeverity {
     pub const fn metric_value(self) -> u8 {
         self as u8
     }
-}
-
-/// The 12 ordered `slmon2.py` `STATUS_STYLES` names (`0..=11`).
-pub const SLMON_STATUS_NAMES: [&str; 12] = [
-    "good",
-    "delayed",
-    "long-delayed",
-    "very-delayed",
-    "hour-delayed",
-    "warning",
-    "critical",
-    "day-delayed",
-    "multi-day",
-    "three-day",
-    "four-day",
-    "unavailable",
-];
-
-const STANDARD_CUTOFFS: [f64; 11] = [
-    60.0,      // > 1 min -> delayed (1)
-    600.0,     // > 10 min -> long-delayed (2)
-    1_800.0,   // > 30 min -> very-delayed (3)
-    3_600.0,   // > 1 hour -> hour-delayed (4)
-    7_200.0,   // > 2 hours -> warning (5)
-    21_600.0,  // > 6 hours -> critical (6)
-    86_400.0,  // > 1 day -> day-delayed (7)
-    172_800.0, // > 2 days -> multi-day (8)
-    259_200.0, // > 3 days -> three-day (9)
-    345_600.0, // > 4 days -> four-day (10)
-    432_000.0, // > 5 days -> unavailable (11)
-];
-
-const LH_CUTOFFS: [f64; 11] = [
-    1_800.0,   // > 30 min -> delayed (1)
-    3_600.0,   // > 1 hour -> long-delayed (2)
-    10_800.0,  // > 3 hours -> very-delayed (3)
-    21_600.0,  // > 6 hours -> hour-delayed (4)
-    43_200.0,  // > 12 hours -> warning (5)
-    86_400.0,  // > 1 day -> critical (6)
-    259_200.0, // > 3 days -> day-delayed (7)
-    345_600.0, // > 4 days -> multi-day (8)
-    432_000.0, // > 5 days -> three-day (9)
-    518_400.0, // > 6 days -> four-day (10)
-    604_800.0, // > 7 days -> unavailable (11)
-];
-
-/// Map latency in seconds and channel band to the `slmon2.py` tier (`0..=11`).
-pub fn slmon_tier(data_latency_secs: Option<f64>, band: ChannelBand) -> u8 {
-    let seconds = data_latency_secs.unwrap_or(MISSING_LATENCY_SECS);
-    let cutoffs = if band == ChannelBand::Lh {
-        &LH_CUTOFFS
-    } else {
-        &STANDARD_CUTOFFS
-    };
-    for (idx, &cutoff) in cutoffs.iter().enumerate().rev() {
-        if seconds > cutoff {
-            return (idx + 1) as u8;
-        }
-    }
-    0
-}
-
-/// Return the canonical `slmon2.py` status string for tier `0..=11`.
-pub fn slmon_status_name(tier: u8) -> &'static str {
-    SLMON_STATUS_NAMES
-        .get(usize::from(tier))
-        .copied()
-        .unwrap_or("unavailable")
 }
 
 /// Classify latency into `ok` / `warn` / `critical` / `offline` using per-band config thresholds.
@@ -204,15 +136,13 @@ pub struct StationRollup {
     pub primary_band: Option<ChannelBand>,
     pub latencies: LatencyTriple,
     pub status: StatusSeverity,
-    pub slmon_tier: u8,
-    pub slmon_status: &'static str,
 }
 
 /// Compute `Station Rollup` from a station's streams.
 ///
 /// Selects the highest-priority non-empty [`ChannelBand`] (`HH > BH > SH > EH > LH > other`),
 /// then picks the worst stream (maximum `data_latency_secs`, with missing `last_data` treated as
-/// `MISSING_LATENCY_SECS`) in that band, matching `slmon2.py` `StatusDict.to_json`.
+/// `MISSING_LATENCY_SECS`) in that band.
 pub fn rollup_station(
     streams: &[StreamRollupInput],
     thresholds: &ThresholdsConfig,
@@ -223,8 +153,6 @@ pub fn rollup_station(
             primary_band: None,
             latencies: LatencyTriple::default(),
             status: StatusSeverity::Offline,
-            slmon_tier: 11,
-            slmon_status: slmon_status_name(11),
         };
     };
 
@@ -241,14 +169,43 @@ pub fn rollup_station(
     });
 
     let latencies = worst.map(|w| w.latencies).unwrap_or_default();
-    let tier = slmon_tier(latencies.data_latency_secs, band);
     let status = classify_severity(latencies.data_latency_secs, band, thresholds);
 
     StationRollup {
         primary_band: Some(band),
         latencies,
         status,
-        slmon_tier: tier,
-        slmon_status: slmon_status_name(tier),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_limits_and_never_delivered_stream() {
+        let limits = ThresholdsConfig::default();
+        let at = |secs, band| classify_severity(Some(secs), band, &limits).as_str();
+        for (band, warn, critical, offline) in [
+            (ChannelBand::Bh, 300.0, 3_600.0, 86_400.0),
+            (ChannelBand::Lh, 3_600.0, 21_600.0, 172_800.0),
+        ] {
+            assert_eq!(at(warn, band), "ok");
+            assert_eq!(at(warn + 1.0, band), "warn");
+            assert_eq!(at(critical + 1.0, band), "critical");
+            assert_eq!(at(offline + 1.0, band), "offline");
+        }
+
+        let stream = |data_latency_secs| StreamRollupInput {
+            band: ChannelBand::Bh,
+            latencies: LatencyTriple {
+                data_latency_secs,
+                ..LatencyTriple::default()
+            },
+        };
+        // Older than any finite sentinel such as 1e9 s.
+        let rollup = rollup_station(&[stream(None), stream(Some(2e9))], &limits);
+        assert_eq!(rollup.latencies.data_latency_secs, None);
+        assert_eq!(rollup.status, StatusSeverity::Offline);
     }
 }

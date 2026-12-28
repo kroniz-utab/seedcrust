@@ -528,7 +528,7 @@ async fn event_query_supports_geo_box_antimeridian_radial_depth_magnitude_and_ev
     assert!(!depth_text.contains("ev-untyped"));
 
     // 5. eventtype expansion & validation:
-    // "induced or triggered event" expands to "induced earthquake"
+    // Only QuakeML 1.2 names filter: no synonym such as "induced earthquake" is added.
     let resp = app
         .clone()
         .oneshot(
@@ -541,7 +541,7 @@ async fn event_query_supports_geo_box_antimeridian_radial_depth_magnitude_and_ev
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let et_text = read_body_string(resp.into_body()).await;
-    assert!(et_text.contains("ev-anti-east"));
+    assert!(!et_text.contains("ev-anti-east"));
     assert!(et_text.contains("ev-untyped"));
     assert!(!et_text.contains("ev-jp-1"));
 

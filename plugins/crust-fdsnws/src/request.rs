@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use axum::http::StatusCode;
 use crust_mseed::NsTime;
@@ -92,49 +92,33 @@ pub fn extract_exact_channel_literals<'a>(
     channels: impl IntoIterator<Item = Option<&'a ChannelFilter>>,
     getter: impl Fn(&ChannelFilter) -> Option<&[String]>,
 ) -> Option<Vec<String>> {
-    let mut out = Vec::new();
-    for cf_opt in channels {
-        let cf = cf_opt?;
-        let items = getter(cf)?;
-        if items.is_empty() {
-            return None;
-        }
-        for item in items {
-            if item.contains('*') || item.contains('?') {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
+    for channel in channels {
+        let codes = getter(channel?).filter(|codes| !codes.is_empty())?;
+        for code in codes {
+            if code.contains(['*', '?']) {
                 return None;
             }
-            if !out.contains(item) {
-                out.push(item.clone());
+            if seen.insert(code.clone()) {
+                out.push(code.clone());
             }
         }
     }
-    if out.is_empty() { None } else { Some(out) }
+    Some(out)
 }
 
 /// Match `value` against a list of validated FDSN wildcard patterns (`*`, `?`, and `--` for empty
 /// location codes when `test_empty` is `true`).
 pub fn match_glob_list(value: &str, patterns: Option<&[String]>, test_empty: bool) -> bool {
-    let Some(list) = patterns else {
+    let Some(patterns) = patterns.filter(|p| !p.is_empty()) else {
         return true;
     };
-    if list.is_empty() {
-        return true;
-    }
-    let normalized_empty = value.is_empty() || value == "--";
-    for pat in list {
-        if test_empty && normalized_empty && pat == "--" {
-            return true;
-        }
-        let target = if test_empty && value == "--" {
-            ""
-        } else {
-            value
-        };
-        if glob_match(target, pat) {
-            return true;
-        }
-    }
-    false
+    let blank = test_empty && (value.is_empty() || value == "--");
+    let value = if blank { "" } else { value };
+    patterns
+        .iter()
+        .any(|p| (blank && p == "--") || glob_match(value, p))
 }
 
 /// Temporal overlap and optional GET-only epoch boundary filter (`startbefore`/`startafter`/`endbefore`/`endafter`).
@@ -168,45 +152,19 @@ impl TimeFilter {
     /// Evaluate whether an epoch `[epoch_start, epoch_end]` satisfies both overlap (`start`/`end`)
     /// and strict window boundaries (`startbefore`/`startafter`/`endbefore`/`endafter`).
     ///
-    /// Matches SeisComP `RequestOptions.Time.match`: open-ended epochs (`epoch_end == None`)
+    /// Open-ended epochs (`epoch_end == None`)
     /// always satisfy `starttime` and `endafter`, and are excluded by `endbefore`.
     pub fn match_epoch(&self, epoch_start: NsTime, epoch_end: Option<NsTime>) -> bool {
-        let overlap_start = self
-            .start
-            .is_none_or(|s| epoch_end.is_none_or(|end| end >= s));
-        let overlap_end = self.end.is_none_or(|e| epoch_start <= e);
-        if !(overlap_start && overlap_end) {
-            return false;
-        }
-
-        if self.has_window_bounds() {
-            if let Some(sb) = self.start_before
-                && epoch_start >= sb
-            {
-                return false;
-            }
-            if let Some(sa) = self.start_after
-                && epoch_start <= sa
-            {
-                return false;
-            }
-            if let Some(eb) = self.end_before {
-                let Some(end) = epoch_end else {
-                    return false;
-                };
-                if end >= eb {
-                    return false;
-                }
-            }
-            if let Some(ea) = self.end_after
-                && let Some(end) = epoch_end
-                && end <= ea
-            {
-                return false;
-            }
-        }
-
-        true
+        // A missing epoch end means "lasts forever".
+        let ends = |test: &dyn Fn(NsTime) -> bool| epoch_end.is_none_or(test);
+        self.start.is_none_or(|t| ends(&|end| end >= t))
+            && self.end.is_none_or(|t| epoch_start <= t)
+            && self.start_before.is_none_or(|t| epoch_start < t)
+            && self.start_after.is_none_or(|t| epoch_start > t)
+            && self
+                .end_before
+                .is_none_or(|t| epoch_end.is_some_and(|end| end < t))
+            && self.end_after.is_none_or(|t| ends(&|end| end > t))
     }
 }
 
@@ -227,32 +185,14 @@ impl GeoBBox {
 
     /// Return `true` if `(lat, lon)` falls inside this bounding box.
     pub fn contains(&self, lat: f64, lon: f64) -> bool {
-        if let Some(min_lat) = self.min_lat
-            && lat < min_lat
-        {
-            return false;
-        }
-        if let Some(max_lat) = self.max_lat
-            && lat > max_lat
-        {
-            return false;
-        }
-        if self.crosses_antimeridian()
-            && let (Some(min_lon), Some(max_lon)) = (self.min_lon, self.max_lon)
-        {
-            return lon >= min_lon || lon <= max_lon;
-        }
-        if let Some(min_lon) = self.min_lon
-            && lon < min_lon
-        {
-            return false;
-        }
-        if let Some(max_lon) = self.max_lon
-            && lon > max_lon
-        {
-            return false;
-        }
-        true
+        let above = |min: Option<f64>, v: f64| min.is_none_or(|m| v >= m);
+        let below = |max: Option<f64>, v: f64| max.is_none_or(|m| v <= m);
+        let lon_ok = if self.crosses_antimeridian() {
+            above(self.min_lon, lon) || below(self.max_lon, lon)
+        } else {
+            above(self.min_lon, lon) && below(self.max_lon, lon)
+        };
+        above(self.min_lat, lat) && below(self.max_lat, lat) && lon_ok
     }
 }
 
@@ -268,77 +208,53 @@ pub struct GeoBCircle {
 impl GeoBCircle {
     /// Return `true` if `(lat, lon)` falls within `[min_radius, max_radius]` degrees of the center.
     pub fn contains(&self, lat: f64, lon: f64) -> bool {
-        let dist = haversine_distance_deg(self.lat, self.lon, lat, lon);
-        if let Some(min_r) = self.min_radius
-            && dist < min_r
-        {
-            return false;
-        }
-        if let Some(max_r) = self.max_radius
-            && dist > max_r
-        {
-            return false;
-        }
-        true
+        let d = haversine_distance_deg(self.lat, self.lon, lat, lon);
+        self.min_radius.is_none_or(|r| d >= r) && self.max_radius.is_none_or(|r| d <= r)
     }
 
     /// Compute a conservative outer [`GeoBBox`] enclosing this circle for SQL spatial pre-filtering.
-    ///
-    /// Properly clamps both poles independently (avoiding SeisComP's `lat == 0 && maxRad > 90` bug).
     pub fn outer_bbox(&self) -> GeoBBox {
-        let Some(max_rad) = self.max_radius else {
+        // Slack so that rounding never drops a point on the rim.
+        const SLACK: f64 = 1e-9;
+        let Some(radius) = self.max_radius.filter(|r| *r < 180.0) else {
             return GeoBBox::default();
         };
-        if max_rad >= 180.0 {
-            return GeoBBox::default();
+        let radius = radius + SLACK;
+        let min_lat = Some(self.lat - radius).filter(|v| *v > -90.0);
+        let max_lat = Some(self.lat + radius).filter(|v| *v < 90.0);
+        let mut bbox = GeoBBox {
+            min_lat,
+            max_lat,
+            ..GeoBBox::default()
+        };
+        if min_lat.is_some() && max_lat.is_some() {
+            // The meridian tangent to the circle meets the radius at a right angle, so
+            // sin(half width) = sin(radius) / cos(center latitude).
+            let ratio = radius.to_radians().sin() / self.lat.to_radians().cos();
+            let half = ratio.min(1.0).asin().to_degrees() + SLACK;
+            // +180 and -180 are one meridian: wrapping on equality keeps both inside.
+            let wrap = |lon: f64| match lon {
+                l if l >= 180.0 => l - 360.0,
+                l if l <= -180.0 => l + 360.0,
+                l => l,
+            };
+            bbox.min_lon = Some(wrap(self.lon - half));
+            bbox.max_lon = Some(wrap(self.lon + half));
         }
-
-        let raw_min_lat = self.lat - max_rad;
-        let raw_max_lat = self.lat + max_rad;
-        if raw_min_lat > -90.0 && raw_max_lat < 90.0 {
-            let ratio = (max_rad.to_radians().sin() / self.lat.to_radians().cos()).clamp(-1.0, 1.0);
-            let d_lon = ratio.asin().to_degrees();
-            let mut min_lon = self.lon - d_lon;
-            if min_lon < -180.0 {
-                min_lon += 360.0;
-            }
-            let mut max_lon = self.lon + d_lon;
-            if max_lon > 180.0 {
-                max_lon -= 360.0;
-            }
-            GeoBBox {
-                min_lat: Some(raw_min_lat),
-                max_lat: Some(raw_max_lat),
-                min_lon: Some(min_lon),
-                max_lon: Some(max_lon),
-            }
-        } else {
-            GeoBBox {
-                min_lat: (raw_min_lat > -90.0).then_some(raw_min_lat),
-                max_lat: (raw_max_lat < 90.0).then_some(raw_max_lat),
-                min_lon: None,
-                max_lon: None,
-            }
-        }
+        bbox
     }
 }
 
 /// Spherical great-circle angular distance in degrees (`[0.0, 180.0]`), numerically accurate
 /// from coincident points (`0.0`) through exact antipodes (`180.0`).
 pub fn haversine_distance_deg(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
-    let phi1 = lat1.to_radians();
-    let phi2 = lat2.to_radians();
-    let dlam = (lon2 - lon1).to_radians();
-
-    let (sin_p1, cos_p1) = phi1.sin_cos();
-    let (sin_p2, cos_p2) = phi2.sin_cos();
-    let (sin_dl, cos_dl) = dlam.sin_cos();
-
-    let x = cos_p2 * sin_dl;
-    let y = cos_p1 * sin_p2 - sin_p1 * cos_p2 * cos_dl;
-    let num = x.hypot(y);
-    let den = sin_p1 * sin_p2 + cos_p1 * cos_p2 * cos_dl;
-    num.atan2(den).to_degrees()
+    // The atan2 form stays accurate for coincident and antipodal points.
+    let (sin1, cos1) = lat1.to_radians().sin_cos();
+    let (sin2, cos2) = lat2.to_radians().sin_cos();
+    let (sin_dlon, cos_dlon) = (lon2 - lon1).to_radians().sin_cos();
+    let y = (cos2 * sin_dlon).hypot(cos1 * sin2 - sin1 * cos2 * cos_dlon);
+    let x = sin1 * sin2 + cos1 * cos2 * cos_dlon;
+    y.atan2(x).to_degrees()
 }
 
 /// Geographic selection (either rectangular [`GeoBBox`] or radial [`GeoBCircle`]).
@@ -412,47 +328,6 @@ pub struct RequestOptions {
     pub catalogs: Vec<String>,
 }
 
-const P_START: &[&str] = &["starttime", "start"];
-const P_END: &[&str] = &["endtime", "end"];
-const P_START_BEFORE: &[&str] = &["startbefore"];
-const P_START_AFTER: &[&str] = &["startafter"];
-const P_END_BEFORE: &[&str] = &["endbefore"];
-const P_END_AFTER: &[&str] = &["endafter"];
-const P_NET: &[&str] = &["network", "net"];
-const P_STA: &[&str] = &["station", "sta"];
-const P_LOC: &[&str] = &["location", "loc"];
-const P_CHA: &[&str] = &["channel", "cha"];
-const P_MIN_LAT: &[&str] = &["minlatitude", "minlat"];
-const P_MAX_LAT: &[&str] = &["maxlatitude", "maxlat"];
-const P_MIN_LON: &[&str] = &["minlongitude", "minlon"];
-const P_MAX_LON: &[&str] = &["maxlongitude", "maxlon"];
-const P_LAT: &[&str] = &["latitude", "lat"];
-const P_LON: &[&str] = &["longitude", "lon"];
-const P_MIN_RAD: &[&str] = &["minradius"];
-const P_MAX_RAD: &[&str] = &["maxradius"];
-const P_MIN_MAG: &[&str] = &["minmagnitude", "minmag"];
-const P_MAX_MAG: &[&str] = &["maxmagnitude", "maxmag"];
-const P_MAG_TYPE: &[&str] = &["magnitudetype", "magtype"];
-const P_MIN_DEPTH: &[&str] = &["mindepth"];
-const P_MAX_DEPTH: &[&str] = &["maxdepth"];
-const P_ALL_ORIGINS: &[&str] = &["includeallorigins", "allorigins"];
-const P_ALL_MAGS: &[&str] = &["includeallmagnitudes", "allmagnitudes", "allmags"];
-const P_ARRIVALS: &[&str] = &["includearrivals", "allarrivals"];
-
-const ALL_TIME_PARAMS: &[&str] = &[
-    "starttime",
-    "start",
-    "endtime",
-    "end",
-    "startbefore",
-    "startafter",
-    "endbefore",
-    "endafter",
-];
-const ALL_STREAM_PARAMS: &[&str] = &[
-    "network", "net", "station", "sta", "location", "loc", "channel", "cha",
-];
-
 impl RequestOptions {
     /// Parse an HTTP GET query string (without leading `?`) for `service`.
     pub fn parse_get(
@@ -460,25 +335,21 @@ impl RequestOptions {
         raw_query: &str,
         allowed_formats: &[&str],
     ) -> Result<Self, RequestError> {
-        let mut args: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        if !raw_query.is_empty() {
-            for pair in raw_query.split('&') {
-                if pair.is_empty() {
-                    continue;
-                }
-                let (raw_k, raw_v) = match pair.split_once('=') {
-                    Some((k, v)) => (k, v),
-                    None => (pair, ""),
-                };
-                let key = percent_decode(raw_k)?.to_ascii_lowercase();
-                let val = percent_decode(raw_v)?;
-                if !is_allowed_get_param(service, &key) {
-                    return Err(RequestError::BadRequest(format!("invalid param: {key}")));
-                }
-                args.entry(key).or_default().push(val);
-            }
+        let mut params = Params::default();
+        for pair in raw_query.split('&').filter(|p| !p.is_empty()) {
+            let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+            let name = percent_decode(name)?;
+            let (param, long) = Param::find(service, &name)
+                .ok_or_else(|| bad(format!("unknown parameter '{name}'")))?;
+            params.add(
+                service,
+                allowed_formats,
+                param,
+                long,
+                percent_decode(value)?,
+            )?;
         }
-        Self::from_args(service, &args, Vec::new(), allowed_formats, false)
+        params.build(service, allowed_formats)
     }
 
     /// Parse an HTTP POST `text/plain` body for `service` enforcing `limits`.
@@ -489,563 +360,55 @@ impl RequestOptions {
         allowed_formats: &[&str],
     ) -> Result<Self, RequestError> {
         if service == ServiceKind::Event {
-            return Err(RequestError::BadRequest(
-                "POST is not supported by fdsnws-event".to_string(),
-            ));
+            return Err(bad("POST is not supported by the event service"));
         }
         if body.len() > limits.max_post_body_bytes {
             return Err(RequestError::PayloadTooLarge(format!(
-                "POST request body exceeds maximum allowed size of {} bytes",
+                "POST body exceeds {} bytes",
                 limits.max_post_body_bytes
             )));
         }
-
-        let text = std::str::from_utf8(body)
-            .map_err(|_| RequestError::BadRequest("POST body is not valid UTF-8".to_string()))?;
-
-        let mut args: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        let mut streams: Vec<PostStreamSelection> = Vec::new();
-
-        for (idx, raw_line) in text.lines().enumerate() {
-            let line_no = idx + 1;
-            let line = raw_line.trim();
+        let text = std::str::from_utf8(body).map_err(|_| bad("POST body is not valid UTF-8"))?;
+        let mut params = Params::default();
+        let mut streams = Vec::new();
+        for (index, line) in text.lines().enumerate() {
+            let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-
-            if let Some((raw_key, raw_val)) = line.split_once('=') {
-                let key = raw_key.trim().to_ascii_lowercase();
-                let val = raw_val.trim().to_string();
-
-                if ALL_TIME_PARAMS.contains(&key.as_str()) {
-                    return Err(RequestError::BadRequest(format!(
-                        "time parameter '{key}' in line {line_no} is not allowed in POST request"
-                    )));
-                }
-                if ALL_STREAM_PARAMS.contains(&key.as_str()) {
-                    return Err(RequestError::BadRequest(format!(
-                        "stream parameter '{key}' in line {line_no} is not allowed in POST request"
-                    )));
-                }
-                if !is_allowed_post_param(service, &key) {
-                    return Err(RequestError::BadRequest(format!(
-                        "invalid parameter '{key}' in line {line_no}"
-                    )));
-                }
-                args.entry(key).or_default().push(val);
-                continue;
-            }
-
-            if streams.len() >= limits.dataselect_max_post_lines {
-                return Err(RequestError::PayloadTooLarge(format!(
-                    "POST stream selection exceeds maximum of {} lines",
-                    limits.dataselect_max_post_lines
-                )));
-            }
-
-            let toks: Vec<&str> = line.split_whitespace().collect();
-            if toks.len() != 5 && toks.len() != 6 {
-                return Err(RequestError::BadRequest(format!(
-                    "invalid number of stream components in line {line_no}: expected 5 or 6 tokens, got {}",
-                    toks.len()
-                )));
-            }
-
-            let net = parse_channel_items(&[toks[0].to_string()], "network", false, true).map_err(
-                |_| RequestError::BadRequest(format!("invalid network value in line {line_no}")),
-            )?;
-            let sta = parse_channel_items(&[toks[1].to_string()], "station", false, false)
-                .map_err(|_| {
-                    RequestError::BadRequest(format!("invalid station value in line {line_no}"))
-                })?;
-            let loc = parse_channel_items(&[toks[2].to_string()], "location", true, false)
-                .map_err(|_| {
-                    RequestError::BadRequest(format!("invalid location value in line {line_no}"))
-                })?;
-            let cha = parse_channel_items(&[toks[3].to_string()], "channel", false, false)
-                .map_err(|_| {
-                    RequestError::BadRequest(format!("invalid channel value in line {line_no}"))
-                })?;
-
-            let start = parse_fdsn_datetime(toks[4]).map_err(|_| {
-                RequestError::BadRequest(format!("invalid start time in line {line_no}"))
-            })?;
-            let end = if toks.len() == 6 {
-                Some(parse_fdsn_datetime(toks[5]).map_err(|_| {
-                    RequestError::BadRequest(format!("invalid end time in line {line_no}"))
-                })?)
+            let at = |msg: String| bad(format!("line {}: {msg}", index + 1));
+            if let Some((name, value)) = line.split_once('=') {
+                let name = name.trim();
+                let (param, long) = Param::find(service, name)
+                    .filter(|(p, _)| p.allowed_in_post())
+                    .ok_or_else(|| at(format!("parameter '{name}' is not allowed")))?;
+                params
+                    .add(
+                        service,
+                        allowed_formats,
+                        param,
+                        long,
+                        value.trim().to_string(),
+                    )
+                    .map_err(|e| at(e.to_string()))?;
             } else {
-                None
-            };
-
-            streams.push(PostStreamSelection {
-                channel: ChannelFilter {
-                    net: Some(net),
-                    sta: Some(sta),
-                    loc: Some(loc),
-                    cha: Some(cha),
-                },
-                start,
-                end,
-            });
+                if streams.len() >= limits.dataselect_max_post_lines {
+                    return Err(RequestError::PayloadTooLarge(format!(
+                        "line {}: more than {} selection lines",
+                        index + 1,
+                        limits.dataselect_max_post_lines
+                    )));
+                }
+                streams.push(parse_stream_line(line).map_err(|e| at(e.to_string()))?);
+            }
         }
-
         if streams.is_empty() {
-            return Err(RequestError::BadRequest(
-                "at least one stream line is required".to_string(),
-            ));
+            return Err(bad("POST body has no selection line"));
         }
-
-        Self::from_args(service, &args, streams, allowed_formats, true)
+        let mut options = params.build(service, allowed_formats)?;
+        options.streams = streams;
+        Ok(options)
     }
-
-    fn from_args(
-        service: ServiceKind,
-        args: &BTreeMap<String, Vec<String>>,
-        streams: Vec<PostStreamSelection>,
-        allowed_formats: &[&str],
-        is_post: bool,
-    ) -> Result<Self, RequestError> {
-        let nodata = match parse_int_param(args, &["nodata"], None, None)? {
-            None | Some(204) => NoDataCode::NoContent,
-            Some(404) => NoDataCode::NotFound,
-            Some(_) => {
-                return Err(RequestError::BadRequest(
-                    "invalid value in parameter: nodata".to_string(),
-                ));
-            }
-        };
-
-        let format_opt = get_first_value(args, &["format"]);
-        let format_explicit = format_opt.is_some();
-        let format = match format_opt {
-            None => allowed_formats.first().copied().unwrap_or("").to_string(),
-            Some((key, val)) => {
-                let lower = val.to_ascii_lowercase();
-                if allowed_formats.iter().any(|f| *f == lower) {
-                    lower
-                } else {
-                    return Err(RequestError::BadRequest(format!(
-                        "invalid value in parameter: {key}"
-                    )));
-                }
-            }
-        };
-
-        let channel = if !is_post && service != ServiceKind::Event {
-            parse_channel_filter(args)?
-        } else {
-            None
-        };
-
-        let time = if !is_post {
-            parse_time_filter(args, service == ServiceKind::Station)?
-        } else {
-            None
-        };
-
-        let geo = if matches!(service, ServiceKind::Station | ServiceKind::Event) {
-            parse_geo_filter(args)?
-        } else {
-            None
-        };
-
-        let quality = parse_quality_param(service, args)?;
-        let minimum_length = parse_float_param(args, &["minimumlength"], Some(0.0), None)?;
-        let longest_only = parse_bool_param(args, &["longestonly"])?;
-
-        let level = match get_first_value(args, &["level"]) {
-            None => None,
-            Some((key, val)) => {
-                let lower = val.to_ascii_lowercase();
-                let normalized = match lower.as_str() {
-                    "network" | "net" => "network",
-                    "station" | "sta" => "station",
-                    "channel" | "cha" | "chan" => "channel",
-                    "response" | "res" | "resp" => "response",
-                    _ => {
-                        return Err(RequestError::BadRequest(format!(
-                            "invalid value in parameter: {key}"
-                        )));
-                    }
-                };
-                Some(normalized.to_string())
-            }
-        };
-
-        let include_restricted = parse_bool_param(args, &["includerestricted"])?;
-        let include_availability = parse_bool_param(args, &["includeavailability"])?;
-        let match_timeseries = parse_bool_param(args, &["matchtimeseries"])?;
-        let formatted = parse_bool_param(args, &["formatted"])?;
-        let updated_after = parse_time_param(args, &["updatedafter"])?;
-
-        let min_depth = parse_float_param(args, P_MIN_DEPTH, None, None)?;
-        let max_depth = parse_float_param(args, P_MAX_DEPTH, None, None)?;
-        if let (Some(min_d), Some(max_d)) = (min_depth, max_depth)
-            && min_d > max_d
-        {
-            return Err(RequestError::BadRequest(
-                "mindepth exceeds maxdepth".to_string(),
-            ));
-        }
-
-        let min_magnitude = parse_float_param(args, P_MIN_MAG, None, None)?;
-        let max_magnitude = parse_float_param(args, P_MAX_MAG, None, None)?;
-        if let (Some(min_m), Some(max_m)) = (min_magnitude, max_magnitude)
-            && min_m > max_m
-        {
-            return Err(RequestError::BadRequest(
-                "minmagnitude exceeds maxmagnitude".to_string(),
-            ));
-        }
-        let magnitude_type = get_first_value(args, P_MAG_TYPE).map(|(_, v)| v.to_string());
-        let event_types = get_csv_values(args, &["eventtype"], true);
-        let event_ids = get_raw_values(args, &["eventid"]);
-        let include_all_origins = parse_bool_param(args, P_ALL_ORIGINS)?;
-        let include_all_magnitudes = parse_bool_param(args, P_ALL_MAGS)?;
-        let include_arrivals = parse_bool_param(args, P_ARRIVALS)?;
-        let limit = parse_u64_param(args, &["limit"], 1)?;
-        let offset = parse_u64_param(args, &["offset"], 1)?;
-        let order_by = parse_order_by(service, args)?;
-        let contributors = get_raw_values(args, &["contributor"]);
-        let catalogs = get_raw_values(args, &["catalog"]);
-
-        let merge = parse_merge_param(service, args)?;
-        let merge_gaps = parse_float_param(args, &["mergegaps"], Some(0.0), None)?;
-        let show = match get_first_value(args, &["show"]) {
-            None => None,
-            Some((key, val)) => {
-                let lower = val.to_ascii_lowercase();
-                if lower == "latestupdate" {
-                    Some(lower)
-                } else {
-                    return Err(RequestError::BadRequest(format!(
-                        "invalid value in parameter: {key}"
-                    )));
-                }
-            }
-        };
-        let exclude_too_large = parse_bool_param(args, &["excludetoolarge"])?;
-
-        // Cross-field validation for fdsnws-station and fdsnws-event
-        if service == ServiceKind::Station
-            && level.as_deref() == Some("response")
-            && format == "text"
-        {
-            return Err(RequestError::BadRequest(
-                "level=response is not supported with format=text".to_string(),
-            ));
-        }
-
-        if service == ServiceKind::Event && !event_ids.is_empty() {
-            let has_filter = time.is_some()
-                || geo.is_some()
-                || min_depth.is_some()
-                || max_depth.is_some()
-                || min_magnitude.is_some()
-                || max_magnitude.is_some()
-                || magnitude_type.is_some()
-                || !event_types.is_empty()
-                || limit.is_some()
-                || offset.is_some()
-                || order_by.is_some()
-                || !contributors.is_empty()
-                || !catalogs.is_empty()
-                || updated_after.is_some();
-            if has_filter {
-                return Err(RequestError::BadRequest(
-                    "eventid may not be combined with other query filter parameters".to_string(),
-                ));
-            }
-        }
-
-        Ok(Self {
-            service,
-            channel,
-            time,
-            geo,
-            streams,
-            nodata,
-            format,
-            format_explicit,
-            quality,
-            minimum_length,
-            longest_only,
-            merge,
-            merge_gaps,
-            show,
-            exclude_too_large,
-            level,
-            include_restricted,
-            include_availability,
-            match_timeseries,
-            formatted,
-            updated_after,
-            min_depth,
-            max_depth,
-            min_magnitude,
-            max_magnitude,
-            magnitude_type,
-            event_types,
-            event_ids,
-            include_all_origins,
-            include_all_magnitudes,
-            include_arrivals,
-            limit,
-            offset,
-            order_by,
-            contributors,
-            catalogs,
-        })
-    }
-}
-
-fn is_allowed_get_param(service: ServiceKind, key: &str) -> bool {
-    match service {
-        ServiceKind::Dataselect => matches!(
-            key,
-            "starttime"
-                | "start"
-                | "endtime"
-                | "end"
-                | "network"
-                | "net"
-                | "station"
-                | "sta"
-                | "location"
-                | "loc"
-                | "channel"
-                | "cha"
-                | "quality"
-                | "minimumlength"
-                | "longestonly"
-                | "format"
-                | "nodata"
-        ),
-        ServiceKind::Station => matches!(
-            key,
-            "starttime"
-                | "start"
-                | "endtime"
-                | "end"
-                | "startbefore"
-                | "startafter"
-                | "endbefore"
-                | "endafter"
-                | "network"
-                | "net"
-                | "station"
-                | "sta"
-                | "location"
-                | "loc"
-                | "channel"
-                | "cha"
-                | "minlatitude"
-                | "minlat"
-                | "maxlatitude"
-                | "maxlat"
-                | "minlongitude"
-                | "minlon"
-                | "maxlongitude"
-                | "maxlon"
-                | "latitude"
-                | "lat"
-                | "longitude"
-                | "lon"
-                | "minradius"
-                | "maxradius"
-                | "level"
-                | "includerestricted"
-                | "includeavailability"
-                | "matchtimeseries"
-                | "updatedafter"
-                | "format"
-                | "formatted"
-                | "nodata"
-        ),
-        ServiceKind::Event => matches!(
-            key,
-            "starttime"
-                | "start"
-                | "endtime"
-                | "end"
-                | "minlatitude"
-                | "minlat"
-                | "maxlatitude"
-                | "maxlat"
-                | "minlongitude"
-                | "minlon"
-                | "maxlongitude"
-                | "maxlon"
-                | "latitude"
-                | "lat"
-                | "longitude"
-                | "lon"
-                | "minradius"
-                | "maxradius"
-                | "mindepth"
-                | "maxdepth"
-                | "minmagnitude"
-                | "minmag"
-                | "maxmagnitude"
-                | "maxmag"
-                | "magnitudetype"
-                | "magtype"
-                | "eventtype"
-                | "includeallorigins"
-                | "allorigins"
-                | "includeallmagnitudes"
-                | "allmagnitudes"
-                | "allmags"
-                | "includearrivals"
-                | "allarrivals"
-                | "eventid"
-                | "limit"
-                | "offset"
-                | "orderby"
-                | "contributor"
-                | "catalog"
-                | "updatedafter"
-                | "format"
-                | "formatted"
-                | "nodata"
-        ),
-        ServiceKind::AvailabilityQuery => matches!(
-            key,
-            "starttime"
-                | "start"
-                | "endtime"
-                | "end"
-                | "network"
-                | "net"
-                | "station"
-                | "sta"
-                | "location"
-                | "loc"
-                | "channel"
-                | "cha"
-                | "quality"
-                | "merge"
-                | "orderby"
-                | "limit"
-                | "includerestricted"
-                | "format"
-                | "nodata"
-                | "show"
-                | "mergegaps"
-                | "excludetoolarge"
-        ),
-        ServiceKind::AvailabilityExtent => matches!(
-            key,
-            "starttime"
-                | "start"
-                | "endtime"
-                | "end"
-                | "network"
-                | "net"
-                | "station"
-                | "sta"
-                | "location"
-                | "loc"
-                | "channel"
-                | "cha"
-                | "quality"
-                | "merge"
-                | "orderby"
-                | "limit"
-                | "includerestricted"
-                | "format"
-                | "nodata"
-        ),
-    }
-}
-
-fn is_allowed_post_param(service: ServiceKind, key: &str) -> bool {
-    if ALL_TIME_PARAMS.contains(&key) || ALL_STREAM_PARAMS.contains(&key) {
-        return false;
-    }
-    match service {
-        ServiceKind::Dataselect => matches!(
-            key,
-            "quality" | "minimumlength" | "longestonly" | "format" | "nodata"
-        ),
-        ServiceKind::Station => matches!(
-            key,
-            "minlatitude"
-                | "minlat"
-                | "maxlatitude"
-                | "maxlat"
-                | "minlongitude"
-                | "minlon"
-                | "maxlongitude"
-                | "maxlon"
-                | "latitude"
-                | "lat"
-                | "longitude"
-                | "lon"
-                | "minradius"
-                | "maxradius"
-                | "level"
-                | "includerestricted"
-                | "includeavailability"
-                | "matchtimeseries"
-                | "updatedafter"
-                | "format"
-                | "formatted"
-                | "nodata"
-        ),
-        ServiceKind::AvailabilityQuery => matches!(
-            key,
-            "quality"
-                | "merge"
-                | "orderby"
-                | "limit"
-                | "includerestricted"
-                | "format"
-                | "nodata"
-                | "show"
-                | "mergegaps"
-                | "excludetoolarge"
-        ),
-        ServiceKind::AvailabilityExtent => matches!(
-            key,
-            "quality" | "merge" | "orderby" | "limit" | "includerestricted" | "format" | "nodata"
-        ),
-        ServiceKind::Event => false,
-    }
-}
-
-fn parse_channel_filter(
-    args: &BTreeMap<String, Vec<String>>,
-) -> Result<Option<ChannelFilter>, RequestError> {
-    let net_vals = get_raw_values(args, P_NET);
-    let sta_vals = get_raw_values(args, P_STA);
-    let loc_vals = get_raw_values(args, P_LOC);
-    let cha_vals = get_raw_values(args, P_CHA);
-
-    let net = if net_vals.is_empty() {
-        None
-    } else {
-        Some(parse_channel_items(&net_vals, "network", false, true)?)
-    };
-    let sta = if sta_vals.is_empty() {
-        None
-    } else {
-        Some(parse_channel_items(&sta_vals, "station", false, false)?)
-    };
-    let loc = if loc_vals.is_empty() {
-        None
-    } else {
-        Some(parse_channel_items(&loc_vals, "location", true, false)?)
-    };
-    let cha = if cha_vals.is_empty() {
-        None
-    } else {
-        Some(parse_channel_items(&cha_vals, "channel", false, false)?)
-    };
-
-    let filter = ChannelFilter { net, sta, loc, cha };
-    Ok((!filter.is_empty()).then_some(filter))
 }
 
 /// Validate and split comma-separated FDSN stream wildcard selectors.
@@ -1059,485 +422,650 @@ pub fn parse_channel_items(
     use_ext_chars: bool,
 ) -> Result<Vec<String>, RequestError> {
     let mut out = Vec::new();
-    for raw_list in raw_lists {
-        for item in raw_list.split(',') {
-            if allow_empty && (item == "--" || item.is_empty() || item == "  ") {
-                out.push("--".to_string());
-                continue;
-            }
-            if item.is_empty() {
-                return Err(RequestError::BadRequest(format!(
-                    "empty value in parameter: {param_name}"
-                )));
-            }
-            let valid = if use_ext_chars {
-                item.bytes().all(is_channel_ext_char)
-            } else {
-                item.bytes().all(is_channel_char)
-            };
-            if !valid {
-                return Err(RequestError::BadRequest(format!(
-                    "invalid characters in parameter: {param_name}"
-                )));
-            }
-            out.push(item.to_string());
+    for item in raw_lists.iter().flat_map(|list| list.split(',')) {
+        if allow_empty && matches!(item, "" | "--" | "  ") {
+            out.push("--".to_string());
+            continue;
         }
+        let valid = |c: char| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '*' | '?')
+                || (use_ext_chars && matches!(c, '-' | '_' | '+'))
+        };
+        if item.is_empty() || !item.chars().all(valid) {
+            return Err(bad(format!("invalid {param_name} value '{item}'")));
+        }
+        out.push(item.to_string());
     }
     Ok(out)
 }
 
-const fn is_channel_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'*' || b == b'?'
-}
-
-const fn is_channel_ext_char(b: u8) -> bool {
-    is_channel_char(b) || b == b'+' || b == b'-' || b == b'_'
-}
-
-fn parse_time_filter(
-    args: &BTreeMap<String, Vec<String>>,
-    parse_window: bool,
-) -> Result<Option<TimeFilter>, RequestError> {
-    let mut tf = TimeFilter {
-        start: parse_time_param(args, P_START)?,
-        end: parse_time_param(args, P_END)?,
-        ..TimeFilter::default()
-    };
-    if parse_window {
-        tf.start_before = parse_time_param(args, P_START_BEFORE)?;
-        tf.start_after = parse_time_param(args, P_START_AFTER)?;
-        tf.end_before = parse_time_param(args, P_END_BEFORE)?;
-        tf.end_after = parse_time_param(args, P_END_AFTER)?;
-    }
-    Ok((!tf.is_empty()).then_some(tf))
-}
-
-fn parse_geo_filter(
-    args: &BTreeMap<String, Vec<String>>,
-) -> Result<Option<GeoFilter>, RequestError> {
-    let min_lat = parse_float_param(args, P_MIN_LAT, Some(-90.0), Some(90.0))?;
-    let max_lat = parse_float_param(args, P_MAX_LAT, Some(-90.0), Some(90.0))?;
-    if let (Some(min_l), Some(max_l)) = (min_lat, max_lat)
-        && min_l > max_l
-    {
-        return Err(RequestError::BadRequest(
-            "minlatitude exceeds maxlatitude".to_string(),
-        ));
-    }
-    let min_lon = parse_float_param(args, P_MIN_LON, Some(-180.0), Some(180.0))?;
-    let max_lon = parse_float_param(args, P_MAX_LON, Some(-180.0), Some(180.0))?;
-    let has_bbox = min_lat.is_some() || max_lat.is_some() || min_lon.is_some() || max_lon.is_some();
-
-    let lat = parse_float_param(args, P_LAT, Some(-90.0), Some(90.0))?;
-    let lon = parse_float_param(args, P_LON, Some(-180.0), Some(180.0))?;
-    let min_radius = parse_float_param(args, P_MIN_RAD, Some(0.0), Some(180.0))?;
-    let max_radius = parse_float_param(args, P_MAX_RAD, Some(0.0), Some(180.0))?;
-    if let (Some(min_r), Some(max_r)) = (min_radius, max_radius)
-        && min_r > max_r
-    {
-        return Err(RequestError::BadRequest(
-            "minradius exceeds maxradius".to_string(),
-        ));
-    }
-
-    let has_radius = min_radius.is_some() || max_radius.is_some();
-    let has_circle = lat.is_some() || lon.is_some() || has_radius;
-
-    if has_bbox && has_circle {
-        return Err(RequestError::BadRequest(
-            "bounding box and bounding circle parameters may not be combined".to_string(),
-        ));
-    }
-    if has_circle && !has_radius {
-        return Err(RequestError::BadRequest(
-            "radial search requires minradius or maxradius".to_string(),
-        ));
-    }
-
-    if has_bbox {
-        Ok(Some(GeoFilter::BBox(GeoBBox {
-            min_lat,
-            max_lat,
-            min_lon,
-            max_lon,
-        })))
-    } else if has_circle {
-        Ok(Some(GeoFilter::BCircle(GeoBCircle {
-            lat: lat.unwrap_or(0.0),
-            lon: lon.unwrap_or(0.0),
-            min_radius,
-            max_radius,
-        })))
-    } else {
-        Ok(None)
-    }
-}
-
-fn parse_quality_param(
-    service: ServiceKind,
-    args: &BTreeMap<String, Vec<String>>,
-) -> Result<Option<Vec<String>>, RequestError> {
-    let raw = get_raw_values(args, &["quality"]);
-    if raw.is_empty() {
-        return Ok(None);
-    }
-    match service {
-        ServiceKind::Dataselect => {
-            let val = raw[0].trim().to_ascii_uppercase();
-            match val.as_str() {
-                "D" | "R" | "Q" | "M" | "B" => Ok(Some(vec![val])),
-                _ => Err(RequestError::BadRequest(
-                    "invalid value in parameter: quality".to_string(),
-                )),
-            }
-        }
-        ServiceKind::AvailabilityQuery | ServiceKind::AvailabilityExtent => {
-            let mut out = Vec::new();
-            for list in &raw {
-                for item in list.split(',') {
-                    let v = item.trim();
-                    if matches!(v, "D" | "R" | "Q" | "M" | "*") {
-                        if !out.iter().any(|existing| existing == v) {
-                            out.push(v.to_string());
-                        }
-                    } else {
-                        return Err(RequestError::BadRequest(
-                            "invalid value in parameter: quality".to_string(),
-                        ));
-                    }
-                }
-            }
-            Ok(Some(out))
-        }
-        _ => Ok(None),
-    }
-}
-
-fn parse_merge_param(
-    service: ServiceKind,
-    args: &BTreeMap<String, Vec<String>>,
-) -> Result<Vec<String>, RequestError> {
-    let items = get_csv_values(args, &["merge"], true);
-    for item in &items {
-        let valid = match service {
-            ServiceKind::AvailabilityQuery => {
-                matches!(item.as_str(), "samplerate" | "quality" | "overlap")
-            }
-            ServiceKind::AvailabilityExtent => matches!(item.as_str(), "samplerate" | "quality"),
-            _ => false,
-        };
-        if !valid {
-            return Err(RequestError::BadRequest(format!(
-                "invalid value '{item}' in parameter: merge"
-            )));
-        }
-    }
-    Ok(items)
-}
-
-fn parse_order_by(
-    service: ServiceKind,
-    args: &BTreeMap<String, Vec<String>>,
-) -> Result<Option<String>, RequestError> {
-    let Some((key, val)) = get_first_value(args, &["orderby"]) else {
-        return Ok(None);
-    };
-    let lower = val.to_ascii_lowercase();
-    let valid = match service {
-        ServiceKind::Event => matches!(
-            lower.as_str(),
-            "time" | "time-asc" | "magnitude" | "magnitude-asc"
-        ),
-        ServiceKind::AvailabilityQuery | ServiceKind::AvailabilityExtent => matches!(
-            lower.as_str(),
-            "nslc_time_quality_samplerate"
-                | "latestupdate"
-                | "latestupdate_desc"
-                | "timespancount"
-                | "timespancount_desc"
-        ),
-        _ => false,
-    };
-    if !valid {
-        return Err(RequestError::BadRequest(format!(
-            "invalid value in parameter: {key}"
-        )));
-    }
-    Ok(Some(lower))
-}
-
 /// Parse an FDSN float string rejecting scientific notation (`e`/`E`), leading `+`, and whitespace
-/// per FDSN Commonalities v1.2 and SeisComP `RequestOptions.FloatChars`.
+/// per FDSN Commonalities v1.2.
 pub fn parse_fdsn_float(
     param_name: &str,
     raw: &str,
     min_value: Option<f64>,
     max_value: Option<f64>,
 ) -> Result<f64, RequestError> {
-    if raw.is_empty()
-        || !raw
-            .bytes()
-            .all(|b| b.is_ascii_digit() || b == b'-' || b == b'.')
-    {
-        return Err(RequestError::BadRequest(format!(
-            "invalid characters in float parameter: {param_name} (scientific notation forbidden by spec)"
-        )));
+    let digits = raw.strip_prefix('-').unwrap_or(raw);
+    let plain = digits.chars().all(|c| c.is_ascii_digit() || c == '.');
+    let value = raw
+        .parse::<f64>()
+        .ok()
+        .filter(|v| plain && v.is_finite())
+        .ok_or_else(|| bad(format!("{param_name}: '{raw}' is not a decimal number")))?;
+    if min_value.is_some_and(|min| value < min) || max_value.is_some_and(|max| value > max) {
+        return Err(bad(format!("{param_name}: {raw} is out of range")));
     }
-    let val: f64 = raw.parse().map_err(|_| {
-        RequestError::BadRequest(format!("invalid float value in parameter: {param_name}"))
-    })?;
-    if !val.is_finite() {
-        return Err(RequestError::BadRequest(format!(
-            "invalid float value in parameter: {param_name}"
-        )));
-    }
-    if min_value.is_some_and(|min| val < min) || max_value.is_some_and(|max| val > max) {
-        let min_s = min_value.map_or_else(|| "-inf".to_string(), |v| v.to_string());
-        let max_s = max_value.map_or_else(|| "inf".to_string(), |v| v.to_string());
-        return Err(RequestError::BadRequest(format!(
-            "parameter not in domain [{min_s},{max_s}]: {param_name}"
-        )));
-    }
-    Ok(val)
+    Ok(value)
 }
 
 /// Parse an FDSN ISO 8601 UTC timestamp (`YYYY-MM-DD[THH:MM:SS[.fffffffff][Z]]`) into [`NsTime`].
 pub fn parse_fdsn_datetime(raw: &str) -> Result<NsTime, RequestError> {
-    if raw.is_empty() || raw.bytes().any(|b| b.is_ascii_whitespace()) {
-        return Err(RequestError::BadRequest(format!(
-            "invalid date format: '{raw}'"
-        )));
-    }
-    let no_z = raw.strip_suffix(['Z', 'z']).unwrap_or(raw);
-    let (date_part, time_opt) = match no_z.split_once(['T', 't']) {
-        Some((d, t)) => (d, Some(t)),
-        None => (no_z, None),
+    let invalid = || bad(format!("invalid time '{raw}'"));
+    let text = raw.strip_suffix(['Z', 'z']).unwrap_or(raw);
+    let (whole, fraction) = match text.split_once('.') {
+        Some((whole, fraction)) => (whole, Some(fraction)),
+        None => (text, None),
     };
-
-    // Require strict YYYY-MM-DD calendar date format (rejecting Unix epochs, slashes, ordinal commas).
-    let d_bytes = date_part.as_bytes();
-    if d_bytes.len() != 10
-        || d_bytes[4] != b'-'
-        || d_bytes[7] != b'-'
-        || !d_bytes[0..4].iter().all(u8::is_ascii_digit)
-        || !d_bytes[5..7].iter().all(u8::is_ascii_digit)
-        || !d_bytes[8..10].iter().all(u8::is_ascii_digit)
-    {
-        return Err(RequestError::BadRequest(format!(
-            "invalid ISO 8601 date format: '{raw}'"
-        )));
+    // `d` stands for a digit; every other character is literal.
+    let shaped = ["dddd-dd-dd", "dddd-dd-ddTdd:dd", "dddd-dd-ddTdd:dd:dd"]
+        .iter()
+        .any(|shape| {
+            shape.len() == whole.len()
+                && shape.bytes().zip(whole.bytes()).all(|(s, c)| {
+                    if s == b'd' {
+                        c.is_ascii_digit()
+                    } else {
+                        c.eq_ignore_ascii_case(&s)
+                    }
+                })
+        });
+    let fraction_ok = fraction.is_none_or(|f| {
+        whole.len() == 19 && (1..=9).contains(&f.len()) && f.bytes().all(|c| c.is_ascii_digit())
+    });
+    if !shaped || !fraction_ok {
+        return Err(invalid());
     }
-
-    if let Some(time_part) = time_opt {
-        let (hms, frac_opt) = match time_part.split_once('.') {
-            Some((h, f)) => (h, Some(f)),
-            None => (time_part, None),
-        };
-        let h_bytes = hms.as_bytes();
-        let valid_hms = match h_bytes.len() {
-            8 => {
-                h_bytes[2] == b':'
-                    && h_bytes[5] == b':'
-                    && h_bytes[0..2].iter().all(u8::is_ascii_digit)
-                    && h_bytes[3..5].iter().all(u8::is_ascii_digit)
-                    && h_bytes[6..8].iter().all(u8::is_ascii_digit)
-            }
-            5 => {
-                h_bytes[2] == b':'
-                    && h_bytes[0..2].iter().all(u8::is_ascii_digit)
-                    && h_bytes[3..5].iter().all(u8::is_ascii_digit)
-            }
-            _ => false,
-        };
-        if !valid_hms {
-            return Err(RequestError::BadRequest(format!(
-                "invalid ISO 8601 time format: '{raw}'"
-            )));
-        }
-        if let Some(frac) = frac_opt
-            && (frac.is_empty() || frac.len() > 9 || !frac.bytes().all(|b| b.is_ascii_digit()))
-        {
-            return Err(RequestError::BadRequest(format!(
-                "invalid ISO 8601 fractional seconds: '{raw}'"
-            )));
-        }
-    }
-
-    NsTime::parse_str(raw)
-        .map_err(|_| RequestError::BadRequest(format!("invalid date value: '{raw}'")))
+    let mut fields = whole
+        .split(['-', 'T', 't', ':'])
+        .map(|f| f.parse::<u16>().unwrap_or(0));
+    let year = i32::from(fields.next().unwrap_or(0));
+    let [month, day, hour, minute, second] =
+        [(); 5].map(|()| u8::try_from(fields.next().unwrap_or(0)).unwrap_or(u8::MAX));
+    let nanos = format!("{:0<9}", fraction.unwrap_or(""))
+        .parse()
+        .map_err(|_| invalid())?;
+    // `from_ymd_hms_ns` covers less than `NsTime` holds. The calendar repeats every 400 years,
+    // so convert in a year that fits and shift. A date beyond what `NsTime` holds (2500 is usual
+    // for "no end") becomes the nearest time that it can.
+    let shadow = 1700 + (year - 1700).rem_euclid(400);
+    let time = NsTime::from_ymd_hms_ns(shadow, month, day, hour, minute, second, nanos)
+        .map_err(|_| invalid())?;
+    const NANOS_PER_400_YEARS: i128 = 146_097 * 86_400 * 1_000_000_000;
+    let shifted =
+        i128::from(time.as_nanos()) + i128::from((year - shadow) / 400) * NANOS_PER_400_YEARS;
+    let held = shifted.clamp(i64::MIN.into(), i64::MAX.into());
+    Ok(NsTime(i64::try_from(held).map_err(|_| invalid())?))
 }
 
 /// Parse an FDSN boolean value (`true`/`false`/`1`/`0`/`t`/`f`/`yes`/`no`/`y`/`n`).
 pub fn parse_fdsn_bool(param_name: &str, raw: &str) -> Result<bool, RequestError> {
     match raw.to_ascii_lowercase().as_str() {
-        "1" | "true" | "t" | "yes" | "y" => Ok(true),
-        "0" | "false" | "f" | "no" | "n" => Ok(false),
-        _ => Err(RequestError::BadRequest(format!(
-            "invalid boolean value in parameter: {param_name}"
-        ))),
+        "true" | "1" | "t" | "yes" | "y" => Ok(true),
+        "false" | "0" | "f" | "no" | "n" => Ok(false),
+        _ => Err(bad(format!("{param_name}: '{raw}' is not a boolean"))),
     }
 }
 
-fn get_first_value<'a>(
-    args: &'a BTreeMap<String, Vec<String>>,
-    keys: &'a [&'a str],
-) -> Option<(&'a str, &'a str)> {
-    for key in keys {
-        if let Some(values) = args.get(*key)
-            && let Some(first) = values.first()
-        {
-            return Some((*key, first.as_str()));
+fn bad(message: impl Into<String>) -> RequestError {
+    RequestError::BadRequest(message.into())
+}
+
+const DS: u8 = 1;
+const ST: u8 = 2;
+const EV: u8 = 4;
+const AQ: u8 = 8;
+const AE: u8 = 16;
+const ALL: u8 = DS | ST | EV | AQ | AE;
+const STREAMS: u8 = DS | ST | AQ | AE;
+const GEO: u8 = ST | EV;
+const AVAIL: u8 = AQ | AE;
+
+/// One accepted parameter: canonical name first, then aliases.
+#[derive(Debug)]
+struct Param {
+    names: &'static [&'static str],
+    services: u8,
+}
+
+macro_rules! params {
+    ($($services:expr => [$($name:literal),+];)+) => {
+        const PARAMS: &[Param] = &[$(Param { names: &[$($name),+], services: $services }),+];
+    };
+}
+
+params! {
+    ALL => ["starttime", "start"];
+    ALL => ["endtime", "end"];
+    ST => ["startbefore"];
+    ST => ["startafter"];
+    ST => ["endbefore"];
+    ST => ["endafter"];
+    STREAMS => ["network", "net"];
+    STREAMS => ["station", "sta"];
+    STREAMS => ["location", "loc"];
+    STREAMS => ["channel", "cha"];
+    ALL => ["nodata"];
+    ALL => ["format"];
+    DS | AVAIL => ["quality"];
+    DS => ["minimumlength"];
+    DS => ["longestonly"];
+    AVAIL => ["merge"];
+    AVAIL => ["orderby"];
+    AVAIL => ["limit"];
+    AVAIL | ST => ["includerestricted"];
+    AQ => ["show"];
+    AQ => ["mergegaps"];
+    AQ => ["excludetoolarge"];
+    GEO => ["minlatitude", "minlat"];
+    GEO => ["maxlatitude", "maxlat"];
+    GEO => ["minlongitude", "minlon"];
+    GEO => ["maxlongitude", "maxlon"];
+    GEO => ["latitude", "lat"];
+    GEO => ["longitude", "lon"];
+    GEO => ["minradius"];
+    GEO => ["maxradius"];
+    GEO => ["updatedafter"];
+    GEO => ["formatted"];
+    ST => ["level"];
+    ST => ["includeavailability"];
+    ST => ["matchtimeseries"];
+    EV => ["mindepth"];
+    EV => ["maxdepth"];
+    EV => ["minmagnitude", "minmag"];
+    EV => ["maxmagnitude", "maxmag"];
+    EV => ["magnitudetype", "magtype"];
+    EV => ["eventtype"];
+    EV => ["includeallorigins", "allorigins"];
+    EV => ["includeallmagnitudes", "allmagnitudes", "allmags"];
+    EV => ["includearrivals", "allarrivals"];
+    EV => ["eventid"];
+    EV => ["limit"];
+    EV => ["offset"];
+    EV => ["orderby"];
+    EV => ["contributor"];
+    EV => ["catalog"];
+}
+
+impl Param {
+    /// The parameter `name` of `service`, and whether `name` is the long form.
+    fn find(service: ServiceKind, name: &str) -> Option<(&'static Param, bool)> {
+        let bit = match service {
+            ServiceKind::Dataselect => DS,
+            ServiceKind::Station => ST,
+            ServiceKind::Event => EV,
+            ServiceKind::AvailabilityQuery => AQ,
+            ServiceKind::AvailabilityExtent => AE,
+        };
+        let name = name.to_ascii_lowercase();
+        PARAMS
+            .iter()
+            .filter(|p| p.services & bit != 0)
+            .find_map(|p| {
+                let at = p.names.iter().position(|n| *n == name)?;
+                Some((p, at == 0))
+            })
+    }
+
+    fn allowed_in_post(&self) -> bool {
+        !matches!(
+            self.names[0],
+            "starttime"
+                | "endtime"
+                | "startbefore"
+                | "startafter"
+                | "endbefore"
+                | "endafter"
+                | "network"
+                | "station"
+                | "location"
+                | "channel"
+        )
+    }
+}
+
+/// Raw values by canonical name, long-name and alias spellings apart.
+#[derive(Default)]
+struct Params {
+    long: BTreeMap<&'static str, Vec<String>>,
+    alias: BTreeMap<&'static str, Vec<String>>,
+}
+
+impl Params {
+    /// Validate `value` on its own, then collect it. Rules over several parameters wait for `build`.
+    fn add(
+        &mut self,
+        service: ServiceKind,
+        formats: &[&str],
+        param: &Param,
+        long: bool,
+        value: String,
+    ) -> Result<(), RequestError> {
+        let name = param.names[0];
+        let mut alone = Params::default();
+        alone.long.insert(name, vec![value]);
+        // A circle is only complete with its radius, which may come later.
+        if matches!(name, "latitude" | "longitude") {
+            alone.long.insert("maxradius", vec!["180".to_string()]);
         }
-    }
-    None
-}
-
-fn get_raw_values(args: &BTreeMap<String, Vec<String>>, keys: &[&str]) -> Vec<String> {
-    let mut out = Vec::new();
-    for key in keys {
-        if let Some(values) = args.get(*key) {
-            out.extend(values.iter().cloned());
-        }
-    }
-    out
-}
-
-fn get_csv_values(args: &BTreeMap<String, Vec<String>>, keys: &[&str], lower: bool) -> Vec<String> {
-    let mut out = Vec::new();
-    for raw in get_raw_values(args, keys) {
-        for item in raw.split(',') {
-            let trimmed = item.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let val = if lower {
-                trimmed.to_ascii_lowercase()
-            } else {
-                trimmed.to_string()
-            };
-            if !out.contains(&val) {
-                out.push(val);
-            }
-        }
-    }
-    out
-}
-
-fn parse_int_param(
-    args: &BTreeMap<String, Vec<String>>,
-    keys: &[&str],
-    min_value: Option<i64>,
-    max_value: Option<i64>,
-) -> Result<Option<i64>, RequestError> {
-    let Some((key, raw)) = get_first_value(args, keys) else {
-        return Ok(None);
-    };
-    let val: i64 = raw.parse().map_err(|_| {
-        RequestError::BadRequest(format!("invalid integer value in parameter: {key}"))
-    })?;
-    if min_value.is_some_and(|min| val < min) || max_value.is_some_and(|max| val > max) {
-        return Err(RequestError::BadRequest(format!(
-            "parameter out of range: {key}"
-        )));
-    }
-    Ok(Some(val))
-}
-
-fn parse_u64_param(
-    args: &BTreeMap<String, Vec<String>>,
-    keys: &[&str],
-    min_value: u64,
-) -> Result<Option<u64>, RequestError> {
-    let Some((key, raw)) = get_first_value(args, keys) else {
-        return Ok(None);
-    };
-    let val: u64 = raw.parse().map_err(|_| {
-        RequestError::BadRequest(format!("invalid integer value in parameter: {key}"))
-    })?;
-    if val < min_value {
-        return Err(RequestError::BadRequest(format!(
-            "parameter not in domain [{min_value},inf]: {key}"
-        )));
-    }
-    Ok(Some(val))
-}
-
-fn parse_float_param(
-    args: &BTreeMap<String, Vec<String>>,
-    keys: &[&str],
-    min_value: Option<f64>,
-    max_value: Option<f64>,
-) -> Result<Option<f64>, RequestError> {
-    let Some((key, raw)) = get_first_value(args, keys) else {
-        return Ok(None);
-    };
-    parse_fdsn_float(key, raw, min_value, max_value).map(Some)
-}
-
-fn parse_bool_param(
-    args: &BTreeMap<String, Vec<String>>,
-    keys: &[&str],
-) -> Result<Option<bool>, RequestError> {
-    let Some((key, raw)) = get_first_value(args, keys) else {
-        return Ok(None);
-    };
-    parse_fdsn_bool(key, raw).map(Some)
-}
-
-fn parse_time_param(
-    args: &BTreeMap<String, Vec<String>>,
-    keys: &[&str],
-) -> Result<Option<NsTime>, RequestError> {
-    let Some((key, raw)) = get_first_value(args, keys) else {
-        return Ok(None);
-    };
-    parse_fdsn_datetime(raw)
-        .map(Some)
-        .map_err(|_| RequestError::BadRequest(format!("invalid date format in parameter: {key}")))
-}
-
-fn percent_decode(input: &str) -> Result<String, RequestError> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b'%' => {
-                if i + 2 >= bytes.len() {
-                    return Err(RequestError::BadRequest(
-                        "invalid percent-encoding in query string".to_string(),
-                    ));
+        let checked = alone.build(service, formats)?;
+        let map = if long {
+            &mut self.long
+        } else {
+            &mut self.alias
+        };
+        let stored = map.entry(name).or_default();
+        // These two have a handful of valid values: keep each once, however often it is sent.
+        let items = match name {
+            "merge" => Some(checked.merge),
+            "quality" if checked.service != ServiceKind::Dataselect => checked.quality,
+            _ => None,
+        };
+        match items {
+            Some(items) => {
+                for item in items {
+                    if !stored.contains(&item) {
+                        stored.push(item);
+                    }
                 }
-                let hi = hex_nibble(bytes[i + 1]).ok_or_else(|| {
-                    RequestError::BadRequest("invalid percent-encoding in query string".to_string())
-                })?;
-                let lo = hex_nibble(bytes[i + 2]).ok_or_else(|| {
-                    RequestError::BadRequest("invalid percent-encoding in query string".to_string())
-                })?;
-                out.push((hi << 4) | lo);
-                i += 3;
             }
-            b => {
-                out.push(b);
-                i += 1;
+            None => stored.extend(alone.long.remove(name).unwrap_or_default()),
+        }
+        Ok(())
+    }
+
+    /// Values of a scalar parameter: the long name wins over an alias.
+    fn all(&self, name: &str) -> &[String] {
+        self.long
+            .get(name)
+            .or_else(|| self.alias.get(name))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// Values of a repeatable parameter: all spellings count.
+    fn combined(&self, name: &str) -> impl Iterator<Item = &String> {
+        [&self.long, &self.alias]
+            .into_iter()
+            .filter_map(move |map| map.get(name))
+            .flatten()
+    }
+
+    fn first(&self, name: &str) -> Option<&str> {
+        self.all(name).first().map(String::as_str)
+    }
+
+    fn flag(&self, name: &str) -> Result<Option<bool>, RequestError> {
+        self.first(name)
+            .map(|v| parse_fdsn_bool(name, v))
+            .transpose()
+    }
+
+    fn float(&self, name: &str, min: f64, max: f64) -> Result<Option<f64>, RequestError> {
+        self.first(name)
+            .map(|v| parse_fdsn_float(name, v, Some(min), Some(max)))
+            .transpose()
+    }
+
+    fn time(&self, name: &str) -> Result<Option<NsTime>, RequestError> {
+        self.first(name)
+            .map(|v| parse_fdsn_datetime(v).map_err(|e| bad(format!("{name}: {e}"))))
+            .transpose()
+    }
+
+    fn positive(&self, name: &str) -> Result<Option<u64>, RequestError> {
+        self.first(name)
+            .map(|v| {
+                // A literal `+` in a query string arrives decoded as a space.
+                let digits = v.strip_prefix(['+', ' ']).unwrap_or(v);
+                digits
+                    .parse()
+                    .ok()
+                    .filter(|n| *n >= 1 && digits.bytes().all(|c| c.is_ascii_digit()))
+                    .ok_or_else(|| bad(format!("{name}: '{v}' is not a positive integer")))
+            })
+            .transpose()
+    }
+
+    fn choice(&self, name: &str, allowed: &[&str]) -> Result<Option<String>, RequestError> {
+        self.first(name)
+            .map(|v| one_of(name, v, allowed))
+            .transpose()
+    }
+
+    /// Items of the comma lists of all occurrences, without surrounding space.
+    fn items(&self, name: &str) -> impl Iterator<Item = &str> {
+        self.combined(name)
+            .flat_map(|v| v.split(','))
+            .map(str::trim)
+    }
+
+    fn channel(&self) -> Result<Option<ChannelFilter>, RequestError> {
+        let field = |name: &str| {
+            let raw: Vec<String> = self.combined(name).cloned().collect();
+            if raw.is_empty() {
+                return Ok(None);
+            }
+            parse_channel_items(&raw, name, name == "location", name == "network").map(Some)
+        };
+        let filter = ChannelFilter {
+            net: field("network")?,
+            sta: field("station")?,
+            loc: field("location")?,
+            cha: field("channel")?,
+        };
+        Ok(Some(filter).filter(|f| !f.is_empty()))
+    }
+
+    fn geo(&self) -> Result<Option<GeoFilter>, RequestError> {
+        let min_lat = self.float("minlatitude", -90.0, 90.0)?;
+        let max_lat = self.float("maxlatitude", -90.0, 90.0)?;
+        let min_lon = self.float("minlongitude", -180.0, 180.0)?;
+        let max_lon = self.float("maxlongitude", -180.0, 180.0)?;
+        let lat = self.float("latitude", -90.0, 90.0)?;
+        let lon = self.float("longitude", -180.0, 180.0)?;
+        let min_radius = self.float("minradius", 0.0, 180.0)?;
+        let max_radius = self.float("maxradius", 0.0, 180.0)?;
+
+        let boxed = [min_lat, max_lat, min_lon, max_lon]
+            .iter()
+            .any(Option::is_some);
+        let circle = [lat, lon, min_radius, max_radius]
+            .iter()
+            .any(Option::is_some);
+        if boxed && circle {
+            return Err(bad("box and circle parameters cannot be combined"));
+        }
+        if boxed {
+            ordered("minlatitude", min_lat, "maxlatitude", max_lat)?;
+            return Ok(Some(GeoFilter::BBox(GeoBBox {
+                min_lat,
+                max_lat,
+                min_lon,
+                max_lon,
+            })));
+        }
+        if !circle {
+            return Ok(None);
+        }
+        if min_radius.is_none() && max_radius.is_none() {
+            return Err(bad("latitude/longitude need minradius or maxradius"));
+        }
+        ordered("minradius", min_radius, "maxradius", max_radius)?;
+        Ok(Some(GeoFilter::BCircle(GeoBCircle {
+            lat: lat.unwrap_or(0.0),
+            lon: lon.unwrap_or(0.0),
+            min_radius,
+            max_radius,
+        })))
+    }
+
+    fn build(
+        &self,
+        service: ServiceKind,
+        allowed_formats: &[&str],
+    ) -> Result<RequestOptions, RequestError> {
+        let availability = matches!(
+            service,
+            ServiceKind::AvailabilityQuery | ServiceKind::AvailabilityExtent
+        );
+        let time = TimeFilter {
+            start: self.time("starttime")?,
+            end: self.time("endtime")?,
+            start_before: self.time("startbefore")?,
+            start_after: self.time("startafter")?,
+            end_before: self.time("endbefore")?,
+            end_after: self.time("endafter")?,
+        };
+        let nodata = match self.first("nodata") {
+            None | Some("204") => NoDataCode::NoContent,
+            Some("404") => NoDataCode::NotFound,
+            Some(v) => return Err(bad(format!("nodata: '{v}' is not 204 or 404"))),
+        };
+        let format = self.choice("format", allowed_formats)?;
+
+        let quality = if self.all("quality").is_empty() {
+            None
+        } else if availability {
+            let allowed = ["D", "R", "Q", "M", "*"];
+            Some(distinct("quality", self.items("quality"), &allowed)?)
+        } else {
+            let first = self.first("quality").into_iter();
+            Some(distinct("quality", first, &["D", "R", "Q", "M", "B"])?)
+        };
+
+        let merge_values: &[&str] = if service == ServiceKind::AvailabilityQuery {
+            &["samplerate", "quality", "overlap"]
+        } else {
+            &["samplerate", "quality"]
+        };
+        let merge_items = self.items("merge").filter(|v| !v.is_empty());
+        let merge = distinct("merge", merge_items, merge_values)?;
+
+        let order_values: &[&str] = if availability {
+            &[
+                "nslc_time_quality_samplerate",
+                "latestupdate",
+                "latestupdate_desc",
+                "timespancount",
+                "timespancount_desc",
+            ]
+        } else {
+            &["time", "time-asc", "magnitude", "magnitude-asc"]
+        };
+
+        let level = match self.first("level") {
+            None => None,
+            Some(v) => Some(
+                match v.to_ascii_lowercase().as_str() {
+                    "network" | "net" => "network",
+                    "station" | "sta" => "station",
+                    "channel" | "cha" | "chan" => "channel",
+                    "response" | "res" | "resp" => "response",
+                    _ => return Err(bad(format!("invalid level '{v}'"))),
+                }
+                .to_string(),
+            ),
+        };
+        if level.as_deref() == Some("response") && format.as_deref() == Some("text") {
+            return Err(bad("level=response is not available with format=text"));
+        }
+
+        let min_depth = self.float("mindepth", f64::MIN, f64::MAX)?;
+        let max_depth = self.float("maxdepth", f64::MIN, f64::MAX)?;
+        ordered("mindepth", min_depth, "maxdepth", max_depth)?;
+        let min_magnitude = self.float("minmagnitude", f64::MIN, f64::MAX)?;
+        let max_magnitude = self.float("maxmagnitude", f64::MIN, f64::MAX)?;
+        ordered("minmagnitude", min_magnitude, "maxmagnitude", max_magnitude)?;
+
+        let mut seen = HashSet::new();
+        let event_types = self
+            .items("eventtype")
+            .map(str::to_ascii_lowercase)
+            .filter(|t| !t.is_empty() && seen.insert(t.clone()))
+            .collect();
+        // Identifiers may contain commas, so only repeated parameters combine them. An empty
+        // value is a filter for the empty value.
+        let values = |name: &str| self.combined(name).cloned().collect::<Vec<_>>();
+
+        let options = RequestOptions {
+            service,
+            channel: self.channel()?,
+            time: Some(time).filter(|t| !t.is_empty()),
+            geo: self.geo()?,
+            streams: Vec::new(),
+            nodata,
+            format_explicit: format.is_some(),
+            format: format.unwrap_or_else(|| {
+                allowed_formats
+                    .first()
+                    .copied()
+                    .unwrap_or_default()
+                    .to_string()
+            }),
+            quality,
+            minimum_length: self.float("minimumlength", 0.0, f64::MAX)?,
+            longest_only: self.flag("longestonly")?,
+            merge,
+            merge_gaps: self.float("mergegaps", 0.0, f64::MAX)?,
+            show: self.choice("show", &["latestupdate"])?,
+            exclude_too_large: self.flag("excludetoolarge")?,
+            level,
+            include_restricted: self.flag("includerestricted")?,
+            include_availability: self.flag("includeavailability")?,
+            match_timeseries: self.flag("matchtimeseries")?,
+            formatted: self.flag("formatted")?,
+            updated_after: self.time("updatedafter")?,
+            min_depth,
+            max_depth,
+            min_magnitude,
+            max_magnitude,
+            magnitude_type: self.first("magnitudetype").map(str::to_string),
+            event_types,
+            event_ids: values("eventid"),
+            include_all_origins: self.flag("includeallorigins")?,
+            include_all_magnitudes: self.flag("includeallmagnitudes")?,
+            include_arrivals: self.flag("includearrivals")?,
+            limit: self.positive("limit")?,
+            offset: self.positive("offset")?,
+            order_by: self.choice("orderby", order_values)?,
+            contributors: values("contributor"),
+            catalogs: values("catalog"),
+        };
+
+        if !self.all("eventid").is_empty() {
+            let exclusive = [
+                "starttime",
+                "endtime",
+                "minlatitude",
+                "maxlatitude",
+                "minlongitude",
+                "maxlongitude",
+                "latitude",
+                "longitude",
+                "minradius",
+                "maxradius",
+                "mindepth",
+                "maxdepth",
+                "minmagnitude",
+                "maxmagnitude",
+                "magnitudetype",
+                "eventtype",
+                "limit",
+                "offset",
+                "orderby",
+                "contributor",
+                "catalog",
+                "updatedafter",
+            ];
+            if let Some(other) = exclusive.iter().find(|n| !self.all(n).is_empty()) {
+                return Err(bad(format!("eventid cannot be combined with {other}")));
             }
         }
+        Ok(options)
     }
-    String::from_utf8(out)
-        .map_err(|_| RequestError::BadRequest("query string is not valid UTF-8".to_string()))
 }
 
-const fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
+/// The `allowed` entries named by `items`, each once. Stops at the first invalid item.
+fn distinct<'a>(
+    name: &str,
+    items: impl Iterator<Item = &'a str>,
+    allowed: &[&str],
+) -> Result<Vec<String>, RequestError> {
+    let mut out = Vec::new();
+    for item in items {
+        let item = one_of(name, item, allowed)?;
+        if !out.contains(&item) {
+            out.push(item);
+        }
     }
+    Ok(out)
+}
+
+/// The entry of `allowed` equal to `value` in any case.
+fn one_of(name: &str, value: &str, allowed: &[&str]) -> Result<String, RequestError> {
+    allowed
+        .iter()
+        .find(|a| a.eq_ignore_ascii_case(value))
+        .map(|a| (*a).to_string())
+        .ok_or_else(|| bad(format!("invalid {name} value '{value}'")))
+}
+
+fn ordered(
+    min_name: &str,
+    min: Option<f64>,
+    max_name: &str,
+    max: Option<f64>,
+) -> Result<(), RequestError> {
+    match (min, max) {
+        (Some(min), Some(max)) if min > max => {
+            Err(bad(format!("{min_name} must not exceed {max_name}")))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// `%XX` and `+` decoding of one query component.
+fn percent_decode(raw: &str) -> Result<String, RequestError> {
+    let invalid = || bad(format!("invalid URL encoding in '{raw}'"));
+    let mut bytes = raw.bytes();
+    let mut out = Vec::with_capacity(raw.len());
+    while let Some(byte) = bytes.next() {
+        out.push(match byte {
+            b'+' => b' ',
+            b'%' => {
+                let mut hex = || {
+                    bytes
+                        .next()
+                        .and_then(|c| char::from(c).to_digit(16))
+                        .and_then(|d| u8::try_from(d).ok())
+                        .ok_or_else(invalid)
+                };
+                hex()? * 16 + hex()?
+            }
+            other => other,
+        });
+    }
+    String::from_utf8(out).map_err(|_| invalid())
+}
+
+fn parse_stream_line(line: &str) -> Result<PostStreamSelection, RequestError> {
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    let (net, sta, loc, cha, start, end) = match fields[..] {
+        [net, sta, loc, cha, start] => (net, sta, loc, cha, start, None),
+        [net, sta, loc, cha, start, end] => (net, sta, loc, cha, start, Some(end)),
+        _ => return Err(bad("expected NET STA LOC CHA START [END]")),
+    };
+    let items = |value: &str, name: &str| {
+        parse_channel_items(
+            &[value.to_string()],
+            name,
+            name == "location",
+            name == "network",
+        )
+        .map(Some)
+    };
+    Ok(PostStreamSelection {
+        channel: ChannelFilter {
+            net: items(net, "network")?,
+            sta: items(sta, "station")?,
+            loc: items(loc, "location")?,
+            cha: items(cha, "channel")?,
+        },
+        start: parse_fdsn_datetime(start)?,
+        end: end.map(parse_fdsn_datetime).transpose()?,
+    })
 }
 
 #[cfg(test)]
@@ -1661,7 +1189,7 @@ mod tests {
         let anti = haversine_distance_deg(10.0, 20.0, -10.0, -160.0);
         assert!((anti - 180.0).abs() < 1e-9);
 
-        // Equator with max_radius=100 touches both poles (fixes SeisComP bug)
+        // Equator with max_radius=100 touches both poles
         let circle = GeoBCircle {
             lat: 0.0,
             lon: 0.0,
@@ -1750,6 +1278,346 @@ GE * -- BH? 2024-01-02T00:00:00Z
         )
         .unwrap_err();
         assert_eq!(err.status_code(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    fn station(query: &str) -> Result<RequestOptions, RequestError> {
+        RequestOptions::parse_get(ServiceKind::Station, query, STATION_FORMATS)
+    }
+
+    fn event(query: &str) -> Result<RequestOptions, RequestError> {
+        RequestOptions::parse_get(ServiceKind::Event, query, EVENT_FORMATS)
+    }
+
+    #[test]
+    fn get_decoding_names_repeats_and_choices() {
+        let ro = station("N%65T=AA&net=BB&network=CC&network=DD&&Level=chan&nodata=404&nodata=204")
+            .unwrap();
+        // repeated and aliased list values combine
+        assert_eq!(ro.channel.unwrap().net.unwrap(), ["CC", "DD", "AA", "BB"]);
+        assert_eq!(ro.level.as_deref(), Some("channel"));
+        assert_eq!(ro.nodata, NoDataCode::NotFound);
+        assert_eq!((ro.format.as_str(), ro.format_explicit), ("xml", false));
+        assert!(station("format=TEXT").unwrap().format_explicit);
+        assert!(station("net=X-1_+%2B").is_err());
+        assert_eq!(
+            station("net=X-1_%2B")
+                .unwrap()
+                .channel
+                .unwrap()
+                .net
+                .unwrap(),
+            ["X-1_+"]
+        );
+        for bad in [
+            "net=%",
+            "net=%4",
+            "net=%zz",
+            "net=%FF",
+            "nope=1",
+            "net",
+            "net=AA,",
+            "sta=A-B",
+            "nodata=500",
+            "format=csv",
+            "level=all",
+            "level=response&format=text",
+            "quality=D",
+            "start=",
+            "formatted=maybe",
+            "maxradius=181",
+        ] {
+            assert!(station(bad).is_err(), "{bad}");
+        }
+        for (raw, value) in [
+            ("TRUE", true),
+            ("t", true),
+            ("Y", true),
+            ("0", false),
+            ("No", false),
+        ] {
+            assert_eq!(parse_fdsn_bool("x", raw), Ok(value), "{raw}");
+        }
+        assert!(station("").unwrap().time.is_none());
+    }
+
+    #[test]
+    fn times_accept_only_the_fdsn_forms() {
+        let base = NsTime::from_ymd_hms_ns(2024, 2, 29, 12, 30, 0, 0).unwrap();
+        for ok in [
+            "2024-02-29T12:30",
+            "2024-02-29T12:30:00Z",
+            "2024-02-29T12:30:00.000000000",
+        ] {
+            assert_eq!(parse_fdsn_datetime(ok), Ok(base), "{ok}");
+        }
+        assert!(parse_fdsn_datetime("2024-02-29").is_ok());
+        // Everything `NsTime` holds is exact; beyond that the nearest time, still checked.
+        let time = |raw| parse_fdsn_datetime(raw).unwrap().as_nanos();
+        assert_eq!(time("2262-04-11T23:47:16.854775807"), i64::MAX);
+        assert_eq!(time("2262-04-11T23:47:16.854775806"), i64::MAX - 1);
+        assert_eq!(time("1677-09-21T00:12:43.145224192"), i64::MIN);
+        assert_eq!(time("1677-09-21T00:12:43.145224193"), i64::MIN + 1);
+        assert_eq!(time("2262-01-01") - time("2261-12-31"), 86_400_000_000_000);
+        assert_eq!(time("1678-01-01") - time("1677-12-31"), 86_400_000_000_000);
+        for far in ["2262-04-12", "2500-12-31T23:59:59", "9999-12-31"] {
+            assert_eq!(time(far), i64::MAX, "{far}");
+        }
+        assert_eq!(time("0000-01-01"), i64::MIN);
+        assert!(parse_fdsn_datetime("2500-02-29").is_err());
+        assert!(parse_fdsn_datetime("1600-13-01").is_err());
+        assert_eq!(parse_fdsn_datetime("2024-02-29t12:30z"), Ok(base));
+        for bad in [
+            "2023-02-29",
+            "2024-13-01",
+            "2024-01-01T24:00",
+            "2024-01-01T10:60",
+            "2024-01-01T10",
+            "2024-001",
+            "2024/01/01",
+            "1700000000",
+            " 2024-01-01",
+            "2024-01-01 ",
+            "2024-01-01T00:00.5",
+            "2024-01-01T00:00:00.",
+            "2024-01-01T00:00:00.0000000001",
+            "2024-01-01x00:00",
+            "2024-1-01",
+            "",
+        ] {
+            assert!(parse_fdsn_datetime(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn service_rules() {
+        let avail = |q| RequestOptions::parse_get(ServiceKind::AvailabilityQuery, q, &["text"]);
+        let ro = avail("quality=d,*&quality=M&merge=Quality,overlap&show=LatestUpdate").unwrap();
+        assert_eq!(ro.quality.unwrap(), ["D", "*", "M"]);
+        assert_eq!(ro.merge, ["quality", "overlap"]);
+        assert_eq!(ro.show.as_deref(), Some("latestupdate"));
+        for bad in [
+            "quality=B",
+            "merge=gap",
+            "mergegaps=-1",
+            "show=x",
+            "orderby=time",
+            "limit=0",
+        ] {
+            assert!(avail(bad).is_err(), "{bad}");
+        }
+        for bad in [
+            "merge=overlap",
+            "mergegaps=1",
+            "show=latestupdate",
+            "excludetoolarge=true",
+        ] {
+            let got = RequestOptions::parse_get(ServiceKind::AvailabilityExtent, bad, &["text"]);
+            assert!(got.is_err(), "{bad}");
+        }
+
+        let ro =
+            event("eventtype=Earthquake,unknown&eventtype=earthquake&allmags=1&orderby=TIME-ASC")
+                .unwrap();
+        assert_eq!(ro.event_types, ["earthquake", "unknown"]);
+        assert_eq!(ro.include_all_magnitudes, Some(true));
+        assert_eq!(ro.order_by.as_deref(), Some("time-asc"));
+        for bad in [
+            "net=AA",
+            "mindepth=2&maxdepth=1",
+            "minmag=2&maxmag=1",
+            "limit=0",
+            "offset=0",
+            "limit=1.5",
+            "limit=%2B%2B1",
+            "limit=%2B",
+            "offset=%2B0",
+            "eventid=a&start=2024-01-01",
+            "eventid=a&minlat=0",
+            "eventid=a&offset=1",
+            "eventid=a&catalog=x",
+        ] {
+            assert!(event(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn post_errors_name_the_line() {
+        let limits = LimitsConfig::default();
+        let post = |service, body: &str| {
+            RequestOptions::parse_post(service, body.as_bytes(), &limits, STATION_FORMATS)
+        };
+        let line = "AA S1 -- HHZ 2024-01-01\n";
+        for bad in [
+            "net=AA",
+            "minimumlength=1",
+            "nodata=500",
+            "AA S1 -- HHZ",
+            "AA S1 . HHZ 2024-01-01",
+        ] {
+            let err = post(ServiceKind::Station, &format!("{line}{bad}\n")).unwrap_err();
+            assert!(err.to_string().starts_with("line 2:"), "{bad}: {err}");
+        }
+        assert!(post(ServiceKind::Station, "level=sta\n").is_err());
+        assert!(post(ServiceKind::Event, line).is_err());
+        let ro = post(ServiceKind::Station, &format!("lat=1\n{line}maxradius=2\n")).unwrap();
+        assert!(matches!(ro.geo, Some(GeoFilter::BCircle(c)) if c.lat == 1.0 && c.lon == 0.0));
+        assert!(ro.channel.is_none() && ro.time.is_none());
+    }
+
+    #[test]
+    fn aliases_combine_for_lists_and_lose_for_scalars() {
+        let ro = station("net=BB&network=AA&level=net&nodata=404").unwrap();
+        assert_eq!(ro.channel.unwrap().net.unwrap(), ["AA", "BB"]);
+        let ro = station("start=2020-01-01&starttime=2021-01-01").unwrap();
+        assert_eq!(
+            ro.time.unwrap().start,
+            parse_fdsn_datetime("2021-01-01").ok()
+        );
+        // the losing value must still be valid
+        assert!(station("starttime=2021-01-01&start=nope").is_err());
+        assert!(station("minlat=999&minlatitude=1").is_err());
+
+        let avail = |q| RequestOptions::parse_get(ServiceKind::AvailabilityQuery, q, &["text"]);
+        let ro = avail("quality=%20d%20,+m&quality=D&merge=quality&merge=Quality").unwrap();
+        assert_eq!(ro.quality.unwrap(), ["D", "M"]);
+        assert_eq!(ro.merge, ["quality"]);
+    }
+
+    #[test]
+    fn long_lists_are_linear_and_keep_only_distinct_values() {
+        let query = ServiceKind::AvailabilityQuery;
+        let (quality, _) = Param::find(query, "quality").unwrap();
+        let mut params = Params::default();
+        for _ in 0..1000 {
+            params
+                .add(query, &["text"], quality, true, "D".to_string())
+                .unwrap();
+        }
+        assert_eq!(params.all("quality"), ["D"]);
+
+        let limits = LimitsConfig::default();
+        let post = |line: String| {
+            let body = line + "\nAA S1 -- HHZ 2024-01-01\n";
+            RequestOptions::parse_post(query, body.as_bytes(), &limits, &["text"])
+        };
+        let started = std::time::Instant::now();
+        let ro = post(format!("merge={}quality", "quality,".repeat(200_000))).unwrap();
+        assert_eq!(ro.merge, ["quality"]);
+        let ro = post(format!("quality={}m", "d,".repeat(500_000))).unwrap();
+        assert_eq!(ro.quality.unwrap(), ["D", "M"]);
+        let junk: Vec<String> = (0..200_000).map(|i| format!("x{i}")).collect();
+        assert!(post(format!("merge={}", junk.join(","))).is_err());
+        let ro = event(&format!("eventtype={}", junk.join(","))).unwrap();
+        assert_eq!(ro.event_types.len(), junk.len());
+        assert!(started.elapsed().as_secs() < 30, "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn empty_filters_and_signed_counts() {
+        let ro = event("catalog=&contributor=&limit=%2B5&offset=+2").unwrap();
+        assert_eq!(ro.catalogs, [""]);
+        assert_eq!(ro.contributors, [""]);
+        assert_eq!((ro.limit, ro.offset), (Some(5), Some(2)));
+        assert!(event("").unwrap().catalogs.is_empty());
+    }
+
+    #[test]
+    fn a_large_post_body_parses_quickly() {
+        let limits = LimitsConfig::default();
+        let line = "quality=D\n";
+        let selection = "AA S1 -- HHZ 2024-01-01\n";
+        let count = (limits.max_post_body_bytes - selection.len()) / line.len();
+        let body = line.repeat(count) + selection;
+        let started = std::time::Instant::now();
+        let ro = RequestOptions::parse_post(
+            ServiceKind::AvailabilityQuery,
+            body.as_bytes(),
+            &limits,
+            &["text"],
+        )
+        .unwrap();
+        // Quadratic parsing takes minutes; this leaves room for a loaded debug build.
+        assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
+        assert_eq!(ro.quality.unwrap(), ["D"]);
+    }
+
+    #[test]
+    fn exact_literals_and_blank_location() {
+        let filter = |sta: &str| ChannelFilter {
+            sta: Some(sta.split(',').map(str::to_string).collect()),
+            ..ChannelFilter::default()
+        };
+        let (a, b, wild) = (filter("S2,S1"), filter("S1,S3"), filter("S*"));
+        let sta = |f: &ChannelFilter| f.sta.clone();
+        let literals = |list: &[Option<&ChannelFilter>]| {
+            extract_exact_channel_literals(list.iter().copied(), |f| f.sta.as_deref())
+        };
+        assert_eq!(sta(&a).unwrap().len(), 2);
+        assert_eq!(literals(&[Some(&a), Some(&b)]).unwrap(), ["S2", "S1", "S3"]);
+        assert_eq!(literals(&[Some(&a), Some(&wild)]), None);
+        assert_eq!(literals(&[Some(&a), None]), None);
+        assert_eq!(literals(&[Some(&ChannelFilter::default())]), None);
+
+        let blank = ["--".to_string()];
+        assert!(match_glob_list("", Some(&blank), true));
+        assert!(match_glob_list("--", Some(&blank), true));
+        assert!(!match_glob_list("00", Some(&blank), true));
+        assert!(match_glob_list("--", Some(&["*".to_string()]), true));
+        assert!(!match_glob_list("--", Some(&["??".to_string()]), true));
+        assert!(match_glob_list("x", Some(&[]), false));
+    }
+
+    #[test]
+    fn outer_bbox_contains_every_point_of_the_circle() {
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for case in 0..3000 {
+            let lat = match case % 3 {
+                0 => 90.0 - 5.0 * random(),
+                1 => -90.0 + 5.0 * random(),
+                _ => 180.0 * random() - 90.0,
+            };
+            let lon = if case % 2 == 0 {
+                (180.0 - 3.0 * random()) * if case % 4 == 0 { 1.0 } else { -1.0 }
+            } else {
+                360.0 * random() - 180.0
+            };
+            let radius = if case % 5 == 0 {
+                180.0 * random()
+            } else {
+                10.0 * random()
+            };
+            let circle = GeoBCircle {
+                lat,
+                lon,
+                min_radius: None,
+                max_radius: Some(radius),
+            };
+            let bbox = circle.outer_bbox();
+            for _ in 0..50 {
+                // destination point at `d` degrees along bearing `b`
+                let (d, b) = (
+                    (radius * random().sqrt()).to_radians(),
+                    360f64.to_radians() * random(),
+                );
+                let phi = lat.to_radians();
+                let phi2 = (phi.sin() * d.cos() + phi.cos() * d.sin() * b.cos())
+                    .clamp(-1.0, 1.0)
+                    .asin();
+                let dlon = (b.sin() * d.sin() * phi.cos()).atan2(d.cos() - phi.sin() * phi2.sin());
+                let lon2 = (lon + dlon.to_degrees() + 540.0).rem_euclid(360.0) - 180.0;
+                assert!(
+                    bbox.contains(phi2.to_degrees(), lon2),
+                    "{circle:?} {bbox:?} {} {lon2}",
+                    phi2.to_degrees()
+                );
+            }
+        }
     }
 
     #[test]

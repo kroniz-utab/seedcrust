@@ -65,11 +65,6 @@ pub fn render_prometheus_metrics(store: &WatcherStore, now_ns: i64) -> String {
     let _ = writeln!(out, "# TYPE crust_watcher_station_status gauge");
     let _ = writeln!(
         out,
-        "# HELP crust_watcher_station_slmon_tier Station rollup slmon2 tier (0..=11)"
-    );
-    let _ = writeln!(out, "# TYPE crust_watcher_station_slmon_tier gauge");
-    let _ = writeln!(
-        out,
         "# HELP crust_watcher_station_data_latency_seconds Station rollup data latency in seconds"
     );
     let _ = writeln!(
@@ -111,11 +106,6 @@ pub fn render_prometheus_metrics(store: &WatcherStore, now_ns: i64) -> String {
         let _ = writeln!(
             out,
             "crust_watcher_station_status{{network=\"{net}\",station=\"{sta}\",primary_band=\"{band}\"}} {sev}"
-        );
-        let _ = writeln!(
-            out,
-            "crust_watcher_station_slmon_tier{{network=\"{net}\",station=\"{sta}\"}} {}",
-            st.slmon_tier
         );
         if let Some(v) = st.data_latency_secs {
             let _ = writeln!(

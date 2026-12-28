@@ -10,8 +10,8 @@ use serde::Serialize;
 
 use crate::config::WatcherConfig;
 use crate::latency::{
-    ChannelBand, StationRollup, StatusSeverity, StreamRollupInput, classify_severity,
-    compute_latencies, rollup_station, slmon_status_name, slmon_tier,
+    ChannelBand, StationRollup, StreamRollupInput, classify_severity, compute_latencies,
+    rollup_station,
 };
 use crate::persistence::{PersistedState, PersistedStation, PersistedStream, STATE_SCHEMA_VERSION};
 use crate::slink_info::ParsedInfo;
@@ -323,8 +323,6 @@ pub struct StationSummaryDto {
     pub groups: Vec<String>,
     pub primary_band: String,
     pub status: &'static str,
-    pub slmon_tier: u8,
-    pub slmon_status: &'static str,
     pub data_latency_secs: Option<f64>,
     pub feed_latency_secs: Option<f64>,
     pub diff_latency_secs: Option<f64>,
@@ -349,8 +347,6 @@ pub struct StationDetailDto {
     pub groups: Vec<String>,
     pub primary_band: String,
     pub status: &'static str,
-    pub slmon_tier: u8,
-    pub slmon_status: &'static str,
     pub data_latency_secs: Option<f64>,
     pub feed_latency_secs: Option<f64>,
     pub diff_latency_secs: Option<f64>,
@@ -379,8 +375,6 @@ pub struct StreamDto {
     pub data_type: String,
     pub band: String,
     pub status: &'static str,
-    pub slmon_tier: u8,
-    pub slmon_status: &'static str,
     pub data_latency_secs: Option<f64>,
     pub feed_latency_secs: Option<f64>,
     pub diff_latency_secs: Option<f64>,
@@ -608,7 +602,7 @@ impl WatcherStore {
                         existing.group = group.map(ToString::to_string);
                     }
                     None => {
-                        // On initial INFO discovery, match slmon2.py: last_feed defaults to last_data.
+                        // On initial INFO discovery no packet has arrived yet, so last_feed is last_data.
                         let last_feed_ns = strm.end_time_ns;
                         self.streams.insert(
                             sk.clone(),
@@ -990,7 +984,7 @@ impl WatcherStore {
                 self.rollup_station_streams(sta_streams, now_ns);
 
             if let Some(status_q) = &filter.status
-                && !matches_status_filter(status_q, rollup.status, rollup.slmon_status)
+                && !matches_status_filter(status_q, rollup.status.as_str())
             {
                 continue;
             }
@@ -1021,8 +1015,6 @@ impl WatcherStore {
                     .map(|b| b.as_str().to_string())
                     .unwrap_or_else(|| "none".to_string()),
                 status: rollup.status.as_str(),
-                slmon_tier: rollup.slmon_tier,
-                slmon_status: rollup.slmon_status,
                 data_latency_secs: rollup.latencies.data_latency_secs,
                 feed_latency_secs: rollup.latencies.feed_latency_secs,
                 diff_latency_secs: rollup.latencies.diff_latency_secs,
@@ -1089,8 +1081,6 @@ impl WatcherStore {
                 .map(|b| b.as_str().to_string())
                 .unwrap_or_else(|| "none".to_string()),
             status: rollup.status.as_str(),
-            slmon_tier: rollup.slmon_tier,
-            slmon_status: rollup.slmon_status,
             data_latency_secs: rollup.latencies.data_latency_secs,
             feed_latency_secs: rollup.latencies.feed_latency_secs,
             diff_latency_secs: rollup.latencies.diff_latency_secs,
@@ -1148,16 +1138,10 @@ impl WatcherStore {
             {
                 continue;
             }
-            if let Some(status_q) = &filter.status {
-                let sev = match dto.status {
-                    "ok" => StatusSeverity::Ok,
-                    "warn" => StatusSeverity::Warn,
-                    "critical" => StatusSeverity::Critical,
-                    _ => StatusSeverity::Offline,
-                };
-                if !matches_status_filter(status_q, sev, dto.slmon_status) {
-                    continue;
-                }
+            if let Some(status_q) = &filter.status
+                && !matches_status_filter(status_q, dto.status)
+            {
+                continue;
             }
             streams.push(dto);
         }
@@ -1217,7 +1201,6 @@ impl WatcherStore {
     fn build_stream_dto(&self, s: &StreamRecordState, now_ns: i64) -> StreamDto {
         let band = ChannelBand::from_channel(&s.key.channel);
         let latencies = compute_latencies(now_ns, s.last_data_ns, s.last_feed_ns);
-        let tier = slmon_tier(latencies.data_latency_secs, band);
         let status = classify_severity(latencies.data_latency_secs, band, &self.config.thresholds);
         StreamDto {
             target: s.key.target.clone(),
@@ -1229,8 +1212,6 @@ impl WatcherStore {
             data_type: s.key.data_type.clone(),
             band: band.as_str().to_string(),
             status: status.as_str(),
-            slmon_tier: tier,
-            slmon_status: slmon_status_name(tier),
             data_latency_secs: latencies.data_latency_secs,
             feed_latency_secs: latencies.feed_latency_secs,
             diff_latency_secs: latencies.diff_latency_secs,
@@ -1281,9 +1262,8 @@ fn matches_station_filters(rec: &StationRecord, tags: &[String], filter: &ApiFil
     true
 }
 
-fn matches_status_filter(query: &str, severity: StatusSeverity, slmon_status: &str) -> bool {
-    let q = query.trim().to_ascii_lowercase();
-    q == severity.as_str() || q == slmon_status
+fn matches_status_filter(query: &str, status: &str) -> bool {
+    query.trim().eq_ignore_ascii_case(status)
 }
 
 /// Match `(network, station)` against a target's configured station filter list.

@@ -6,16 +6,16 @@ Relationship is one of: **own work**, **adapted** (includes copied or translated
 
 | Area | Source and version | Source licence | Relationship | Status |
 | :--- | :--- | :--- | :--- | :--- |
-| `plugins/crust-fdsnws/src/request.rs` | SeisComP `main` 7.5.0 `fdsnws/request.py`; FDSN web service specifications | AGPL-3.0 | adapted | Independent rewrite planned before the first release |
-| `plugins/crust-fdsnws/src/availability.rs` | SeisComP `main` 7.5.0 `fdsnws/availability.py`; FDSN availability specification | AGPL-3.0 | adapted | Independent rewrite planned before the first release |
-| `plugins/crust-fdsnws/src/event/driver.rs`: event type mapping | SeisComP `main` 7.5.0 `fdsnws/event.py` | AGPL-3.0 | adapted | Independent rewrite planned before the first release |
+| `plugins/crust-fdsnws/src/request.rs` | FDSN web service specifications | n/a | interface facts only | Rewritten from a specification by an implementer who did not see the earlier code, which followed SeisComP `fdsnws/request.py` |
+| `plugins/crust-fdsnws/src/availability.rs` | FDSN availability specification 1.0 | n/a | interface facts only | Rewritten from a specification by an implementer who did not see the earlier code, which followed SeisComP `fdsnws/availability.py` |
+| `plugins/crust-fdsnws/src/event/driver.rs`: event types | QuakeML 1.2 | n/a | interface facts only | The synonyms taken from SeisComP `fdsnws/event.py` were removed |
 | `plugins/crust-fdsnws`: other files | FDSN web service specifications; SeisComP `fdsnws` behaviour | AGPL-3.0 (SeisComP) | reference read | Not verified line by line |
-| `plugins/crustarc/src/archive.rs` (parts) | EarthScope slarchive 3.2 and the SeisComP `seedlink` 7.5.0 copy of slarchive | Apache-2.0 (EarthScope); GPL-2.0-or-later (SeisComP copy) | adapted (parts) | Independent rewrite planned before the first release |
-| `plugins/crustarc/src/cli.rs`: help text | SeisComP `seedlink` 7.5.0 `slarchive.c` | GPL-2.0-or-later | adapted (copied text) | Independent rewrite planned before the first release |
-| `plugins/crust-watcher/src/latency.rs` | SeisComP `extras` 7.5.0 `slmon2.py` | AGPL-3.0 | adapted (names and values) | Independent rewrite planned before the first release |
+| `plugins/crustarc/src/archive.rs`: path templates, record types and layouts | EarthScope slarchive 3.2 | Apache-2.0 | adapted (parts) | Attributed. Record buffering, overlap filter and idle check were rewritten from a specification by an implementer who did not see the earlier code, which had followed the slarchive copy in SeisComP `seedlink` (GPL-2.0-or-later) |
+| `plugins/crustarc/src/cli.rs`: option names | slarchive | n/a | interface facts only | The help text was rewritten from the option parser; the earlier text was copied from the slarchive copy in SeisComP `seedlink` |
+| `plugins/crust-watcher/src/latency.rs` | this project | Apache-2.0 | own work | The status names and limits taken from SeisComP `slmon2.py` were removed. The channel band order still matches it |
 | `plugins/crust-watcher`: other files | SeisComP `slmon2` behaviour | AGPL-3.0 | reference read | Not verified line by line |
 | `plugins/seedcrust`: server, Ringbuffer and Drivers | SeedLink specification; SeisComP `seedlink` 7.5.0; EarthScope ringserver | AGPL-3.0 (SeisComP), Apache-2.0 (ringserver) | reference read | No adaptation recorded |
 | `plugins/seedcrust/src/drivers/legacy_pipe.rs` | SeisComP `seedlink` `plugin.h` packet layout | AGPL-3.0 | interface facts only | No adaptation recorded |
-| `rust/e2e/tests/fdsnws_supervisor_e2e.rs`: event fixtures | SeisComP `main` 7.5.0 `fdsnws` test results | AGPL-3.0 | adapted (copied values) | To be replaced before the first release |
+| `rust/e2e/tests/fdsnws_supervisor_e2e.rs`: event fixtures | this project | Apache-2.0 | own work | Invented events; earlier versions used SeisComP `fdsnws` test results |
 | `rust/oracles` | compile libmseed, libslink (Apache-2.0) and SeisComP `seedlink` C code (AGPL-3.0, `plugin-oracle`) from outside the repository | as named | reference read | Local tests only; `plugin-oracle` must never be distributed |
 | Linked SDK crates | [seedcrust-sdk](https://github.com/kroniz-utab/seedcrust-sdk/blob/development/PROVENANCE.md), [crustcomp-sdk](https://github.com/kroniz-utab/crustcomp-sdk/blob/development/PROVENANCE.md) | see there | unmodified dependencies | See those records |
