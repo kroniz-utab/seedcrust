@@ -66,11 +66,12 @@ crustcomp marketplace add seedcrust https://github.com/kroniz-utab/seedcrust/rel
 crustcomp plugin search
 ```
 
-For local development builds from a source checkout, package the Plugins into `dist/` and register the directory directly:
+For local development builds from a source checkout, package the Plugins and their catalog into a plain folder, then register that folder. Do not register the checkout itself: `crustcomp` clones a Git directory, and the clone has no built archives.
 
 ```bash
-./scripts/package-marketplace.sh
-crustcomp marketplace add seedcrust /path/to/seedcrust
+./scripts/package-marketplace.sh --output "$HOME/seedcrust-marketplace/marketplace.toml" \
+  --dist-dir "$HOME/seedcrust-marketplace/dist"
+crustcomp marketplace add seedcrust "$HOME/seedcrust-marketplace"
 ```
 
 Binaries from a native build need a glibc at least as new as the build machine's. For older servers, build static (musl) binaries in Docker and pack them with the target and the Rust copyright file of that build:
@@ -81,6 +82,7 @@ docker run --rm --user "$(id -u):$(id -g)" -e CARGO_HOME=/tmp/cargo -v "$PWD":/s
       -p seedcrust -p crustarc -p crust-watcher -p crust-fdsnws
     cp "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" target/x86_64-unknown-linux-musl/release/'
 ./scripts/package-marketplace.sh --skip-build --target x86_64-unknown-linux-musl \
+  --output "$HOME/seedcrust-marketplace/marketplace.toml" --dist-dir "$HOME/seedcrust-marketplace/dist" \
   --rust-copyright target/x86_64-unknown-linux-musl/release/COPYRIGHT-library.html
 ```
 
@@ -138,6 +140,7 @@ crustcomp marketplace update seedcrust
 crustcomp plugin upgrade seedcrust@seedcrust
 crustcomp plugin upgrade crustarc@seedcrust
 crustcomp plugin upgrade crust-watcher@seedcrust
+crustcomp stop && crustcomp start   # running Plugins keep the old binary until restarted
 ```
 
 ---

@@ -38,3 +38,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - `crust-fdsnws`: a record appended while a file was being indexed no longer causes a second, full reindex of that file and a reload of the availability snapshot.
 - `crustarc`: a write that fails part way (full disk) no longer leaves a torn or doubled record; the file is cut back to its previous length. If the cut fails too, it is tried again before the next append to that file, which is refused until it works; this protection lasts only as long as the process runs. The State File does not advance past a failed write.
+- `crust-watcher --version` prints the version instead of starting the daemon.
+- README: registering a source checkout now works, and an upgrade says to restart.
+- `run-fdsnws-e2e.sh` no longer feeds the availability WADL to ObsPy, which cannot parse it.
+- Added `docs/releasing.md` and `scripts/release.sh`.
