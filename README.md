@@ -106,6 +106,8 @@ Package the Plugins and their catalog into a plain folder, then register that fo
 crustcomp marketplace add seedcrust "$HOME/seedcrust-marketplace"
 ```
 
+To host the folder on a web server or a release page, add `--archive-base-url <URL of that folder>` so that the catalog holds full archive addresses; CI packs each release this way.
+
 Binaries from a native build need a glibc at least as new as the build machine's. For static (musl) binaries, build in Docker and pack them with the target and the Rust copyright file of that build:
 
 ```bash
