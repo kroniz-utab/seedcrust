@@ -74,7 +74,7 @@ class PublishRelease(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.tmp = Path(temp.name) / "run"
 
-    def pack(self, version="0.1.0", says="0.1.0", licence="text\n"):
+    def pack(self, version="0.1.0", says="0.1.0", licence="text\n", binary=True):
         dist, src = self.tmp / "repo/dist", self.tmp / "src"
         dist.mkdir(parents=True)
         src.mkdir()
@@ -83,10 +83,11 @@ class PublishRelease(unittest.TestCase):
             (src / "LICENSE").write_text(licence)
             for text in ("NOTICE", "THIRD-PARTY-LICENSES.txt"):
                 (src / text).write_text("text\n")
-            (src / plugin).write_text(f"#!/bin/sh\necho {plugin} {says}\n")
+            # Leaves a mark when it is started.
+            (src / plugin).write_text(f"#!/bin/sh\ntouch '{self.tmp}/started'\necho {plugin} {says}\n")
             (src / plugin).chmod(0o755)
             archive = dist / f"{plugin}-0.1.0.tar.zst"
-            subprocess.run(["tar", "--zstd", "-C", src, "-cf", archive, plugin,
+            subprocess.run(["tar", "--zstd", "-C", src, "-cf", archive, *([plugin] if binary else []),
                             "LICENSE", "NOTICE", "THIRD-PARTY-LICENSES.txt"], check=True)
             digest = hashlib.sha256(archive.read_bytes()).hexdigest()
             catalog += (f'[[plugins]]\nname = "{plugin}"\nversion = "{version}"\n'
@@ -136,6 +137,7 @@ class PublishRelease(unittest.TestCase):
         _, _, state = self.run_case(0)
         self.assertEqual(sorted(self.published(state)[0]["assets"]), ASSETS)
         self.assertEqual(self.output(), "published=true\n")
+        self.assertFalse((self.tmp / "started").exists())
 
     def test_every_call_fails_in_turn(self):
         calls = self.run_case(0)[2]["calls"]
@@ -184,15 +186,22 @@ class PublishRelease(unittest.TestCase):
         self.refused(push_url="https://github.com/someone/seedcrust")
 
     def test_bad_assets_stay_a_draft(self):
-        cases = [({"packed": {"says": "0.0.9"}}, "does not say version"),
+        cases = [({"packed": {"binary": False}}, "no binary"),
                  ({"packed": {"version": "0.1.0-dev"}}, "0.1.0-dev"),
-                 ({"packed": {"licence": ""}}, "empty LICENSE"),
-                 ({"linking": "dynamically linked"}, "not a static binary")]
+                 ({"packed": {"licence": ""}}, "empty LICENSE")]
         for changes, reason in cases:
             with self.subTest(reason):
                 _, out, state = self.run_case(1, **changes)
                 self.assertIn(reason, out)
                 self.assertFalse(self.published(state))
+
+    def test_check_runs_the_binaries(self):
+        cases = [({"packed": {"says": "0.0.9"}}, "does not say version"),
+                 ({"linking": "dynamically linked"}, "not a static binary")]
+        for changes, reason in cases:
+            with self.subTest(reason):
+                _, out, _ = self.run_case(1, args=("check", "dist"), **changes)
+                self.assertIn(reason, out)
 
     def test_check_alone_calls_nobody(self):
         _, _, state = self.run_case(0, args=("check", "dist"))

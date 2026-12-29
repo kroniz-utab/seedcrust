@@ -16,7 +16,7 @@ A push to `development`, `nightly`, `stable` or `phase*/**`, and a pull request 
 3. Open a pull request from `development` to `stable` and wait for its checks. `nightly` has diverged from `development`, so promotion does not go through it.
 4. Merge it with a **merge commit**.
 
-The `release` job then runs `scripts/publish-release.sh`: it creates the tag `vx.y.z`, creates the release as a **draft**, downloads the assets (`marketplace.toml` and four `.tar.zst` archives), checks versions, digests, licence files and that the binaries are static, and only then publishes. After that a second job, without write access, adds the Marketplace from `releases/latest/download` in a temporary root, installs the Plugins, starts them and requires them healthy.
+The `release` job then runs `scripts/publish-release.sh`: it creates the tag `vx.y.z`, creates the release as a **draft**, downloads the assets (`marketplace.toml` and four `.tar.zst` archives), checks asset names, versions in the catalog, digests, licence files and that each archive holds its binary, and only then publishes. It never starts a downloaded binary; the `package` job checks that the binaries say the version and are static. After that a second job, without write access, adds the Marketplace from `releases/latest/download` in a temporary root, installs the Plugins, starts them and requires them healthy.
 
 The catalog is not signed. A published public key cannot be changed later.
 

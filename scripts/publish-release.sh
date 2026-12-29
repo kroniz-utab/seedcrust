@@ -3,8 +3,8 @@
 # check them and only then publish. See docs/releasing.md.
 # Env: TAG (vx.y.z), GITHUB_SHA, GH_TOKEN, GITHUB_OUTPUT. Writes published=true when TAG is
 # published from GITHUB_SHA.
-# `publish-release.sh check <dir>` only checks the assets in <dir> (every CI run does this); it
-# needs TAG alone.
+# `publish-release.sh check <dir>` only checks the assets in <dir> and runs the binaries (every CI
+# run does this); it needs TAG alone. Publishing never starts a binary: it holds a write token.
 set -euo pipefail
 shopt -s inherit_errexit
 : "${TAG:?}"
@@ -24,9 +24,8 @@ die() {
     exit 1
 }
 
-# Exactly the five assets; versions, URLs, digests, licence files and static binaries.
+# Exactly the five assets; versions, URLs, digests, licence files and a binary in each archive.
 check_assets() { # folder
-    local plugin out
     python3 -I - "$1" "$url" "$version" <<'PY'
 import hashlib, os, subprocess, sys, tomllib
 
@@ -45,17 +44,24 @@ for plugin, name in zip(plugins, names):
     for text in ("LICENSE", "NOTICE", "THIRD-PARTY-LICENSES.txt"):
         out = subprocess.run(["tar", "--zstd", "-xOf", path, text], check=True, capture_output=True)
         assert out.stdout.strip(), f"{name}: empty {text}"
+    members = subprocess.run(["tar", "--zstd", "-tf", path], check=True, capture_output=True, text=True)
+    assert plugin["name"] in members.stdout.splitlines(), f"{name}: no binary"
 PY
+    echo "assets ok"
+}
+
+check_binaries() { # folder; they say the version and are static
+    local plugin out
     out="$(mktemp -d)"
     for plugin in "${plugins[@]}"; do
         tar --zstd -xf "$1/$plugin-$version.tar.zst" -C "$out" "$plugin"
         # crustarc answers as slarchive does: "crustarc version: x.y.z".
-        [[ "$(env -u GH_TOKEN -u GITHUB_TOKEN "$out/$plugin" --version)" =~ ^$plugin(\ version:)?\ ${version//./\\.}$ ]] ||
+        [[ "$("$out/$plugin" --version)" =~ ^$plugin(\ version:)?\ ${version//./\\.}$ ]] ||
             die "$plugin does not say version $version"
         file "$out/$plugin" | grep -qE 'static(-pie|ally)[ -]linked' || die "$plugin is not a static binary"
     done
     rm -rf "$out"
-    echo "assets ok"
+    echo "binaries ok"
 }
 
 # The assets as GitHub serves them, in $check.
@@ -75,6 +81,7 @@ assert_published() { # release id: not a draft, with exactly the expected asset 
 
 if [ "${1:-}" = check ]; then
     check_assets "${2:?usage: publish-release.sh check <dir>}"
+    check_binaries "$2"
     exit 0
 fi
 : "${GITHUB_SHA:?}" "${GITHUB_OUTPUT:?}"

@@ -30,7 +30,7 @@ The Plugins come from the official catalog, which `crustcomp init` registers. Al
 A nightly has a higher or incomparable version number, so upgrade each installed Plugin once with `--allow-downgrade`, then restart:
 
 ```bash
-# A node set up before CrustComP 0.1.0 does not have the official catalog yet.
+# Only if `crustcomp marketplace list` does not show `official`:
 crustcomp marketplace add official https://raw.githubusercontent.com/kroniz-utab/crustcomp-plugins/main
 crustcomp plugin upgrade seedcrust@official --allow-downgrade   # repeat for each installed Plugin
 crustcomp stop && crustcomp start
