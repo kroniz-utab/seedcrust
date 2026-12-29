@@ -9,7 +9,7 @@ fn main() {
     let oracle_dir = env::var_os("LIBSLINK_ORACLE_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            PathBuf::from("/home/utabdev/seis-project/seedcrust/reference/libslink")
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../reference/libslink")
         });
 
     if !oracle_dir.join("libslink.h").exists()

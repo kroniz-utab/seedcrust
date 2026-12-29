@@ -93,7 +93,7 @@ class PublishRelease(unittest.TestCase):
                         f'archive = "{URL}/{archive.name}"\nsha256 = "{digest}"\n')
         (dist / "marketplace.toml").write_text(catalog)
 
-    def run_case(self, code=None, args=(), linking="static-pie linked", packed={}, **changes):
+    def run_case(self, code=None, args=(), linking="static-pie linked", packed={}, tamper=None, **changes):
         shutil.rmtree(self.tmp, ignore_errors=True)
         (self.tmp / "bin").mkdir(parents=True)
         (self.tmp / "repo/scripts").mkdir(parents=True)
@@ -106,6 +106,10 @@ class PublishRelease(unittest.TestCase):
         state.update(changes)
         (self.tmp / "state.json").write_text(json.dumps(state))
         self.pack(**packed)
+        if state["releases"]:  # what GitHub already serves
+            shutil.copytree(self.tmp / "repo/dist", self.tmp / "assets")
+            if tamper:
+                tamper(self.tmp / "assets")
         env = dict(os.environ, STUB_ROOT=str(self.tmp), PATH=f"{self.tmp}/bin:{os.environ['PATH']}",
                    TAG="v0.1.0", GITHUB_SHA=SHA, GITHUB_OUTPUT=str(self.tmp / "output"), LINKING=linking)
         done = subprocess.run(["bash", "scripts/publish-release.sh", *args], cwd=self.tmp / "repo", env=env,
@@ -149,8 +153,23 @@ class PublishRelease(unittest.TestCase):
         self.assertIn("Delete it by hand", out)
 
     def test_release_exists(self):
-        self.refused(0, tag=SHA, releases=[{"id": 3, "draft": False, "assets": ASSETS}])
+        published = {"id": 3, "draft": False, "assets": ASSETS}
+        self.refused(0, tag=SHA, releases=[published])
         self.assertEqual(self.output(), "published=true\n")
+
+    def test_release_exists_but_is_bad(self):
+        archive = "seedcrust-0.1.0.tar.zst"
+        published = {"id": 3, "draft": False, "assets": ASSETS}
+        cases = {
+            "other bytes": {"tamper": lambda d: (d / archive).write_bytes(b"x")},
+            "file missing": {"tamper": lambda d: (d / archive).unlink()},
+            "name missing": {"releases": [dict(published, assets=ASSETS[1:])]},
+            "read fails": {"fail_at": 6},
+        }
+        for name, changes in cases.items():
+            with self.subTest(name):
+                self.refused(tag=SHA, **{"releases": [published], **changes})
+                self.assertEqual(self.output(), "")
 
     def test_tag_exists_elsewhere(self):
         self.refused(0, tag="c" * 40)

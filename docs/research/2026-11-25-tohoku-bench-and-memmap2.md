@@ -1,10 +1,10 @@
 # Tohoku 2011 Benchmark Methodology, Campaign Results, and `memmap2` / `msync(2)` Semantics
 
-This note records primary-source findings as of 2026-11-25 from `/home/utabdev/seis-project/crustcomp-bench` (`crustcomp-bench@9dea782`), `seedcrust/Cargo.lock` (`seedcrust@836ef62`), `memmap2 0.9.12` source, and Linux `msync(2)` writeback semantics.
+This note records primary-source findings as of 2026-11-25 from `benchmark` (`benchmark@9dea782`), `seedcrust/Cargo.lock` (`seedcrust@836ef62`), `memmap2 0.9.12` source, and Linux `msync(2)` writeback semantics.
 
 ---
 
-## 1. `crustcomp-bench` Harness & Measurement Methodology (`crustcomp-bench@9dea782`)
+## 1. Benchmark Harness & Measurement Methodology (`benchmark@9dea782`)
 
 ### 1.1 Telemetry, Footprint, and Write I/O Accounting
 - **Cgroup v2 I/O collection (`bench/telemetry/collector.py:29-46,164-166`):** `parse_io_stat` reads `<cgroup_dir>/io.stat`, skips device-mapper (`dm-*`) entries via `is_dm_device`, and sums `rbytes`, `wbytes`, `rios`, and `wios` across physical block devices.
@@ -14,7 +14,7 @@ This note records primary-source findings as of 2026-11-25 from `/home/utabdev/s
 - **Workload parameters (`bench/runner/orchestrator.py:377,509,592-608`):**
   - Telemetry sampling interval is `1.0` s for `normal` workloads and `0.25` s for `stress` workloads (`orchestrator.py:377`).
   - Default probe client count is `1` for `normal` and `16` for `stress` (`orchestrator.py:509`).
-  - `crustcomp-bench/replay-feeder:latest` runs `probe` against `<sut_name>:18000` (SeedLink v3) with `--drain-timeout 60` and fetches emit timestamps from `http://<feeder_name>:18100/emit-log` (`orchestrator.py:592-608`).
+  - `benchmark/replay-feeder:latest` runs `probe` against `<sut_name>:18000` (SeedLink v3) with `--drain-timeout 60` and fetches emit timestamps from `http://<feeder_name>:18100/emit-log` (`orchestrator.py:592-608`).
 - **End-to-end latency correlation (`feeder/src/probe.rs:137-167,281-304`):**
   - Each `probe` client records `recv_ns = monotonic_raw_ns()` upon receiving a 520-byte SeedLink v3 packet (`SL` header, skipping `SLINFO`), parses the 512-byte miniSEED FSDH payload (`&pkt_buf[8..520]`), and keys by `<stream_key>|<start_ns>` (plus occurrence suffix on duplicates) (`probe.rs:281-304`).
   - `correlate_latencies` computes `(recv_ns - emit_ns) / 1_000_000.0` in milliseconds and derives `p50_ms`, `p95_ms`, `p99_ms`, and `max_ms` (`probe.rs:137-167`).
@@ -32,7 +32,7 @@ This note records primary-source findings as of 2026-11-25 from `/home/utabdev/s
 
 ---
 
-## 2. Tohoku 2011 Campaign Results (`crustcomp-bench@9dea782`)
+## 2. Tohoku 2011 Campaign Results (`benchmark@9dea782`)
 
 ### 2.1 `tohoku-2011-stress` (`results/tohoku-2011-stress/report.md`)
 

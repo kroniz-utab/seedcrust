@@ -9,7 +9,7 @@ fn main() {
     let oracle_dir = env::var_os("SEEDLINK_ORACLE_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            PathBuf::from("/home/utabdev/seis-project/seedcrust/reference/seedlink")
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../reference/seedlink")
         });
 
     let plugin_c = oracle_dir.join("libs/plugin/plugin.c");

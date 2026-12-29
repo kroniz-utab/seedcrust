@@ -50,12 +50,27 @@ PY
     for plugin in "${plugins[@]}"; do
         tar --zstd -xf "$1/$plugin-$version.tar.zst" -C "$out" "$plugin"
         # crustarc answers as slarchive does: "crustarc version: x.y.z".
-        [[ "$("$out/$plugin" --version)" =~ ^$plugin(\ version:)?\ ${version//./\\.}$ ]] ||
+        [[ "$(env -u GH_TOKEN -u GITHUB_TOKEN "$out/$plugin" --version)" =~ ^$plugin(\ version:)?\ ${version//./\\.}$ ]] ||
             die "$plugin does not say version $version"
         file "$out/$plugin" | grep -qE 'static(-pie|ally)[ -]linked' || die "$plugin is not a static binary"
     done
     rm -rf "$out"
     echo "assets ok"
+}
+
+# The assets as GitHub serves them, in $check.
+download_assets() {
+    check="$(mktemp -d)"
+    trap 'rm -rf "$check"' EXIT
+    gh release download "$tag" -R "$repo" --dir "$check"
+}
+
+assert_published() { # release id: not a draft, with exactly the expected asset names
+    local back expected
+    back="$(gh api "repos/$repo/releases/$1" --jq '.draft, .assets[].name')"
+    expected="$(printf 'false\n' && printf '%s\n' "${assets[@]}" | LC_ALL=C sort)"
+    back="$(head -n 1 <<<"$back" && tail -n +2 <<<"$back" | LC_ALL=C sort)"
+    [ "$back" = "$expected" ] || die "release $1 reads back as: $back"
 }
 
 if [ "${1:-}" = check ]; then
@@ -101,7 +116,11 @@ case "$found" in
     *true*) die "a draft for $tag exists; nothing was deleted. Look: gh api repos/$repo/releases --jq '.[] | select(.draft)'. Delete it by hand: gh api -X DELETE repos/$repo/releases/<id>, then re-run this job." ;;
     *)
         [ "$tagged" = "$GITHUB_SHA" ] || die "$tag has a release but no tag"
-        # A re-run of the release: check the install again, or a failed check would turn green.
+        # A re-run: check the public release again, or a failed check would turn green. It is checked
+        # against its own catalog: a rebuild need not be bit-identical with what was published.
+        download_assets
+        check_assets "$check"
+        assert_published "${found%%$'\t'*}"
         echo "published=true" >>"$GITHUB_OUTPUT"
         exit 0
         ;;
@@ -120,15 +139,10 @@ line="$(releases)"
 IFS=$'\t' read -r id draft <<<"$line"
 [[ $id =~ ^[0-9]+$ && $draft = true && $line != *$'\n'* ]] || die "expected one draft for $tag"
 
-check="$(mktemp -d)"
-trap 'rm -rf "$check"' EXIT
-gh release download "$tag" -R "$repo" --dir "$check"
+download_assets
 cmp dist/marketplace.toml "$check/marketplace.toml"
 check_assets "$check"
 
 gh api -X PATCH "repos/$repo/releases/$id" -F draft=false -f make_latest=true >/dev/null
-back="$(gh api "repos/$repo/releases/$id" --jq '.draft, .assets[].name')"
-expected="$(printf 'false\n' && printf '%s\n' "${assets[@]}" | LC_ALL=C sort)"
-back="$(head -n 1 <<<"$back" && tail -n +2 <<<"$back" | LC_ALL=C sort)"
-[ "$back" = "$expected" ] || die "release $id reads back as: $back"
+assert_published "$id"
 echo "published=true" >>"$GITHUB_OUTPUT"

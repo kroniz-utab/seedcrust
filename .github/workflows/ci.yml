@@ -145,10 +145,10 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write
+    outputs:
+      published: ${{ steps.publish.outputs.published }}
     env:
-      GH_TOKEN: ${{ github.token }}
       TAG: v${{ needs.package.outputs.version }}
-      VERSION: ${{ needs.package.outputs.version }}
     steps:
       - name: Check out SeedCrust
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -160,9 +160,25 @@ jobs:
           path: dist
       - name: Draft, check and publish, unless this version is already released
         id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: scripts/publish-release.sh
-      - name: Install the published release
-        if: steps.publish.outputs.published == 'true'
+
+  # Its own job: the installer, CrustComP and the Plugins never run beside a write token.
+  verify-release:
+    name: install the published release
+    needs: [package, release]
+    if: needs.release.outputs.published == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out SeedCrust
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install it from the public URL
+        env:
+          VERSION: ${{ needs.package.outputs.version }}
         run: |
           scripts/install-crustcomp.sh "$RUNNER_TEMP/crustcomp"
           CRUSTCOMP_BIN="$RUNNER_TEMP/crustcomp/bin/crustcomp" scripts/smoke-install.sh \

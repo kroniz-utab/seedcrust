@@ -4,7 +4,7 @@
 
 ## Reference Oracles (Strictly Read-Only)
 
-- EarthScope `libmseed 3.1.11` (`6354706`): `/home/utabdev/seis-project/seiscomp/src/system/libs/3rd-party/libmseed/` (never modify `/home/utabdev/seis-project/seiscomp`)
+- EarthScope `libmseed 3.1.11` (`6354706`): `../seiscomp/src/system/libs/3rd-party/libmseed/` (never modify `../seiscomp`)
 - EarthScope `libslink 4.4.0` (`edd0a78`): `reference/libslink/` (gitignored; 12 core C units + 19 upstream tests; skip vendored `mbedtls/`)
 - `SeisComP/seedlink` (`18ae5c5`): `reference/seedlink/` (gitignored; `apps/seedlink/`, `apps/3rd-party/slarchive/`, `apps/3rd-party/slinktool/`, `libs/plugin/plugin.c`, `plugins/{chain,mseedscan,mseedfifo}_plugin/`)
 - `SeisComP/extras` (`37e6c1d`): `reference/extras/slmon/apps/slmon/` (gitignored; `myconfig.py`, `slclient.py`, `slmon2.py`)
@@ -80,7 +80,7 @@ Measured on `--release` binaries under `crustcompd` (`full` Bundle) via `cargo t
 
 - Non-Linux or non-`x86_64` targets (aligned with CrustComP ADR-0005).
 - Production C FFI bindings to `libmseed` or `libslink` (C sources are oracle/test reference only).
-- Modifying `/home/utabdev/seis-project/seiscomp` (strictly read-only).
+- Modifying `../seiscomp` (strictly read-only).
 - Hardware digitizer Drivers (`q330`, `reftek`, `scream`, `ewexport`, `serial`) and FIR `StreamProcessor` raw-sample decimation (`PluginRawData*`).
 - B2000 ECDSA archive signature verification (`-Cs warn|skip`) in `crustarc` (deferred post-v0.1).
 - Static HTML dashboard generation or interactive web SPA frontend in `crust-watcher`.

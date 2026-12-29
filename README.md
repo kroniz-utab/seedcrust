@@ -27,7 +27,7 @@ The shared crates come from crates.io. Their source, tests, and fixes live in [`
 
 ### Deployment Topologies
 
-- **Co-Located Acquisition Node:** Runs `seedcrust`, `crustarc`, and `crust-watcher` under `crustcompd`. `crustarc` and `crust-watcher` attach to local `shm://` (`$CRUSTCOMP_ROOT/var/run/seedcrust-waveforms.shm`) by default (`source = "auto"`; `endpoint = "auto"` for a `crust-watcher` target), wait for the node's own `seedcrust` when it is still starting (see the [configuration reference](docs/guides/plugins/seedcrust-config.md)), and fall back to local SeedLink `FETCH`/`DATA` backfill if a ring overrun occurs.
+- **Co-Located Acquisition Node:** Runs `seedcrust`, `crustarc`, and `crust-watcher` under `crustcompd`. By default `crustarc` (`source = "auto"`) reads the local `shm://` ring, waits for the node's own `seedcrust` when it is still starting (see the [configuration reference](docs/guides/plugins/seedcrust-config.md)), and falls back to local SeedLink `FETCH`/`DATA` backfill if a ring overrun occurs. `crust-watcher` polls SeedLink on `127.0.0.1:18000` by default; set a target's `endpoint = "auto"` to read the ring.
 - **Processing-Only Node:** Every Plugin declares `dependencies = []`, so downstream nodes can install only `crustarc` and/or `crust-watcher` without `seedcrust` and pull waveforms remotely over `slink://` or `slinks://`.
 
 ---
@@ -135,7 +135,7 @@ crustcomp config show crust-fdsnws
 
 Default ports and endpoints:
 
-- **`seedcrust`**: SeedLink TCP on `0.0.0.0:18000`, opt-in TLS on `0.0.0.0:18500`, shared-memory egress at `var/run/seedcrust-waveforms.shm`, persistent Ringbuffer in `var/data/seedcrust/ring/`.
+- **`seedcrust`**: SeedLink TCP on `0.0.0.0:18000`, opt-in TLS on `0.0.0.0:18500`, shared-memory egress at `seedcrust-waveforms.shm` in the shared-memory directory (`$CRUSTCOMP_SHM_DIR`, else `[ipc] shm_dir` in `etc/global.toml`, else `/dev/shm/crustcomp-<uid>-<hash of the root>/`, else `var/run/`), persistent Ringbuffer in `var/data/seedcrust/ring/`.
 - **`crustarc`**: Archives to `var/data/archive` (`layout = "sds"`), persists **State File** at `var/data/crustarc/crustarc.state` (`state_interval = 2000`, `sync_interval_secs = 10`, `idle_flush_secs = 2`). With `retention_days` set (at least 2; 0 = keep everything), expired files are purged once per day at 00:00 UTC, and on startup and reload. The purge is paced to keep the disk usable, so freed space comes back over hours: size the disk for one extra day of data. The former `purge_interval_secs` key is ignored.
 - **`crust-watcher`**: HTTP API on `127.0.0.1:18080` exposing `/healthz`, `/api/v1/summary`, `/api/v1/stations`, `/api/v1/stations/{net}_{sta}`, `/api/v1/streams`, `/api/v1/gaps`, and opt-in `/metrics` (`[metrics] prometheus_enabled = true`). Set `[http] bearer_token` or `api_key` to require authentication; the environment variables `CRUST_WATCHER_HTTP_BIND`, `CRUST_WATCHER_BEARER_TOKEN`, `CRUST_WATCHER_API_KEY`, `CRUST_WATCHER_CORS_ALLOWED_ORIGINS` and `CRUST_WATCHER_PROMETHEUS_ENABLED` override the file.
 - **`crust-fdsnws`**: HTTP on `127.0.0.1:8080`, opt-in TLS on `127.0.0.1:8443`. See the [configuration reference](docs/guides/plugins/crust-fdsnws-config.md).
