@@ -2,7 +2,7 @@
 
 `crust-fdsnws` is SeedCrust's `#![forbid(unsafe_code)]`, pure-Rust **FDSN Web Services** **Plugin**, replacing SeisComP's `apps/fdsnws` (`fdsnws`) and eliminating external `scardac` and mandatory central RDBMS coupling. It serves all four FDSN v1.x specifications (**`fdsnws-dataselect` v1.1**, **`fdsnws-station` v1.1**, **`fdsnws-event` v1.2**, and **`fdsnws-availability` v1.0** plus `/fdsnws/ext/availability/1/*`), backed by an embedded pluggable SQL `AvailabilityIndexDriver`, a two-tier content-addressed `rkyv` `StationCache`, an async `EventDriver`, `Hot-Cold Stitching` via `crust-recordstream`, shared HTTP Digest/JWT/**EIDA Auth Bridge** verification via `crust-auth`, dynamically rendered ObsPy-hardened **WADL**, OpenAPI 3.1.0, and an embedded zero-CDN query Builder UI.
 
-- **Manifest (`plugins/crust-fdsnws/plugin.toml`):** `version = "0.1.0-dev"`, `provides = ["fdsnws"]`, `consumes = ["waveform-shm", "seedlink-server"]`, `dependencies = []`, `crustcomp_api = "^0.1.0"`, `ipc_proto = "1.0"`, `os = "linux"`, `arch = "x86_64"`. Distributed in Marketplace **Bundles** `webservices` (`["crust-fdsnws"]`) and `full` (`["seedcrust", "crustarc", "crust-watcher", "crust-fdsnws"]`).
+- **Manifest (`plugins/crust-fdsnws/plugin.toml`):** `version = "0.1.0"`, `provides = ["fdsnws"]`, `consumes = ["waveform-shm", "seedlink-server"]`, `dependencies = []`, `crustcomp_api = "^0.1.0"`, `ipc_proto = "1.0"`, `os = "linux"`, `arch = "x86_64"`. Distributed in Marketplace **Bundles** `webservices` (`["crust-fdsnws"]`) and `full` (`["seedcrust", "crustarc", "crust-watcher", "crust-fdsnws"]`).
 - **Config File Reference:** [crust-fdsnws Config File Reference (`etc/plugins/crust-fdsnws.toml`)](crust-fdsnws-config.md).
 
 ---
@@ -191,14 +191,6 @@ Powered by the shared `#![forbid(unsafe_code)]` `crust-auth` library:
 
 - **`assign-stations` / `unassign-stations` & `set-scope`:** Monotonic `--generation` fencing and `net:<NET>`, `station:<NET.STA>`, and wildcard `Scope` rules take effect immediately across `dataselect`, `station`, `availability`, and `hot_cache`. **Caveat:** `crust-fdsnws` evaluates `Scope` with empty station `tags` (`&[]`) in `v0.1.0`, so `tag:<tag>` `Scope` rules do not match stations.
 
-**Measured `v0.1.2` Release Footprint (`rust/MAP.md` via `crustcompd` `full` Bundle):**
-- **Stripped static binary:** `18,049,456 B` (`~17.2 MiB`), `.tar.zst` package `7,249,191 B` (`~6.91 MiB`).
-- **Idle `VmRSS`:** `15,880 KiB` (`~15.5 MiB`) with SQLite WAL, `StationCache`, and HTTP/TLS servers active.
-- **Sustained concurrent throughput (`--release`, 400 requests across 8 workers):**
-  - `fdsnws-availability` (`query`): `3,748.2 req/sec`
-  - `fdsnws-station` (`format=text&level=channel`): `225.4 req/sec`
-  - `fdsnws-dataselect` (`query`, `10 × 512 B` SDS records): `181.8 req/sec`
-
 ---
 
 ## Part 2: Step-by-Step Setup Guide
@@ -207,11 +199,10 @@ Powered by the shared `#![forbid(unsafe_code)]` `crust-auth` library:
 
 Runs `seedcrust`, `crustarc`, `crust-watcher`, and `crust-fdsnws` under one `crustcompd` **Supervisor** sharing `$CRUSTCOMP_ROOT/etc/inventory/` and `$CRUSTCOMP_ROOT/var/data/archive`.
 
-1. Install the `full` **Bundle** from the `seedcrust` **Marketplace** and sync **Inventory**:
+1. Install the `full` **Bundle** and sync **Inventory**:
 
    ```bash
-   crustcomp marketplace add seedcrust https://raw.githubusercontent.com/kroniz-utab/seedcrust/development
-   crustcomp plugin install --bundle full@seedcrust
+   crustcomp plugin install --bundle full
    cp /path/to/stations.xml "$CRUSTCOMP_ROOT/etc/inventory/"
    crustcomp inventory sync
    ```
@@ -255,8 +246,7 @@ Runs `seedcrust`, `crustarc`, `crust-watcher`, and `crust-fdsnws` under one `cru
 1. Install **CrustComP** and the `webservices` **Bundle** on the public DMZ host:
 
    ```bash
-   crustcomp marketplace add seedcrust https://raw.githubusercontent.com/kroniz-utab/seedcrust/development
-   crustcomp plugin install --bundle webservices@seedcrust
+   crustcomp plugin install --bundle webservices
    ```
 
 2. **Real-time waveforms (`fdsnws-dataselect`):** Point `[realtime]` at the internal `seedcrust` node over TLS `slinks://` (keeping `seedcrust` firewalled from the public internet) and enable `hot_cache_secs` so `crust-fdsnws` holds one persistent SeedLink stream in RAM rather than opening an upstream `TIME` connection per public HTTP request:
@@ -273,7 +263,7 @@ Runs `seedcrust`, `crustarc`, `crust-watcher`, and `crust-fdsnws` under one `cru
 
 3. **Cold archives (`fdsnws-dataselect` historical windows & `fdsnws-availability`):**
    - `seedcrust`'s Ringbuffer holds only recent hours/days. Without local or mounted disk archives under `[[archives]]`, `fdsnws-availability` returns `204`/`404` because `availability` queries only indexed `[[archives]]` files (an intentional `v0.1.0` divergence from [ADR-0008](../../adr/0008-pluggable-sql-availability-index-and-hot-cold-dataselect.md)'s mention of live hot-tail availability).
-   - To serve long-term history + `fdsnws-availability` on the DMZ host, either **mount** the acquisition node's `var/data/archive` read-only over NFS/ZFS/SSHFS under `[[archives]]` (and optionally share `[index].database_url = "postgres://..."`), **or** co-install `crustarc@seedcrust` on the DMZ host to mirror archives locally over `slinks://`.
+   - To serve long-term history + `fdsnws-availability` on the DMZ host, either **mount** the acquisition node's `var/data/archive` read-only over NFS/ZFS/SSHFS under `[[archives]]` (and optionally share `[index].database_url = "postgres://..."`), **or** co-install `crustarc` on the DMZ host to mirror archives locally over `slinks://`.
 4. **Station & Event metadata:** Replicate StationXML/SC3ML/SEED files into `$CRUSTCOMP_ROOT/etc/inventory/` for `fdsnws-station`, and configure `[events].database_url` (remote PostgreSQL/MySQL or local SQLite fed via `quakeml_dir`), or set `[services].station = false` / `event = false` / `availability = false` if deploying a `dataselect`-only edge node.
 5. Configure `[http].public_base_url` (or `trust_proxy_headers = true` behind Nginx/Caddy) and enable `[auth]` for any restricted streams before running:
 
@@ -375,7 +365,7 @@ Runs `seedcrust`, `crustarc`, `crust-watcher`, and `crust-fdsnws` under one `cru
 4. Import historical QuakeML 1.2 catalogs offline (or drop `.xml` files into `quakeml_dir`), verify, and start:
 
    ```bash
-   crust-fdsnws --root "$CRUSTCOMP_ROOT" event import /path/to/quakeml_archive/
+   "$CRUSTCOMP_ROOT/plugins/crust-fdsnws/crust-fdsnws" --root "$CRUSTCOMP_ROOT" event import /path/to/quakeml_archive/
    crustcomp config show crust-fdsnws
    crustcomp enable crust-fdsnws
    crustcomp start

@@ -8,14 +8,14 @@ Measured inventory for Wayfinder ticket [#3](https://github.com/kroniz-utab/seed
 
 ## 1. Reference Checkouts
 
-`/reference/` is gitignored in `/home/utabdev/seis-project/seedcrust/.gitignore`. `/home/utabdev/seis-project/seiscomp` is strictly read-only and verified unmodified (`git status --short` clean).
+`/reference/` is gitignored in `.gitignore`. `../seiscomp` is strictly read-only and verified unmodified (`git status --short` clean).
 
 | Local Path | Upstream URL | Branch | Commit SHA | Commit Date & Subject | Notes |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `reference/seedlink` | `https://github.com/SeisComP/seedlink.git` | `main` (shallow `--depth 1`) | `18ae5c58723c4b1a8032dc254d26dfb8724f85ba` (`18ae5c5`) | `2026-11-13` — `[slarchive, purge_datafiles] Skip purging stations for keep < 0` | Contains `apps/seedlink/` (C++), `apps/3rd-party/slarchive/` (`1.8-sc3`, C), `apps/3rd-party/slinktool/` (`4.1b-sc3`, C), `libs/3rd-party/libslink/` (`2.7`, C), `libs/plugin/` (C/C++), `libs/slutils/` (C++), and `plugins/` (22 plugins + `lib330` + `reftek_libs`). |
 | `reference/libslink` | `https://github.com/EarthScope/libslink.git` | `main` | `edd0a786b8d8068cc1eb4f0e96c312ae42a1d559` (`edd0a78`) | `2026-11-14` — `Update version to 4.4.0` | EarthScope `libslink 4.4.0` (release `2026.318`), full SeedLink v3.1 & FDSN v4.0 client library with vendored `mbedtls/` and 19 C/Python test files under `tests/`. |
 | `reference/extras` | `https://github.com/SeisComP/extras.git` | `main` | `37e6c1d5c4436f4c9133094e7581533ebf90a545` (`37e6c1d`) | `2026-10-01` — `[mseedlite] Fix error in non-STEIM encodings` | Python-only repo (`nettab/`, `slmon/`, `utils/`). Contains `slmon/apps/slmon/{myconfig.py,slclient.py,slmon.py,slmon2.py,config/slmon.py}` and `utils/libs/python/seiscomp/mseedlite.py`. |
-| `/home/utabdev/seis-project/seiscomp/src/system/libs/3rd-party/libmseed` | Local read-only checkout (`SeisComP/seiscomp`) | `v7` | `63547067bcaf369b4c17842656acd6882a10698b` (`6354706`) | `2026-11-19` — `Bump version to 7.5.0` | EarthScope `libmseed 3.1.11` (release `2025.303`, Apache-2.0) including bundled `yyjson.c`/`yyjson.h`. Strictly read-only. |
+| `../seiscomp/src/system/libs/3rd-party/libmseed` | Local read-only checkout (`SeisComP/seiscomp`) | `v7` | `63547067bcaf369b4c17842656acd6882a10698b` (`6354706`) | `2026-11-19` — `Bump version to 7.5.0` | EarthScope `libmseed 3.1.11` (release `2025.303`, Apache-2.0) including bundled `yyjson.c`/`yyjson.h`. Strictly read-only. |
 
 ### `reference/seedlink` Directory Layout
 - `apps/seedlink/` — Core C++ SeedLink server (`iosystem.cc`, `monitor.cc`, `mseed.cc`, `seedlink.cc`, `sproc.cc`, `steim1.cc`, `steim2.cc`, headers).
@@ -176,7 +176,7 @@ Measured inventory for Wayfinder ticket [#3](https://github.com/kroniz-utab/seed
 
 ---
 
-### 3.4 Local `libmseed 3.1.11` (`/home/utabdev/seis-project/seiscomp/src/system/libs/3rd-party/libmseed`, Read-Only)
+### 3.4 Local `libmseed 3.1.11` (`../seiscomp/src/system/libs/3rd-party/libmseed`, Read-Only)
 
 - **Summary:** 1 package, 19 source files, 0 test files, 27,666 LOC (17,668 LOC excluding `yyjson.c`), 19 units (`2 ready`, `16 caution`, `0 blocked`, `1 keep`, 4 parse errors). Shape: `library`.
 - **`start_here`:** `['lookup.c', 'crc32c.c', 'packdata.c', 'msio.c', 'fileutils.c', 'parseutils.c', 'genutils.c', 'unpack.c', 'yyjson.c']` (note: exclude `yyjson.c`, replace with `serde_json`).
@@ -232,7 +232,7 @@ Checked on the development host (`Linux x86_64`):
 | :--- | :---: | :--- | :--- |
 | `gcc` / `cc` / `g++` | Installed | `/usr/bin/gcc` — `gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0` | Ready to compile C bridges (`rust-anything record`/`diff`) and standalone C test harnesses (`libmseed`, `libslink`, `slarchive`, `slinktool`). |
 | `make` | Installed | `/usr/bin/make` | Ready for Makefile-based reference builds (`reference/libslink`, `reference/seedlink/libs/3rd-party/libslink`). |
-| `rustc` / `cargo` | Installed | `/home/utabdev/.cargo/bin/rustc` — `rustc 1.100.0 (0ef1bc386 2026-11-09)` | Ready for Rust 2024 edition workspaces and `rust-anything` crates. |
+| `rustc` / `cargo` | Installed | `~/.cargo/bin/rustc` — `rustc 1.100.0 (0ef1bc386 2026-11-09)` | Ready for Rust 2024 edition workspaces and `rust-anything` crates. |
 | `python3` | Installed | `/usr/bin/python3` — `Python 3.14.4` | Ready to run `reference/libslink/tests/runtests.py` (protocol v3/v4/TLS mock suite) and Python `rust-anything` recording on `slmon` (`slclient.py`, `myconfig.py`). |
 | `rust-anything` | Installed | `rust-anything 3.3.0` | Ready for `bridge`, `record`, `diff`, `bench`, `gate`, `app` commands. |
 | `clang` | Not installed | — | Not required while `gcc` is present (`CC=gcc`). |

@@ -95,7 +95,7 @@ Located at `seiscomp/src/system/libs/3rd-party/libmseed/` (`README.md:1-32`, `li
 - **Capabilities:** Full miniSEED **v2 and v3** read/write (`unpack.c`, `pack.c`), Steim-1/2 and integer/float/text encoding (`packdata.c`, `unpackdata.c`), CRC-32C hardware/table checksums (`crc32c.c`), leap-second-aware nanosecond time (`gmtime64.c`, `genutils.c`), FDSN Source Identifiers (`lookup.c`, `parseutils.c`), extra headers JSON via `yyjson.c` (`extraheaders.c`), trace lists (`tracelist.c`), selections (`selection.c`), and file/URL I/O (`fileutils.c`, `msio.c`).
 
 ### 3.2 `rust-anything 3.3.0 analyze --whole-app` Results on `seiscomp`
-Running `rust-anything 3.3.0 analyze /home/utabdev/seis-project/seiscomp --whole-app` revealed crucial scope and tooling boundaries:
+Running `rust-anything 3.3.0 analyze ../seiscomp --whole-app` revealed crucial scope and tooling boundaries:
 - **Supported languages in `rust-anything 3.3.0`:** `ts, python, c, go, ruby, java, kotlin, php, csharp`. Note: **C++ is not directly parsed/bridged by `rust-anything`.**
 - **`--lang c` analysis:** Found 17 packages, 49 source files (42,786 lines), 0 test files, 37 units (`12 ready`, `22 caution`, `0 blocked`, `3 keep`):
   - `src/system/apps/utils/` (all small C lock/watchdog tools: `crr_watchdog.c` readiness 95, `lockutil.c` 77, `timeout.c` 75, `trylock.c` 86, `waitlock.c` 79, `run_with_lock.c` 65).

@@ -1,12 +1,12 @@
 # Write I/O Amplification, Sub-Block `fdatasync` Stalls, and Stress Integrity Analysis (`2026-11-26`)
 
-Primary-source root-cause synthesis as of 2026-11-26 across `/home/utabdev/seis-project/crustcomp-bench` (`crustcomp-bench@9dea782`, 12 post-fix campaign JSON/telemetry/log bundles), `/home/utabdev/seis-project/reports/crustcomp-seedcrust-report-en.docx`, `/home/utabdev/seis-project/crustcomp` (`crustcomp@398d39c`, commits `edc0549` and `71d6f56`), `seedcrust` (`seedcrust@1fbdecf`), legacy SeisComP reference sources (`reference/seedlink`), and empirical host SSD (`MidasForce SSD`, ext4/LVM, Linux kernel `dirty_ratio=20`, `dirty_background_ratio=10`, `dirty_expire_centisecs=3000`) measurements.
+Primary-source root-cause synthesis as of 2026-11-26 across `benchmark` (`benchmark@9dea782`, 12 post-fix campaign JSON/telemetry/log bundles), `../reports/crustcomp-seedcrust-report-en.docx`, `../crustcomp` (`crustcomp@398d39c`, commits `edc0549` and `71d6f56`), `seedcrust` (`seedcrust@1fbdecf`), legacy SeisComP reference sources (`reference/seedlink`), and empirical host SSD (`MidasForce SSD`, ext4/LVM, Linux kernel `dirty_ratio=20`, `dirty_background_ratio=10`, `dirty_expire_centisecs=3000`) measurements.
 
 ---
 
-## 1. Post-Fix Benchmark Results Across 12 Campaigns (`crustcomp-bench`)
+## 1. Post-Fix Benchmark Results Across 12 Campaigns (the benchmark harness)
 
-Even after PR `#30` (`fix/test-bench-findings`), all 12 post-fix campaigns in `/home/utabdev/seis-project/crustcomp-bench/results/` show CrustComP beating SeisComP v7.5.0 on memory (~0.44x–0.69x), CPU (~0.40x–0.63x), startup latency (~3.5x faster), and stress `p99` (~0.24x–0.45x), **except on two defects**:
+Even after PR `#30` (`fix/test-bench-findings`), all 12 post-fix campaigns in `benchmark/results/` show CrustComP beating SeisComP v7.5.0 on memory (~0.44x–0.69x), CPU (~0.40x–0.63x), startup latency (~3.5x faster), and stress `p99` (~0.24x–0.45x), **except on two defects**:
 
 1. **Physical Disk Write I/O (`5.68x–11.3x` vs. `seiscomp-acqui`):**
    - `tohoku-2011-normal-20x-v2` (`11,141` records = `5.44 MiB` raw, 120 ch): `crustcomp-shm` `88.10 MiB` (`18,099 WIOs`), `crustcomp-slink` `88.10 MiB` (`8.37x` vs `seiscomp-acqui` `10.53 MiB`).
@@ -42,7 +42,7 @@ Even after PR `#30` (`fix/test-bench-findings`), all 12 post-fix campaigns in `/
   - Moving `seedcrust-waveforms.shm` onto `tmpfs` (`CrustRoot::ensure_shm_dir()`) reduces its physical disk Write I/O to **`0.00 MiB`** (`shmem` pages are never flushed to block storage).
 
 ### Root Cause #2 — `crustarc` Per-`state_interval` Sub-Block `fdatasync()` Storm & `jbd2` SSD Stalls
-- `crustcomp-bench` (`bench/build/configs.py:189`) configures `crustarc.toml` with `state_interval = 100` and `buffer_blocks = 100`.
+- the benchmark harness (`bench/build/configs.py:189`) configures `crustarc.toml` with `state_interval = 100` and `buffer_blocks = 100`.
 - In `plugins/crustarc/src/stream.rs:326-342`, every `100` packets calls `flush_and_save_state()` -> `archives.flush_all(true)` -> writes one `512 B` record to ~85–100 open SDS FDs and calls `file.sync_data()` (`fdatasync(2)`) sequentially (Queue Depth = 1) on every dirty FD (`plugins/crustarc/src/archive.rs:625-645`).
 - **Amplification math (`11,141` records, `120` channels, `state_interval = 100`):**
   - `111` batches × `~88` dirty FDs ≈ `~9,770–11,141` `fdatasync()` calls + `~18,000 WIOs`.

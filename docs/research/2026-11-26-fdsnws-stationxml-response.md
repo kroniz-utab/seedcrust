@@ -28,7 +28,7 @@ Inspection of ObsPy (`obspy/io/stationxml/core.py` and `obspy/core/inventory/res
 
 ## Field audit of crust-inventory in crustcomp@398d39c
 
-Reading `/home/utabdev/seis-project/crustcomp/crates/crust-inventory/src/` confirms that `crust-inventory` optimizes `var/cache/inventory.rkyv` (`MmapInventory`) for real-time acquisition Plugins and discards response cascades and several FDSN StationXML metadata attributes:
+Reading `../crustcomp/crates/crust-inventory/src/` confirms that `crust-inventory` optimizes `var/cache/inventory.rkyv` (`MmapInventory`) for real-time acquisition Plugins and discards response cascades and several FDSN StationXML metadata attributes:
 
 1. Canonical model (`model.rs` lines 125-196): `Network` stores only `code`, `description`, `start`, `end`, and `stations`. `Station` stores `network`, `code`, `latitude`, `longitude`, `elevation`, `site_name`, `start`, `end`, and `channels`. `Channel` stores `location`, `code`, `latitude`, `longitude`, `elevation`, `depth`, `azimuth`, `dip`, `sample_rate`, `sensor_description`, `stage_gain`, `gain_units`, `start`, and `end`.
 2. StationXML parser (`parsers/stationxml.rs` lines 142-356): extracts only the fields above, dropping `restrictedStatus`, `sourceID`, `alternateCode`, `historicalCode`, `<WaterLevel>`, `<CreationDate>`, `<TerminationDate>`, `<Operator>`, `<Comment>`, `<Equipment>`/`<Sensor>` manufacturer and serial numbers, `<InstrumentSensitivity>` `Frequency`/`OutputUnits`, `<Stage>` filters (`PolesZeros`, `Coefficients`, `FIR`, `ResponseList`, `Polynomial`), `<Decimation>`, and `<StageGain>` frequencies.
@@ -54,10 +54,10 @@ Streaming HTTP serialization avoids building any XML DOM in memory:
 
 ## Primary sources
 
-- Local `/home/utabdev/seis-project/crustcomp/crates/crust-inventory/src/model.rs` (`crustcomp@398d39c`): lines 125-196
-- Local `/home/utabdev/seis-project/crustcomp/crates/crust-inventory/src/parsers/stationxml.rs` (`crustcomp@398d39c`): lines 142-356
-- Local `/home/utabdev/seis-project/crustcomp/crates/crust-inventory/src/parsers/sc3ml.rs` (`crustcomp@398d39c`): lines 114-473
-- Local `/home/utabdev/seis-project/crustcomp/crates/crust-inventory/src/parsers/seed.rs` (`crustcomp@398d39c`): lines 43-95, 348-493
+- Local `../crustcomp/crates/crust-inventory/src/model.rs` (`crustcomp@398d39c`): lines 125-196
+- Local `../crustcomp/crates/crust-inventory/src/parsers/stationxml.rs` (`crustcomp@398d39c`): lines 142-356
+- Local `../crustcomp/crates/crust-inventory/src/parsers/sc3ml.rs` (`crustcomp@398d39c`): lines 114-473
+- Local `../crustcomp/crates/crust-inventory/src/parsers/seed.rs` (`crustcomp@398d39c`): lines 43-95, 348-493
 - FDSN StationXML v1.2 XSD: https://www.fdsn.org/xml/station/fdsn-station-1.2.xsd
 - FDSN StationXML repository: https://github.com/FDSN/StationXML
 - ObsPy StationXML I/O and Response classes: https://github.com/obspy/obspy/blob/master/obspy/io/stationxml/core.py and https://github.com/obspy/obspy/blob/master/obspy/core/inventory/response.py

@@ -25,7 +25,7 @@ The `kroniz-utab/seedcrust` repository is structured as a single Cargo workspace
   - *Superseded (#172):* these library crates no longer live in this repository. `crust-mseed` and `crust-slink-proto` come from `kroniz-utab/seedcrust-sdk`; `crust-recordstream`, `crust-auth`, and `crust-logging` come from `kroniz-utab/crustcomp-sdk`. All resolve from crates.io. Fix a crate in its SDK repository and release it first, then raise its version here. The C oracles stay in `rust/oracles/` and test the published crates.
   - `plugins/seedcrust/`, `plugins/crustarc/`, `plugins/crust-watcher/` — Independently installable Plugin binary crates, each co-located with `plugin.toml` and `defaults.toml`.
   - `rust/` — `$rust-anything` tracking artifacts (`MAP.md`, `DECISIONS.md`) and thin C oracle wrappers (`oracles/`).
-  - `docs/` — Architecture plan (`PLAN.md`), ADRs (`adr/`), agent guidelines (`agents/`), and primary-source research (`research/`).
+  - `docs/` — ADRs (`adr/`), agent guidelines (`agents/`), and primary-source research (`research/`).
 - **CrustComP SDK Wiring & Runtime Stack**:
   - Wire `crust-plugin-sdk`, `crust-ipc`, `crust-inventory`, and `crust-config` via relative path dependencies (`../crustcomp/crates/...`) during active `development`, switching to pinned git/tag refs before `nightly`/`stable` releases. *Superseded:* they now resolve from crates.io at the versions in the root `Cargo.toml`.
   - Standardize the `seedcrust` async Plugins and `crust-recordstream` on `tokio` (`rt-multi-thread`, `net`, `io-util`, `sync`, `time`, `signal`), `rustls` / `tokio-rustls`, and `axum` (for `crust-watcher`).

@@ -6,7 +6,7 @@ All code, tests, documentation, and commit artifacts across `kroniz-utab/seedcru
 
 - Use canonical terms from [GLOSSARY.md](./GLOSSARY.md) (`Plugin`, `Driver`, `Supervisor`, `Inventory`, `Scope`, `SourceId`, `NsTime`, `Sequence`, `RecordStream`, `AvailabilityIndexDriver`, `EventDriver`, `StationCache`, `Hot-Cold Stitching`, `EIDA Auth Bridge`, `WADL`). Avoid forbidden synonyms.
 - Respect accepted ADRs under [docs/adr/](./docs/adr/) and [rust/DECISIONS.md](./rust/DECISIONS.md).
-- Keep `/home/utabdev/seis-project/seiscomp` and `reference/` strictly read-only.
+- Keep any SeisComP checkout and `reference/` strictly read-only.
 - Follow the provenance rule in [CONTRIBUTING.md](./CONTRIBUTING.md): do not copy or translate SeisComP source.
 - Write all code, comments, docstrings, docs, and issue descriptions in English. Do not use emoticons or emoji anywhere.
 

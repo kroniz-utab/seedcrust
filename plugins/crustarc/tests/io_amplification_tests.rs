@@ -107,7 +107,7 @@ async fn regression_periodic_sync_eliminates_state_interval_100_write_amplificat
     );
     sc.shm_poll_interval = Duration::from_millis(1);
 
-    // Mirrors crustcomp-bench (`state_interval = 100`, `buffer_blocks = 100`) with SyncMode::Periodic.
+    // Mirrors the benchmark configuration (`state_interval = 100`, `buffer_blocks = 100`) with SyncMode::Periodic.
     let cfg = ArchiverRunConfig {
         stream_config: sc,
         archives: vec![ArchiveTarget {

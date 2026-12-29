@@ -9,7 +9,8 @@ fn main() {
     let oracle_dir = env::var_os("LIBMSEED_ORACLE_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            PathBuf::from("/home/utabdev/seis-project/seiscomp/src/system/libs/3rd-party/libmseed")
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../../seiscomp/src/system/libs/3rd-party/libmseed")
         });
 
     if !oracle_dir.join("libmseed.h").exists() {
