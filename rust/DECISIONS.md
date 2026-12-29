@@ -13,3 +13,6 @@ All accepted Architectural Decision Records for the SeedCrust Marketplace live i
 - [ADR-0009](../docs/adr/0009-stationxml-response-cache-and-streaming-serialization.md) — Two-tier `StationCache` (`rkyv`) and O(1)-memory StationXML 1.2 streaming (`accepted`)
 - [ADR-0010](../docs/adr/0010-event-driver-sql-quakeml-catalog.md) — `EventDriver` trait, pluggable SQL QuakeML 1.2 catalog, and `fdsnws-event` v1.2 (`accepted`)
 - [ADR-0011](../docs/adr/0011-fdsnws-http-compliance-wadl-ui-and-e2e-verification.md) — FDSNWS HTTP compliance, ObsPy-hardened WADL, embedded builder UI, and two-tier verification (`accepted`)
+- [ADR-0012](../docs/adr/0012-span-snapshot-bounded-staleness.md) — Span Snapshot with bounded staleness (`accepted`)
+- [ADR-0013](../docs/adr/0013-crustarc-utc-date-retention-and-passive-purge.md) — `crustarc` UTC-date retention and paced purge (`accepted`)
+- [ADR-0014](../docs/adr/0014-segmented-ringbuffer-storage.md) — Segmented Ringbuffer storage (`accepted`)

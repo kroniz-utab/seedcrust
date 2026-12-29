@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # Span Snapshot With Bounded Staleness, Opt-In for Multi-Writer Backends
