@@ -182,7 +182,7 @@ Look: git ls-remote origin refs/tags/$TAG"
   [[ "$new_id" =~ ^[0-9]+$ && "$draft" == true && "$releases" != *$'\n'* ]] || die "expected one draft, got: $releases"
   gh release download "$TAG" -R "$REPO" -D "$out/check"
   cmp "$out/marketplace.toml" "$out/check/marketplace.toml"
-  check_assets "$out/check" "$url"
+  check_assets "$out/check" "$url" "$VERSION"
 
   gh api -X PATCH "repos/$REPO/releases/$new_id" -F draft=false -f make_latest=true -q .draft
   readback="$(gh api "repos/$REPO/releases/$new_id" -q '.draft, (.assets[].name)')"
@@ -203,15 +203,17 @@ $readback"
   echo "released $TAG at $SHA; files in $out"
 }
 
-check_assets() { # folder, base URL
-  python3 -I - "$1" "$2" <<'PY'
+check_assets() { # folder, base URL, version
+  python3 -I - "$1" "$2" "$3" <<'PY'
 import hashlib, os, subprocess, sys, tomllib
 
-folder, url = sys.argv[1:]
+folder, url, version = sys.argv[1:]
 with open(os.path.join(folder, "marketplace.toml"), "rb") as f:
     plugins = tomllib.load(f)["plugins"]
+found = sorted((p["name"], p["version"]) for p in plugins)
+assert found == [(n, version) for n in ("crust-fdsnws", "crust-watcher", "crustarc", "seedcrust")], found
 names = [f"{p['name']}-{p['version']}.tar.zst" for p in plugins]
-assert len(plugins) == 4 and sorted(os.listdir(folder)) == sorted(names + ["marketplace.toml"])
+assert sorted(os.listdir(folder)) == sorted(names + ["marketplace.toml"])
 for plugin, name in zip(plugins, names):
     path = os.path.join(folder, name)
     assert plugin["archive"] == f"{url}/{name}", plugin["archive"]

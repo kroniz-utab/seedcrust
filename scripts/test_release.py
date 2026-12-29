@@ -3,6 +3,7 @@
 
 import hashlib
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -193,6 +194,21 @@ class ReleaseScript(unittest.TestCase):
             run = self.run_script(command, TERM_ON="run watch")
             self.assertEqual(run.code, 143, run.output)
             self.assert_nothing_changed(run)
+
+    def test_a_plugin_left_at_another_version_is_not_published(self):
+        fixture = self.base / "fixture-dev"
+        shutil.copytree(self.base / "fixture", fixture)
+        old, new = "crustarc-0.1.0.tar.zst", "crustarc-0.1.0-dev.tar.zst"
+        (fixture / "dist" / old).rename(fixture / "dist" / new)
+        catalog = (fixture / "marketplace.toml").read_text().replace(old, new)
+        catalog = catalog.replace('name = "crustarc"\nversion = "0.1.0"',
+                                  'name = "crustarc"\nversion = "0.1.0-dev"')
+        (fixture / "marketplace.toml").write_text(catalog)
+        run = self.run_script("publish", FIXTURE=str(fixture))
+        self.assertNotEqual(run.code, 0)
+        self.assertIn("('crustarc', '0.1.0-dev')", run.output)
+        self.assertEqual(run.read("published"), "")
+        self.assert_safe(run, "wrong version")
 
     def test_leftover_draft_stops(self):
         for releases in ["5 true 2027-01-01T00:00:00Z", f"{OLD_ID} true 2027-01-01T00:00:00Z",
