@@ -14,7 +14,6 @@
 
 - Domain Glossary: [GLOSSARY.md](../GLOSSARY.md)
 - Accepted ADRs (`0001`–`0011`): [DECISIONS.md](./DECISIONS.md)
-- Architecture & Wave Roadmap: [PLAN.md](../docs/PLAN.md)
 - Coding Standards: [CODING_STANDARDS.md](../CODING_STANDARDS.md)
 - Primary-Source Research:
   - [seedlink-family-survey.md](../docs/research/seedlink-family-survey.md)

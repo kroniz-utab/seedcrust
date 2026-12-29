@@ -1,61 +1,38 @@
-# Releasing 0.1.0
+# Releasing
 
-**Not automated.** CI builds and tests; a maintainer runs these commands by hand. Release CrustComP first: packaging needs its `crustcomp plugin pack` with `--license`, `--notice` and `--third-party-licenses`.
+Merging a pull request into `stable` publishes. Release CrustComP first: CI installs the released `crustcomp` (the version in [`scripts/install-crustcomp.sh`](../scripts/install-crustcomp.sh)) to pack the Plugins, so the `package` job fails until that release exists.
 
-You need Docker, Rust, `gh`, and `crustcomp` on `PATH` (or `CRUSTCOMP_BIN`). Start from a clean checkout.
+Every push and pull request runs `build`, `test`, `licenses` and `package`. `package` runs the end-to-end tests, builds the static binaries, packs the archives and the catalog, checks them, and installs and starts the four Plugins. Only a push to `stable` also runs `release`.
 
-## 1. Set the version
+## Steps
 
-On a branch from `development`:
+`x.y.z` is the version to release.
 
-```bash
-VERSION=0.1.0
-sed -i "s/^version = \"$VERSION-dev\"/version = \"$VERSION\"/" Cargo.toml plugins/*/plugin.toml
-sed -i "s/version = \"$VERSION-dev\"/version = \"$VERSION\"/" docs/guides/plugins/crust-fdsnws.md
-cargo update --workspace        # Cargo.lock, workspace members only
-./scripts/package-marketplace.sh   # rewrites the tracked marketplace.toml
-git grep -n "$VERSION-dev"      # only old notes may remain
-```
+1. In a pull request to `development`:
+   - set `x.y.z` in `Cargo.toml` (`[workspace.package]`) and in every `plugins/*/plugin.toml`, then run `cargo update --workspace`;
+   - run `./scripts/package-marketplace.sh` to update the tracked `marketplace.toml`;
+   - in `CHANGELOG.md`, add `## [x.y.z] - <date>` below `[Unreleased]` and write it for operators: it is the release message. CI fails without it.
+2. Check that the tag is free: `git ls-remote origin refs/tags/vx.y.z` prints nothing.
+3. Open a pull request from `development` to `stable` and wait for its checks. `nightly` has diverged from `development`, so promotion does not go through it.
+4. Merge it with a **merge commit**.
 
-In `CHANGELOG.md`, rename `[Unreleased]` to `[0.1.0] - <date>` and add a new empty `[Unreleased]`. Say there that users of a `0.1.x` nightly need `crustcomp plugin upgrade <name>@seedcrust --allow-downgrade` once, and must run `crustcomp stop && crustcomp start` after it.
+The `release` job then runs `scripts/publish-release.sh`: it creates the tag `vx.y.z`, creates the release as a **draft**, downloads the assets (`marketplace.toml` and four `.tar.zst` archives), checks versions, digests, licence files and that the binaries are static, and only then publishes. After that it adds the Marketplace from `releases/latest/download` in a temporary root, installs the Plugins, starts them and requires them healthy.
 
-Open a pull request into `development`, merge it and wait for CI. Do not touch `stable` yet.
+The catalog is not signed. A published public key cannot be changed later.
 
-## 2. Know what is locked
+5. After the release, open a pull request in [crustcomp-plugins](https://github.com/kroniz-utab/crustcomp-plugins) that sets the new version, archive URL and sha256 of the four Plugins (copy the entries from the released `marketplace.toml`) and the bundles `acquisition`, `webservices` and `full`. Users get the release from the official catalog after that merge.
 
-Repository rulesets freeze `stable` (`phase0-freeze-stable`) and forbid creating, moving or deleting `v*` tags (`phase0-freeze-release-tags`). An unpublished draft release and tag `v0.1.0` from an earlier attempt also exist. [`scripts/release.sh`](../scripts/release.sh) handles all of this. It needs admin rights on the repository.
+## After a failure
 
-It refuses to start unless `origin` is this repository, the checkout is clean and both rulesets are `active`. It disables a ruleset only for the step that needs it, and restores both when it ends, also on failure or Ctrl-C. If it prints `NOT RESTORED`, run the command it shows. After `kill -9` or a lost machine, check both rulesets by hand.
-
-It deletes only the old `v0.1.0` draft and its tag. Any other leftover draft, or another tag of the same name, makes it stop and say how to look at it.
-
-### Signing (optional)
-
-Decide before the first release: a published key cannot be changed later (adding one later is possible). Create it once, keep it out of the repository, and export its path before publishing:
+The job is red. A draft may be left: it is not public, but everyone with write access sees it. Nothing is deleted automatically. Look at it, then delete it by hand:
 
 ```bash
-openssl genpkey -algorithm ed25519 -out ~/seedcrust-release.pem
-export SEEDCRUST_SIGNING_KEY=~/seedcrust-release.pem
+gh api repos/kroniz-utab/seedcrust/releases --jq '.[] | select(.draft)'
+gh api -X DELETE repos/kroniz-utab/seedcrust/releases/<id>
 ```
 
-## 3. Release
+For a passing fault, re-run the failed job. A fix in the code needs a new pull request to `development` and a new promotion. If the tag was already created, a maintainer has to decide about it first. If the release is already public and only the installation check failed, publish a new version; do not move the tag.
 
-From the root of a clean checkout of `development`:
+If the tag already exists on another commit, the job publishes nothing and leaves a warning: raise the version. A re-run for the same commit publishes nothing either, but checks the installation again.
 
-```bash
-git pull --ff-only
-scripts/release.sh promote 0.1.0   # waits for CI, merges development into stable
-scripts/release.sh publish 0.1.0   # waits for CI on stable, packages, tags, publishes, verifies
-```
-
-`publish` builds static (musl) binaries in Docker, tags the green `stable` commit, creates the release as a draft, checks the downloaded assets, publishes it, and installs from the public URL. It leaves the checkout detached at the released commit.
-
-## 4. Afterwards
-
-```bash
-gh api repos/kroniz-utab/seedcrust/rulesets -q '.[] | .name + " " + .enforcement'   # all active
-```
-
-Then remove "There is no published release yet" from `README.md` in a pull request. If the public install failed, the release is already public: fix the cause and publish a new version. Do not move the tag.
-
-The script is tested with stub `gh` and `git` (`python3 -I scripts/test_release.py`, run by CI). It has not run against GitHub yet.
+`scripts/publish-release.sh` is tested with stub `gh` and `git`: `python3 -I scripts/test_release.py`.

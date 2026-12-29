@@ -446,7 +446,7 @@ dependencies = [
 
 [[package]]
 name = "crust-fdsnws"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "arc-swap",
  "axum",
@@ -607,7 +607,7 @@ dependencies = [
 
 [[package]]
 name = "crust-watcher"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "axum",
  "crust-config",
@@ -632,7 +632,7 @@ dependencies = [
 
 [[package]]
 name = "crustarc"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "crust-config",
  "crust-inventory",
@@ -1518,7 +1518,7 @@ dependencies = [
 
 [[package]]
 name = "mseed-oracle"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "cc",
  "crust-mseed",
@@ -1759,7 +1759,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "plugin-oracle"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "cc",
  "crust-mseed",
@@ -2226,7 +2226,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "seedcrust"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -2257,7 +2257,7 @@ dependencies = [
 
 [[package]]
 name = "seedcrust-e2e"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "axum",
  "crust-auth",
@@ -2436,7 +2436,7 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "slink-oracle"
-version = "0.1.0-dev"
+version = "0.1.0"
 dependencies = [
  "cc",
  "crust-mseed",

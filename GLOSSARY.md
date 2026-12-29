@@ -83,7 +83,7 @@ The out-of-order record check (`-Fi` / `-Fc`) that suppresses duplicate or older
 _Avoid_: Dedup cache, time gate
 
 **RecordStream**:
-The transport-transparent waveform consumer abstraction (`crates/crust-recordstream`) supporting local zero-copy `shm://` (with automatic SeedLink backfill on `OverrunGap`), remote `slink://` / `slinks://`, and `auto` local-first fallback across co-located and processing-only nodes.
+The transport-transparent waveform consumer abstraction (the `crust-recordstream` crate) supporting local zero-copy `shm://` (with automatic SeedLink backfill on `OverrunGap`), remote `slink://` / `slinks://`, and `auto` local-first fallback across co-located and processing-only nodes.
 _Avoid_: Waveform client, data pipe, stream adapter
 
 **Retention**:
@@ -144,7 +144,7 @@ Seamless boundary joining in `fdsnws-dataselect` between archived miniSEED recor
 _Avoid_: Live splicing, dual-read hack
 
 **EIDA Auth Bridge**:
-The opt-in stateless `POST /fdsnws/dataselect/1/auth` endpoint issuing HMAC-derived short-lived Digest credentials via `crates/crust-auth` for ObsPy `set_eida_token()` compatibility.
+The opt-in stateless `POST /fdsnws/dataselect/1/auth` endpoint issuing HMAC-derived short-lived Digest credentials via the `crust-auth` crate for ObsPy `set_eida_token()` compatibility.
 _Avoid_: GPG session store, token DB
 
 **WADL**:

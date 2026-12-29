@@ -11,9 +11,11 @@ python3 -I scripts/test_third_party_licenses.py
 python3 -I scripts/test_release.py
 cargo build --workspace --locked
 cargo test --workspace --locked --exclude seedcrust-e2e
-cargo test -p seedcrust-e2e --locked --lib --test supervisor_e2e --test fdsnws_supervisor_e2e
+cargo test -p seedcrust-e2e --locked   # needs a `crustcomp` binary (CRUSTCOMP_BIN or PATH)
 cargo deny check licenses
 ```
+
+The `package` job also builds the static binaries, packs them and installs them; see [docs/releasing.md](docs/releasing.md).
 
 Also run `cargo fmt --check` and `cargo clippy --workspace --all-targets -- -D warnings`.
 
