@@ -1,0 +1,56 @@
+[marketplace]
+name = "seedcrust"
+description = "SeedCrust multi-plugin Marketplace for seismic waveform acquisition, archiving, latency monitoring, and FDSN web services"
+
+[[plugins]]
+name = "seedcrust"
+version = "0.1.0"
+description = "Unified persistent segmented Ringbuffer, shm:// waveform egress, and dual-version SeedLink v3.1/v4.0 TCP/TLS server"
+archive = "dist/seedcrust-0.1.0.tar.zst"
+sha256 = "313bef499862ef7f41a83f2da0248c15190f6a0562cefc926ac2ac535d1659e7"
+crustcomp_api = "^0.1.0"
+ipc_proto = "1.0"
+os = "linux"
+arch = "x86_64"
+dependencies = []
+
+[[plugins]]
+name = "crustarc"
+version = "0.1.0"
+description = "SeedLink & shared-memory miniSEED waveform archiver replacing slarchive"
+archive = "dist/crustarc-0.1.0.tar.zst"
+sha256 = "62967ea9479cdc5e78ced82b1633a39f54d2d929d871575598505ff2a2446fed"
+crustcomp_api = "^0.1.0"
+ipc_proto = "1.0"
+os = "linux"
+arch = "x86_64"
+dependencies = []
+
+[[plugins]]
+name = "crust-watcher"
+version = "0.1.0"
+description = "Real-time seismic stream latency monitor with JSON API and opt-in Prometheus metrics"
+archive = "dist/crust-watcher-0.1.0.tar.zst"
+sha256 = "dffc6496e161a7db743188e57ef64578673efe6025520ed4489d17043cd9db4b"
+crustcomp_api = "^0.1.0"
+ipc_proto = "1.0"
+os = "linux"
+arch = "x86_64"
+dependencies = []
+
+[[plugins]]
+name = "crust-fdsnws"
+version = "0.1.0"
+description = "FDSN Web Services v1.x (dataselect, station, event, availability) server with HTTP/2 TLS, ObsPy-hardened WADL, and hot-cold SeedLink stitching"
+archive = "dist/crust-fdsnws-0.1.0.tar.zst"
+sha256 = "9d25f0e9fbc68423dd4e737905bed70cc6ae6702a39553ab69b0dc23fb329589"
+crustcomp_api = "^0.1.0"
+ipc_proto = "1.0"
+os = "linux"
+arch = "x86_64"
+dependencies = []
+
+[bundles]
+acquisition = ["seedcrust", "crustarc", "crust-watcher"]
+webservices = ["crust-fdsnws"]
+full = ["seedcrust", "crustarc", "crust-watcher", "crust-fdsnws"]

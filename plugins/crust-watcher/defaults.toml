@@ -1,0 +1,37 @@
+[logging]
+level = "info"
+
+[http]
+bind = "127.0.0.1:18080"
+bearer_token = ""
+api_key = ""
+cors_allowed_origins = []
+
+[metrics]
+prometheus_enabled = false
+
+[polling]
+interval_secs = 15
+io_timeout_secs = 15
+fetch_gaps = true
+persist_interval_secs = 30
+
+# Seconds of data latency. Standard bands deliver a record every few seconds to a minute or so.
+[thresholds.default]
+warn_secs = 300.0
+critical_secs = 3600.0
+offline_secs = 86400.0
+
+# LH has 1 sample per second, so one record can take many minutes to fill.
+[thresholds.bands.LH]
+warn_secs = 3600.0
+critical_secs = 21600.0
+offline_secs = 172800.0
+
+[[targets]]
+name = "local"
+endpoint = "slink://127.0.0.1:18000"
+stations = ["*"]
+selectors = []
+live_stream = false
+group = "default"

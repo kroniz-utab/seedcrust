@@ -1,0 +1,185 @@
+# Every push and PR: build, test, pack the static Plugin archives and install them. Push to stable
+# (a merged promotion PR): also publish the GitHub release for the Cargo.toml version.
+# No sibling checkouts: the CrustComP SDK crates come from crates.io, and the released CrustComP
+# packs the archives. Tests use their default SQLite backend (SEEDCRUST_TEST_DATABASE_BACKEND unset).
+
+name: ci
+
+on:
+  push:
+    branches: [development, nightly, stable, "phase*/**"]
+  pull_request:
+    branches: [development, nightly, stable, "phase*/**"]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # A release must never be cancelled halfway.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/stable' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  build:
+    name: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out SeedCrust
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Build the workspace
+        run: cargo build --workspace --locked
+
+  test:
+    name: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out SeedCrust
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Licence gate of the packaging script
+        run: python3 -I scripts/test_third_party_licenses.py
+      - name: Release script, with stub gh and git
+        run: python3 -I scripts/test_release.py
+      - name: Changelog has an entry for this version
+        run: scripts/release-notes.sh
+      - name: Test the workspace except seedcrust-e2e
+        run: cargo test --workspace --locked --exclude seedcrust-e2e
+      # seedcrust-e2e minus issue74_marketplace_packaging, which needs a crustcomp
+      # binary: the package job runs the whole of seedcrust-e2e.
+      - name: Test seedcrust-e2e (without the crustcomp-binary suite)
+        run: cargo test -p seedcrust-e2e --locked --lib --test supervisor_e2e --test fdsnws_supervisor_e2e
+
+  licenses:
+    name: licenses
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check
+          command-arguments: licenses
+
+  package:
+    name: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Check out SeedCrust
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - id: version
+        run: echo "version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)" >> "$GITHUB_OUTPUT"
+      - name: Install CrustComP
+        run: |
+          scripts/install-crustcomp.sh "$RUNNER_TEMP/crustcomp"
+          echo "CRUSTCOMP_BIN=$RUNNER_TEMP/crustcomp/bin/crustcomp" >> "$GITHUB_ENV"
+      - name: Test seedcrust-e2e (packaging and supervisor suites)
+        run: |
+          cargo build --workspace --locked
+          cargo test -p seedcrust-e2e --locked
+      - name: Build the static binaries
+        run: |
+          docker run --rm --user "$(id -u):$(id -g)" -e CARGO_HOME=/tmp/cargo -v "$PWD:/src" -w /src \
+            rust:1-alpine sh -ec 'cargo build --release --locked --target x86_64-unknown-linux-musl \
+                -p seedcrust -p crustarc -p crust-watcher -p crust-fdsnws
+              cp "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" target/x86_64-unknown-linux-musl/release/'
+      - name: Pack and check the release assets
+        env:
+          TAG: v${{ steps.version.outputs.version }}
+        run: |
+          # package-marketplace.sh reads ./target
+          CARGO_TARGET_DIR="$PWD/target" scripts/package-marketplace.sh --skip-build \
+            --target x86_64-unknown-linux-musl \
+            --rust-copyright target/x86_64-unknown-linux-musl/release/COPYRIGHT-library.html \
+            --archive-base-url "https://github.com/kroniz-utab/seedcrust/releases/download/$TAG" \
+            --output dist/release/marketplace.toml --dist-dir dist/release
+          scripts/publish-release.sh check dist/release
+      - name: Install the packed Plugins and start them
+        env:
+          TAG: v${{ steps.version.outputs.version }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          # The same catalog with the archives beside it instead of on GitHub.
+          cp -r dist/release "$RUNNER_TEMP/market"
+          sed -i "s|https://github.com/kroniz-utab/seedcrust/releases/download/$TAG/||" "$RUNNER_TEMP/market/marketplace.toml"
+          scripts/smoke-install.sh "$RUNNER_TEMP/market" "$VERSION"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release
+          path: dist/release/
+          if-no-files-found: error
+
+  release:
+    name: release
+    if: github.event_name == 'push' && github.ref == 'refs/heads/stable'
+    needs: [build, test, licenses, package]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    outputs:
+      published: ${{ steps.publish.outputs.published }}
+    env:
+      TAG: v${{ needs.package.outputs.version }}
+    steps:
+      - name: Check out SeedCrust
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release
+          path: dist
+      - name: Draft, check and publish, unless this version is already released
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/publish-release.sh
+
+  # Its own job: the installer, CrustComP and the Plugins never run beside a write token.
+  verify-release:
+    name: install the published release
+    needs: [package, release]
+    if: needs.release.outputs.published == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out SeedCrust
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install it from the public URL
+        env:
+          VERSION: ${{ needs.package.outputs.version }}
+        run: |
+          scripts/install-crustcomp.sh "$RUNNER_TEMP/crustcomp"
+          CRUSTCOMP_BIN="$RUNNER_TEMP/crustcomp/bin/crustcomp" scripts/smoke-install.sh \
+            https://github.com/kroniz-utab/seedcrust/releases/latest/download "$VERSION"

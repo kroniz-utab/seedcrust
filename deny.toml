@@ -1,0 +1,14 @@
+# Licence gate (`cargo deny check licenses`). Permissive licences only:
+# GPL, AGPL and LGPL are refused because they are not listed.
+[licenses]
+allow = [
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]

@@ -1,0 +1,11 @@
+name = "crust-watcher"
+version = "0.1.0"
+description = "Real-time seismic stream latency monitor with JSON API and opt-in Prometheus metrics"
+entrypoint = "crust-watcher"
+crustcomp_api = "^0.1.0"
+ipc_proto = "1.0"
+os = "linux"
+arch = "x86_64"
+dependencies = []
+provides = []
+consumes = ["waveform-shm", "seedlink-server"]
