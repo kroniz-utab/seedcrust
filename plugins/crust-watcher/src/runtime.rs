@@ -12,7 +12,8 @@ use tokio::sync::watch;
 
 use crate::config::WatcherConfig;
 use crate::http::{SharedStore, build_router};
-use crate::ingest::{flush_if_dirty, run_persistence_loop, run_target_loop};
+use crate::ingest::{flush_if_dirty, run_persistence_loop, run_target_loop_with_local};
+use crate::local_seedcrust::{LocalSeedcrust, waiting_reason};
 use crate::persistence::{load_state, state_file_path};
 use crate::state::{InventoryLookup, WatcherStore};
 
@@ -64,6 +65,10 @@ impl WatcherHooks {
 }
 
 impl PluginHooks for WatcherHooks {
+    fn degraded(&self) -> Option<String> {
+        waiting_reason()
+    }
+
     fn on_reload(&mut self, ctx: &PluginContext) -> Result<(), String> {
         let mut cfg: WatcherConfig = ctx
             .config()
@@ -166,6 +171,7 @@ pub fn run_watcher_with_root(root: CrustRoot) -> Result<(), RuntimeError> {
     }
     let default_shm_path = root.shm_dir().join("seedcrust-waveforms.shm");
 
+    let sup_root = root.clone();
     let ctx = PluginContext::load_with_root(root, PLUGIN_NAME)?;
     let log_level = extract_logging_level(ctx.config());
     init_daemon_tracing(log_level.as_deref());
@@ -236,7 +242,7 @@ pub fn run_watcher_with_root(root: CrustRoot) -> Result<(), RuntimeError> {
     let sup_shutdown = shutdown_rx.clone();
     let sup_shm = default_shm_path.clone();
     let sup_handle = rt.spawn(async move {
-        run_target_supervisor(sup_store, sup_shm, reload_rx, sup_shutdown).await;
+        run_target_supervisor(sup_store, sup_root, sup_shm, reload_rx, sup_shutdown).await;
     });
 
     let persist_store = Arc::clone(&store);
@@ -274,6 +280,7 @@ pub fn run_watcher_with_root(root: CrustRoot) -> Result<(), RuntimeError> {
 
 async fn run_target_supervisor(
     store: SharedStore,
+    root: CrustRoot,
     default_shm_path: PathBuf,
     mut reload_rx: watch::Receiver<u64>,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -289,6 +296,8 @@ async fn run_target_supervisor(
             (guard.config.targets.clone(), guard.config.polling.clone())
         };
 
+        // Read again on every reload: `seedcrust` may have been enabled or disabled.
+        let local = LocalSeedcrust::find(&root);
         let (gen_stop_tx, gen_stop_rx) = watch::channel(false);
         let mut handles = Vec::with_capacity(targets.len());
         for target in targets {
@@ -296,8 +305,9 @@ async fn run_target_supervisor(
             let t_shm = default_shm_path.clone();
             let t_poll = polling.clone();
             let t_stop = gen_stop_rx.clone();
+            let t_local = local.clone();
             handles.push(tokio::spawn(async move {
-                run_target_loop(target, t_shm, t_poll, t_store, t_stop).await;
+                run_target_loop_with_local(target, t_shm, t_poll, t_store, t_stop, t_local).await;
             }));
         }
 

@@ -8,6 +8,8 @@ pub mod config;
 pub mod http;
 pub mod ingest;
 pub mod latency;
+#[path = "../../shared/local_seedcrust.rs"]
+pub mod local_seedcrust;
 pub mod metrics;
 pub mod persistence;
 pub mod runtime;

@@ -103,6 +103,7 @@ fn build_shm_config(
         print_packets: 0,
         station_tags: BTreeMap::new(),
         default_tags: Vec::new(),
+        local_seedcrust: None,
     }
 }
 

@@ -652,13 +652,18 @@ fn shm_egress_in_ensure_shm_dir_causes_zero_disk_write_amplification() {
     let root = crust_config::CrustRoot::from_path(dir.path()).unwrap();
     crust_config::init_root(&root).unwrap();
 
+    // A shared CRUSTCOMP_SHM_DIR holds other people's rings: this test stays out of it.
+    if std::env::var_os("CRUSTCOMP_SHM_DIR").is_some_and(|v| !v.is_empty()) {
+        return;
+    }
     let cfg = SeedcrustConfig::default();
     let shm_path = cfg.ensure_shm_path(&root).unwrap();
     let shm_parent = shm_path.parent().unwrap().to_path_buf();
 
     // Only assert zero block write_bytes when the environment mounted /dev/shm tmpfs.
     if !shm_path.starts_with("/dev/shm") {
-        let _ = std::fs::remove_dir_all(&shm_parent);
+        let _ = std::fs::remove_file(&shm_path);
+        let _ = std::fs::remove_dir(&shm_parent);
         return;
     }
 
@@ -691,7 +696,8 @@ fn shm_egress_in_ensure_shm_dir_causes_zero_disk_write_amplification() {
     }
     let io_after = read_write_bytes();
     let disk_written = io_after.saturating_sub(io_before);
-    let _ = std::fs::remove_dir_all(&shm_parent);
+    let _ = std::fs::remove_file(&shm_path);
+    let _ = std::fs::remove_dir(&shm_parent);
 
     assert!(
         disk_written < 64 * 1024,

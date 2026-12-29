@@ -15,6 +15,7 @@ use tokio::time::{interval, timeout};
 
 use crate::config::{PollingConfig, TargetConfig};
 use crate::http::SharedStore;
+use crate::local_seedcrust::{self, LocalSeedcrust};
 use crate::persistence::save_state_atomic;
 use crate::slink_info::parse_info_payload;
 use crate::state::current_unix_ns;
@@ -273,7 +274,19 @@ pub async fn run_target_loop(
     default_shm_path: PathBuf,
     polling: PollingConfig,
     store: SharedStore,
+    shutdown_rx: watch::Receiver<bool>,
+) {
+    run_target_loop_with_local(target, default_shm_path, polling, store, shutdown_rx, None).await;
+}
+
+/// [`run_target_loop`] on a node that may run its own `seedcrust` (see [`local_seedcrust`]).
+pub async fn run_target_loop_with_local(
+    target: TargetConfig,
+    default_shm_path: PathBuf,
+    polling: PollingConfig,
+    store: SharedStore,
     mut shutdown_rx: watch::Receiver<bool>,
+    local: Option<LocalSeedcrust>,
 ) {
     let interval_secs = polling.interval_secs.max(1);
     let io_timeout = Duration::from_secs(polling.io_timeout_secs.max(1));
@@ -293,6 +306,23 @@ pub async fn run_target_loop(
         }
     };
 
+    let record_wait = |msg: &str| {
+        if let Ok(mut guard) = store.write() {
+            guard.record_target_error(&target.name, target.group.as_deref(), msg.to_string());
+        }
+    };
+    let configured = endpoint.clone();
+    let endpoint = tokio::select! {
+        _ = wait_for_shutdown(&mut shutdown_rx) => return,
+        e = local_seedcrust::resolve(
+            PLUGIN_NAME,
+            endpoint,
+            local.as_ref(),
+            local_seedcrust::Timing::default(),
+            record_wait,
+        ) => e,
+    };
+
     let use_live = target.live_stream
         || matches!(&endpoint, StreamEndpoint::Shm { .. })
         || matches!(&endpoint, StreamEndpoint::Auto { shm_path, .. } if shm_path.exists());
@@ -300,7 +330,8 @@ pub async fn run_target_loop(
     if use_live {
         run_live_and_poll_loop(
             target,
-            endpoint,
+            configured,
+            local,
             info_endpoint,
             interval_secs,
             io_timeout,
@@ -361,6 +392,7 @@ async fn wait_for_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
 async fn run_live_and_poll_loop(
     target: TargetConfig,
     endpoint: StreamEndpoint,
+    local: Option<LocalSeedcrust>,
     info_endpoint: Option<SeedLinkEndpoint>,
     interval_secs: u64,
     io_timeout: Duration,
@@ -377,13 +409,28 @@ async fn run_live_and_poll_loop(
             break;
         }
 
-        let mut cfg = RecordStreamConfig::new(endpoint.clone(), build_stream_configs(&target));
-        cfg.io_timeout = io_timeout;
-        cfg.user_agent = format!("crust-watcher/{}", env!("CARGO_PKG_VERSION"));
-
+        let record_wait = |msg: &str| {
+            if let Ok(mut guard) = store.write() {
+                guard.record_target_error(&target.name, target.group.as_deref(), msg.to_string());
+            }
+        };
+        // Judged again on every connection: the ring may be gone or replaced by now.
+        let connect = local_seedcrust::open(
+            PLUGIN_NAME,
+            endpoint.clone(),
+            local.as_ref(),
+            local_seedcrust::Timing::default(),
+            record_wait,
+            |resolved| {
+                let mut cfg = RecordStreamConfig::new(resolved, build_stream_configs(&target));
+                cfg.io_timeout = io_timeout;
+                cfg.user_agent = format!("crust-watcher/{}", env!("CARGO_PKG_VERSION"));
+                timeout(io_timeout, RecordStream::connect(cfg))
+            },
+        );
         let connect_res = tokio::select! {
             _ = wait_for_shutdown(&mut shutdown_rx) => return,
-            res = timeout(io_timeout, RecordStream::connect(cfg)) => res,
+            res = connect => res,
         };
 
         let mut stream = match connect_res {

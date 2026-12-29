@@ -406,6 +406,7 @@ fn parse_standalone_args(args: &[String]) -> Result<CliMode, CrustArcError> {
         print_packets,
         station_tags: Default::default(),
         default_tags: Vec::new(),
+        local_seedcrust: None,
     })))
 }
 

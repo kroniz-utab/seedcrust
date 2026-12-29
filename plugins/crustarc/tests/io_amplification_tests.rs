@@ -38,6 +38,10 @@ fn build_ms2(net: &str, sta: &str, seq_tag: i32, sec: u8) -> Vec<u8> {
     .unwrap()
 }
 
+fn shared_shm_dir_set() -> bool {
+    std::env::var_os("CRUSTCOMP_SHM_DIR").is_some_and(|v| !v.is_empty())
+}
+
 #[cfg(target_os = "linux")]
 fn read_proc_io_write_bytes() -> u64 {
     let raw = fs::read_to_string("/proc/self/io").expect("read /proc/self/io");
@@ -66,6 +70,10 @@ fn setup_crust_root(dir: &TempDir) -> CrustRoot {
 async fn regression_periodic_sync_eliminates_state_interval_100_write_amplification() {
     let dir = TempDir::new().unwrap();
     let root = setup_crust_root(&dir);
+    // A shared CRUSTCOMP_SHM_DIR holds other people's rings: this test stays out of it.
+    if shared_shm_dir_set() {
+        return;
+    }
     let shm_dir = root.ensure_shm_dir().unwrap();
     let shm_path = shm_dir.join("io_amp_test.shm");
     let sds_dir = root.var_data_dir().join("sds_io_amp");
@@ -87,7 +95,7 @@ async fn regression_periodic_sync_eliminates_state_interval_100_write_amplificat
 
     let mut sc = RecordStreamConfig::new(
         StreamEndpoint::Shm {
-            path: shm_path,
+            path: shm_path.clone(),
             backfill: None,
         },
         vec![StreamConfig {
@@ -123,6 +131,7 @@ async fn regression_periodic_sync_eliminates_state_interval_100_write_amplificat
         print_packets: 0,
         station_tags: BTreeMap::new(),
         default_tags: Vec::new(),
+        local_seedcrust: None,
     };
 
     let io_before = read_proc_io_write_bytes();
@@ -166,7 +175,8 @@ async fn regression_periodic_sync_eliminates_state_interval_100_write_amplificat
         archived_bytes += fs::metadata(&p).unwrap().len();
     }
     assert_eq!(archived_bytes, (total_records * 512) as u64);
-    let _ = fs::remove_dir_all(&shm_dir);
+    let _ = fs::remove_file(&shm_path);
+    let _ = fs::remove_dir(&shm_dir);
 }
 
 #[tokio::test]
@@ -214,6 +224,7 @@ async fn regression_periodic_mode_preserves_strict_state_after_sync_ordering() {
         print_packets: 0,
         station_tags: BTreeMap::new(),
         default_tags: Vec::new(),
+        local_seedcrust: None,
     };
 
     let (tx, rx) = mpsc::unbounded_channel();
@@ -343,6 +354,7 @@ async fn regression_sync_mode_parsing_and_buffered_strict_modes() {
             print_packets: 0,
             station_tags: BTreeMap::new(),
             default_tags: Vec::new(),
+            local_seedcrust: None,
         },
         Some(rx_s),
         Arc::clone(&sd_s),
@@ -409,6 +421,7 @@ async fn regression_sync_mode_parsing_and_buffered_strict_modes() {
             print_packets: 0,
             station_tags: BTreeMap::new(),
             default_tags: Vec::new(),
+            local_seedcrust: None,
         },
         Some(rx_b),
         Arc::clone(&sd_b),
@@ -478,6 +491,9 @@ fn regression_crustarc_default_shm_path_resolves_to_crust_root_shm_dir() {
 
     // Legacy var/run/seedcrust-waveforms.shm falls back to tmpfs ring when legacy is absent
     // and tmpfs ring exists, but honors legacy path if that file actually exists on disk.
+    if shared_shm_dir_set() {
+        return;
+    }
     let tmpfs_dir = root.ensure_shm_dir().unwrap();
     let tmpfs_ring = tmpfs_dir.join("seedcrust-waveforms.shm");
     fs::write(&tmpfs_ring, b"tmpfs").unwrap();
@@ -493,5 +509,6 @@ fn regression_crustarc_default_shm_path_resolves_to_crust_root_shm_dir() {
         resolve_shm_path(&root, "var/run/seedcrust-waveforms.shm").unwrap(),
         legacy_path
     );
-    let _ = fs::remove_dir_all(&tmpfs_dir);
+    let _ = fs::remove_file(&tmpfs_ring);
+    let _ = fs::remove_dir(&tmpfs_dir);
 }

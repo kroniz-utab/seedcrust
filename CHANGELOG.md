@@ -36,6 +36,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `crustarc` and `crust-watcher` wait for the `seedcrust` of their own node when it is still starting: only with `source` / `endpoint = "auto"`, a loopback `seedlink_url`, and `seedcrust` installed and enabled in the same CrustComP root. On a first start they used to stay on SeedLink, and `crustarc` lost the records received before it connected. A reload or stop ends the wait; `crustcomp status` shows `degraded` meanwhile. Use an explicit `slink://` address for tunnels and other servers.
+- A consumer without saved state reads the local ring from its oldest record. Adding `crustarc` later, or losing its State File, can therefore write records that are already in the archive. `initial_overlap_secs = 0` (`-Fi:0`) avoids most of this; see the `seedcrust` configuration reference.
 - `crust-fdsnws`: a record appended while a file was being indexed no longer causes a second, full reindex of that file and a reload of the availability snapshot.
 - `crustarc`: a write that fails part way (full disk) no longer leaves a torn or doubled record; the file is cut back to its previous length. If the cut fails too, it is tried again before the next append to that file, which is refused until it works; this protection lasts only as long as the process runs. The State File does not advance past a failed write.
 - `crust-watcher --version` prints the version instead of starting the daemon.

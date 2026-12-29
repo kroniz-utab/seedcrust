@@ -19,6 +19,7 @@ use crate::archive::{
     OverlapFilterConfig,
 };
 use crate::error::CrustArcError;
+use crate::local_seedcrust::LocalSeedcrust;
 
 /// Default network reconnect delay in seconds (`-nd 30`).
 pub const DEFAULT_RECONNECT_DELAY_SECS: u64 = 30;
@@ -192,6 +193,8 @@ pub struct ArchiverRunConfig {
     pub print_packets: u8,
     pub station_tags: BTreeMap<String, Vec<String>>,
     pub default_tags: Vec<String>,
+    /// Set in daemon mode when this root runs its own `seedcrust`.
+    pub local_seedcrust: Option<LocalSeedcrust>,
 }
 
 impl ArchiverRunConfig {
@@ -333,6 +336,7 @@ impl ArchiverRunConfig {
             verbose: 0,
             print_packets: 0,
             station_tags,
+            local_seedcrust: LocalSeedcrust::find(root),
             default_tags: resolved_cfg.tags().to_vec(),
         };
 

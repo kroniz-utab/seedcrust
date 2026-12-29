@@ -1,7 +1,9 @@
 # Default layered configuration for the crustarc CrustComP Plugin.
 
 # Primary waveform transport:
-# - "auto": attach to local shm:// if present, otherwise connect to seedlink_url
+# - "auto": attach to local shm:// if present, otherwise connect to seedlink_url. With a loopback
+#   seedlink_url and seedcrust enabled in this root, wait for it. For a tunnel or another server
+#   on loopback, write "slink://host:port" here instead.
 # - "shm": read strictly from local shm_path (with seedlink_url backfill on OverrunGap)
 # - "slink" / "slinks": connect directly to seedlink_url
 source = "auto"

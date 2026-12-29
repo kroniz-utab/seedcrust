@@ -236,6 +236,7 @@ async fn legacy_statefile_migration_and_flush_before_rename_durability() {
         print_packets: 0,
         station_tags: Default::default(),
         default_tags: Vec::new(),
+        local_seedcrust: None,
     };
 
     let summary = run_archiver(cfg, None, Arc::new(Notify::new()))
@@ -331,6 +332,7 @@ async fn shm_overrun_gap_triggers_seedlink_backfill_into_sds_archive() {
         print_packets: 0,
         station_tags: Default::default(),
         default_tags: Vec::new(),
+        local_seedcrust: None,
     };
 
     let (tx, rx) = mpsc::unbounded_channel();
