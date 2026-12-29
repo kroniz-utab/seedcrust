@@ -123,7 +123,8 @@ impl LocalSeedcrust {
 /// shared: it is then the ring that process writes. A leftover, after `shm.path` or `shm.enabled`
 /// changed, is not. `false` when that cannot be read, so an unproven ring is never used.
 fn maps_ring(pid: u32, ring: &Path) -> bool {
-    let (Ok(path), Ok(meta)) = (ring.canonicalize(), ring.metadata()) else {
+    // Not followed: the SDK refuses to open a ring through a symlink, so SeedLink must stay possible.
+    let (Ok(path), Ok(meta)) = (ring.canonicalize(), fs::symlink_metadata(ring)) else {
         return false;
     };
     let Ok(maps) = fs::read_to_string(format!("/proc/{pid}/maps")) else {
@@ -480,6 +481,23 @@ mod tests {
         drop(writer);
         let _reader = ShmRingReader::open(&ring).expect("reader");
         assert!(!local.writes(&ring).await);
+    }
+
+    #[tokio::test]
+    async fn a_symlink_to_the_live_ring_falls_back_to_seedlink() {
+        let (dir, root) = root_with("plugins = [\"seedcrust\"]\n");
+        let local = LocalSeedcrust::find(&root).expect("paired");
+        let ring = dir.path().join("live.shm");
+        let _writer = create_ring(&ring);
+        let link = dir.path().join("link.shm");
+        std::os::unix::fs::symlink(&ring, &link).expect("symlink");
+        let _control = start_control(&root);
+        let port = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let number = port.local_addr().expect("addr").port();
+        assert!(uses_ring(&local, &ring, number).await);
+        assert!(ShmRingReader::open(&link).is_err());
+        let endpoint = now(auto(link, "127.0.0.1", number), Some(&local)).await;
+        assert!(matches!(endpoint, StreamEndpoint::SeedLink(_)));
     }
 
     #[tokio::test]
