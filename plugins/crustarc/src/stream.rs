@@ -1099,15 +1099,19 @@ async fn connect_with_state(config: &ArchiverRunConfig) -> Result<RecordStream, 
         state.apply_to_streams(&mut stream_cfg.streams);
     }
 
-    stream_cfg.endpoint = local_seedcrust::resolve(
+    let mut stream = local_seedcrust::open(
         "crustarc",
-        stream_cfg.endpoint,
+        stream_cfg.endpoint.clone(),
         config.local_seedcrust.as_ref(),
         local_seedcrust::Timing::default(),
         |_| {},
+        |endpoint| {
+            let mut cfg = stream_cfg.clone();
+            cfg.endpoint = endpoint;
+            RecordStream::connect(cfg)
+        },
     )
-    .await;
-    let mut stream = RecordStream::connect(stream_cfg).await?;
+    .await?;
     if let Some(state) = loaded_state.as_ref() {
         stream.apply_state_file(state);
     }

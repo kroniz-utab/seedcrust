@@ -1258,7 +1258,7 @@ fn first_start_in_either_order_archives_every_record() {
         )
         .expect("watcher");
         let log = fs::read_to_string(root.join("var/log/crustarc.log")).expect("crustarc log");
-        assert!(log.contains("auto attached to local shm://"), "{log}");
+        assert!(log.contains("using the shm:// ring"), "{log}");
         assert!(!log.contains("falling back"), "{log}");
         // Restart with a State File while the old ring file is still there. The default order
         // starts both consumers before seedcrust.

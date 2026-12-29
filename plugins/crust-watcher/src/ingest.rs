@@ -311,6 +311,7 @@ pub async fn run_target_loop_with_local(
             guard.record_target_error(&target.name, target.group.as_deref(), msg.to_string());
         }
     };
+    let configured = endpoint.clone();
     let endpoint = tokio::select! {
         _ = wait_for_shutdown(&mut shutdown_rx) => return,
         e = local_seedcrust::resolve(
@@ -329,7 +330,8 @@ pub async fn run_target_loop_with_local(
     if use_live {
         run_live_and_poll_loop(
             target,
-            endpoint,
+            configured,
+            local,
             info_endpoint,
             interval_secs,
             io_timeout,
@@ -390,6 +392,7 @@ async fn wait_for_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
 async fn run_live_and_poll_loop(
     target: TargetConfig,
     endpoint: StreamEndpoint,
+    local: Option<LocalSeedcrust>,
     info_endpoint: Option<SeedLinkEndpoint>,
     interval_secs: u64,
     io_timeout: Duration,
@@ -406,13 +409,28 @@ async fn run_live_and_poll_loop(
             break;
         }
 
-        let mut cfg = RecordStreamConfig::new(endpoint.clone(), build_stream_configs(&target));
-        cfg.io_timeout = io_timeout;
-        cfg.user_agent = format!("crust-watcher/{}", env!("CARGO_PKG_VERSION"));
-
+        let record_wait = |msg: &str| {
+            if let Ok(mut guard) = store.write() {
+                guard.record_target_error(&target.name, target.group.as_deref(), msg.to_string());
+            }
+        };
+        // Judged again on every connection: the ring may be gone or replaced by now.
+        let connect = local_seedcrust::open(
+            PLUGIN_NAME,
+            endpoint.clone(),
+            local.as_ref(),
+            local_seedcrust::Timing::default(),
+            record_wait,
+            |resolved| {
+                let mut cfg = RecordStreamConfig::new(resolved, build_stream_configs(&target));
+                cfg.io_timeout = io_timeout;
+                cfg.user_agent = format!("crust-watcher/{}", env!("CARGO_PKG_VERSION"));
+                timeout(io_timeout, RecordStream::connect(cfg))
+            },
+        );
         let connect_res = tokio::select! {
             _ = wait_for_shutdown(&mut shutdown_rx) => return,
-            res = timeout(io_timeout, RecordStream::connect(cfg)) => res,
+            res = connect => res,
         };
 
         let mut stream = match connect_res {

@@ -5,15 +5,17 @@
 //! consumers before `seedcrust`. So the choice is made here, once `seedcrust` can be judged.
 
 use std::fs;
+use std::future::Future;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use crust_config::CrustRoot;
-use crust_plugin_sdk::{ControlRequest, log_structured, send_control_request_with_timeout};
+use crust_ipc::{Handshake, TOPIC_CONTROL_REQ, connect_uds_with_timeout};
+use crust_plugin_sdk::{ControlRequest, ControlResponse, log_structured};
 use crust_recordstream::{SeedLinkEndpoint, StreamEndpoint};
-use tokio::net::TcpStream;
+use tokio::net::{TcpStream, UnixStream};
 use tokio::time::Instant;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -85,28 +87,41 @@ impl LocalSeedcrust {
             })
     }
 
-    /// The pid of the running `seedcrust`, when it answers on its control socket.
-    async fn pid(&self) -> Option<u32> {
+    /// The pid of the running `seedcrust`, when it answers on its control socket. The pid is the
+    /// kernel's peer credential of that socket, not what the reply claims, and the peer must be
+    /// our own user or root.
+    async fn producer(&self) -> Option<u32> {
         let socket = self.control_socket.clone();
         tokio::task::spawn_blocking(move || {
-            send_control_request_with_timeout(
-                &socket,
-                "local-source",
-                &ControlRequest::Health,
-                PROBE_TIMEOUT,
-            )
-            .ok()
-            .map(|reply| reply.pid)
+            let hello = Handshake::new("local-source");
+            let (mut conn, _) = connect_uds_with_timeout(&socket, &hello, PROBE_TIMEOUT).ok()?;
+            conn.send_json(TOPIC_CONTROL_REQ, &ControlRequest::Health)
+                .ok()?;
+            let (_, _, reply): (u16, u8, ControlResponse) = conn.recv_json().ok()?;
+            let stream = conn.get_ref().try_clone().ok()?;
+            stream.set_nonblocking(true).ok()?;
+            let peer = UnixStream::from_std(stream).ok()?.peer_cred().ok()?;
+            let ours = fs::metadata("/proc/self").ok()?.uid();
+            (reply.ok && (peer.uid() == ours || peer.uid() == 0))
+                .then_some(peer.pid()?)
+                .and_then(|pid| u32::try_from(pid).ok())
         })
         .await
         .ok()
         .flatten()
     }
+
+    /// Whether the running `seedcrust` writes the file now at `ring`.
+    async fn writes(&self, ring: &Path) -> bool {
+        self.producer()
+            .await
+            .is_some_and(|pid| maps_ring(pid, ring))
+    }
 }
 
-/// Whether process `pid` has the file now at `ring` mapped: it is then the ring that process
-/// writes. A leftover, after `shm.path` or `shm.enabled` changed, is not. `false` when that cannot
-/// be read, so an unproven ring is never used.
+/// Whether process `pid` has the file now at `ring` (device and inode) mapped writable and
+/// shared: it is then the ring that process writes. A leftover, after `shm.path` or `shm.enabled`
+/// changed, is not. `false` when that cannot be read, so an unproven ring is never used.
 fn maps_ring(pid: u32, ring: &Path) -> bool {
     let (Ok(path), Ok(meta)) = (ring.canonicalize(), ring.metadata()) else {
         return false;
@@ -114,14 +129,30 @@ fn maps_ring(pid: u32, ring: &Path) -> bool {
     let Ok(maps) = fs::read_to_string(format!("/proc/{pid}/maps")) else {
         return false;
     };
+    // `st_dev` split as Linux does, in the format of the maps file.
+    let dev = meta.dev();
+    let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
+    let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
+    let device = format!("{major:02x}:{minor:02x}");
     let inode = meta.ino().to_string();
     maps.lines().any(|line| {
-        // address perms offset dev inode path
         let mut fields = line.splitn(6, ' ');
-        fields.nth(4) == Some(inode.as_str())
-            && fields
-                .next()
-                .is_some_and(|p| Path::new(p.trim_start()) == path)
+        let (Some(_address), Some(perms), Some(_offset), Some(dev), Some(ino), Some(file)) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            return false;
+        };
+        let perms = perms.as_bytes();
+        perms.get(1) == Some(&b'w')
+            && perms.get(3) == Some(&b's')
+            && dev == device
+            && ino == inode
+            && Path::new(file.trim_start()) == path
     })
 }
 
@@ -144,7 +175,8 @@ async fn accepts(server: &SeedLinkEndpoint) -> bool {
 /// The endpoint to connect to. Only an `auto` endpoint with a loopback server, on a node with
 /// its own `seedcrust`, is waited for or changed; everything else is returned at once.
 ///
-/// It stays `auto` once the ring of a running `seedcrust` is there, and becomes plain SeedLink
+/// It becomes `shm://` (with SeedLink backfill) once the ring of a running `seedcrust` is there, so
+/// that opening it cannot fall back to SeedLink on its own, and becomes plain SeedLink
 /// when the server accepts but no such ring will appear (`shm://` off, or another server while
 /// `seedcrust` is down). `on_wait` gets the message of each warning.
 pub async fn resolve(
@@ -164,11 +196,22 @@ pub async fn resolve(
     let mut accepting_since = None;
     let mut warn_at = Instant::now();
     loop {
-        let pid = local.pid().await;
+        let pid = local.producer().await;
         let answers = pid.is_some();
         let ring = pid.is_some_and(|pid| maps_ring(pid, shm_path));
         if ring {
-            return endpoint;
+            log_structured(
+                "INFO",
+                plugin,
+                &format!(
+                    "using the shm:// ring {} of the local seedcrust",
+                    shm_path.display()
+                ),
+            );
+            return StreamEndpoint::Shm {
+                path: shm_path.clone(),
+                backfill: Some(Box::new(remote.clone())),
+            };
         }
         if accepts(remote).await {
             let since = *accepting_since.get_or_insert_with(Instant::now);
@@ -201,12 +244,48 @@ pub async fn resolve(
     }
 }
 
+/// [`resolve`], then `open` what it returned. A ring is checked again after it was opened: when
+/// the running `seedcrust` no longer writes that file, what was opened is dropped, before any
+/// record is read from it, and the wait starts again.
+pub async fn open<R, F: Future<Output = R>>(
+    plugin: &str,
+    endpoint: StreamEndpoint,
+    local: Option<&LocalSeedcrust>,
+    timing: Timing,
+    mut on_wait: impl FnMut(&str),
+    mut open: impl FnMut(StreamEndpoint) -> F,
+) -> R {
+    loop {
+        let resolved = resolve(plugin, endpoint.clone(), local, timing, &mut on_wait).await;
+        let ring = match (&endpoint, &resolved, local) {
+            (StreamEndpoint::Auto { .. }, StreamEndpoint::Shm { path, .. }, Some(local)) => {
+                Some((local, path.clone()))
+            }
+            _ => None,
+        };
+        let opened = open(resolved).await;
+        match ring {
+            Some((local, path)) if !local.writes(&path).await => {
+                log_structured(
+                    "INFO",
+                    plugin,
+                    &format!("shm:// ring {} changed while it was opened", path.display()),
+                );
+                drop(opened);
+                tokio::time::sleep(timing.retry).await;
+            }
+            _ => return opened,
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::result_large_err)] // the SDK error type, only in the test server thread
 mod tests {
     use super::*;
-    use crust_ipc::ShmRingWriter;
-    use crust_plugin_sdk::{PluginContext, PluginRuntime};
+    use crust_ipc::TOPIC_CONTROL_RESP;
+    use crust_ipc::{ShmRingReader, ShmRingWriter, accept_uds, bind_uds_listener};
+    use crust_plugin_sdk::{InventoryStats, PluginContext, PluginRuntime};
     use tempfile::TempDir;
     use tokio::net::TcpListener;
 
@@ -268,6 +347,14 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(500), resolve)
             .await
             .expect("no wait")
+    }
+
+    async fn uses_ring(local: &LocalSeedcrust, ring: &Path, port: u16) -> bool {
+        let endpoint = auto(ring.to_path_buf(), "127.0.0.1", port);
+        matches!(
+            now(endpoint, Some(local)).await,
+            StreamEndpoint::Shm { path, .. } if path == ring
+        )
     }
 
     async fn waits(endpoint: StreamEndpoint, local: &LocalSeedcrust) {
@@ -333,11 +420,9 @@ mod tests {
         ));
         // It writes this one. (The control server and the writer are this test process.)
         let writer = create_ring(&ring);
-        let endpoint = auto(ring.clone(), "127.0.0.1", port);
-        assert_eq!(now(endpoint.clone(), Some(&local)).await, endpoint);
+        assert!(uses_ring(&local, &ring, port).await);
         // The ring is used even if the SeedLink port in the config is wrong.
-        let wrong_port = auto(ring.clone(), "127.0.0.1", 1);
-        assert_eq!(now(wrong_port.clone(), Some(&local)).await, wrong_port);
+        assert!(uses_ring(&local, &ring, 1).await);
         // seedcrust runs and has no ring at all: SeedLink, without the grace period.
         drop(writer);
         fs::remove_file(&ring).expect("remove ring");
@@ -359,5 +444,74 @@ mod tests {
         let got = resolve("test", endpoint, Some(&local), FAST, |_| {}).await;
         assert!(started.elapsed() >= FAST.grace);
         assert!(matches!(got, StreamEndpoint::SeedLink(_)));
+    }
+
+    /// A control socket whose replies claim to be pid 1.
+    fn start_lying_control(root: &CrustRoot) {
+        let listener = bind_uds_listener(&root.var_run_dir().join("seedcrust.sock")).expect("bind");
+        listener.set_nonblocking(false).expect("blocking");
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let (mut conn, _) =
+                    accept_uds(stream.expect("stream"), &Handshake::new("liar")).expect("accept");
+                let _: (u16, u8, ControlRequest) = conn.recv_json().expect("request");
+                let reply = serde_json::json!({
+                    "ok": true, "plugin": "seedcrust", "status": "healthy", "pid": 1,
+                    "uptime_secs": 0, "inventory": InventoryStats::default(),
+                    "assigned_stations": [], "fencing_generation": 0, "scope_rules": [],
+                    "message": null,
+                });
+                conn.send_json(TOPIC_CONTROL_RESP, &reply).expect("reply");
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn the_peer_pid_counts_and_only_a_writable_mapping() {
+        let (dir, root) = root_with("plugins = [\"seedcrust\"]\n");
+        let local = LocalSeedcrust::find(&root).expect("paired");
+        start_lying_control(&root);
+        assert_eq!(local.producer().await, Some(std::process::id()));
+
+        let ring = dir.path().join("ring.shm");
+        let writer = create_ring(&ring);
+        assert!(local.writes(&ring).await);
+        // The same file mapped only for reading, as a consumer has it, proves nothing.
+        drop(writer);
+        let _reader = ShmRingReader::open(&ring).expect("reader");
+        assert!(!local.writes(&ring).await);
+    }
+
+    #[tokio::test]
+    async fn a_ring_replaced_between_check_and_open_is_not_used() {
+        let (dir, root) = root_with("plugins = [\"seedcrust\"]\n");
+        let local = LocalSeedcrust::find(&root).expect("paired");
+        let _control = start_control(&root);
+        let server = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = server.local_addr().expect("addr").port();
+        let ring = dir.path().join("ring.shm");
+        let mut writer = Some(create_ring(&ring));
+        let endpoint = auto(ring.clone(), "127.0.0.1", port);
+        let mut opened = Vec::new();
+        let used = open(
+            "test",
+            endpoint,
+            Some(&local),
+            FAST,
+            |_| {},
+            |resolved| {
+                opened.push(resolved.clone());
+                // Right after the check: an old file takes the place of the ring.
+                if let Some(writer) = writer.take() {
+                    drop(create_ring(&ring));
+                    drop(writer);
+                }
+                std::future::ready(resolved)
+            },
+        )
+        .await;
+        assert_eq!(opened.len(), 2);
+        assert!(matches!(opened[0], StreamEndpoint::Shm { .. }));
+        assert!(matches!(used, StreamEndpoint::SeedLink(_)));
     }
 }
